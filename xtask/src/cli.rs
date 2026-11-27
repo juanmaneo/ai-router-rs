@@ -9,6 +9,7 @@ Tasks:
   coverage   Run the whole test suite under cargo-llvm-cov and require 100% of
              lines, regions and functions in every source file
   ci         cargo fmt --check, cargo clippy -D warnings, cargo test
+  security   cargo audit and cargo deny check advisories (needs network access)
   help       Show this message
 
 coverage options:
@@ -22,6 +23,7 @@ coverage options:
 pub enum Task {
     Help,
     Ci,
+    Security,
     Coverage(CoverageOptions),
 }
 
@@ -42,6 +44,8 @@ pub fn parse(args: &[String]) -> Result<Task, Error> {
         "help" | "-h" | "--help" => Ok(Task::Help),
         "ci" if rest.is_empty() => Ok(Task::Ci),
         "ci" => Err(Error::Usage("`ci` takes no options".into())),
+        "security" if rest.is_empty() => Ok(Task::Security),
+        "security" => Err(Error::Usage("`security` takes no options".into())),
         "coverage" => parse_coverage(rest).map(Task::Coverage),
         other => Err(Error::Usage(format!("unknown task `{other}`"))),
     }
@@ -89,6 +93,15 @@ mod tests {
         assert_eq!(
             parsed(&["ci", "--fast"]),
             Err(Error::Usage("`ci` takes no options".into()))
+        );
+    }
+
+    #[test]
+    fn security_takes_no_options() {
+        assert_eq!(parsed(&["security"]), Ok(Task::Security));
+        assert_eq!(
+            parsed(&["security", "--fast"]),
+            Err(Error::Usage("`security` takes no options".into()))
         );
     }
 

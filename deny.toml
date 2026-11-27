@@ -1,0 +1,4 @@
+[advisories]
+version = 2
+# Vulnerabilities fail the check. Unmaintained crates are reported as warnings.
+unmaintained = "workspace"

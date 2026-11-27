@@ -95,6 +95,7 @@ fn dispatch(
             Ok(())
         }
         Task::Ci => ci(runner, out),
+        Task::Security => security(runner, out),
         Task::Coverage(options) => coverage::run(&options, root, runner, out),
     }
 }
@@ -118,6 +119,42 @@ fn ci(runner: &mut dyn Runner, out: &mut dyn Write) -> Result<(), Error> {
     }
     say(out, "ci: all checks passed");
     Ok(())
+}
+
+/// Dependency audit: RustSec advisories via cargo-audit and cargo-deny. Needs network access
+/// to fetch the advisory database, so it is not part of `ci`.
+fn security(runner: &mut dyn Runner, out: &mut dyn Write) -> Result<(), Error> {
+    for (subcommand, package) in [("audit", "cargo-audit"), ("deny", "cargo-deny")] {
+        require_installed(runner, subcommand, package)?;
+    }
+    let checks = [
+        Cmd::cargo(&["audit"]),
+        Cmd::cargo(&["deny", "check", "advisories"]),
+    ];
+    for check in &checks {
+        step(runner, out, check)?;
+    }
+    say(out, "security: all checks passed");
+    Ok(())
+}
+
+fn require_installed(
+    runner: &mut dyn Runner,
+    subcommand: &str,
+    package: &str,
+) -> Result<(), Error> {
+    let probe = Cmd::cargo(&[subcommand, "--version"]);
+    let installed = runner
+        .capture(&probe)
+        .map(|captured| captured.success)
+        .unwrap_or(false);
+    if installed {
+        Ok(())
+    } else {
+        Err(Error::Failure(format!(
+            "cargo {subcommand} is not installed. Install it with:\n  cargo install --locked {package}"
+        )))
+    }
 }
 
 #[cfg(test)]
@@ -184,6 +221,61 @@ mod tests {
             !err.contains("cargo xtask help"),
             "only usage errors hint at the help"
         );
+    }
+
+    #[test]
+    fn security_runs_audit_then_deny_advisories() {
+        let mut fake = Fake::default();
+        let (code, out, _) = exec(&["security"], &mut fake);
+        assert_eq!(code, 0);
+        assert_eq!(
+            fake.captured,
+            ["cargo audit --version", "cargo deny --version"]
+        );
+        assert_eq!(fake.ran, ["cargo audit", "cargo deny check advisories"]);
+        assert!(out.ends_with("security: all checks passed\n"));
+    }
+
+    #[test]
+    fn security_names_the_missing_tool_and_runs_nothing() {
+        let mut fake = Fake::default().capture_returns(Ok(captured(false, "")));
+        let (code, _, err) = exec(&["security"], &mut fake);
+        assert_eq!(code, 1);
+        assert!(err.contains("cargo audit is not installed"), "{err}");
+        assert!(err.contains("cargo install --locked cargo-audit"), "{err}");
+        assert!(fake.ran.is_empty());
+    }
+
+    #[test]
+    fn security_treats_a_probe_that_cannot_spawn_as_missing() {
+        let mut fake = Fake::default().capture_returns(Err(io::ErrorKind::NotFound.into()));
+        let (code, _, err) = exec(&["security"], &mut fake);
+        assert_eq!(code, 1);
+        assert!(err.contains("cargo audit is not installed"), "{err}");
+    }
+
+    #[test]
+    fn security_checks_deny_when_audit_is_installed_but_deny_is_not() {
+        let mut fake = Fake::default()
+            .capture_returns(Ok(captured(true, "")))
+            .capture_returns(Ok(captured(false, "")));
+        let (code, _, err) = exec(&["security"], &mut fake);
+        assert_eq!(code, 1);
+        assert!(err.contains("cargo deny is not installed"), "{err}");
+        assert!(fake.ran.is_empty());
+    }
+
+    #[test]
+    fn security_stops_when_the_audit_finds_a_vulnerability() {
+        let mut fake = Fake::default().run_returns(Ok(false));
+        let (code, _, err) = exec(&["security"], &mut fake);
+        assert_eq!(code, 1);
+        assert_eq!(
+            fake.ran,
+            ["cargo audit"],
+            "deny must not run after audit failed"
+        );
+        assert!(err.contains("`cargo audit` failed"), "{err}");
     }
 
     #[test]
