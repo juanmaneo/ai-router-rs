@@ -1,3 +1,5 @@
+[![CI](https://github.com/juanmaneo/ai-router-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/juanmaneo/ai-router-rs/actions/workflows/ci.yml)
+
 # ai-router
 
 An OpenAI-compatible API router for Zed and other clients. The example config uses GPT-6 Luna as its primary cloud model, with Claude Haiku 5.5 as fallback. It also includes task profiles, an explicit Plan model, and optional autocomplete.
