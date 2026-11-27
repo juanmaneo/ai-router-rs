@@ -1,0 +1,45 @@
+[package]
+name = "ai-router"
+description = "OpenAI/OpenRouter-compatible router: local Ollama, remote Ollama, Anthropic, then Gemini"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "ai_router"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ai-router"
+path = "src/main.rs"
+# No unit tests in the binary. Without this, cargo also builds it as a test harness that runs
+# zero tests, and its copy of main.rs would count as uncovered in the coverage report.
+test = false
+
+[dependencies]
+anyhow.workspace = true
+async-stream.workspace = true
+axum.workspace = true
+bytes.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+lumen-flashkv.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+router-shared.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+log.workspace = true

@@ -1,0 +1,347 @@
+//! Profiles and pipelines, where the chain's shape decides what happens after the answer.
+
+mod common;
+
+use common::*;
+use serde_json::{Value, json};
+use std::time::Duration;
+
+fn user(text: &str) -> Value {
+    json!([{"role": "user", "content": text}])
+}
+
+const ASK: &str = "Write a function in Rust that adds two numbers";
+
+/// A one-stage Rust profile on the local draft model.
+const RUST_ONE_STAGE: &str = r#"
+[[profiles]]
+name = "rust"
+languages = ["rust"]
+tasks = ["codegen"]
+
+  [[profiles.stages]]
+  name = "draft"
+  tier = "local"
+  model = "draft-m"
+  prompt = "draft"
+"#;
+
+#[tokio::test]
+async fn the_estimated_deadline_covers_the_final_stage_model_call() {
+    let local = spawn_ollama(&[QWEN, "draft-m:latest"], &[QWEN]).await;
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    cloud.set(|behavior| behavior.reply = Reply::Text("1".into()));
+    let profile = RUST_ONE_STAGE.replace(
+        "prompt = \"draft\"",
+        "prompt = \"draft\"\ntimeout_seconds = 5",
+    );
+    let mut toml = config(&local.url, &remote.url, &cloud.url, &gem.url, &profile);
+    toml = toml.replace(
+        "enabled = false",
+        "enabled = true\nmodel = \"claude-haiku-5-5\"\ntimeout_seconds = 1\nmin_stage_timeout_seconds = 1\nmax_stage_timeout_seconds = 5",
+    );
+    let h = start(&toml).await;
+    local.set(|behavior| behavior.delay = Some(Duration::from_millis(1500)));
+
+    let begun = std::time::Instant::now();
+    let response = h.chat("auto", user(ASK), false).await;
+    assert_ne!(
+        response.status, 200,
+        "the delayed final stage must time out"
+    );
+    assert!(response.body.contains("timed out"), "{}", response.body);
+    assert!(begun.elapsed() < Duration::from_secs(3));
+    assert_eq!(
+        cloud.count("/v1/chat/completions"),
+        1,
+        "the classifier ran once"
+    );
+}
+
+#[tokio::test]
+async fn a_slow_timeout_estimator_is_stopped_by_its_fixed_deadline() {
+    let local = spawn_ollama(&[QWEN, "draft-m:latest"], &[QWEN]).await;
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    cloud.set(|behavior| behavior.delay = Some(Duration::from_millis(1500)));
+    let profile = RUST_ONE_STAGE.replace(
+        "prompt = \"draft\"",
+        "prompt = \"draft\"\ntimeout_seconds = 5",
+    );
+    let mut toml = config(&local.url, &remote.url, &cloud.url, &gem.url, &profile);
+    toml = toml.replace(
+        "enabled = false",
+        "enabled = true\nmodel = \"claude-haiku-5-5\"\ntimeout_seconds = 1\nmin_stage_timeout_seconds = 1\nmax_stage_timeout_seconds = 5",
+    );
+    let h = start(&toml).await;
+
+    let begun = std::time::Instant::now();
+    let response = h.chat("auto", user(ASK), false).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(begun.elapsed() < Duration::from_millis(1400));
+    assert_eq!(cloud.count("/v1/chat/completions"), 1);
+}
+
+#[tokio::test]
+async fn an_unparseable_timeout_estimate_uses_the_hard_cap() {
+    let local = spawn_ollama(&[QWEN, "draft-m:latest"], &[QWEN]).await;
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    cloud.set(|behavior| behavior.reply = Reply::Text("about 30 seconds".into()));
+    let profile = RUST_ONE_STAGE.replace(
+        "prompt = \"draft\"",
+        "prompt = \"draft\"\ntimeout_seconds = 5",
+    );
+    let mut toml = config(&local.url, &remote.url, &cloud.url, &gem.url, &profile);
+    toml = toml.replace(
+        "enabled = false",
+        "enabled = true\nmodel = \"claude-haiku-5-5\"\ntimeout_seconds = 1\nmin_stage_timeout_seconds = 1\nmax_stage_timeout_seconds = 5",
+    );
+    let h = start(&toml).await;
+
+    let response = h.chat("auto", user(ASK), false).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(cloud.count("/v1/chat/completions"), 1);
+    let prompt = cloud.seen("/v1/chat/completions")[0]["messages"][0]["content"].to_string();
+    assert!(prompt.contains("Hard maximum: 5 seconds"), "{prompt}");
+}
+
+#[tokio::test]
+async fn a_failing_timeout_estimator_falls_back_to_the_hard_cap() {
+    let local = spawn_ollama(&[QWEN, "draft-m:latest"], &[QWEN]).await;
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    cloud.set(|behavior| behavior.status = Some(500));
+    let mut toml = config(
+        &local.url,
+        &remote.url,
+        &cloud.url,
+        &gem.url,
+        RUST_ONE_STAGE,
+    );
+    toml = toml.replace(
+        "enabled = false",
+        "enabled = true\nmodel = \"claude-haiku-5-5\"\ntimeout_seconds = 1",
+    );
+    let h = start(&toml).await;
+
+    let response = h.chat("auto", user(ASK), false).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(
+        response.body.contains("reply from draft-m"),
+        "{}",
+        response.body
+    );
+    assert_eq!(
+        cloud.count("/v1/chat/completions"),
+        2,
+        "the estimator was asked, and retried once after the 5xx"
+    );
+}
+
+/// A Rust profile whose only stage calls OpenAI directly (`provider = "openai"`),
+/// pointed through `[cloud.openai_fallback]` at `{openai}`, with a memory-only cache.
+fn openai_stage_profile(openai: &str) -> String {
+    format!(
+        r#"
+[cloud.openai_fallback]
+base_url = "{openai}"
+api_key = "openai-key"
+models = ["gpt-6-luna"]
+
+[cache]
+path = ""
+
+[[profiles]]
+name = "rust"
+languages = ["rust"]
+tasks = ["codegen"]
+
+  [[profiles.stages]]
+  name = "luna"
+  tier = "cloud"
+  provider = "openai"
+  model = "gpt-6-luna"
+  prompt = "draft"
+"#
+    )
+}
+
+#[tokio::test]
+async fn an_openai_provider_stage_uses_the_openai_fallback_connection_and_the_cache() {
+    let local = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let (cloud, gem, openai) = (
+        spawn_compat().await,
+        spawn_compat().await,
+        spawn_compat().await,
+    );
+    let extra = openai_stage_profile(&openai.url);
+    let h = start(&config(
+        &local.url,
+        &remote.url,
+        &cloud.url,
+        &gem.url,
+        &extra,
+    ))
+    .await;
+
+    for _ in 0..2 {
+        let r = h.chat("auto", user(ASK), false).await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(r.header("x-ai-router-profile"), "rust");
+        assert!(r.body.contains("reply from gpt-6-luna"), "{}", r.body);
+    }
+    assert_eq!(
+        openai.count("/v1/chat/completions"),
+        1,
+        "the repeat is answered from the cache"
+    );
+    assert_eq!(
+        cloud.count("/v1/chat/completions"),
+        0,
+        "Anthropic is not involved"
+    );
+}
+
+#[tokio::test]
+async fn the_gpt6_luna_timeout_estimator_uses_the_openai_fallback_connection() {
+    let local = spawn_ollama(&[QWEN, "draft-m:latest"], &[QWEN]).await;
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let (cloud, gem, openai) = (
+        spawn_compat().await,
+        spawn_compat().await,
+        spawn_compat().await,
+    );
+    openai.set(|behavior| behavior.reply = Reply::Text("30".into()));
+    let extra = format!(
+        "{RUST_ONE_STAGE}\n[cloud.openai_fallback]\nbase_url = \"{}\"\napi_key = \"openai-key\"\nmodels = [\"gpt-6-luna\"]\n",
+        openai.url
+    );
+    let mut toml = config(&local.url, &remote.url, &cloud.url, &gem.url, &extra);
+    toml = toml.replace(
+        "enabled = false",
+        "enabled = true\nmodel = \"gpt-6-luna\"\ntimeout_seconds = 1",
+    );
+    let h = start(&toml).await;
+
+    let response = h.chat("auto", user(ASK), false).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(openai.count("/v1/chat/completions"), 1);
+    assert_eq!(
+        openai.seen("/v1/chat/completions")[0]["model"],
+        "gpt-6-luna"
+    );
+    assert_eq!(cloud.count("/v1/chat/completions"), 0);
+}
+
+#[tokio::test]
+async fn a_pipeline_that_already_uses_the_autocomplete_model_does_not_reload_it() {
+    let local = spawn_ollama(&[QWEN, "draft-m:latest"], &[QWEN]).await;
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    let extra = format!("{RUST_ONE_STAGE}\n[completion]\ntier = \"local\"\nmodel = \"draft-m\"\n");
+    let h = start(&config(
+        &local.url,
+        &remote.url,
+        &cloud.url,
+        &gem.url,
+        &extra,
+    ))
+    .await;
+    let r = h.chat("auto", user(ASK), false).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.header("x-ai-router-profile"), "rust");
+    assert_eq!(local.count("/api/generate"), 0, "nothing to load again");
+}
+
+#[tokio::test]
+async fn a_pipeline_is_not_followed_by_a_reload_when_the_autocomplete_tier_has_no_host() {
+    let local = spawn_ollama(&[QWEN, "draft-m:latest"], &[QWEN]).await;
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    let extra = format!("{RUST_ONE_STAGE}\n[completion]\ntier = \"cloud\"\nmodel = \"mellum\"\n");
+    let h = start(&config(
+        &local.url,
+        &remote.url,
+        &cloud.url,
+        &gem.url,
+        &extra,
+    ))
+    .await;
+    let r = h.chat("auto", user(ASK), false).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.header("x-ai-router-profile"), "rust");
+    assert_eq!(local.count("/api/generate"), 0);
+}
+
+#[tokio::test]
+async fn the_autocomplete_model_is_reloaded_on_the_cpu_after_a_pipeline() {
+    let local = spawn_ollama(&[QWEN, "draft-m:latest", "mellum:latest"], &[QWEN]).await;
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    let extra = format!("{RUST_ONE_STAGE}\n[completion]\ntier = \"local\"\nmodel = \"mellum\"\n");
+    let h = start(&config(
+        &local.url,
+        &remote.url,
+        &cloud.url,
+        &gem.url,
+        &extra,
+    ))
+    .await;
+    let r = h.chat("auto", user(ASK), false).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.header("x-ai-router-profile"), "rust");
+    // the re-warm runs in the background
+    for _ in 0..100 {
+        if local.count("/api/generate") > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let warm = &local.seen("/api/generate")[0];
+    assert_eq!(warm["model"], "mellum:latest");
+    assert_eq!(warm["keep_alive"], -1);
+    assert_eq!(warm["options"]["num_gpu"], 0);
+    assert!(warm.get("prompt").is_none(), "a warm-up generates nothing");
+}
+
+#[tokio::test]
+async fn a_profile_that_ends_on_the_cloud_takes_requests_with_tools() {
+    let local = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    let extra = r#"
+[[profiles]]
+name = "javascript"
+languages = ["javascript"]
+
+  [[profiles.stages]]
+  name = "main"
+  tier = "cloud"
+  model = "claude-haiku-5-5"
+  prompt = "passthrough"
+"#;
+    let h = start(&config(
+        &local.url,
+        &remote.url,
+        &cloud.url,
+        &gem.url,
+        extra,
+    ))
+    .await;
+    let tools =
+        json!([{"type": "function", "function": {"name": "ls", "parameters": {"type": "object"}}}]);
+    let r = h
+        .post(
+            "/v1/chat/completions",
+            json!({"model": "auto", "stream": false, "tools": tools,
+                   "messages": [{"role": "user", "content": "rename this javascript variable"}]}),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.header("x-ai-router-profile"), "javascript");
+    assert_eq!(r.header("x-ai-router-backend"), "pipeline:javascript");
+    assert_eq!(cloud.count("/v1/chat/completions"), 1, "the cloud answered");
+}

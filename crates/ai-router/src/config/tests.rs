@@ -1,0 +1,722 @@
+use super::*;
+
+const EXAMPLE: &str = include_str!("../../../../config.example.toml");
+
+fn err(text: &str) -> String {
+    match Config::from_toml_str(text) {
+        Ok(_) => panic!("expected a config error"),
+        Err(e) => e.to_string(),
+    }
+}
+
+const MIN: &str = r#"
+[[tiers]]
+name = "local"
+backend = "ollama"
+hosts = ["http://127.0.0.1:11434"]
+models = ["m"]
+"#;
+
+#[test]
+fn example_config_parses_and_matches_the_decisions() {
+    let c = Config::from_toml_str(EXAMPLE).expect("config.example.toml must stay valid");
+    assert_eq!(c.tiers.len(), 1);
+    assert!(c.tier(Tier::Local).is_none());
+    assert!(c.tier(Tier::Remote).is_none());
+    assert_eq!(c.tier(Tier::Cloud).unwrap().models, ["gpt-6-luna"]);
+    let cloud = c.cloud.as_ref().unwrap();
+    assert!(cloud.openai_fallback.is_none());
+    assert_eq!(
+        cloud.quota_fallback.as_ref().unwrap().models,
+        ["claude-haiku-5-5"]
+    );
+    assert!(c.router.timeout_estimator.enabled);
+    assert_eq!(
+        c.router.timeout_estimator.model,
+        TimeoutEstimatorModel::Gpt6Luna
+    );
+    assert_eq!(c.router.timeout_estimator.timeout_seconds, 10);
+    assert_eq!(c.router.timeout_estimator.min_stage_timeout_seconds, 15);
+    assert_eq!(c.router.timeout_estimator.max_stage_timeout_seconds, 120);
+
+    let rust = c.profiles.iter().find(|p| p.name == "rust").unwrap();
+    let models: Vec<_> = rust.stages.iter().map(|s| s.model.as_str()).collect();
+    assert_eq!(models, ["gpt-6-luna", "claude-haiku-5-5"]);
+    assert_eq!(rust.stages[1].model, "claude-haiku-5-5");
+    assert_eq!(rust.stages[1].provider, Some(ProfileProvider::Anthropic));
+    let js = c.profiles.iter().find(|p| p.name == "javascript").unwrap();
+    assert_eq!(js.stages[0].model, "gpt-6-luna");
+    let chat = c.profiles.iter().find(|p| p.name == "chat").unwrap();
+    assert_eq!(chat.stages[0].model, "claude-haiku-5-5");
+    assert_eq!(chat.stages[0].provider, Some(ProfileProvider::Anthropic));
+    let docs = c.profiles.iter().find(|p| p.name == "docs").unwrap();
+    assert_eq!(docs.stages[0].model, "claude-haiku-5-5");
+    assert_eq!(docs.stages[0].provider, Some(ProfileProvider::Anthropic));
+    let plan = c.profiles.iter().find(|p| p.name == "plan").unwrap();
+    assert_eq!(plan.stages[0].model, "claude-opus-5-5");
+    assert_eq!(plan.stages[0].effort.as_deref(), Some("high"));
+    assert!(!plan.stages[0].tools);
+    let sonnet = c
+        .profiles
+        .iter()
+        .find(|p| p.name == "sonnet-xhigh")
+        .unwrap();
+    assert_eq!(sonnet.stages[0].model, "claude-sonnet-5-5");
+    assert_eq!(sonnet.stages[0].effort.as_deref(), Some("xhigh"));
+    assert!(c.completion.is_none());
+    let cache = c.cache.unwrap();
+    assert_eq!(
+        (cache.entries, cache.ttl_seconds, cache.max_value_bytes),
+        (1024, 86_400, 65_536)
+    );
+    assert_eq!(cache.path, "~/.local/share/ai-router/cache");
+}
+
+#[test]
+fn coverage_ladder_defaults_and_validation() {
+    let c = Config::from_toml_str(MIN).unwrap();
+    assert_eq!(c.coverage.attempts_per_rung, 2);
+    assert_eq!(
+        c.coverage
+            .ladder
+            .iter()
+            .map(|r| (r.provider, r.model.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (LadderProvider::Openai, "gpt-6-luna"),
+            (LadderProvider::Anthropic, "claude-haiku-5-5"),
+        ]
+    );
+    for (extra, expected) in [
+        (
+            "[coverage]\nattempts_per_rung = 0",
+            "attempts_per_rung must be positive",
+        ),
+        ("[coverage]\nladder = []", "needs at least one"),
+        (
+            "[[coverage.ladder]]\nprovider = \"openai\"\nmodel = \" \"",
+            "rungs need a model",
+        ),
+    ] {
+        let error = err(&format!("{MIN}\n{extra}"));
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn timeout_estimator_limits_and_models_are_validated() {
+    let zero_timeout = format!("{MIN}\n[router.timeout_estimator]\ntimeout_seconds = 0\n");
+    assert!(err(&zero_timeout).contains("timeout_seconds must be positive"));
+
+    let inverted = format!(
+        "{MIN}\n[router.timeout_estimator]\nmin_stage_timeout_seconds = 30\nmax_stage_timeout_seconds = 20\n"
+    );
+    assert!(err(&inverted).contains("must not exceed"));
+
+    let no_cloud = format!("{MIN}\n[router.timeout_estimator]\nmodel = \"claude-haiku-5-5\"\n");
+    assert!(err(&no_cloud).contains("requires an Anthropic cloud tier or quota fallback"));
+
+    let zero_minimum =
+        format!("{MIN}\n[router.timeout_estimator]\nmin_stage_timeout_seconds = 0\n");
+    assert!(err(&zero_minimum).contains("min_stage_timeout_seconds must be positive"));
+
+    let zero_maximum =
+        format!("{MIN}\n[router.timeout_estimator]\nmax_stage_timeout_seconds = 0\n");
+    assert!(err(&zero_maximum).contains("max_stage_timeout_seconds must be positive"));
+
+    let no_local_ollama = format!(
+        "{}\n[router.timeout_estimator]\nmodel = \"nemotron-3.5-lightning:latest\"\n",
+        MIN.replace("name = \"local\"", "name = \"remote\"")
+    );
+    assert!(err(&no_local_ollama).contains("requires an Ollama local tier"));
+
+    let compat_local = "[[tiers]]\nname = \"local\"\nbackend = \"openai_compat\"\nbase_url = \"http://127.0.0.1:8080/v1\"\nmodels = [\"m\"]\n";
+    let non_ollama_local = format!(
+        "{compat_local}\n[router.timeout_estimator]\nmodel = \"nemotron-3.5-lightning:latest\"\n"
+    );
+    assert!(err(&non_ollama_local).contains("requires an Ollama local tier"));
+
+    let invalid_model = format!("{MIN}\n[router.timeout_estimator]\nmodel = \"unknown\"\n");
+    assert!(err(&invalid_model).contains("unknown variant"));
+}
+
+#[test]
+fn timeout_estimator_defaults_are_enabled_and_bounded() {
+    let c = Config::from_toml_str(MIN).unwrap();
+    let estimator = c.router.timeout_estimator;
+    assert!(estimator.enabled);
+    assert_eq!(estimator.model, TimeoutEstimatorModel::Gpt6Luna);
+    assert_eq!(estimator.timeout_seconds, 10);
+    assert_eq!(estimator.min_stage_timeout_seconds, 15);
+    assert_eq!(estimator.max_stage_timeout_seconds, 600);
+}
+
+#[test]
+fn an_empty_cache_section_takes_the_defaults_and_bad_sizes_are_refused() {
+    let c = Config::from_toml_str(&format!("{MIN}\n[cache]\n")).unwrap();
+    let cache = c.cache.unwrap();
+    let d = CacheConfig::default();
+    assert_eq!(
+        (
+            cache.entries,
+            cache.ttl_seconds,
+            cache.max_value_bytes,
+            cache.path
+        ),
+        (d.entries, d.ttl_seconds, d.max_value_bytes, d.path)
+    );
+    for (field, msg) in [
+        ("entries = 0", "cache.entries must be between 1 and 1048576"),
+        (
+            "entries = 1048577",
+            "cache.entries must be between 1 and 1048576",
+        ),
+        ("ttl_seconds = 0", "cache.ttl_seconds must be at least 1"),
+        (
+            "max_value_bytes = 0",
+            "cache.max_value_bytes must be at least 1",
+        ),
+    ] {
+        let e = err(&format!("{MIN}\n[cache]\n{field}\n"));
+        assert!(e.contains(msg), "{field}: {e}");
+    }
+}
+
+#[test]
+fn the_weights_file_is_loaded_and_checked_at_startup() {
+    let dir = std::env::temp_dir().join(format!("ai-router-cfg-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("weights.toml");
+    let with =
+        |p: &std::path::Path| format!("[router]\nweights = {:?}\n{MIN}", p.display().to_string());
+
+    // unset: the built-in weights
+    let c = Config::from_toml_str(MIN).unwrap();
+    assert_eq!(c.load_scorer().unwrap().weights(), &Default::default());
+
+    // a file with a changed weight is used
+    let mut w = router_shared::scorer::Weights::default();
+    w.local.bias = 7.0;
+    std::fs::write(&path, w.to_toml_string()).unwrap();
+    let c = Config::from_toml_str(&with(&path)).unwrap();
+    assert_eq!(c.load_scorer().unwrap().weights().local.bias, 7.0);
+
+    // a missing or invalid file is a config error that names the file
+    assert!(err(&with(&dir.join("nope.toml"))).contains("nope.toml"));
+    std::fs::write(&path, "[local]\nbias = 1.0\n").unwrap();
+    let e = err(&with(&path));
+    assert!(
+        e.contains("weights.toml") && e.contains("missing field"),
+        "{e}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn minimal_config_gets_defaults() {
+    let c = Config::from_toml_str(MIN).unwrap();
+    assert_eq!(c.server.listen, "127.0.0.1:8787");
+    assert_eq!(c.router.breaker_failures, 3);
+    assert_eq!(c.server.reasoning_field, ReasoningField::ReasoningContent);
+    assert!(c.profiles.is_empty() && c.completion.is_none());
+}
+
+#[test]
+fn dialect_for_openai_base_url_is_openai_only_for_api_openai_com() {
+    assert_eq!(
+        Dialect::for_openai_base_url("https://api.openai.com/v1"),
+        Dialect::Openai
+    );
+    assert_eq!(
+        Dialect::for_openai_base_url("https://openrouter.ai/api/v1"),
+        Dialect::Generic
+    );
+    assert_eq!(
+        Dialect::for_openai_base_url("http://127.0.0.1:8000/v1"),
+        Dialect::Generic
+    );
+    assert_eq!(Dialect::for_openai_base_url("not a url"), Dialect::Generic);
+}
+
+#[test]
+fn unknown_keys_are_rejected() {
+    let e = err(&format!("{MIN}\n[server]\nlisen = \"x\"\n"));
+    assert!(e.contains("lisen"), "{e}");
+}
+
+#[test]
+fn stage_count_is_free() {
+    for n in [1, 2, 7] {
+        let mut t = String::from(MIN);
+        t.push_str("[[profiles]]\nname = \"p\"\nlanguages = [\"rust\"]\n");
+        for i in 0..n {
+            let input = if i == 0 { "request" } else { "previous" };
+            t.push_str(&format!(
+                "[[profiles.stages]]\nname = \"s{i}\"\ntier = \"local\"\nmodel = \"m\"\nprompt = \"{}\"\ninput = \"{input}\"\n",
+                if i == 0 { "passthrough" } else { "cleanup" }
+            ));
+        }
+        let c = Config::from_toml_str(&t).unwrap_or_else(|e| panic!("{n} stages: {e}"));
+        assert_eq!(c.profiles[0].stages.len(), n);
+    }
+}
+
+#[test]
+fn rejects_bad_listen_and_missing_tiers() {
+    assert!(err("[server]\nlisten = \"nope\"\n[[tiers]]\nname=\"local\"\nbackend=\"ollama\"\nhosts=[\"http://h\"]\nmodels=[\"m\"]").contains("server.listen"));
+    assert!(err("").contains("at least one [[tiers]]"));
+}
+
+#[test]
+fn base_urls_carry_no_credentials() {
+    let cloud = |url: &str| {
+        format!(
+            "[[tiers]]\nname = \"cloud\"\nbackend = \"openai_compat\"\nbase_url = \"{url}\"\nmodels = [\"m\"]\n"
+        )
+    };
+    for url in [
+        "https://user:secret@api.example/v1",
+        "https://api.example/v1?key=secret",
+        "https://api.example/v1?access_token=secret",
+    ] {
+        assert!(err(&cloud(url)).contains("base_url"), "{url}");
+    }
+    Config::from_toml_str(&cloud("https://api.example/v1?api-version=2024-06-01"))
+        .expect("non-credential query parameters stay allowed");
+}
+
+#[test]
+fn rejects_duplicate_and_incomplete_tiers() {
+    assert!(err(&format!("{MIN}{MIN}")).contains("defined twice"));
+    assert!(err("[[tiers]]\nname=\"local\"\nbackend=\"ollama\"\nmodels=[\"m\"]").contains("hosts"));
+    assert!(
+        err("[[tiers]]\nname=\"local\"\nbackend=\"ollama\"\nhosts=[\"h:1\"]\nmodels=[\"m\"]")
+            .contains("http")
+    );
+    assert!(
+        err("[[tiers]]\nname=\"cloud\"\nbackend=\"openai_compat\"\nmodels=[\"m\"]")
+            .contains("base_url")
+    );
+    assert!(
+        err("[[tiers]]\nname=\"local\"\nbackend=\"ollama\"\nhosts=[\"http://h\"]")
+            .contains("models")
+    );
+}
+
+#[test]
+fn gemini_is_not_a_tier() {
+    let e = err(
+        "[[tiers]]\nname=\"gemini\"\nbackend=\"openai_compat\"\nbase_url=\"https://x\"\nmodels=[\"m\"]",
+    );
+    assert!(e.contains("gemini") || e.contains("variant"), "{e}");
+}
+
+fn profile(extra: &str) -> String {
+    format!("{MIN}\n[[profiles]]\nname = \"p\"\nlanguages = [\"rust\"]\n{extra}")
+}
+
+#[test]
+fn stage_effort_is_anthropic_only_and_must_be_supported() {
+    let bad_value = EXAMPLE.replace("effort = \"high\"", "effort = \"ultra\"");
+    assert!(err(&bad_value).contains("effort must be low, medium, high, xhigh or max"));
+
+    let wrong_provider = EXAMPLE.replace(
+        "provider = \"anthropic\"\n  model = \"claude-opus-5-5\"",
+        "provider = \"openai\"\n  model = \"claude-opus-5-5\"",
+    );
+    assert!(err(&wrong_provider).contains("effort requires provider = \"anthropic\""));
+}
+
+#[test]
+fn profile_needs_a_stage_on_a_known_tier() {
+    assert!(err(&profile("")).contains("at least one"));
+    let e = err(&profile(
+        "[[profiles.stages]]\nname=\"a\"\ntier=\"remote\"\nmodel=\"m\"\n",
+    ));
+    assert!(e.contains("not a configured tier"), "{e}");
+}
+
+#[test]
+fn first_stage_cannot_use_previous_and_passthrough_is_first_only() {
+    let e = err(&profile(
+        "[[profiles.stages]]\nname=\"a\"\ntier=\"local\"\nmodel=\"m\"\nprompt=\"cleanup\"\ninput=\"previous\"\n",
+    ));
+    assert!(e.contains("first stage"), "{e}");
+
+    let two = "[[profiles.stages]]\nname=\"a\"\ntier=\"local\"\nmodel=\"m\"\n\
+               [[profiles.stages]]\nname=\"b\"\ntier=\"local\"\nmodel=\"m\"\ninput=\"previous\"\n";
+    let e = err(&profile(two));
+    assert!(e.contains("passthrough"), "{e}");
+}
+
+#[test]
+fn unknown_prompt_and_first_stage_input_are_validated() {
+    let e = err(&profile(
+        "[[profiles.stages]]\nname=\"a\"\ntier=\"local\"\nmodel=\"m\"\nprompt=\"nope\"\n",
+    ));
+    assert!(e.contains("unknown prompt"), "{e}");
+    let can_skip_first = profile(
+        "[[profiles.stages]]\nname=\"a\"\ntier=\"local\"\nmodel=\"m\"\non_error=\"skip\"\n",
+    );
+    assert!(Config::from_toml_str(&can_skip_first).is_ok());
+    let cannot_skip_without_request = profile(
+        "[[profiles.stages]]\nname=\"a\"\ntier=\"local\"\nmodel=\"m\"\non_error=\"skip\"\ninput=\"previous\"\n",
+    );
+    let e = err(&cannot_skip_without_request);
+    assert!(e.contains("first stage has no previous output"), "{e}");
+}
+
+#[test]
+fn user_prompts_can_be_added_and_used() {
+    let t = format!(
+        "{}\n[prompts]\nmine = \"do {{previous}}\"\n",
+        profile(
+            "[[profiles.stages]]\nname=\"a\"\ntier=\"local\"\nmodel=\"m\"\n\
+                 [[profiles.stages]]\nname=\"b\"\ntier=\"local\"\nmodel=\"m\"\nprompt=\"mine\"\ninput=\"previous\"\n"
+        )
+    );
+    // `[prompts]` comes after the profile tables, which TOML allows
+    let c = Config::from_toml_str(&t).unwrap();
+    assert_eq!(c.prompt_template("mine").unwrap(), "do {previous}");
+    assert!(c.prompt_template("draft").is_some());
+}
+
+#[test]
+fn unknown_language_is_rejected_with_the_known_list() {
+    let e = err(&format!(
+        "{MIN}\n[[profiles]]\nname=\"p\"\nlanguages=[\"klingon\"]\n[[profiles.stages]]\nname=\"a\"\ntier=\"local\"\nmodel=\"m\"\n"
+    ));
+    assert!(e.contains("klingon") && e.contains("rust"), "{e}");
+}
+
+#[test]
+fn duplicate_claims_are_rejected_but_aliases_collapse() {
+    let stage = "[[profiles.stages]]\nname=\"a\"\ntier=\"local\"\nmodel=\"m\"\n";
+    let t = format!(
+        "{MIN}\n[[profiles]]\nname=\"a\"\nlanguages=[\"js\"]\n{stage}\n[[profiles]]\nname=\"b\"\nlanguages=[\"javascript\"]\n{stage}"
+    );
+    assert!(err(&t).contains("already claims"));
+    // same language, different task: fine
+    let t = format!(
+        "{MIN}\n[[profiles]]\nname=\"a\"\nlanguages=[\"js\"]\ntasks=[\"codegen\"]\n{stage}\n[[profiles]]\nname=\"b\"\nlanguages=[\"js\"]\ntasks=[\"chat\"]\n{stage}"
+    );
+    assert!(Config::from_toml_str(&t).is_ok());
+}
+
+#[test]
+fn profile_names_are_url_safe() {
+    let stage = "[[profiles.stages]]\nname=\"a\"\ntier=\"local\"\nmodel=\"m\"\n";
+    let t = format!("{MIN}\n[[profiles]]\nname=\"a/b\"\n{stage}");
+    assert!(err(&t).contains("without spaces"));
+}
+
+#[test]
+fn completion_llama_cpp_url_must_be_http() {
+    let base = format!("{MIN}\n[completion]\ntier=\"local\"\nmodel=\"m\"\n");
+    assert!(err(&format!("{base}llama_cpp_url=\"127.0.0.1:8081\"\n")).contains("llama_cpp_url"));
+    let ok =
+        Config::from_toml_str(&format!("{base}llama_cpp_url=\"http://127.0.0.1:8081\"\n")).unwrap();
+    assert_eq!(
+        ok.completion.unwrap().llama_cpp_url.as_deref(),
+        Some("http://127.0.0.1:8081")
+    );
+}
+
+#[test]
+fn completion_never_falls_back_to_cloud() {
+    let t =
+        format!("{MIN}\n[completion]\ntier=\"local\"\nmodel=\"m\"\nfallback_tiers=[\"cloud\"]\n");
+    assert!(err(&t).contains("cloud"));
+    let t = format!("{MIN}\n[completion]\ntier=\"remote\"\nmodel=\"m\"\n");
+    assert!(err(&t).contains("not a configured tier"));
+}
+
+#[test]
+fn secrets_file_beats_env_and_blank_is_none() {
+    let env = |_: &str| Some("env-key".to_owned());
+    let file = |_: &str| Some("file-key".to_owned());
+    assert_eq!(
+        resolve_secret_with_sources(Some(" inline "), Some("K"), env, file).as_deref(),
+        Some("inline")
+    );
+    let env = |_: &str| Some("env-key".to_owned());
+    let file = |_: &str| Some("file-key".to_owned());
+    assert_eq!(
+        resolve_secret_with_sources(None, Some("K"), env, file).as_deref(),
+        Some("file-key")
+    );
+    let no_key = |_: &str| None;
+    assert_eq!(
+        resolve_secret_with_sources(Some("  "), Some("K"), no_key, no_key),
+        None
+    );
+    assert_eq!(
+        resolve_secret_with_sources(None, None, no_key, no_key),
+        None
+    );
+}
+
+#[test]
+fn home_expansion() {
+    assert_eq!(expand_home("/abs/x"), PathBuf::from("/abs/x"));
+    let p = expand_home("~/a/b");
+    assert!(p.ends_with("a/b"));
+}
+
+#[test]
+fn tilde_expands_only_when_there_is_a_home_directory() {
+    let home = Path::new("/home/u");
+    assert_eq!(
+        expand_home_in("~/a/b", Some(home)),
+        PathBuf::from("/home/u/a/b")
+    );
+    assert_eq!(expand_home_in("~/a", None), PathBuf::from("~/a"));
+    assert_eq!(expand_home_in("/abs", Some(home)), PathBuf::from("/abs"));
+}
+
+#[test]
+fn keys_file_toml_uses_named_environment_keys() {
+    let file: ApiKeysFile = toml::from_str(
+        r#"[keys]
+ANTHROPIC_API_KEY = "ant-key"
+OPENAI_API_KEY = "  open-key  "
+BLANK_KEY = "  "
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        file.keys.get("ANTHROPIC_API_KEY").map(String::as_str),
+        Some("ant-key")
+    );
+    assert_eq!(
+        file.keys.get("OPENAI_API_KEY").map(String::as_str),
+        Some("  open-key  ")
+    );
+    assert_eq!(file.keys.get("BLANK_KEY").map(String::as_str), Some("  "));
+}
+
+#[test]
+fn environment_keys_are_trimmed_and_blank_means_missing() {
+    let env = |value: &'static str| move |_: &str| Some(value.to_owned());
+    assert_eq!(
+        resolve_secret_with(None, Some("K"), env("  key \n")).as_deref(),
+        Some("key")
+    );
+    assert_eq!(resolve_secret_with(None, Some("K"), env("   ")), None);
+    assert_eq!(resolve_secret_with(None, Some("K"), |_| None), None);
+    assert_eq!(
+        resolve_secret_with(Some("lit"), Some("K"), env("env")).as_deref(),
+        Some("lit")
+    );
+}
+
+#[test]
+fn host_local_key_file_falls_back_to_environment_when_key_is_absent() {
+    let no_file = |_: &str| None;
+    let env = |name: &str| (name == "K").then(|| " env-key ".to_owned());
+    assert_eq!(
+        resolve_secret_with_sources(None, Some("K"), env, no_file).as_deref(),
+        Some("env-key")
+    );
+
+    let no_env = |_: &str| None;
+    let file = |name: &str| (name == "K").then(|| " file-key ".to_owned());
+    assert_eq!(
+        resolve_secret_with_sources(None, Some("K"), no_env, file).as_deref(),
+        Some("file-key")
+    );
+}
+
+#[test]
+fn a_blank_weights_path_means_the_built_in_weights() {
+    let c = Config::from_toml_str(&format!("[router]\nweights = \"  \"\n{MIN}")).unwrap();
+    assert_eq!(c.load_scorer().unwrap().weights(), &Default::default());
+}
+
+#[test]
+fn an_unreadable_config_file_is_reported_with_its_path() {
+    let missing = std::env::temp_dir().join(format!("ai-router-no-{}.toml", std::process::id()));
+    let e = Config::load(&missing).unwrap_err();
+    assert!(matches!(e, ConfigError::Read(..)), "{e}");
+    assert!(e.to_string().contains("ai-router-no-"), "{e}");
+}
+
+#[test]
+fn a_provider_override_is_only_valid_on_a_cloud_stage() {
+    let e = err(&profile(
+        "[[profiles.stages]]\nname=\"a\"\ntier=\"local\"\nprovider=\"openai\"\nmodel=\"gpt-6-luna\"\n",
+    ));
+    assert!(
+        e.contains("provider override requires tier = \"cloud\""),
+        "{e}"
+    );
+}
+
+#[test]
+fn openai_quota_fallback_requires_an_http_endpoint_and_models() {
+    let fallback = |extra: &str| {
+        format!(
+            r#"{MIN}
+[cloud.openai_fallback]
+base_url = "https://openai.example/v1"
+models = ["gpt-6-luna"]
+{extra}"#
+        )
+    };
+    let config = Config::from_toml_str(&fallback(r#"api_key_env = "OPENAI_API_KEY""#)).unwrap();
+    let f = config.cloud.unwrap().openai_fallback.unwrap();
+    assert_eq!(f.models, ["gpt-6-luna"]);
+    assert_eq!(f.api_key_env.as_deref(), Some("OPENAI_API_KEY"));
+
+    let bad_url = err(&fallback("").replace("https://openai.example/v1", "openai.example"));
+    assert!(
+        bad_url.contains("cloud.openai_fallback.base_url"),
+        "{bad_url}"
+    );
+    let no_models = err(&fallback("").replace(r#"["gpt-6-luna"]"#, "[]"));
+    assert!(
+        no_models.contains("cloud.openai_fallback.models"),
+        "{no_models}"
+    );
+}
+
+#[test]
+fn quota_fallback_is_an_https_cloud_endpoint_with_models() {
+    let q = |extra: &str| {
+        format!(
+            "{MIN}\n[cloud.quota_fallback]\nbackend = \"openai_compat\"\nbase_url = \"https://g.example\"\nmodels = [\"m\"]\n{extra}"
+        )
+    };
+    let e = err(&q("").replace("openai_compat", "ollama"));
+    assert!(
+        e.contains("must be `gemini`, `anthropic` or `openai_compat`"),
+        "{e}"
+    );
+    let e = err(&q("").replace("https://g.example", "g.example"));
+    assert!(e.contains("must start with http"), "{e}");
+    let empty = format!(
+        "{MIN}\n[cloud.quota_fallback]\nbackend = \"openai_compat\"\nbase_url = \"https://g.example\"\nmodels = []\n"
+    );
+    let e = err(&empty);
+    assert!(e.contains("cloud.quota_fallback.models"), "{e}");
+
+    // no dialect given: the Gemini wire format is the default
+    let c = Config::from_toml_str(&q("")).unwrap();
+    let qf = c.cloud.unwrap().quota_fallback.unwrap();
+    assert_eq!(qf.dialect, Dialect::Gemini);
+
+    // the native backends, with their settings
+    let native =
+        q("thinking_level = \"low\"\nmax_tokens = 900\nprompt_cache = \"1h\"\neffort = \"low\"")
+            .replace("openai_compat", "gemini");
+    let qf = Config::from_toml_str(&native)
+        .unwrap()
+        .cloud
+        .unwrap()
+        .quota_fallback
+        .unwrap();
+    assert_eq!(qf.backend, BackendKind::Gemini);
+    assert_eq!(qf.thinking_level.as_deref(), Some("low"));
+    assert_eq!(
+        (qf.max_tokens, qf.prompt_cache),
+        (Some(900), PromptCache::OneHour)
+    );
+}
+
+#[test]
+fn native_tiers_need_a_base_url_and_take_their_settings() {
+    let tier = |extra: &str| {
+        format!(
+            "{MIN}\n[[tiers]]\nname = \"cloud\"\nbackend = \"anthropic\"\nmodels = [\"claude\"]\n{extra}"
+        )
+    };
+    let e = err(&tier(""));
+    assert!(
+        e.contains("tier `cloud`: anthropic backend needs base_url"),
+        "{e}"
+    );
+    let e = err(&tier("").replace("anthropic", "gemini"));
+    assert!(
+        e.contains("tier `cloud`: gemini backend needs base_url"),
+        "{e}"
+    );
+    let e = err(&tier("").replace("anthropic", "openai_compat"));
+    assert!(e.contains("openai_compat backend needs base_url"), "{e}");
+
+    let c = Config::from_toml_str(&tier(
+        "base_url = \"https://a.example/v1\"\neffort = \"high\"\nprompt_cache = \"off\"",
+    ))
+    .unwrap();
+    let t = c.tier(Tier::Cloud).unwrap();
+    assert_eq!(t.effort.as_deref(), Some("high"));
+    assert_eq!(t.prompt_cache, PromptCache::Off);
+    let e = err(&tier(
+        "base_url = \"https://a.example\"\nprompt_cache = \"2h\"",
+    ));
+    assert!(e.contains("unknown variant `2h`"), "{e}");
+    assert_eq!(BackendKind::Ollama.as_str(), "ollama");
+
+    // The example uses OpenAI as primary and Anthropic as the quota fallback.
+    let c = Config::from_toml_str(EXAMPLE).unwrap();
+    let cloud = c.tier(Tier::Cloud).unwrap();
+    assert_eq!(cloud.backend, BackendKind::OpenaiCompat);
+    assert_eq!(cloud.dialect, Dialect::Openai);
+    let fallback = c.cloud.unwrap().quota_fallback.unwrap();
+    assert_eq!(fallback.backend, BackendKind::Anthropic);
+    assert_eq!(fallback.effort.as_deref(), Some("medium"));
+    assert_eq!(fallback.prompt_cache, PromptCache::FiveMinutes);
+}
+
+#[test]
+fn prompts_are_checked() {
+    let e = err(&format!("{MIN}\n[prompts]\npassthrough = \"x\"\n"));
+    assert!(e.contains("reserved"), "{e}");
+    let e = err(&format!("{MIN}\n[prompts]\nmine = \"   \"\n"));
+    assert!(e.contains("prompts.mine is empty"), "{e}");
+}
+
+#[test]
+fn completion_needs_a_model_and_configured_fallbacks() {
+    let e = err(&format!(
+        "{MIN}\n[completion]\ntier=\"local\"\nmodel=\" \"\n"
+    ));
+    assert!(e.contains("completion.model"), "{e}");
+    let e = err(&format!(
+        "{MIN}\n[completion]\ntier=\"local\"\nmodel=\"m\"\nfallback_tiers=[\"remote\"]\n"
+    ));
+    assert!(e.contains("`remote` is not a configured tier"), "{e}");
+}
+
+#[test]
+fn profile_names_are_unique() {
+    let stage = "[[profiles.stages]]\nname=\"a\"\ntier=\"local\"\nmodel=\"m\"\n";
+    let t = format!(
+        "{MIN}\n[[profiles]]\nname=\"p\"\nlanguages=[\"rust\"]\n{stage}\n[[profiles]]\nname=\"p\"\nlanguages=[\"go\"]\n{stage}"
+    );
+    assert!(err(&t).contains("defined twice"));
+}
+
+#[test]
+fn stage_names_models_and_timeouts_are_checked() {
+    let stage = |name: &str, model: &str, extra: &str| {
+        format!(
+            "[[profiles.stages]]\nname=\"{name}\"\ntier=\"local\"\nmodel=\"{model}\"\n{extra}\n"
+        )
+    };
+    let e = err(&profile(&format!(
+        "{}{}",
+        stage("a", "m", ""),
+        stage("a", "m", "input = \"previous\"\n")
+    )));
+    assert!(e.contains("stage name must be unique"), "{e}");
+    assert!(err(&profile(&stage("  ", "m", ""))).contains("stage name must be unique"));
+    assert!(err(&profile(&stage("a", " ", ""))).contains("model must not be empty"));
+    let e = err(&profile(&stage("a", "m", "timeout_seconds = 0\n")));
+    assert!(e.contains("timeout_seconds must be positive"), "{e}");
+}
+
+#[test]
+fn num_ctx_must_be_positive() {
+    let t = "[[tiers]]\nname=\"local\"\nbackend=\"ollama\"\nhosts=[\"http://h\"]\nmodels=[\"m\"]\nnum_ctx=0\n";
+    assert!(err(t).contains("num_ctx must be positive"));
+}

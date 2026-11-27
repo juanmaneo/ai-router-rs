@@ -1,0 +1,1098 @@
+//! TOML configuration: types, defaults and startup validation.
+//!
+//! Validation mirrors the Python agent's `load_config`: every problem is
+//! reported with the offending key, and nothing that depends on the network
+//! (model presence, API reachability) is checked here, so the router starts
+//! even when Ollama or the internet is down.
+
+use crate::{lang, prompts};
+use router_shared::Tier;
+use router_shared::scorer::Scorer;
+use serde::Deserialize;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("cannot read config file {0}: {1}")]
+    Read(PathBuf, std::io::Error),
+    #[error("cannot read API keys file {0}: {1}")]
+    ApiKeysRead(PathBuf, std::io::Error),
+    #[error("invalid API keys file {0}: {1}")]
+    ApiKeysParse(PathBuf, toml::de::Error),
+    #[error("invalid TOML: {0}")]
+    Parse(#[from] toml::de::Error),
+    #[error("config: {0}")]
+    Invalid(String),
+}
+
+fn invalid<T>(msg: impl Into<String>) -> Result<T, ConfigError> {
+    Err(ConfigError::Invalid(msg.into()))
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    #[serde(default)]
+    pub server: ServerConfig,
+    #[serde(default)]
+    pub router: RouterConfig,
+    #[serde(default)]
+    pub tiers: Vec<TierConfig>,
+    pub cloud: Option<CloudConfig>,
+    #[serde(default)]
+    pub profiles: Vec<ProfileConfig>,
+    pub completion: Option<CompletionConfig>,
+    /// Prompt/response cache in front of every model call. Absent = no caching.
+    pub cache: Option<CacheConfig>,
+    /// Escalation for "reach 100% coverage" requests sent to `auto`.
+    #[serde(default)]
+    pub coverage: CoverageConfig,
+    #[serde(default)]
+    pub prompts: BTreeMap<String, String>,
+}
+
+/// Which JSON field carries backend reasoning to the client. Zed's
+/// OpenAI-compatible provider reads both `reasoning` (OpenRouter style) and
+/// `reasoning_content` (DeepSeek style) from streamed deltas, so the default is
+/// the DeepSeek-style one; other clients may prefer the other, hence
+/// configurable. `none` hides reasoning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningField {
+    #[default]
+    ReasoningContent,
+    Reasoning,
+    Both,
+    /// Hide reasoning from the client completely.
+    None,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerConfig {
+    #[serde(default = "d_listen")]
+    pub listen: String,
+    pub auth_token: Option<String>,
+    #[serde(default)]
+    pub reasoning_field: ReasoningField,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            listen: d_listen(),
+            auth_token: None,
+            reasoning_field: ReasoningField::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+pub enum TimeoutEstimatorModel {
+    #[default]
+    #[serde(rename = "gpt-6-luna")]
+    Gpt6Luna,
+    #[serde(rename = "claude-haiku-5-5")]
+    Haiku55,
+    #[serde(rename = "nemotron-3.5-lightning:latest")]
+    Nemotron35Lightning,
+}
+
+impl TimeoutEstimatorModel {
+    pub fn model_id(self) -> &'static str {
+        match self {
+            Self::Gpt6Luna => "gpt-6-luna",
+            Self::Haiku55 => "claude-haiku-5-5",
+            Self::Nemotron35Lightning => "nemotron-3.5-lightning:latest",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TimeoutEstimatorConfig {
+    pub enabled: bool,
+    pub model: TimeoutEstimatorModel,
+    /// Hard deadline for the estimator call itself; it never estimates this value.
+    pub timeout_seconds: u64,
+    /// Minimum budget accepted from the estimator, unless a stage/global cap is lower.
+    pub min_stage_timeout_seconds: u64,
+    /// Absolute ceiling for one profile stage, even if the stage asks for more.
+    pub max_stage_timeout_seconds: u64,
+}
+
+impl Default for TimeoutEstimatorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            model: TimeoutEstimatorModel::default(),
+            timeout_seconds: d_estimator_timeout(),
+            min_stage_timeout_seconds: d_min_stage_timeout(),
+            max_stage_timeout_seconds: d_max_stage_timeout(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouterConfig {
+    /// Scoring weights (TOML, see `router-model init`). The built-in weights
+    /// are used while unset.
+    pub weights: Option<String>,
+    /// Decision log path (JSONL). Empty string disables it.
+    #[serde(default = "d_log")]
+    pub log_decisions: String,
+    #[serde(default = "d_health_ttl")]
+    pub health_ttl_seconds: u64,
+    #[serde(default = "d_breaker_failures")]
+    pub breaker_failures: u32,
+    #[serde(default = "d_breaker_cooldown")]
+    pub breaker_cooldown_seconds: u64,
+    #[serde(default = "d_net_ttl")]
+    pub network_probe_ttl_seconds: u64,
+    #[serde(default = "d_sticky_ttl")]
+    pub sticky_ttl_seconds: u64,
+    #[serde(default = "d_connect_timeout")]
+    pub connect_timeout_seconds: u64,
+    /// Time allowed until the first event of a backend stream arrives. Local
+    /// models can need tens of seconds to load, hence the generous default.
+    #[serde(default = "d_first_event_timeout")]
+    pub first_event_timeout_seconds: u64,
+    #[serde(default)]
+    pub timeout_estimator: TimeoutEstimatorConfig,
+}
+
+impl Default for RouterConfig {
+    fn default() -> Self {
+        Self {
+            weights: None,
+            log_decisions: d_log(),
+            health_ttl_seconds: d_health_ttl(),
+            breaker_failures: d_breaker_failures(),
+            breaker_cooldown_seconds: d_breaker_cooldown(),
+            network_probe_ttl_seconds: d_net_ttl(),
+            sticky_ttl_seconds: d_sticky_ttl(),
+            connect_timeout_seconds: d_connect_timeout(),
+            first_event_timeout_seconds: d_first_event_timeout(),
+            timeout_estimator: TimeoutEstimatorConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendKind {
+    Ollama,
+    OpenaiCompat,
+    /// Anthropic's own Messages API: thinking, signatures, prompt caching.
+    Anthropic,
+    /// Gemini's own `streamGenerateContent`: thoughts and thought signatures.
+    Gemini,
+}
+
+impl BackendKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BackendKind::Ollama => "ollama",
+            BackendKind::OpenaiCompat => "openai_compat",
+            BackendKind::Anthropic => "anthropic",
+            BackendKind::Gemini => "gemini",
+        }
+    }
+}
+
+/// Anthropic prompt caching: the lifetime of the cache entry each request writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+pub enum PromptCache {
+    #[default]
+    #[serde(rename = "5m")]
+    FiveMinutes,
+    /// Costs 2x on writes instead of 1.25x; for threads that pause longer than 5 minutes.
+    #[serde(rename = "1h")]
+    OneHour,
+    #[serde(rename = "off")]
+    Off,
+}
+
+/// Wire quirks of an OpenAI-compatible endpoint (see `render`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Dialect {
+    #[default]
+    Generic,
+    Anthropic,
+    Gemini,
+    /// api.openai.com: newer models reject `max_tokens` and take `max_completion_tokens`.
+    Openai,
+}
+
+impl Dialect {
+    /// The dialect for an OpenAI-compatible base URL: `Openai` only for api.openai.com,
+    /// so other hosts keep the generic `max_tokens` wire format.
+    pub fn for_openai_base_url(base_url: &str) -> Self {
+        let host = reqwest::Url::parse(base_url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned));
+        if host.as_deref() == Some("api.openai.com") {
+            Dialect::Openai
+        } else {
+            Dialect::Generic
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TierConfig {
+    pub name: Tier,
+    pub backend: BackendKind,
+    /// Ollama only: base URLs, tried in order.
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    /// openai_compat only.
+    pub base_url: Option<String>,
+    pub api_key_env: Option<String>,
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub dialect: Dialect,
+    /// Ollama models are ordered candidates: installed models are attempted in
+    /// order until one starts; for openai_compat the first entry is used.
+    #[serde(default)]
+    pub models: Vec<String>,
+    /// Context window used by the "prompt does not fit" hard rule.
+    pub num_ctx: Option<u32>,
+    pub keep_alive: Option<String>,
+    /// Overrides runtime tool-capability detection (`/api/show`).
+    pub supports_tools: Option<bool>,
+    /// Ollama: send `think` to models that report the `thinking` capability.
+    /// Unset or `true` = on where the model can think; `false` = off.
+    pub think: Option<bool>,
+    /// anthropic: `output_config.effort` (low, medium, high, xhigh, max). Unset = the
+    /// model's default.
+    pub effort: Option<String>,
+    /// gemini: `thinkingConfig.thinkingLevel` (minimal, low, medium, high, xhigh). Unset =
+    /// the model's default.
+    pub thinking_level: Option<String>,
+    /// anthropic: provider prompt caching, "5m" (default), "1h" or "off".
+    #[serde(default)]
+    pub prompt_cache: PromptCache,
+    /// anthropic, gemini: output limit when the request sets none. Thinking counts
+    /// toward it.
+    pub max_tokens: Option<u32>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloudConfig {
+    /// Optional OpenAI-compatible hop after the cloud tier and before quota_fallback.
+    pub openai_fallback: Option<OpenaiFallback>,
+    pub quota_fallback: Option<QuotaFallback>,
+}
+
+/// OpenAI-compatible fallback used after the primary cloud tier.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenaiFallback {
+    pub base_url: String,
+    pub api_key_env: Option<String>,
+    pub api_key: Option<String>,
+    pub models: Vec<String>,
+    pub num_ctx: Option<u32>,
+    pub effort: Option<String>,
+    pub max_tokens: Option<u32>,
+}
+
+/// Configured secondary cloud provider used after the primary tier and optional OpenAI fallback.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuotaFallback {
+    pub backend: BackendKind,
+    pub base_url: String,
+    pub api_key_env: Option<String>,
+    pub api_key: Option<String>,
+    #[serde(default = "d_gemini_dialect")]
+    pub dialect: Dialect,
+    pub models: Vec<String>,
+    pub num_ctx: Option<u32>,
+    #[serde(default = "d_quota_cooldown")]
+    pub quota_cooldown_seconds: u64,
+    /// Optional router-side budget, counted from response `usage`. In-memory:
+    /// it restarts with the process.
+    pub anthropic_tokens_per_month: Option<u64>,
+    /// As on a tier.
+    pub effort: Option<String>,
+    pub thinking_level: Option<String>,
+    #[serde(default)]
+    pub prompt_cache: PromptCache,
+    pub max_tokens: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Task {
+    Codegen,
+    Docs,
+    Coverage,
+    Chat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+pub enum InputMode {
+    #[default]
+    #[serde(rename = "request")]
+    Request,
+    #[serde(rename = "previous")]
+    Previous,
+    #[serde(rename = "request+previous")]
+    RequestAndPrevious,
+}
+
+impl InputMode {
+    pub fn uses_previous(self) -> bool {
+        !matches!(self, InputMode::Request)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OnError {
+    #[default]
+    Fail,
+    Skip,
+    Fallback,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileProvider {
+    Openai,
+    Anthropic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Guard {
+    CodePreserving,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StageConfig {
+    pub name: String,
+    pub tier: Tier,
+    pub model: String,
+    #[serde(default = "d_passthrough")]
+    pub prompt: String,
+    #[serde(default)]
+    pub input: InputMode,
+    /// Forward request tools to this stage; disable for text-only profiles such as planning.
+    #[serde(default = "d_stage_tools")]
+    pub tools: bool,
+    /// Anthropic effort override for this stage (`low`, `medium`, `high`, `xhigh`, `max`).
+    pub effort: Option<String>,
+    pub temperature: Option<f32>,
+    pub num_ctx: Option<u32>,
+    pub keep_alive: Option<String>,
+    #[serde(default = "d_stage_timeout")]
+    pub timeout_seconds: u64,
+    #[serde(default)]
+    pub on_error: OnError,
+    pub provider: Option<ProfileProvider>,
+    pub guard: Option<Guard>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileConfig {
+    pub name: String,
+    /// Empty = any language.
+    #[serde(default)]
+    pub languages: Vec<String>,
+    /// Empty = any task.
+    #[serde(default)]
+    pub tasks: Vec<Task>,
+    #[serde(default)]
+    pub stages: Vec<StageConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompletionConfig {
+    pub tier: Tier,
+    pub model: String,
+    #[serde(default = "d_minus_one")]
+    pub keep_alive: String,
+    #[serde(default = "d_completion_tokens")]
+    pub max_tokens: u32,
+    #[serde(default = "d_completion_temp")]
+    pub temperature: f32,
+    #[serde(default = "d_completion_timeout")]
+    pub timeout_seconds: u64,
+    /// Layers of the autocomplete model on the GPU (Ollama `num_gpu`). 0 keeps
+    /// it on the CPU, so it takes no VRAM from the chat model.
+    #[serde(default)]
+    pub num_gpu: u32,
+    /// llama.cpp's `llama-server` (for example `http://127.0.0.1:8081`), asked before the
+    /// tiers. The tiers answer when it is down or not set.
+    #[serde(default)]
+    pub llama_cpp_url: Option<String>,
+    /// Further tiers to try when the first is down. Never cloud.
+    #[serde(default)]
+    pub fallback_tiers: Vec<Tier>,
+}
+
+/// Prompt/response cache: a model call identical to an earlier one is answered without
+/// calling the model.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheConfig {
+    /// Capacity, rounded up to a power of two of 8-way sets.
+    #[serde(default = "d_cache_entries")]
+    pub entries: usize,
+    #[serde(default = "d_cache_ttl")]
+    pub ttl_seconds: u64,
+    /// Larger answers are not cached.
+    #[serde(default = "d_cache_value_bytes")]
+    pub max_value_bytes: usize,
+    /// Directory of the on-disk copy (lumen-flashkv). Empty = memory only.
+    #[serde(default = "d_cache_path")]
+    pub path: String,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            entries: d_cache_entries(),
+            ttl_seconds: d_cache_ttl(),
+            max_value_bytes: d_cache_value_bytes(),
+            path: d_cache_path(),
+        }
+    }
+}
+
+const MAX_CACHE_ENTRIES: usize = 1 << 20;
+
+fn d_cache_entries() -> usize {
+    1024
+}
+fn d_cache_ttl() -> u64 {
+    86_400
+}
+fn d_cache_value_bytes() -> usize {
+    64 * 1024
+}
+fn d_cache_path() -> String {
+    "~/.local/share/ai-router/cache".into()
+}
+
+/// Which API a coverage-ladder rung calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LadderProvider {
+    /// OpenAI, through `[cloud.openai_fallback]` or the official API with `OPENAI_API_KEY`.
+    Openai,
+    /// Anthropic, through the configured Anthropic `[cloud.quota_fallback]`.
+    Anthropic,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LadderRung {
+    pub provider: LadderProvider,
+    pub model: String,
+}
+
+/// Escalation for a request whose goal is 100% coverage. The first rung answers
+/// first; each `attempts_per_rung` coverage reports still below 100% move one rung up.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoverageConfig {
+    #[serde(default = "d_coverage_attempts")]
+    pub attempts_per_rung: usize,
+    #[serde(default = "d_coverage_ladder")]
+    pub ladder: Vec<LadderRung>,
+}
+
+impl Default for CoverageConfig {
+    fn default() -> Self {
+        Self {
+            attempts_per_rung: d_coverage_attempts(),
+            ladder: d_coverage_ladder(),
+        }
+    }
+}
+
+fn d_coverage_attempts() -> usize {
+    2
+}
+
+fn d_coverage_ladder() -> Vec<LadderRung> {
+    [
+        (LadderProvider::Openai, "gpt-6-luna"),
+        (LadderProvider::Anthropic, "claude-haiku-5-5"),
+    ]
+    .into_iter()
+    .map(|(provider, model)| LadderRung {
+        provider,
+        model: model.into(),
+    })
+    .collect()
+}
+
+fn d_listen() -> String {
+    "127.0.0.1:8787".into()
+}
+
+fn d_log() -> String {
+    "~/.local/share/ai-router/decisions.jsonl".into()
+}
+fn d_health_ttl() -> u64 {
+    10
+}
+fn d_breaker_failures() -> u32 {
+    3
+}
+fn d_breaker_cooldown() -> u64 {
+    30
+}
+fn d_net_ttl() -> u64 {
+    30
+}
+fn d_sticky_ttl() -> u64 {
+    1800
+}
+fn d_connect_timeout() -> u64 {
+    3
+}
+fn d_first_event_timeout() -> u64 {
+    120
+}
+fn d_estimator_timeout() -> u64 {
+    10
+}
+fn d_min_stage_timeout() -> u64 {
+    15
+}
+fn d_max_stage_timeout() -> u64 {
+    600
+}
+
+fn d_quota_cooldown() -> u64 {
+    300
+}
+fn d_gemini_dialect() -> Dialect {
+    Dialect::Gemini
+}
+fn d_passthrough() -> String {
+    prompts::PASSTHROUGH.into()
+}
+fn d_stage_tools() -> bool {
+    true
+}
+fn d_stage_timeout() -> u64 {
+    600
+}
+fn d_minus_one() -> String {
+    "-1".into()
+}
+fn d_completion_tokens() -> u32 {
+    128
+}
+fn d_completion_temp() -> f32 {
+    0.2
+}
+fn d_completion_timeout() -> u64 {
+    10
+}
+
+impl Config {
+    pub fn load(path: &Path) -> Result<Config, ConfigError> {
+        let text =
+            std::fs::read_to_string(path).map_err(|e| ConfigError::Read(path.to_path_buf(), e))?;
+        Config::from_toml_str(&text)
+    }
+
+    /// The routing scorer: the weights file when `router.weights` is set,
+    /// otherwise the built-in weights.
+    pub fn load_scorer(&self) -> Result<Scorer, ConfigError> {
+        let Some(path) = self
+            .router
+            .weights
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+        else {
+            return Ok(Scorer::default());
+        };
+        let path = expand_home(path);
+        let text = std::fs::read_to_string(&path).map_err(|e| {
+            ConfigError::Invalid(format!(
+                "router.weights: cannot read {}: {e}",
+                path.display()
+            ))
+        })?;
+        Scorer::from_toml_str(&text)
+            .map_err(|e| ConfigError::Invalid(format!("{}: {e}", path.display())))
+    }
+
+    pub fn from_toml_str(text: &str) -> Result<Config, ConfigError> {
+        let cfg: Config = toml::from_str(text)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn tier(&self, tier: Tier) -> Option<&TierConfig> {
+        self.tiers.iter().find(|t| t.name == tier)
+    }
+
+    /// The template for a prompt key: user override first, then the default.
+    pub fn prompt_template(&self, key: &str) -> Option<String> {
+        self.prompts
+            .get(key)
+            .cloned()
+            .or_else(|| prompts::default_template(key).map(str::to_owned))
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.server.listen.parse::<SocketAddr>().is_err() {
+            return invalid(format!(
+                "server.listen `{}` is not a socket address like 127.0.0.1:8787",
+                self.server.listen
+            ));
+        }
+        if self.tiers.is_empty() {
+            return invalid("at least one [[tiers]] entry is required");
+        }
+        let mut seen = HashSet::new();
+        for t in &self.tiers {
+            if !seen.insert(t.name) {
+                return invalid(format!("tier `{}` is defined twice", t.name));
+            }
+            validate_tier(t)?;
+        }
+        if self.coverage.attempts_per_rung == 0 {
+            return invalid("coverage.attempts_per_rung must be positive");
+        }
+        if self.coverage.ladder.is_empty() {
+            return invalid("coverage.ladder needs at least one [[coverage.ladder]] rung");
+        }
+        if self
+            .coverage
+            .ladder
+            .iter()
+            .any(|r| r.model.trim().is_empty())
+        {
+            return invalid("coverage.ladder rungs need a model");
+        }
+        let estimator = &self.router.timeout_estimator;
+        if estimator.timeout_seconds == 0 {
+            return invalid("router.timeout_estimator.timeout_seconds must be positive");
+        }
+        if estimator.min_stage_timeout_seconds == 0 {
+            return invalid("router.timeout_estimator.min_stage_timeout_seconds must be positive");
+        }
+        if estimator.max_stage_timeout_seconds == 0 {
+            return invalid("router.timeout_estimator.max_stage_timeout_seconds must be positive");
+        }
+        if estimator.min_stage_timeout_seconds > estimator.max_stage_timeout_seconds {
+            return invalid(
+                "router.timeout_estimator.min_stage_timeout_seconds must not exceed max_stage_timeout_seconds",
+            );
+        }
+        let has_anthropic_endpoint = self.tier(Tier::Cloud).is_some_and(|tier| {
+            tier.backend == BackendKind::Anthropic || tier.dialect == Dialect::Anthropic
+        }) || self
+            .cloud
+            .as_ref()
+            .and_then(|cloud| cloud.quota_fallback.as_ref())
+            .is_some_and(|fallback| {
+                fallback.backend == BackendKind::Anthropic || fallback.dialect == Dialect::Anthropic
+            });
+        match estimator.model {
+            TimeoutEstimatorModel::Haiku55 if !has_anthropic_endpoint => {
+                return invalid(
+                    "router.timeout_estimator.model = `claude-haiku-5-5` requires an Anthropic cloud tier or quota fallback",
+                );
+            }
+            TimeoutEstimatorModel::Nemotron35Lightning
+                if self
+                    .tier(Tier::Local)
+                    .is_none_or(|tier| tier.backend != BackendKind::Ollama) =>
+            {
+                return invalid(
+                    "router.timeout_estimator.model = `nemotron-3.5-lightning:latest` requires an Ollama local tier",
+                );
+            }
+            _ => {}
+        }
+        if let Some(of) = self.cloud.as_ref().and_then(|c| c.openai_fallback.as_ref()) {
+            if !is_http_url(&of.base_url) {
+                return invalid(
+                    "cloud.openai_fallback.base_url must start with http:// or https://",
+                );
+            }
+            if of.models.is_empty() {
+                return invalid("cloud.openai_fallback.models must not be empty");
+            }
+        }
+        if let Some(qf) = self.cloud.as_ref().and_then(|c| c.quota_fallback.as_ref()) {
+            if qf.backend == BackendKind::Ollama {
+                return invalid(
+                    "cloud.quota_fallback.backend must be `gemini`, `anthropic` or `openai_compat`",
+                );
+            }
+            if !is_http_url(&qf.base_url) {
+                return invalid(
+                    "cloud.quota_fallback.base_url must start with http:// or https://",
+                );
+            }
+            if qf.models.is_empty() {
+                return invalid("cloud.quota_fallback.models must not be empty");
+            }
+        }
+        for (key, value) in &self.prompts {
+            if key == prompts::PASSTHROUGH {
+                return invalid("prompts.passthrough is reserved");
+            }
+            if value.trim().is_empty() {
+                return invalid(format!("prompts.{key} is empty"));
+            }
+        }
+        self.validate_profiles()?;
+        self.load_scorer()?;
+        if let Some(c) = &self.completion {
+            if self.tier(c.tier).is_none() {
+                return invalid(format!(
+                    "completion.tier `{}` is not a configured tier",
+                    c.tier
+                ));
+            }
+            if c.model.trim().is_empty() {
+                return invalid("completion.model must not be empty");
+            }
+            if c.llama_cpp_url.as_deref().is_some_and(|u| !is_http_url(u)) {
+                return invalid("completion.llama_cpp_url must start with http:// or https://");
+            }
+            for t in &c.fallback_tiers {
+                if *t == Tier::Cloud {
+                    return invalid(
+                        "completion.fallback_tiers must not contain `cloud` (keystroke latency and cost)",
+                    );
+                }
+                if self.tier(*t).is_none() {
+                    return invalid(format!(
+                        "completion.fallback_tiers: `{t}` is not a configured tier"
+                    ));
+                }
+            }
+        }
+        if let Some(c) = &self.cache {
+            if !(1..=MAX_CACHE_ENTRIES).contains(&c.entries) {
+                return invalid(format!(
+                    "cache.entries must be between 1 and {MAX_CACHE_ENTRIES}"
+                ));
+            }
+            if c.ttl_seconds == 0 {
+                return invalid("cache.ttl_seconds must be at least 1");
+            }
+            if c.max_value_bytes == 0 {
+                return invalid("cache.max_value_bytes must be at least 1");
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_profiles(&self) -> Result<(), ConfigError> {
+        let mut names = HashSet::new();
+        let mut claims: HashSet<(String, String)> = HashSet::new();
+        for p in &self.profiles {
+            let pn = &p.name;
+            if pn.trim().is_empty() || pn.contains('/') || pn.contains(char::is_whitespace) {
+                return invalid(format!(
+                    "profile name `{pn}` must be non-empty, without spaces or `/`"
+                ));
+            }
+            if !names.insert(pn.clone()) {
+                return invalid(format!("profile `{pn}` is defined twice"));
+            }
+            if p.stages.is_empty() {
+                return invalid(format!(
+                    "profile `{pn}` needs at least one [[profiles.stages]]"
+                ));
+            }
+            for l in &p.languages {
+                if lang::canonical(l).is_none() {
+                    return invalid(format!(
+                        "profile `{pn}`: unknown language `{l}` (known: {})",
+                        lang::KNOWN.join(", ")
+                    ));
+                }
+            }
+            if !p.languages.is_empty() || !p.tasks.is_empty() {
+                let langs: Vec<String> = if p.languages.is_empty() {
+                    vec!["*".into()]
+                } else {
+                    p.languages
+                        .iter()
+                        .filter_map(|l| lang::canonical(l))
+                        .map(str::to_owned)
+                        .collect()
+                };
+                let tasks: Vec<String> = if p.tasks.is_empty() {
+                    vec!["*".into()]
+                } else {
+                    p.tasks.iter().map(|t| format!("{t:?}")).collect()
+                };
+                for l in &langs {
+                    for t in &tasks {
+                        if !claims.insert((l.clone(), t.clone())) {
+                            return invalid(format!(
+                                "profile `{pn}` claims (language {l}, task {t}) which another profile already claims"
+                            ));
+                        }
+                    }
+                }
+            }
+            let mut stage_names = HashSet::new();
+            for (i, s) in p.stages.iter().enumerate() {
+                self.validate_stage(pn, i, s, &mut stage_names)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_stage(
+        &self,
+        profile: &str,
+        idx: usize,
+        s: &StageConfig,
+        names: &mut HashSet<String>,
+    ) -> Result<(), ConfigError> {
+        let at = format!("profile `{profile}` stage {} (`{}`)", idx + 1, s.name);
+        if s.name.trim().is_empty() || !names.insert(s.name.clone()) {
+            return invalid(format!("{at}: stage name must be unique and non-empty"));
+        }
+        if self.tier(s.tier).is_none() {
+            return invalid(format!("{at}: tier `{}` is not a configured tier", s.tier));
+        }
+        if s.model.trim().is_empty() {
+            return invalid(format!("{at}: model must not be empty"));
+        }
+        if let Some(effort) = &s.effort {
+            if s.provider != Some(ProfileProvider::Anthropic) {
+                return invalid(format!("{at}: effort requires provider = \"anthropic\""));
+            }
+            if !matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
+                return invalid(format!(
+                    "{at}: effort must be low, medium, high, xhigh or max"
+                ));
+            }
+        }
+        if s.timeout_seconds == 0 {
+            return invalid(format!("{at}: timeout_seconds must be positive"));
+        }
+        if idx == 0 && s.input.uses_previous() {
+            return invalid(format!(
+                "{at}: the first stage has no previous output, use input = \"request\""
+            ));
+        }
+        if s.prompt == prompts::PASSTHROUGH {
+            if idx != 0 || s.input != InputMode::Request {
+                return invalid(format!(
+                    "{at}: prompt = \"passthrough\" forwards the conversation, so it is only valid on the first stage with input = \"request\""
+                ));
+            }
+        } else if self.prompt_template(&s.prompt).is_none() {
+            return invalid(format!(
+                "{at}: unknown prompt `{}` (define it under [prompts] or use draft/refine/cleanup/optimize/plan/docs)",
+                s.prompt
+            ));
+        }
+
+        if s.provider.is_some() && s.tier != Tier::Cloud {
+            return invalid(format!("{at}: provider override requires tier = \"cloud\""));
+        }
+        if s.provider == Some(ProfileProvider::Anthropic)
+            && !self
+                .cloud
+                .as_ref()
+                .and_then(|cloud| cloud.quota_fallback.as_ref())
+                .is_some_and(|fallback| {
+                    fallback.backend == BackendKind::Anthropic
+                        || fallback.dialect == Dialect::Anthropic
+                })
+        {
+            return invalid(format!(
+                "{at}: provider = \"anthropic\" requires an Anthropic [cloud.quota_fallback]"
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn is_http_url(s: &str) -> bool {
+    if !(s.starts_with("http://") || s.starts_with("https://")) {
+        return false;
+    }
+    // Base URLs end up in logs and error messages, so credentials must not be part of them.
+    match reqwest::Url::parse(s) {
+        Ok(u) => {
+            u.username().is_empty()
+                && u.password().is_none()
+                && !u.query_pairs().any(|(name, _)| {
+                    matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "key" | "api_key" | "apikey" | "token" | "access_token"
+                    )
+                })
+        }
+        Err(_) => true,
+    }
+}
+
+fn validate_tier(t: &TierConfig) -> Result<(), ConfigError> {
+    let n = t.name;
+    if t.models.is_empty() {
+        return invalid(format!("tier `{n}`: models must not be empty"));
+    }
+    match t.backend {
+        BackendKind::Ollama => {
+            if t.hosts.is_empty() {
+                return invalid(format!(
+                    "tier `{n}`: ollama backend needs hosts = [\"http://host:11434\", ...]"
+                ));
+            }
+            for h in &t.hosts {
+                if !is_http_url(h) {
+                    return invalid(format!(
+                        "tier `{n}`: host `{h}` must start with http:// or https://"
+                    ));
+                }
+            }
+        }
+        kind => match &t.base_url {
+            Some(u) if is_http_url(u) => {}
+            _ => {
+                return invalid(format!(
+                    "tier `{n}`: {} backend needs base_url = \"https://...\"",
+                    kind.as_str()
+                ));
+            }
+        },
+    }
+    if t.num_ctx == Some(0) {
+        return invalid(format!("tier `{n}`: num_ctx must be positive"));
+    }
+    Ok(())
+}
+
+/// API key precedence: endpoint `api_key`, then `keys.<api_key_env>` in
+/// `~/.ai-router-rs/apikeys.toml`, then the environment variable.
+pub fn resolve_secret(literal: Option<&str>, env_name: Option<&str>) -> Option<String> {
+    resolve_secret_with_sources(
+        literal,
+        env_name,
+        |name| std::env::var(name).ok(),
+        api_key_from_file,
+    )
+}
+
+/// Read and validate the host-local API key file. The result is cached for the
+/// process lifetime; missing files are allowed so environment-only setups work.
+pub fn validate_api_keys_file() -> Result<(), ConfigError> {
+    match API_KEYS.get_or_init(load_api_keys_file).as_ref() {
+        Ok(_) => Ok(()),
+        Err(ConfigError::ApiKeysRead(path, error)) => Err(ConfigError::Invalid(format!(
+            "cannot read API keys file {}: {error}",
+            path.display()
+        ))),
+        Err(ConfigError::ApiKeysParse(path, error)) => Err(ConfigError::Invalid(format!(
+            "invalid API keys file {}: {error}",
+            path.display()
+        ))),
+        Err(error) => Err(ConfigError::Invalid(error.to_string())),
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ApiKeysFile {
+    #[serde(default)]
+    keys: HashMap<String, String>,
+}
+
+static API_KEYS: OnceLock<Result<HashMap<String, String>, ConfigError>> = OnceLock::new();
+
+fn load_api_keys_file() -> Result<HashMap<String, String>, ConfigError> {
+    let Some(home) = std::env::var_os("HOME") else {
+        return Ok(HashMap::new());
+    };
+    let path = PathBuf::from(home).join(".ai-router-rs/apikeys.toml");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(error) => return Err(ConfigError::ApiKeysRead(path, error)),
+    };
+    let file: ApiKeysFile =
+        toml::from_str(&text).map_err(|error| ConfigError::ApiKeysParse(path, error))?;
+    Ok(file
+        .keys
+        .into_iter()
+        .filter_map(|(name, value)| {
+            let value = value.trim();
+            (!value.is_empty()).then(|| (name, value.to_owned()))
+        })
+        .collect())
+}
+
+fn api_key_from_file(name: &str) -> Option<String> {
+    match API_KEYS.get_or_init(load_api_keys_file) {
+        Ok(keys) => keys.get(name).cloned(),
+        Err(_) => None,
+    }
+}
+
+/// [`resolve_secret`] with the environment lookup passed in, without reading
+/// the host-local secrets file (used by unit tests).
+#[cfg(test)]
+fn resolve_secret_with(
+    literal: Option<&str>,
+    env_name: Option<&str>,
+    lookup: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
+    resolve_secret_with_sources(literal, env_name, lookup, |_| None)
+}
+
+fn resolve_secret_with_sources(
+    literal: Option<&str>,
+    env_name: Option<&str>,
+    lookup_env: impl FnOnce(&str) -> Option<String>,
+    lookup_file: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
+    if let Some(k) = literal.map(str::trim).filter(|k| !k.is_empty()) {
+        return Some(k.to_owned());
+    }
+    let name = env_name?;
+    lookup_file(name)
+        .or_else(|| lookup_env(name))
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+/// Expands a leading `~/` using `$HOME`.
+pub fn expand_home(path: &str) -> PathBuf {
+    expand_home_in(path, std::env::var_os("HOME").map(PathBuf::from).as_deref())
+}
+
+/// [`expand_home`] with the home directory passed in.
+fn expand_home_in(path: &str, home: Option<&Path>) -> PathBuf {
+    match (path.strip_prefix("~/"), home) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => PathBuf::from(path),
+    }
+}
+
+#[cfg(test)]
+mod tests;

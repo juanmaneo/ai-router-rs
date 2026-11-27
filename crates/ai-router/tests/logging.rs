@@ -1,0 +1,166 @@
+//! The debug log lines, with a subscriber installed. Most other test binaries run without
+//! one, so between them every log call is exercised both with logging on and with it off.
+
+mod common;
+
+use common::*;
+use serde_json::json;
+use std::io::Write;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+/// Everything the subscriber has written so far.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+impl Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Installs the debug-level subscriber once for this process and returns what it writes.
+fn user(text: &str) -> serde_json::Value {
+    json!([{"role": "user", "content": text}])
+}
+
+fn install() -> Captured {
+    static LOG: OnceLock<Captured> = OnceLock::new();
+    LOG.get_or_init(|| {
+        let log = Captured::default();
+        let writer = log.clone();
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .init();
+        log
+    })
+    .clone()
+}
+
+/// The background re-warm runs after the response, so its line can arrive late.
+async fn wait_for(log: &Captured, needle: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !log.text().contains(needle) {
+        assert!(
+            Instant::now() < deadline,
+            "no `{needle}` in the log:\n{}",
+            log.text()
+        );
+        // Async, so that spawned tasks (the re-warm) get to run on this runtime.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+const COMPLETION: &str =
+    "\n[completion]\ntier = \"local\"\nmodel = \"mellum\"\nfallback_tiers = [\"remote\"]\n";
+
+const RUST_PROFILE: &str = r#"
+[[profiles]]
+name = "rust"
+languages = ["rust"]
+tasks = ["codegen"]
+
+  [[profiles.stages]]
+  name = "draft"
+  tier = "local"
+  model = "draft-m"
+  prompt = "draft"
+"#;
+
+#[tokio::test]
+async fn completions_are_logged_with_their_backend_and_sizes() {
+    let log = install();
+    let local = spawn_ollama(&[QWEN, "mellum:latest"], &[QWEN]).await;
+    let remote = spawn_ollama(&[QWEN, "mellum:latest"], &[QWEN]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    let h = start(&config(
+        &local.url,
+        &remote.url,
+        &cloud.url,
+        &gem.url,
+        COMPLETION,
+    ))
+    .await;
+    let r = h
+        .post(
+            "/v1/completions",
+            json!({"model": "autocomplete", "prompt": "<fim_prefix>fn a() {<fim_suffix>}<fim_middle>"}),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    wait_for(&log, "completion: backend=").await;
+    assert!(log.text().contains("prefix=8 suffix=1"), "{}", log.text());
+}
+
+#[tokio::test]
+async fn dropped_history_is_logged() {
+    let log = install();
+    let local = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    let h = start(&config(&local.url, &remote.url, &cloud.url, &gem.url, "")).await;
+    let r = h
+        .chat(&format!("local/{QWEN}"), messy_history(), false)
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    wait_for(&log, "sanitized the history: dropped").await;
+}
+
+#[tokio::test]
+async fn re_warming_the_autocomplete_model_is_logged() {
+    let log = install();
+    let local = spawn_ollama(&[QWEN, "draft-m:latest", "mellum:latest"], &[QWEN]).await;
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    let extra = format!("{RUST_PROFILE}{COMPLETION}");
+    let h = start(&config(
+        &local.url,
+        &remote.url,
+        &cloud.url,
+        &gem.url,
+        &extra,
+    ))
+    .await;
+    let r = h
+        .chat(
+            "auto",
+            user("Write a function in Rust that adds two numbers"),
+            false,
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.header("x-ai-router-profile"), "rust", "{}", r.body);
+    wait_for(&log, "re-warmed mellum:latest").await;
+}
+
+#[tokio::test]
+async fn a_failed_capability_probe_is_logged_and_the_request_moves_on() {
+    let log = install();
+    let local = spawn_ollama(&[QWEN], &[QWEN]).await;
+    local.set(|b| b.show_status = Some(500));
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    let h = start(&config(&local.url, &remote.url, &cloud.url, &gem.url, "")).await;
+    let r = h
+        .post(
+            "/v1/chat/completions",
+            json!({"model": "auto", "stream": false, "tools": tools(), "messages": [{"role": "user", "content": "list the files"}]}),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.header("x-ai-router-tier"), "remote");
+    wait_for(&log, "capability probe of").await;
+}

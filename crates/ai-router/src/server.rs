@@ -1,0 +1,641 @@
+//! HTTP surface: OpenAI/OpenRouter-compatible endpoints.
+
+use crate::backends::{BackendError, EventStream};
+use crate::classify;
+use crate::completion::{self, CompletionRequest};
+use crate::config::{BackendKind, Config};
+
+use crate::openai::{self, ChatRequest, ChunkWriter, Event};
+use crate::profiles;
+use crate::router::{App, CallOpts, RouteFailure, Step, Target};
+use crate::sync::lock;
+use crate::{debug, info, warn};
+use anyhow::Context;
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::StreamExt;
+use router_shared::scorer::Measures;
+use router_shared::{DecisionRecord, Tier};
+use serde_json::{Value, json};
+use std::convert::Infallible;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub fn build_router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/health", get(health))
+        .route("/v1/models", get(models))
+        .route("/v1/router/status", get(status))
+        .route("/v1/chat/completions", post(chat))
+        .route("/v1/completions", post(completions))
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
+        .layer(middleware::from_fn_with_state(app.clone(), auth))
+        .with_state(app)
+}
+
+/// Serves the router on `[server].listen` until `shutdown` resolves. Open connections are
+/// allowed to finish first. `cfg` is expected to have passed [`Config::validate`].
+pub async fn run(
+    cfg: Config,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
+    let addr: SocketAddr = cfg
+        .server
+        .listen
+        .parse()
+        .with_context(|| format!("server.listen `{}`", cfg.server.listen))?;
+    if !addr.ip().is_loopback() && cfg.server.auth_token.is_none() {
+        warn!(
+            "listening on {addr} without [server].auth_token: anyone on the network can use your keys and models"
+        );
+    }
+    let app = Arc::new(App::new(cfg)?);
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("cannot bind {addr}"))?;
+    info!("ai-router listening on http://{addr}  (OpenAI base URL: http://{addr}/v1)");
+    // axum documents that this future never fails; the error type is only kept for its API.
+    axum::serve(listener, build_router(app))
+        .with_graceful_shutdown(shutdown)
+        .await
+        .map_err(anyhow::Error::from)
+}
+
+// ------------------------------------------------------------------ errors
+
+pub struct ApiError {
+    status: StatusCode,
+    kind: &'static str,
+    message: String,
+    attempts: Vec<String>,
+}
+
+impl ApiError {
+    fn new(status: u16, kind: &'static str, message: impl Into<String>) -> Self {
+        ApiError {
+            status: StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            kind,
+            message: message.into(),
+            attempts: vec![],
+        }
+    }
+
+    fn bad_request(message: impl Into<String>) -> Self {
+        ApiError::new(400, "invalid_request_error", message)
+    }
+
+    fn from_failure(f: RouteFailure) -> Self {
+        let (status, kind) = match &f.last_error {
+            Some(BackendError::Quota { .. }) => (429, "rate_limit_exceeded"),
+            Some(BackendError::Rejected { .. }) => (400, "invalid_request_error"),
+            Some(BackendError::Timeout(_)) => (504, "upstream_timeout"),
+            Some(_) => (502, "upstream_error"),
+            None => (503, "no_backend_available"),
+        };
+        ApiError {
+            status: StatusCode::from_u16(status).unwrap(),
+            kind,
+            message: f.message(),
+            attempts: f.attempts,
+        }
+    }
+
+    fn from_backend(e: &BackendError) -> Self {
+        ApiError::new(502, "upstream_error", e.to_string())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let mut err =
+            json!({"message": self.message, "type": self.kind, "code": self.status.as_u16()});
+        if !self.attempts.is_empty() {
+            err["attempts"] = json!(self.attempts);
+        }
+        (self.status, Json(json!({ "error": err }))).into_response()
+    }
+}
+
+// -------------------------------------------------------------------- auth
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+            == 0
+}
+
+async fn auth(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
+    if req.uri().path() != "/health"
+        && let Some(token) = &app.cfg.server.auth_token
+    {
+        let given = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::trim);
+        if !given.is_some_and(|g| ct_eq(g, token)) {
+            return ApiError::new(
+                401,
+                "authentication_error",
+                "missing or invalid bearer token",
+            )
+            .into_response();
+        }
+    }
+    next.run(req).await
+}
+
+// ---------------------------------------------------------------- headers
+
+fn header_value(s: &str) -> HeaderValue {
+    let clean: String = s
+        .chars()
+        .map(|c| if (' '..='~').contains(&c) { c } else { '?' })
+        .take(400)
+        .collect();
+    // Only printable ASCII is left above, which is always a valid header value.
+    HeaderValue::from_str(&clean).expect("printable ASCII is a valid header value")
+}
+
+fn add_route_headers(
+    h: &mut HeaderMap,
+    backend: &str,
+    tier: &str,
+    reason: &str,
+    profile: Option<&str>,
+) {
+    h.insert(
+        HeaderName::from_static("x-ai-router-backend"),
+        header_value(backend),
+    );
+    h.insert(
+        HeaderName::from_static("x-ai-router-tier"),
+        header_value(tier),
+    );
+    h.insert(
+        HeaderName::from_static("x-ai-router-reason"),
+        header_value(reason),
+    );
+    if let Some(p) = profile {
+        h.insert(
+            HeaderName::from_static("x-ai-router-profile"),
+            header_value(p),
+        );
+    }
+}
+
+// ------------------------------------------------------------------ simple
+
+async fn health() -> Json<Value> {
+    Json(json!({"status": "ok"}))
+}
+
+async fn models(State(app): State<Arc<App>>) -> Json<Value> {
+    let created = crate::health::now_unix();
+    let mut ids: Vec<String> = vec!["auto".into(), "auto:local".into(), "auto:cloud".into()];
+    ids.extend(
+        app.cfg
+            .profiles
+            .iter()
+            .map(|p| format!("profile/{}", p.name)),
+    );
+    if app.cfg.completion.is_some() {
+        ids.push("autocomplete".into());
+    }
+    for t in &app.cfg.tiers {
+        let prefix = match t.name {
+            Tier::Local => "local",
+            Tier::Remote => "remote",
+            Tier::Cloud => "anthropic",
+        };
+        ids.extend(t.models.iter().map(|m| format!("{prefix}/{m}")));
+    }
+    if let Some(q) = app
+        .cfg
+        .cloud
+        .as_ref()
+        .and_then(|c| c.quota_fallback.as_ref())
+    {
+        ids.extend(q.models.iter().map(|m| format!("gemini/{m}")));
+    }
+    let data: Vec<Value> = ids
+        .into_iter()
+        .map(|id| json!({"id": id, "object": "model", "created": created, "owned_by": "ai-router"}))
+        .collect();
+    Json(json!({"object": "list", "data": data}))
+}
+
+async fn status(State(app): State<Arc<App>>) -> Json<Value> {
+    let mut hosts = Vec::new();
+    for t in &app.cfg.tiers {
+        if t.backend != BackendKind::Ollama {
+            continue;
+        }
+        for h in &t.hosts {
+            let (app, h, tier, models) = (app.clone(), h.clone(), t.name, t.models.clone());
+            hosts.push(async move {
+                let tags = app.ollama_tags(&h).await;
+                let loaded = app.ollama(&h).loaded().await.unwrap_or_default();
+                let models: Vec<Value> = models
+                    .iter()
+                    .map(|m| {
+                        let n = crate::backends::ollama::normalize_model(m);
+                        json!({
+                            "model": m,
+                            "pulled": tags.as_ref().map(|t| t.contains(&n)).ok(),
+                            "warm": loaded.contains(&n),
+                        })
+                    })
+                    .collect();
+                json!({
+                    "tier": tier.as_str(), "host": h,
+                    "reachable": tags.is_ok(), "error": tags.err(), "models": models,
+                })
+            });
+        }
+    }
+    let hosts = futures_util::future::join_all(hosts).await;
+    let key_ok = |lit: &Option<String>, env: &Option<String>| {
+        crate::config::resolve_secret(lit.as_deref(), env.as_deref()).is_some()
+    };
+    let cloud = app.cfg.tier(Tier::Cloud).map(
+        |t| json!({"models": t.models, "api_key_configured": key_ok(&t.api_key, &t.api_key_env)}),
+    );
+    let gemini = app
+        .cfg
+        .cloud
+        .as_ref()
+        .and_then(|c| c.quota_fallback.as_ref())
+        .map(|q| json!({"models": q.models, "api_key_configured": key_ok(&q.api_key, &q.api_key_env)}));
+    let quota = app.health.quota_exhausted_for().map(
+        |(left, why)| json!({"exhausted": true, "retry_in_seconds": left.as_secs(), "reason": why}),
+    );
+    Json(json!({
+        "ollama": hosts,
+        "anthropic": cloud,
+        "gemini_fallback": gemini,
+        "anthropic_quota": quota,
+        "anthropic_tokens_this_month": app.health.anthropic_tokens(crate::health::month_index(crate::health::now_unix())),
+        "breakers": app.health.breakers(),
+        "cache": app.cache.as_deref().map(crate::cache::ResponseCache::stats),
+        "provider_artifacts": app.artifacts.stats(),
+        "profiles": app.cfg.profiles.iter().map(|p| json!({
+            "name": p.name, "languages": p.languages,
+            "stages": p.stages.iter().map(|s| json!({"name": s.name, "tier": s.tier.as_str(), "model": s.model})).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        "decision_log": app.log.path().map(|p| p.display().to_string()),
+        "recent_decisions": app.log.recent(),
+    }))
+}
+
+// -------------------------------------------------------------- finalizer
+
+/// Records the outcome of a request when its stream ends or is dropped (a
+/// client disconnect must still update the sticky map and the log).
+struct Finalizer {
+    app: Arc<App>,
+    thread_key: u64,
+    requested: String,
+    prompt: String,
+    estimated_tokens: usize,
+    has_tools: bool,
+    profile: Option<String>,
+    reason: String,
+    min_tier: Option<Tier>,
+    target: Arc<Mutex<Option<Target>>>,
+    usage: (u64, u64),
+    saw_done: bool,
+    failed: bool,
+}
+
+impl Drop for Finalizer {
+    fn drop(&mut self) {
+        let target = lock(&self.target).clone();
+        if let Some(t) = &target {
+            self.app.sticky.set(self.thread_key, t.clone());
+            self.app.account_usage(t, self.usage.0, self.usage.1);
+        }
+        let stats = Measures::of(&self.prompt);
+        let prompt: String = self.prompt.chars().take(4000).collect();
+        self.app.log.record(DecisionRecord {
+            ts: crate::health::now_unix(),
+            requested_model: self.requested.clone(),
+            backend: target.as_ref().map(Target::backend_label),
+            model: target.as_ref().map(|t| t.model().to_owned()),
+            tier: target.as_ref().map(Target::tier),
+            profile: self.profile.clone(),
+            reason: self.reason.clone(),
+            estimated_tokens: self.estimated_tokens,
+            has_tools: self.has_tools,
+            min_tier: self.min_tier,
+            stats: Some(stats),
+            prompt,
+            ok: self.saw_done && !self.failed,
+        });
+    }
+}
+
+fn tap(mut s: EventStream, mut fin: Finalizer) -> EventStream {
+    Box::pin(async_stream::stream! {
+        while let Some(ev) = s.next().await {
+            match &ev {
+                Ok(Event::Usage { prompt_tokens, completion_tokens }) => fin.usage = (*prompt_tokens, *completion_tokens),
+                Ok(Event::Done(_)) => fin.saw_done = true,
+                Err(e) => {
+                    warn!("stream failed: {e}");
+                    fin.failed = true;
+                }
+                _ => {}
+            }
+            yield ev;
+        }
+        // On a normal end this records the outcome; if the client disconnects the
+        // stream is dropped instead and `Drop` does the same.
+        drop(fin);
+    })
+}
+
+fn is_auto_or_profile(model: &str) -> bool {
+    model == "auto" || model == "auto:local" || model.starts_with("profile/")
+}
+
+// ------------------------------------------------------------------- chat
+
+async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiError> {
+    let req: ChatRequest = serde_json::from_slice(&body)
+        .map_err(|e| ApiError::bad_request(format!("invalid request body: {e}")))?;
+    if req.messages.is_empty() {
+        return Err(ApiError::bad_request("`messages` must not be empty"));
+    }
+    let (conv, dropped) = openai::ingest(&req.messages, req.tools.as_deref());
+    if !dropped.is_empty() {
+        debug!("sanitized the history: dropped {dropped:?}");
+    }
+    if conv.messages.is_empty() {
+        return Err(ApiError::bad_request("no usable messages after sanitizing"));
+    }
+    let params = req.params();
+    let requested = req.model.clone();
+    let thread_key = conv.thread_key();
+
+    // A coverage goal moves up its ladder, so it is never held to the sticky backend.
+    let pinned = if conv.in_tool_loop()
+        && is_auto_or_profile(&requested)
+        && !classify::coverage_goal(&requested, &conv)
+    {
+        app.sticky.get(thread_key)
+    } else {
+        None
+    };
+
+    // 1. profile (never inside a tool loop that is already pinned to a model)
+    let mut profile_note = None;
+    let mut selection = None;
+    if pinned.is_none() {
+        match profiles::select(&app.cfg, &requested, &conv) {
+            Err(msg) => return Err(ApiError::new(404, "model_not_found", msg)),
+            Ok(Some(sel)) => {
+                if profiles::tools_ok(&app, sel.profile, &conv).await {
+                    selection = Some(sel);
+                } else {
+                    profile_note = Some(format!(
+                        "profile {} skipped: its last stage cannot use tools",
+                        sel.profile.name
+                    ));
+                }
+            }
+            Ok(None) => {}
+        }
+    }
+
+    let target_cell = Arc::new(Mutex::new(None));
+    let mk_fin = |profile: Option<String>,
+                  reason: String,
+                  min_tier: Option<Tier>,
+                  target: Arc<Mutex<Option<Target>>>| Finalizer {
+        app: app.clone(),
+        thread_key,
+        requested: requested.clone(),
+        prompt: conv.last_user_text().to_owned(),
+        estimated_tokens: conv.estimated_tokens(),
+        has_tools: !conv.tools.is_empty(),
+        profile,
+        reason,
+        min_tier,
+        target,
+        usage: (0, 0),
+        saw_done: false,
+        failed: false,
+    };
+
+    let (stream, backend, tier, reason, profile_name, model_name): (
+        EventStream,
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+    ) = if let Some(sel) = selection {
+        let name = sel.profile.name.clone();
+        let piped = profiles::run(
+            app.clone(),
+            sel.profile.clone(),
+            sel.language,
+            conv.clone(),
+            params,
+        );
+        let reason = sel.reason.clone();
+        let stream = tap(
+            piped.stream,
+            mk_fin(Some(name.clone()), reason.clone(), None, piped.final_target),
+        );
+        (
+            stream,
+            format!("pipeline:{name}"),
+            "profile".into(),
+            reason,
+            Some(name.clone()),
+            format!("profile/{name}"),
+        )
+    } else {
+        let decision = app
+            .chain_for(&requested, &conv)
+            .map_err(|m| ApiError::new(404, "model_not_found", m))?;
+        let min_tier = decision.min_tier;
+        let (mut steps, mut reason) = (decision.steps, decision.reason);
+        if let Some(t) = pinned {
+            reason = format!(
+                "tool loop: sticky to {} {}; {reason}",
+                t.backend_label(),
+                t.model()
+            );
+            steps.insert(0, Step::Pinned(t));
+        }
+        if let Some(n) = profile_note {
+            reason = format!("{n}; {reason}");
+        }
+        let opts = CallOpts {
+            params,
+            num_ctx: None,
+            keep_alive: None,
+            effort: None,
+            with_tools: true,
+        };
+        let started = app
+            .walk(steps, &conv, &opts)
+            .await
+            .map_err(ApiError::from_failure)?;
+        if !started.skipped.is_empty() {
+            reason = format!("{reason}; skipped: {}", started.skipped.join(" | "));
+        }
+        if started.cached {
+            reason = format!("{reason}; cache hit");
+        }
+        *target_cell.lock().unwrap() = Some(started.target.clone());
+        let (backend, tier, model) = (
+            started.target.backend_label(),
+            started.target.tier_label().to_owned(),
+            started.target.model().to_owned(),
+        );
+        let events: EventStream = Box::pin(
+            futures_util::stream::once(async move { Ok(started.first) }).chain(started.rest),
+        );
+        (
+            tap(events, mk_fin(None, reason.clone(), min_tier, target_cell)),
+            backend,
+            tier,
+            reason,
+            None,
+            model,
+        )
+    };
+
+    let mut writer = ChunkWriter::new(&model_name, app.cfg.server.reasoning_field);
+    let mut response = if req.stream {
+        let sse = async_stream::stream! {
+            let mut s = stream;
+            while let Some(ev) = s.next().await {
+                match ev {
+                    Ok(e) => {
+                        if let Some(v) = writer.chunk(&e) {
+                            yield Ok::<_, Infallible>(SseEvent::default().data(v.to_string()));
+                        }
+                    }
+                    Err(e) => {
+                        let err = json!({"error": {"message": e.to_string(), "type": "router_error"}});
+                        yield Ok(SseEvent::default().data(err.to_string()));
+                        break;
+                    }
+                }
+            }
+            yield Ok(SseEvent::default().data("[DONE]"));
+        };
+        Sse::new(sse)
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
+            .into_response()
+    } else {
+        let mut events = Vec::new();
+        let mut s = stream;
+        while let Some(ev) = s.next().await {
+            match ev {
+                Ok(e) => events.push(e),
+                Err(e) => return Err(ApiError::from_backend(&e)),
+            }
+        }
+        Json(writer.complete(&events)).into_response()
+    };
+    add_route_headers(
+        response.headers_mut(),
+        &backend,
+        &tier,
+        &reason,
+        profile_name.as_deref(),
+    );
+    Ok(response)
+}
+
+// ------------------------------------------------------------ completions
+
+async fn completions(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiError> {
+    let req: CompletionRequest = serde_json::from_slice(&body)
+        .map_err(|e| ApiError::bad_request(format!("invalid request body: {e}")))?;
+    let done = completion::complete(&app, &req)
+        .await
+        .map_err(|(status, msg)| ApiError::new(status, "completion_error", msg))?;
+    debug!(
+        "completion: backend={} prefix={} suffix={}",
+        done.backend,
+        done.fim.prefix.len(),
+        done.fim.suffix.len()
+    );
+    let model = if req.model.is_empty() {
+        "autocomplete"
+    } else {
+        req.model.as_str()
+    };
+    let payload = completion::response_json(model, &done);
+    let mut response = if req.stream {
+        let chunk = payload.clone();
+        let sse = futures_util::stream::iter([
+            Ok::<_, Infallible>(SseEvent::default().data(chunk.to_string())),
+            Ok(SseEvent::default().data("[DONE]")),
+        ]);
+        Sse::new(sse).into_response()
+    } else {
+        Json(payload).into_response()
+    };
+    let reason = if done.cached {
+        "autocomplete (FIM), cache hit"
+    } else {
+        "autocomplete (FIM)"
+    };
+    add_route_headers(
+        response.headers_mut(),
+        &done.backend,
+        &done.tier,
+        reason,
+        None,
+    );
+    Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constant_time_compare() {
+        assert!(ct_eq("abc", "abc"));
+        assert!(!ct_eq("abc", "abd"));
+        assert!(!ct_eq("abc", "abcd"));
+        assert!(ct_eq("", ""));
+    }
+
+    #[test]
+    fn header_values_are_sanitized() {
+        let v = header_value("héllo\nworld");
+        assert_eq!(v.to_str().unwrap(), "h?llo?world");
+        assert!(header_value(&"x".repeat(1000)).len() <= 400);
+    }
+
+    #[test]
+    fn auto_and_profile_ids() {
+        assert!(
+            is_auto_or_profile("auto")
+                && is_auto_or_profile("auto:local")
+                && is_auto_or_profile("profile/rust")
+        );
+        assert!(!is_auto_or_profile("auto:cloud") && !is_auto_or_profile("local/x"));
+    }
+}
