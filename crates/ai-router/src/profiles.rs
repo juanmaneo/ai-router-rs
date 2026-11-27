@@ -195,6 +195,8 @@ pub fn guard_rejects(guard: Guard, input: &str, output: &str) -> Option<String> 
 
 // -------------------------------------------------------------- execution
 
+pub(crate) const AUTO_STYLE_PROMPT: &str = "Be concise. Do not explain your reasoning or add extra explanation unless the user explicitly asks for it. Never reveal private chain-of-thought; when asked to explain, give only a brief rationale.";
+
 pub struct Piped {
     pub stream: EventStream,
     /// Set when the last stage started; read after the stream ended.
@@ -225,8 +227,15 @@ fn stage_conversation(
         ""
     };
     let text = prompts::render(&template, request, prev, language);
+    let mut messages: Vec<Message> = conv
+        .messages
+        .iter()
+        .filter(|message| message.role == Role::System && message.text == AUTO_STYLE_PROMPT)
+        .cloned()
+        .collect();
+    messages.push(Message::text(Role::User, text));
     let mut c = Conversation {
-        messages: vec![Message::text(Role::User, text)],
+        messages,
         tools: vec![],
     };
     if is_last && stage.tools {
@@ -846,6 +855,19 @@ mod tests {
             cleanup.messages[0].text.contains("PREV")
                 && !cleanup.messages[0].text.contains("make a parser")
         );
+    }
+
+    #[test]
+    fn auto_style_instruction_survives_profile_prompt_rendering() {
+        let c = cfg();
+        let rust = c.profiles.iter().find(|p| p.name == "rust").unwrap();
+        let mut conversation = conv("make a parser");
+        conversation
+            .messages
+            .insert(0, Message::text(Role::System, AUTO_STYLE_PROMPT));
+        let stage = stage_conversation(&c, &rust.stages[0], &conversation, "", "rust", false);
+        assert_eq!(stage.messages[0].role, Role::System);
+        assert_eq!(stage.messages[0].text, AUTO_STYLE_PROMPT);
     }
 
     #[test]

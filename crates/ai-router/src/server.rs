@@ -370,6 +370,20 @@ fn is_auto_or_profile(model: &str) -> bool {
     model == "auto" || model == "auto:local" || model.starts_with("profile/")
 }
 
+fn apply_auto_style(conv: &mut crate::ir::Conversation, model: &str) {
+    if matches!(model, "auto" | "auto:local" | "auto:cloud") {
+        let position = conv
+            .messages
+            .iter()
+            .position(|message| message.role != crate::ir::Role::System)
+            .unwrap_or(conv.messages.len());
+        conv.messages.insert(
+            position,
+            crate::ir::Message::text(crate::ir::Role::System, profiles::AUTO_STYLE_PROMPT),
+        );
+    }
+}
+
 // ------------------------------------------------------------------- chat
 
 async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiError> {
@@ -378,7 +392,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     if req.messages.is_empty() {
         return Err(ApiError::bad_request("`messages` must not be empty"));
     }
-    let (conv, dropped) = openai::ingest(&req.messages, req.tools.as_deref());
+    let (mut conv, dropped) = openai::ingest(&req.messages, req.tools.as_deref());
     if !dropped.is_empty() {
         debug!("sanitized the history: dropped {dropped:?}");
     }
@@ -388,6 +402,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     let params = req.params();
     let requested = req.model.clone();
     let thread_key = conv.thread_key();
+    apply_auto_style(&mut conv, &requested);
 
     // A coverage goal moves up its ladder, so it is never held to the sticky backend.
     let pinned = if conv.in_tool_loop()
@@ -613,6 +628,29 @@ async fn completions(State(app): State<Arc<App>>, body: Bytes) -> Result<Respons
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concise_style_is_added_only_to_auto_requests() {
+        let mut auto = crate::ir::Conversation::default();
+        auto.messages.push(crate::ir::Message::text(
+            crate::ir::Role::System,
+            "existing system instruction",
+        ));
+        auto.messages
+            .push(crate::ir::Message::text(crate::ir::Role::User, "hello"));
+        apply_auto_style(&mut auto, "auto");
+        assert_eq!(auto.messages.len(), 3);
+        assert_eq!(auto.messages[1].text, profiles::AUTO_STYLE_PROMPT);
+        assert_eq!(auto.messages[2].role, crate::ir::Role::User);
+
+        let mut local = crate::ir::Conversation::default();
+        apply_auto_style(&mut local, "auto:local");
+        assert_eq!(local.messages.len(), 1);
+
+        let mut explicit = crate::ir::Conversation::default();
+        apply_auto_style(&mut explicit, "profile/docs");
+        assert!(explicit.messages.is_empty());
+    }
 
     #[test]
     fn constant_time_compare() {
