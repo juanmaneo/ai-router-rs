@@ -111,8 +111,7 @@ prompt_cache = "5m"
 #           key under [prompts], or one of draft/refine/cleanup/optimize/plan/docs.
 
 [[profiles]]
-name = "rust"
-languages = ["rust"]
+name = "code"
 tasks = ["codegen"]
 
   [[profiles.stages]]
@@ -135,16 +134,6 @@ tasks = ["codegen"]
   timeout_seconds = 120
   on_error = "skip"
 
-[[profiles]]
-name = "javascript"
-languages = ["javascript", "typescript"]
-
-  [[profiles.stages]]
-  name = "main"
-  tier = "cloud"
-  provider = "openai"
-  model = "gpt-6-luna"
-  prompt = "passthrough"
 
 [[profiles]]
 name = "chat"

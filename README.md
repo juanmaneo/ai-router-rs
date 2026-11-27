@@ -38,7 +38,7 @@ Start the router, then merge this into your existing `~/.config/zed/settings.jso
             "capabilities": { "tools": true, "images": false, "parallel_tool_calls": true, "prompt_cache_key": false } },
           { "name": "auto:local", "display_name": "AI Router (LAN only)", "max_tokens": 32768,
             "capabilities": { "tools": true, "images": false, "parallel_tool_calls": true, "prompt_cache_key": false } },
-          { "name": "profile/rust", "display_name": "Rust pipeline", "max_tokens": 32768,
+          { "name": "profile/code", "display_name": "Code pipeline", "max_tokens": 32768,
             "capabilities": { "tools": true, "images": false, "parallel_tool_calls": true, "prompt_cache_key": false } },
           { "name": "profile/plan", "display_name": "Plan (Opus 5.5 high, text only)", "max_tokens": 32768,
             "capabilities": { "tools": false, "images": false, "parallel_tool_calls": false, "prompt_cache_key": false } },
@@ -74,8 +74,7 @@ For edit predictions, Zed can use the router's `/v1/completions` endpoint with m
 
 Profiles in `config.example.toml`:
 
-- **Rust:** GPT-6 Luna followed by a Claude Haiku review for Rust code-generation requests.
-- **JavaScript:** GPT-6 Luna for JavaScript and TypeScript.
+- **Code:** GPT-6 Luna followed by a Claude Haiku review for code-generation requests across languages.
 - **Chat / Docs:** Claude Haiku for requests classified as chat or documentation.
 - **Plan:** select `profile/plan` explicitly. Claude Opus 5.5 at high effort produces a plan only; this stage receives no tools. It is not selected by `auto`. After planning, switch back to `auto` to implement.
 - **Audit:** `profile/audit` is an explicit Mistral (`mistral-code-latest`) profile for tests and security audits. It needs `MISTRAL_API_KEY`; on failure it moves to the `[cloud.openrouter]` list.

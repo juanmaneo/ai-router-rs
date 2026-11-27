@@ -39,13 +39,13 @@ fn example_config_parses_and_matches_the_decisions() {
     assert_eq!(c.router.timeout_estimator.min_stage_timeout_seconds, 15);
     assert_eq!(c.router.timeout_estimator.max_stage_timeout_seconds, 120);
 
-    let rust = c.profiles.iter().find(|p| p.name == "rust").unwrap();
-    let models: Vec<_> = rust.stages.iter().map(|s| s.model.as_str()).collect();
+    let code = c.profiles.iter().find(|p| p.name == "code").unwrap();
+    let models: Vec<_> = code.stages.iter().map(|s| s.model.as_str()).collect();
     assert_eq!(models, ["gpt-6-luna", "claude-haiku-5-5"]);
-    assert_eq!(rust.stages[1].model, "claude-haiku-5-5");
-    assert_eq!(rust.stages[1].provider, Some(ProfileProvider::Anthropic));
-    let js = c.profiles.iter().find(|p| p.name == "javascript").unwrap();
-    assert_eq!(js.stages[0].model, "gpt-6-luna");
+    assert_eq!(code.languages, Vec::<String>::new());
+    assert_eq!(code.stages[1].model, "claude-haiku-5-5");
+    assert_eq!(code.stages[1].provider, Some(ProfileProvider::Anthropic));
+    assert!(!c.profiles.iter().any(|p| p.name == "javascript"));
     let chat = c.profiles.iter().find(|p| p.name == "chat").unwrap();
     assert_eq!(chat.stages[0].model, "claude-haiku-5-5");
     assert_eq!(chat.stages[0].provider, Some(ProfileProvider::Anthropic));

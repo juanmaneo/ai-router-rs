@@ -651,38 +651,38 @@ mod tests {
     }
 
     #[test]
-    fn rust_codegen_goes_to_the_rust_pipeline() {
+    fn codegen_goes_to_the_code_pipeline() {
         assert_eq!(
             pick("auto", "Write a function in Rust that parses ISO dates").as_deref(),
-            Some("rust")
+            Some("code")
         );
-        let rust = cfg()
+        let code = cfg()
             .profiles
             .into_iter()
-            .find(|p| p.name == "rust")
+            .find(|p| p.name == "code")
             .unwrap();
         assert_eq!(
-            rust.stages
+            code.stages
                 .iter()
                 .map(|stage| stage.model.as_str())
                 .collect::<Vec<_>>(),
             ["gpt-6-luna", "claude-haiku-5-5"]
         );
         assert!(
-            rust.stages
+            code.stages
                 .iter()
                 .all(|stage| stage.on_error == OnError::Skip)
         );
         assert_eq!(
-            rust.stages[0].provider,
+            code.stages[0].provider,
             Some(crate::config::ProfileProvider::Openai)
         );
-        assert_eq!(rust.stages[1].tier, Tier::Cloud);
+        assert_eq!(code.stages[1].tier, Tier::Cloud);
         assert_eq!(
-            rust.stages[1].provider,
+            code.stages[1].provider,
             Some(crate::config::ProfileProvider::Anthropic)
         );
-        assert_eq!(rust.stages[1].input, InputMode::RequestAndPrevious);
+        assert_eq!(code.stages[1].input, InputMode::RequestAndPrevious);
     }
 
     #[test]
@@ -738,14 +738,14 @@ mod tests {
     }
 
     #[test]
-    fn javascript_any_task_and_typescript() {
+    fn codegen_in_javascript_and_typescript_uses_the_code_profile() {
         assert_eq!(
-            pick("auto", "how does array.map work in javascript?").as_deref(),
-            Some("javascript")
+            pick("auto", "Write a JavaScript function that formats dates").as_deref(),
+            Some("code")
         );
         assert_eq!(
             pick("auto", "fix this:\n```ts\nconst a: number = 'x'\n```").as_deref(),
-            Some("javascript")
+            Some("code")
         );
     }
 
@@ -757,11 +757,11 @@ mod tests {
                 "Add doc comments to this Rust struct:\n```rust\nstruct A;\n```"
             )
             .as_deref(),
-            Some("rust")
+            Some("code")
         );
         assert_eq!(
-            pick("auto", "document this javascript function").as_deref(),
-            Some("javascript")
+            pick("auto", "Add doc comments to this JavaScript function").as_deref(),
+            Some("code")
         );
     }
 
@@ -793,7 +793,7 @@ mod tests {
         assert_eq!(pick("local/x", "write a rust function"), None);
         assert_eq!(
             pick("auto:local", "write a rust function that parses").as_deref(),
-            Some("rust")
+            Some("code")
         );
     }
 
@@ -837,17 +837,17 @@ mod tests {
     #[test]
     fn stage_prompt_rendering_respects_input_mode() {
         let c = cfg();
-        let rust = c.profiles.iter().find(|p| p.name == "rust").unwrap();
+        let code = c.profiles.iter().find(|p| p.name == "code").unwrap();
         let conversation = conv("make a parser");
-        let draft = stage_conversation(&c, &rust.stages[0], &conversation, "", "rust", false);
+        let draft = stage_conversation(&c, &code.stages[0], &conversation, "", "rust", false);
         assert!(draft.messages[0].text.contains("make a parser"));
         assert!(draft.tools.is_empty());
-        let refine = stage_conversation(&c, &rust.stages[1], &conversation, "PREV", "rust", false);
+        let refine = stage_conversation(&c, &code.stages[1], &conversation, "PREV", "rust", false);
         assert!(
             refine.messages[0].text.contains("make a parser")
                 && refine.messages[0].text.contains("PREV")
         );
-        let mut cleanup_stage = rust.stages[1].clone();
+        let mut cleanup_stage = code.stages[1].clone();
         cleanup_stage.input = InputMode::Previous;
         cleanup_stage.prompt = "cleanup".into();
         let cleanup = stage_conversation(&c, &cleanup_stage, &conversation, "PREV", "rust", false);
@@ -860,12 +860,12 @@ mod tests {
     #[test]
     fn auto_style_instruction_survives_profile_prompt_rendering() {
         let c = cfg();
-        let rust = c.profiles.iter().find(|p| p.name == "rust").unwrap();
+        let code = c.profiles.iter().find(|p| p.name == "code").unwrap();
         let mut conversation = conv("make a parser");
         conversation
             .messages
             .insert(0, Message::text(Role::System, AUTO_STYLE_PROMPT));
-        let stage = stage_conversation(&c, &rust.stages[0], &conversation, "", "rust", false);
+        let stage = stage_conversation(&c, &code.stages[0], &conversation, "", "rust", false);
         assert_eq!(stage.messages[0].role, Role::System);
         assert_eq!(stage.messages[0].text, AUTO_STYLE_PROMPT);
     }
@@ -873,21 +873,21 @@ mod tests {
     #[test]
     fn only_the_last_stage_gets_tools_and_passthrough_keeps_the_conversation() {
         let c = cfg();
-        let js = c.profiles.iter().find(|p| p.name == "javascript").unwrap();
+        let chat = c.profiles.iter().find(|p| p.name == "chat").unwrap();
         let mut conversation = conv("hi");
         conversation.tools.push(crate::ir::ToolDef {
             name: "t".into(),
             description: None,
             parameters: None,
         });
-        let s = stage_conversation(&c, &js.stages[0], &conversation, "", "javascript", true);
+        let s = stage_conversation(&c, &chat.stages[0], &conversation, "", "unknown", true);
         assert_eq!(s, conversation);
-        let rust = c.profiles.iter().find(|p| p.name == "rust").unwrap();
-        let mid = stage_conversation(&c, &rust.stages[0], &conversation, "p", "rust", false);
+        let code = c.profiles.iter().find(|p| p.name == "code").unwrap();
+        let mid = stage_conversation(&c, &code.stages[0], &conversation, "p", "rust", false);
         assert!(mid.tools.is_empty());
         let end = stage_conversation(
             &c,
-            rust.stages.last().unwrap(),
+            code.stages.last().unwrap(),
             &conversation,
             "p",
             "rust",
@@ -940,9 +940,9 @@ mod tests {
     #[test]
     fn a_provider_stage_goes_straight_to_that_provider() {
         let c = cfg();
-        let rust = c.profiles.iter().find(|p| p.name == "rust").unwrap();
+        let code = c.profiles.iter().find(|p| p.name == "code").unwrap();
         assert_eq!(
-            stage_steps(&rust.stages[0], &c),
+            stage_steps(&code.stages[0], &c),
             [Step::ProfileProvider {
                 provider: crate::config::ProfileProvider::Openai,
                 model: "gpt-6-luna".into(),

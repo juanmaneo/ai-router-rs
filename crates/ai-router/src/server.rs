@@ -672,7 +672,7 @@ mod tests {
         assert!(
             is_auto_or_profile("auto")
                 && is_auto_or_profile("auto:local")
-                && is_auto_or_profile("profile/rust")
+                && is_auto_or_profile("profile/code")
         );
         assert!(!is_auto_or_profile("auto:cloud") && !is_auto_or_profile("local/x"));
     }
