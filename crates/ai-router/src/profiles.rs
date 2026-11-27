@@ -266,6 +266,16 @@ fn stage_steps(stage: &StageConfig, cfg: &Config) -> Vec<Step> {
                         });
                     }
                 }
+                crate::config::ProfileProvider::Mistral => {
+                    if let Some(or) = cfg.cloud.as_ref().and_then(|c| c.openrouter.as_ref()) {
+                        steps.extend(
+                            or.models
+                                .iter()
+                                .cloned()
+                                .map(|model| Step::OpenRouter { model }),
+                        );
+                    }
+                }
             }
         }
         return steps;

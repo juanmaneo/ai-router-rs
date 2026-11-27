@@ -78,13 +78,16 @@ Profiles in `config.example.toml`:
 - **JavaScript:** GPT-6 Luna for JavaScript and TypeScript.
 - **Chat / Docs:** Claude Haiku for requests classified as chat or documentation.
 - **Plan:** select `profile/plan` explicitly. Claude Opus 5.5 at high effort produces a plan only; this stage receives no tools. It is not selected by `auto`. After planning, switch back to `auto` to implement.
+- **Audit:** `profile/audit` is an explicit Mistral (`mistral-code-latest`) profile for tests and security audits. It needs `MISTRAL_API_KEY`; on failure it moves to the `[cloud.openrouter]` list.
+- **OpenRouter:** the optional `[cloud.openrouter]` list is tried first in `auto`, in order: `openrouter/free`, `~z-ai/glm-flash-latest`, `openai/gpt-6-luna`, `anthropic/claude-haiku-5.5`, `google/gemini-4-hydrogen`. Any failure moves to the next model; after the list, `auto` continues with the direct GPT-6 Luna and Claude Haiku 5.5 path. It needs `OPENROUTER_API_KEY`.
+- **Local-first draft:** an optional local tier with `qwen3.6:35b-a3b` is tried first in `auto`. Configure it only on a machine with an NVIDIA GPU and the model installed.
 - **Sonnet escalation:** `profile/sonnet-xhigh` is an explicit, one-stage Claude Sonnet 5.5 profile at xhigh effort. Use it only for a narrowly scoped part still unfinished after GPT-6 Luna and Haiku 5.5; then switch back to `auto` (GPT-6 Luna) for the remaining work and review. It is not an automatic fallback.
 
 Profile stages run in order, passing each successful result to the next. Only the final stage streams to the client. Profiles may use templates such as `draft`, `refine`, `plan`, or `docs`, and are configurable in TOML. Anthropic profile stages can set a per-stage `effort`; set `tools = false` for stages that must not call tools.
 
 ## Routing behavior
 
-- The built-in scorer chooses a minimum tier without an extra model call. Configured tiers and eligible fallbacks are then tried in order. A cloud tier with several models tries them in listed order, moving on only after a quota, outage, or missing-model error.
+- The built-in scorer chooses a minimum tier without an extra model call. Configured tiers and eligible fallbacks are then tried in order. A cloud tier with several models tries them in listed order, moving on only after a quota, outage, or missing-model error. The OpenRouter list moves on after any failure.
 - Quota, outage, and unsupported-parameter failures can trigger configured provider/model fallbacks. Other request errors, such as invalid tool schemas, are returned to the client.
 - Tool calls stay on the backend that created them for follow-up turns. If a backend fails mid-tool exchange, the router converts the pending exchange to text before switching.
 - `/v1/router/status` reports configured models, health, circuit breakers, and recent routing decisions. Responses include `x-ai-router-*` headers describing the route.

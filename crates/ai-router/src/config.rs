@@ -289,6 +289,8 @@ pub struct TierConfig {
 pub struct CloudConfig {
     /// Optional OpenAI-compatible hop after the cloud tier and before quota_fallback.
     pub openai_fallback: Option<OpenaiFallback>,
+    /// Optional OpenRouter model list, tried in order before the cloud tier.
+    pub openrouter: Option<OpenaiFallback>,
     pub quota_fallback: Option<QuotaFallback>,
 }
 
@@ -370,6 +372,8 @@ pub enum OnError {
 pub enum ProfileProvider {
     Openai,
     Anthropic,
+    /// Mistral's OpenAI-compatible API, with `MISTRAL_API_KEY`.
+    Mistral,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -735,6 +739,14 @@ impl Config {
             }
             if of.models.is_empty() {
                 return invalid("cloud.openai_fallback.models must not be empty");
+            }
+        }
+        if let Some(or) = self.cloud.as_ref().and_then(|c| c.openrouter.as_ref()) {
+            if !is_http_url(&or.base_url) {
+                return invalid("cloud.openrouter.base_url must start with http:// or https://");
+            }
+            if or.models.is_empty() {
+                return invalid("cloud.openrouter.models must not be empty");
             }
         }
         if let Some(qf) = self.cloud.as_ref().and_then(|c| c.quota_fallback.as_ref()) {

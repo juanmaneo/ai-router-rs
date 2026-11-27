@@ -104,6 +104,8 @@ impl Target {
     }
 }
 
+const MISTRAL_BASE_URL: &str = "https://api.mistral.ai/v1";
+
 pub(crate) fn strip_scheme(url: &str) -> &str {
     url.split_once("://")
         .map_or(url, |(_, r)| r)
@@ -132,6 +134,8 @@ pub enum Step {
     },
     /// OpenAI fallback; used after a primary cloud quota, availability, or unsupported-parameter failure.
     QuotaOpenaiFallback { model: String },
+    /// One model of `[cloud.openrouter]`, tried before the cloud tier. Any failure moves to the next step.
+    OpenRouter { model: String },
     /// Configured fallback provider; used after a cloud quota, availability, or unsupported-parameter
     /// failure, unless the chain has no cloud step (explicit `gemini/...`).
     QuotaFallback { model: String },
@@ -186,6 +190,20 @@ pub fn auto_chain(cfg: &Config, min: Tier, restrict: Restrict) -> Vec<Step> {
                 min
             };
             for t in Tier::ALL.into_iter().filter(|t| *t >= min) {
+                if t == Tier::Cloud
+                    && let Some(models) = cfg
+                        .cloud
+                        .as_ref()
+                        .and_then(|c| c.openrouter.as_ref())
+                        .map(|f| &f.models)
+                {
+                    steps.extend(
+                        models
+                            .iter()
+                            .cloned()
+                            .map(|model| Step::OpenRouter { model }),
+                    );
+                }
                 if configured(t) {
                     steps.push(tier(t));
                 }
@@ -526,6 +544,7 @@ impl App {
                 (Some(t), i) if i > 0 => t,
                 _ => conv,
             };
+            let is_openrouter_step = matches!(step, Step::OpenRouter { .. });
             let tries: Vec<(Option<Target>, Try)> = match step {
                 Step::Pinned(t) => {
                     vec![(Some(t.clone()), self.try_target(&t, use_conv, opts).await)]
@@ -549,6 +568,14 @@ impl App {
                         continue;
                     }
                     let (target, endpoint) = self.openai_fallback_target(model);
+                    vec![(
+                        Some(target.clone()),
+                        self.try_target_with_endpoint(&target, use_conv, opts, &endpoint)
+                            .await,
+                    )]
+                }
+                Step::OpenRouter { model } => {
+                    let (target, endpoint) = self.openrouter_target(model);
                     vec![(
                         Some(target.clone()),
                         self.try_target_with_endpoint(&target, use_conv, opts, &endpoint)
@@ -586,9 +613,11 @@ impl App {
                     .as_ref()
                     .map(|t| format!("{} {}", t.backend_label(), t.model()))
                     .unwrap_or_default();
-                let fallback_source = target
-                    .as_ref()
-                    .is_some_and(Target::is_cloud_fallback_source);
+                // OpenRouter steps are never a fallback source: any failure moves to the next step.
+                let fallback_source = !is_openrouter_step
+                    && target
+                        .as_ref()
+                        .is_some_and(Target::is_cloud_fallback_source);
                 match outcome {
                     Try::Started(mut s) => {
                         s.skipped = attempts;
@@ -700,6 +729,37 @@ impl App {
                 out
             }
         }
+    }
+
+    /// Only called when `[cloud.openrouter]` is configured and its steps are in the chain.
+    fn openrouter_target(&self, model: String) -> (Target, Endpoint) {
+        let or = self
+            .cfg
+            .cloud
+            .as_ref()
+            .and_then(|c| c.openrouter.as_ref())
+            .expect("OpenRouter steps exist only when it is configured");
+        let target = Target::Compat {
+            tier: Tier::Cloud,
+            quota_fallback: false,
+            provider: strip_scheme(&or.base_url).to_owned(),
+            model,
+        };
+        let endpoint = Endpoint {
+            kind: BackendKind::OpenaiCompat,
+            base_url: or.base_url.clone(),
+            key_lit: or.api_key.clone(),
+            key_env: or.api_key_env.clone(),
+            dialect: Dialect::for_openai_base_url(&or.base_url),
+            num_ctx: or.num_ctx,
+            native: NativeOpts {
+                effort: or.effort.clone(),
+                thinking_level: None,
+                prompt_cache: PromptCache::Off,
+                max_tokens: or.max_tokens,
+            },
+        };
+        (target, endpoint)
     }
 
     /// Only called when the configured OpenAI fallback has been added to the chain.
@@ -1154,6 +1214,27 @@ impl App {
                         key_lit,
                         key_env,
                         dialect,
+                        num_ctx: None,
+                        native: NativeOpts {
+                            effort: None,
+                            thinking_level: None,
+                            prompt_cache: PromptCache::Off,
+                            max_tokens: None,
+                        },
+                    },
+                    label,
+                )
+            }
+            ProfileProvider::Mistral => {
+                let base_url = MISTRAL_BASE_URL.to_owned();
+                let label = strip_scheme(&base_url).to_owned();
+                (
+                    Endpoint {
+                        kind: BackendKind::OpenaiCompat,
+                        dialect: Dialect::for_openai_base_url(&base_url),
+                        base_url,
+                        key_lit: None,
+                        key_env: Some("MISTRAL_API_KEY".to_owned()),
                         num_ctx: None,
                         native: NativeOpts {
                             effort: None,
@@ -1831,10 +1912,12 @@ mod tests {
             .map(|s| match s {
                 Step::Tier { tier, .. } => tier.to_string(),
                 Step::QuotaOpenaiFallback { .. } => "openai".into(),
+                Step::OpenRouter { .. } => "openrouter".into(),
                 Step::QuotaFallback { .. } => "cloud-fallback".into(),
                 Step::ProfileProvider { provider, .. } => match provider {
                     ProfileProvider::Openai => "openai".into(),
                     ProfileProvider::Anthropic => "anthropic".into(),
+                    ProfileProvider::Mistral => "mistral".into(),
                 },
                 Step::Pinned(_) => "pinned".into(),
             })
@@ -1889,6 +1972,46 @@ mod tests {
         let app = App::new(c).unwrap();
         let (custom, _) = app.profile_endpoint(ProfileProvider::Openai);
         assert_eq!(custom.dialect, Dialect::Generic);
+    }
+
+    #[test]
+    fn openrouter_models_are_tried_in_order_before_the_cloud_tier() {
+        let mut c = cfg();
+        c.cloud.as_mut().unwrap().openrouter = Some(crate::config::OpenaiFallback {
+            base_url: "https://openrouter.ai/api/v1".into(),
+            api_key_env: Some("OPENROUTER_API_KEY".into()),
+            api_key: None,
+            models: vec!["openrouter/free".into(), "~z-ai/glm-flash-latest".into()],
+            num_ctx: None,
+            effort: None,
+            max_tokens: None,
+        });
+        let steps = auto_chain(&c, Tier::Cloud, Restrict::None);
+        let names: Vec<_> = steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::OpenRouter { model } => Some(model.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, ["openrouter/free", "~z-ai/glm-flash-latest"]);
+        let or_pos = steps
+            .iter()
+            .position(|s| matches!(s, Step::OpenRouter { .. }))
+            .unwrap();
+        let cloud_pos = steps
+            .iter()
+            .position(|s| {
+                matches!(
+                    s,
+                    Step::Tier {
+                        tier: Tier::Cloud,
+                        ..
+                    }
+                )
+            })
+            .unwrap();
+        assert!(or_pos < cloud_pos);
     }
 
     #[test]

@@ -70,6 +70,27 @@ prompt_cache = "5m"
 
 # anthropic_tokens_per_month = 20000000   # optional router-side budget (in memory)
 
+# OpenRouter, tried in order before the cloud tier above. Any failure moves to the
+# next model. Needs OPENROUTER_API_KEY. Uncomment to enable.
+# [cloud.openrouter]
+# base_url = "https://openrouter.ai/api/v1"
+# api_key_env = "OPENROUTER_API_KEY"
+# models = [
+#   "openrouter/free",
+#   "~z-ai/glm-flash-latest",
+#   "openai/gpt-6-luna",
+#   "anthropic/claude-haiku-5.5",
+#   "google/gemini-4-hydrogen",
+# ]
+
+# Local-first draft for `auto`, only on a machine with an NVIDIA GPU and the model
+# installed (`ollama pull qwen3.6:35b-a3b`). Uncomment to enable.
+# [[tiers]]
+# name = "local"
+# backend = "ollama"
+# hosts = ["http://127.0.0.1:11434"]
+# models = ["qwen3.6:35b-a3b"]
+
 # ------------------------------------------------------- profiles / pipelines
 # A profile maps a kind of request (language and/or task) to an ordered list of
 # stages. Every stage runs in order and passes its output to the next. Profiles
@@ -180,6 +201,20 @@ name = "plan"
   prompt = "plan"
   timeout_seconds = 120
   on_error = "fail"
+
+# Explicit-only tests and security audit with Mistral. Needs MISTRAL_API_KEY.
+# On failure it moves to the [cloud.openrouter] list when that is configured.
+[[profiles]]
+name = "audit"
+
+  [[profiles.stages]]
+  name = "mistral-audit"
+  tier = "cloud"
+  provider = "mistral"
+  model = "mistral-code-latest"
+  prompt = "passthrough"
+  timeout_seconds = 120
+  on_error = "fallback"
 
 # Explicit-only escalation for a narrowly scoped unfinished implementation.
 # After this stage, return to `auto` for further work and review.
