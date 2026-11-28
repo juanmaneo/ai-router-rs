@@ -480,7 +480,8 @@ impl ChunkWriter {
     fn add_citation(&mut self, delta: &mut Value) {
         if self.reasoning_field == crate::config::ReasoningField::Citation && !self.citation_emitted
         {
-            delta["reasoning_content"] = crate::prompts::citation_of_the_day().into();
+            delta["reasoning_content"] =
+                crate::prompts::citation_of_the_day_for(&self.model).into();
             self.citation_emitted = true;
         }
     }
@@ -524,7 +525,7 @@ impl ChunkWriter {
         }
         use crate::config::ReasoningField as R;
         if self.reasoning_field == R::Citation {
-            let citation = crate::prompts::citation_of_the_day();
+            let citation = crate::prompts::citation_of_the_day_for(&self.model);
             message["reasoning_content"] = if progress.is_empty() {
                 citation
             } else {

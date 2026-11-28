@@ -11,10 +11,16 @@ pub const PASSTHROUGH: &str = "passthrough";
 pub const CITATION: &str = "citation";
 
 const CITATIONS_TOML: &str = include_str!("../data/citations.toml");
+const HAIKU_TOML: &str = include_str!("../data/haiku.toml");
 
 #[derive(serde::Deserialize)]
 struct CitationFile {
     quote: Vec<Citation>,
+}
+
+#[derive(serde::Deserialize)]
+struct HaikuFile {
+    haiku: Vec<Citation>,
 }
 
 /// One quotation from `data/citations.toml`, with its attribution.
@@ -41,10 +47,39 @@ pub fn citation_at(unix_secs: u64) -> &'static Citation {
     &pool[(unix_secs / 86_400) as usize % pool.len()]
 }
 
+/// The bundled haiku pool, used when the served model is a Claude Haiku.
+/// Sources and licenses are documented at the top of `data/haiku.toml`.
+pub fn haiku() -> &'static [Citation] {
+    static POOL: std::sync::OnceLock<Vec<Citation>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        toml::from_str::<HaikuFile>(HAIKU_TOML)
+            .expect("data/haiku.toml is valid")
+            .haiku
+    })
+}
+
+/// Whether `model` names a Claude Haiku model, e.g. `claude-haiku-5-5` or
+/// `anthropic/claude-haiku-5.5`.
+pub fn is_haiku_model(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("haiku")
+}
+
+/// The citation shown to the user right now. Haiku models get a haiku; other
+/// models get the general pool.
+pub fn citation_of_the_day_for(model: &str) -> String {
+    let unix_secs = crate::health::now_unix();
+    let c = if is_haiku_model(model) {
+        let pool = haiku();
+        &pool[(unix_secs / 86_400) as usize % pool.len()]
+    } else {
+        citation_at(unix_secs)
+    };
+    format!("{} ({})", c.text, c.source)
+}
+
 /// The citation shown to the user right now.
 pub fn citation_of_the_day() -> String {
-    let c = citation_at(crate::health::now_unix());
-    format!("{} ({})", c.text, c.source)
+    citation_of_the_day_for("")
 }
 
 pub fn default_template(key: &str) -> Option<&'static str> {
@@ -168,6 +203,29 @@ mod tests {
             citations()
                 .iter()
                 .any(|c| { citation_of_the_day() == format!("{} ({})", c.text, c.source) })
+        );
+    }
+
+    #[test]
+    fn haiku_models_get_haiku_citations() {
+        assert!(haiku().len() > 1);
+        for h in haiku() {
+            assert!(!h.text.is_empty() && !h.source.contains("Anthropic"));
+        }
+        assert!(is_haiku_model("claude-haiku-5-5"));
+        assert!(is_haiku_model("anthropic/claude-haiku-5.5"));
+        assert!(!is_haiku_model("openai/gpt-6-luna"));
+        let shown = citation_of_the_day_for("claude-haiku-5-5");
+        assert!(
+            haiku()
+                .iter()
+                .any(|h| shown == format!("{} ({})", h.text, h.source))
+        );
+        let general = citation_of_the_day_for("openai/gpt-6-luna");
+        assert!(
+            citations()
+                .iter()
+                .any(|c| general == format!("{} ({})", c.text, c.source))
         );
     }
 

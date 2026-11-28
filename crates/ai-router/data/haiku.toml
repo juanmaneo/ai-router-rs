@@ -1,0 +1,37 @@
+# Haiku pool for the `citation` reasoning field, used when the served model is a
+# Claude Haiku (crates/ai-router/src/prompts.rs). One entry is shown per UTC day.
+#
+# Each entry: `text` is an English translation, `source` gives the poet, the
+# Japanese original and the translation's status.
+#
+# The poems are by Matsuo Bashō (d. 1694), whose works are in the public domain.
+# The Japanese text of each poem was checked against the Wikiquote page
+# "Matsuo Bashō" (https://en.wikiquote.org/wiki/Matsuo_Bash%C5%8D), fetched
+# 2026-11-28 (page content CC BY-SA 4.0). The English lines are new translations
+# written for this project, released under CC0 1.0 Universal. They are not
+# copied from published translations; a specialist translator has not reviewed
+# them. Attribution to the page is included here for transparency.
+
+[[haiku]]
+text = "At the old pond—a frog breaks the stillness; water answers."
+source = "Matsuo Bashō, 古池や蛙飛び込む水の音; new translation by ai-router project, CC0"
+
+[[haiku]]
+text = "Summer fields; the warriors' ambitions have become dreams."
+source = "Matsuo Bashō, 夏草や兵どもが夢の跡; new translation by ai-router project, CC0"
+
+[[haiku]]
+text = "Stillness—the cicada's sound enters stone."
+source = "Matsuo Bashō, 静けさや岩に滲み入る蝉の声; new translation by ai-router project, CC0"
+
+[[haiku]]
+text = "Spring goes. The birds cry out; fish seem to weep."
+source = "Matsuo Bashō, 行く春や鳥啼き魚の目は泪; new translation by ai-router project, CC0"
+
+[[haiku]]
+text = "Ill on the road, my wandering dreams cross fields of withered grass."
+source = "Matsuo Bashō, 旅に病で夢は枯野をかけ廻る; new translation by ai-router project, CC0"
+
+[[haiku]]
+text = "No hint of dying—only the cicada, still singing."
+source = "Matsuo Bashō, やがて死ぬけしきは見えず蝉の声; new translation by ai-router project, CC0"
