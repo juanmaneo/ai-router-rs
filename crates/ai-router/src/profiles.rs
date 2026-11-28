@@ -221,8 +221,17 @@ pub(crate) const CODEGEN_WORKFLOW_PROMPT: &str = concat!(
     "Continue until the tests pass; do not weaken tests to make broken code appear correct.",
 );
 
+pub(crate) const RUST_ERROR_HANDLING_PROMPT: &str = concat!(
+    "For Rust code, avoid unwrap() and expect() in production code. ",
+    "Handle errors explicitly: propagate them with Result and ?, and use match or if let when choosing how to handle alternatives. ",
+    "Use unwrap() or expect() only in rare cases where failure is proven impossible by a clear invariant; unsafe code is not a justification.",
+);
+
 pub(crate) fn is_router_style_prompt(text: &str) -> bool {
-    matches!(text, AUTO_STYLE_PROMPT | CODEGEN_WORKFLOW_PROMPT)
+    matches!(
+        text,
+        AUTO_STYLE_PROMPT | CODEGEN_WORKFLOW_PROMPT | RUST_ERROR_HANDLING_PROMPT
+    )
 }
 
 /// Extra system message for GLM Flash, which is prone to long preambles.
@@ -951,11 +960,16 @@ models = ["glm-4.7-flash:latest"]
         conversation
             .messages
             .insert(1, Message::text(Role::System, CODEGEN_WORKFLOW_PROMPT));
+        conversation
+            .messages
+            .insert(2, Message::text(Role::System, RUST_ERROR_HANDLING_PROMPT));
         let stage = stage_conversation(&c, &code.stages[0], &conversation, "", "rust", false);
         assert_eq!(stage.messages[0].role, Role::System);
         assert_eq!(stage.messages[0].text, AUTO_STYLE_PROMPT);
         assert_eq!(stage.messages[1].role, Role::System);
         assert_eq!(stage.messages[1].text, CODEGEN_WORKFLOW_PROMPT);
+        assert_eq!(stage.messages[2].role, Role::System);
+        assert_eq!(stage.messages[2].text, RUST_ERROR_HANDLING_PROMPT);
     }
 
     #[test]

@@ -433,6 +433,9 @@ fn apply_request_style(conv: &mut crate::ir::Conversation, model: &str) {
     }
     if matches!(classify::task(conv), crate::config::Task::Codegen) {
         insert_router_instruction(conv, profiles::CODEGEN_WORKFLOW_PROMPT);
+        if crate::lang::detect(conv.last_user_text()) == Some("rust") {
+            insert_router_instruction(conv, profiles::RUST_ERROR_HANDLING_PROMPT);
+        }
     }
 }
 
@@ -907,6 +910,22 @@ mod tests {
         apply_request_style(&mut coding, "openai.luna");
         assert_eq!(coding.messages.len(), 2);
         assert_eq!(coding.messages[0].text, profiles::CODEGEN_WORKFLOW_PROMPT);
+
+        let mut rust_coding = crate::ir::Conversation::default();
+        rust_coding.messages.push(crate::ir::Message::text(
+            crate::ir::Role::User,
+            "Implement a Rust parser",
+        ));
+        apply_request_style(&mut rust_coding, "openai.luna");
+        assert_eq!(rust_coding.messages.len(), 3);
+        assert_eq!(
+            rust_coding.messages[0].text,
+            profiles::CODEGEN_WORKFLOW_PROMPT
+        );
+        assert_eq!(
+            rust_coding.messages[1].text,
+            profiles::RUST_ERROR_HANDLING_PROMPT
+        );
 
         let mut chat = crate::ir::Conversation::default();
         chat.messages.push(crate::ir::Message::text(
