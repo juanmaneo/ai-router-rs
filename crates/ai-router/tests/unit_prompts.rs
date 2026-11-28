@@ -45,7 +45,7 @@ fn citations_are_randomly_selected_from_the_correct_pool() {
 }
 
 #[test]
-fn haiku_models_get_haiku_citations() {
+fn haiku_models_get_their_dedicated_citation_pool() {
     assert!(haiku().len() > 1);
     for h in haiku() {
         assert!(!h.text.is_empty() && !h.source.contains("Anthropic"));
@@ -65,6 +65,32 @@ fn haiku_models_get_haiku_citations() {
             .iter()
             .any(|c| general == format!("{} ({})", c.text, c.source))
     );
+}
+
+#[test]
+fn zen_proverb_is_only_in_the_haiku_model_pool() {
+    let proverb = "To follow the path:";
+    assert!(haiku().iter().any(|entry| entry.text.starts_with(proverb)));
+    assert!(
+        !citations()
+            .iter()
+            .any(|entry| entry.text.starts_with(proverb))
+    );
+}
+
+#[test]
+fn spanish_proverbs_are_kept_in_spanish() {
+    for proverb in [
+        "Ojos que no ven, corazón que no siente.",
+        "Más vale malo conocido que bueno por conocer.",
+        "Cuando una puerta se cierra, ciento se abren.",
+        "Dios tarda, pero no olvida.",
+    ] {
+        assert!(
+            citations().iter().any(|entry| entry.text == proverb),
+            "{proverb}"
+        );
+    }
 }
 
 #[test]

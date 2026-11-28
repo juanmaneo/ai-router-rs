@@ -1,20 +1,20 @@
-# Haiku pool for the `citation` reasoning field, used when the served model is a
-# Claude Haiku (crates/ai-router/src/prompts.rs). One entry is chosen uniformly
-# at random from the pool for each response.
+# Citation pool selected for Claude Haiku models by the `citation` reasoning field
+# (crates/ai-router/src/prompts.rs). One entry is chosen uniformly at random per
+# response. It contains Bashō haiku and a traditional Zen proverb.
 #
-# Each entry: `text` is an English translation, `source` gives the poet, the
-# Japanese original and the translation's status.
+# Bashō's original works (d. 1694) are public domain. Japanese texts were checked
+# against the Wikiquote page "Matsuo Bashō" (https://en.wikiquote.org/wiki/Matsuo_Bash%C5%8D)
+# and the Japanese Wikisource texts "Oku no Hosomichi"
+# (https://ja.wikisource.org/wiki/おくのほそ道) and "Nozarashi Kiko"
+# (https://ja.wikisource.org/wiki/野ざらし紀行), fetched 2026-11-28. Every English
+# Bashō line below is a new project translation, released under CC0 1.0 Universal;
+# no published English translation was copied, and a specialist translator has
+# not reviewed them.
 #
-# The poems are by Matsuo Bashō (d. 1694), whose original works are public
-# domain. Original Japanese texts were checked against the Wikiquote page
-# "Matsuo Bashō" (https://en.wikiquote.org/wiki/Matsuo_Bash%C5%8D) and the
-# Japanese Wikisource texts "Oku no Hosomichi" (https://ja.wikisource.org/wiki/おくのほそ道)
-# and "Nozarashi Kiko" (https://ja.wikisource.org/wiki/野ざらし紀行), fetched
-# 2026-11-28. Wikiquote and Wikisource page content is CC BY-SA 4.0; the poems
-# themselves are public domain. Every English line below is a new project
-# translation, released under CC0 1.0 Universal. No published English
-# translations were copied; a specialist translator has not reviewed them.
-# Attribution to the reference pages is included for transparency.
+# The Zen proverb at the end has no verified individual author or reuse license.
+# World of Proverbs lists it as traditional but notes missing citations; other
+# quote sites give conflicting attributions without a primary-text source. See
+# data/README.md for provenance details.
 
 [[haiku]]
 text = "At the old pond—a frog breaks the stillness; water answers."
@@ -83,3 +83,12 @@ source = "Matsuo Bashō, 荒海や佐渡に横たふ天河; new translation by a
 [[haiku]]
 text = "A storm shakes the banana leaves; rain sounds in the basin all night."
 source = "Matsuo Bashō, 芭蕉野分して盥に雨を聞く夜哉; new translation by ai-router project, CC0"
+
+[[haiku]]
+text = """To follow the path:
+look to the master,
+follow the master,
+walk with the master,
+see through the master,
+become the master."""
+source = "Traditional Zen proverb (author unknown; attribution unverified)"

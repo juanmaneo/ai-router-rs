@@ -81,8 +81,8 @@ pub fn citations() -> &'static [Citation] {
     cached_pool::<CitationFile>(&POOL, CITATIONS_TOML, "citation", |file| file.quote)
 }
 
-/// The bundled haiku pool, used when the served model is a Claude Haiku.
-/// Sources and licenses are documented at the top of `data/haiku.toml`.
+/// The bundled citation pool selected for Claude Haiku models. It contains
+/// Bashō haiku and a Zen proverb; sources are documented in `data/haiku.toml`.
 pub fn haiku() -> &'static [Citation] {
     static POOL: std::sync::OnceLock<Result<Vec<Citation>, String>> = std::sync::OnceLock::new();
     cached_pool::<HaikuFile>(&POOL, HAIKU_TOML, "haiku", |file| file.haiku)
@@ -94,8 +94,8 @@ pub fn is_haiku_model(model: &str) -> bool {
     model.to_ascii_lowercase().contains("haiku")
 }
 
-/// Uniformly chooses a citation for this response. Claude Haiku models get a
-/// haiku; other models get an entry from the general citation pool.
+/// Uniformly chooses a citation for this response. Claude Haiku models get an
+/// entry from their dedicated pool; other models use the general citation pool.
 pub fn random_citation_for(model: &str) -> String {
     use rand::seq::IndexedRandom;
 

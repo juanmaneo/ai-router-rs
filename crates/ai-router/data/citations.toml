@@ -18,13 +18,11 @@
 #    not independently checked against primary sources. The repository's CC0
 #    dedication is available at https://creativecommons.org/publicdomain/zero/1.0/.
 #
-# 3. This aphorism is listed as a Zen proverb by World of Proverbs:
-#    https://www.worldofproverbs.com/2017/05/to-follow-path-look-to-master-follow.html
-#    That page says it occurs across Buddhist and Taoist-influenced cultures, but
-#    notes its entry lacks citations. Quote aggregators list Sengcan; a Zen Lineage
-#    page says Shakyamuni Buddha. Neither claim is supported there by a verifiable
-#    primary-text citation. The Goodreads community page also attributes it to
-#    "Zen" and warns quotes are unverified. Author and reuse rights remain unknown.
+# 3. Spanish proverbs are referenced from World of Proverbs' Spanish label page:
+#    https://www.worldofproverbs.com/search/label/Spanish. The sayings are kept in
+#    Spanish; the site's English translations were not copied. The page reserves
+#    rights to its compilation, and these entries are not represented as licensed
+#    site content.
 
 [[quote]]
 text = "The Analytical Engine has no pretensions whatever to originate anything. It can do whatever we know how to order it to perform."
@@ -179,10 +177,17 @@ text = "The Internet is becoming the town square for the global village of tomor
 source = "Bill Gates, as listed in Awesome IT Quotes (CC0)"
 
 [[quote]]
-text = """To follow the path:
-look to the master,
-follow the master,
-walk with the master,
-see through the master,
-become the master."""
-source = "Traditional Zen proverb (author unknown; attribution unverified)"
+text = "Ojos que no ven, corazón que no siente."
+source = "Traditional Spanish proverb, listed by World of Proverbs"
+
+[[quote]]
+text = "Más vale malo conocido que bueno por conocer."
+source = "Traditional Spanish proverb, listed by World of Proverbs"
+
+[[quote]]
+text = "Cuando una puerta se cierra, ciento se abren."
+source = "Traditional Spanish proverb, listed by World of Proverbs"
+
+[[quote]]
+text = "Dios tarda, pero no olvida."
+source = "Traditional Spanish proverb, listed by World of Proverbs"

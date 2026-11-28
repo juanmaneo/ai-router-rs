@@ -15,14 +15,12 @@ pools. The TOML `source` fields provide the compact attributions displayed to us
   [CC0 1.0 Universal](https://creativecommons.org/publicdomain/zero/1.0/). Attribution
   and wording follow that compilation; the attributions have not been independently
   verified against primary sources.
-- [World of Proverbs](https://www.worldofproverbs.com/2017/05/to-follow-path-look-to-master-follow.html)
-  lists this as a Zen proverb, says it occurs across Buddhist and Taoist-influenced
-  cultures, and notes its entry lacks citations. Quote aggregators list Sengcan;
-  [Zen Lineage](https://zenlineage.org/teachings/proverb-follow-the-path) attributes
-  it to Shakyamuni Buddha, but neither page provides a verifiable primary-text source
-  for that attribution. Goodreads also lists it under "Zen" and warns community quotes
-  are unverified. No historical author or reuse license could be confirmed; treat the
-  author as unknown and its provenance/license as unresolved.
+- [World of Proverbs' Spanish label page](https://www.worldofproverbs.com/search/label/Spanish)
+  includes the traditional saying “Dios tarda pero no olvida” and English renderings
+  corresponding to the Spanish proverbs in `citations.toml`. The pool keeps these
+  sayings in Spanish; the site's English translations were not copied. The site
+  reserves rights to its compilation, and these entries are not represented as
+  licensed site content.
 
 ## `haiku.toml`
 
@@ -32,10 +30,13 @@ pools. The TOML `source` fields provide the compact attributions displayed to us
   [*Nozarashi Kiko*](https://ja.wikisource.org/wiki/野ざらし紀行), fetched
   2026-11-28. The Wikiquote and Wikisource page content is CC BY-SA 4.0; no
   published modern English translation was copied into this project.
-- Every English haiku line is a new translation written for this project and
-  dedicated to the public domain under CC0 1.0 Universal. A specialist translator
-  has not reviewed the translations.
-
-The included source pages are credited for provenance. Their CC BY-SA licensing
-applies to those pages' contributed content; the Bashō originals remain public
-domain, and the new English translations are separately dedicated under CC0.
+- Every English Bashō haiku line is a new translation written for this project
+  and dedicated to the public domain under CC0 1.0 Universal. A specialist
+  translator has not reviewed the translations.
+- The Zen proverb in this pool is not a haiku; it is included because this pool is
+  selected for Claude Haiku models. [World of Proverbs](https://www.worldofproverbs.com/2017/05/to-follow-path-look-to-master-follow.html)
+  classifies it as a Zen proverb but says its entry lacks citations. Quote aggregators
+  list Sengcan, while [Zen Lineage](https://zenlineage.org/teachings/proverb-follow-the-path)
+  names Shakyamuni Buddha; neither attribution has a verifiable primary-text source.
+  Goodreads also warns community quotes are unverified. Author and reuse license remain
+  unknown, so the displayed attribution is deliberately generic.
