@@ -408,17 +408,31 @@ fn is_auto_or_profile(model: &str) -> bool {
     matches!(model, "auto" | "auto:local" | "auto:cloud" | "cycle") || model.starts_with("profile/")
 }
 
-fn apply_auto_style(conv: &mut crate::ir::Conversation, model: &str) {
+fn insert_router_instruction(conv: &mut crate::ir::Conversation, instruction: &'static str) {
+    if conv
+        .messages
+        .iter()
+        .any(|message| message.role == crate::ir::Role::System && message.text == instruction)
+    {
+        return;
+    }
+    let position = conv
+        .messages
+        .iter()
+        .position(|message| message.role != crate::ir::Role::System)
+        .unwrap_or(conv.messages.len());
+    conv.messages.insert(
+        position,
+        crate::ir::Message::text(crate::ir::Role::System, instruction),
+    );
+}
+
+fn apply_request_style(conv: &mut crate::ir::Conversation, model: &str) {
     if matches!(model, "auto" | "cycle" | "auto:local" | "auto:cloud") {
-        let position = conv
-            .messages
-            .iter()
-            .position(|message| message.role != crate::ir::Role::System)
-            .unwrap_or(conv.messages.len());
-        conv.messages.insert(
-            position,
-            crate::ir::Message::text(crate::ir::Role::System, profiles::AUTO_STYLE_PROMPT),
-        );
+        insert_router_instruction(conv, profiles::AUTO_STYLE_PROMPT);
+    }
+    if matches!(classify::task(conv), crate::config::Task::Codegen) {
+        insert_router_instruction(conv, profiles::CODEGEN_WORKFLOW_PROMPT);
     }
 }
 
@@ -440,7 +454,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     let params = req.params();
     let requested = req.model.clone();
     let thread_key = conv.thread_key();
-    apply_auto_style(&mut conv, &requested);
+    apply_request_style(&mut conv, &requested);
 
     // A coverage goal moves up its ladder, so it is never held to the sticky backend.
     let repeated_tool_loop = conv.has_repeated_tool_call_loop()
@@ -872,7 +886,7 @@ mod tests {
     }
 
     #[test]
-    fn concise_style_is_added_only_to_auto_requests() {
+    fn auto_style_is_auto_only_and_codegen_workflow_is_task_based() {
         let mut auto = crate::ir::Conversation::default();
         auto.messages.push(crate::ir::Message::text(
             crate::ir::Role::System,
@@ -880,18 +894,35 @@ mod tests {
         ));
         auto.messages
             .push(crate::ir::Message::text(crate::ir::Role::User, "hello"));
-        apply_auto_style(&mut auto, "auto");
+        apply_request_style(&mut auto, "auto");
         assert_eq!(auto.messages.len(), 3);
         assert_eq!(auto.messages[1].text, profiles::AUTO_STYLE_PROMPT);
         assert_eq!(auto.messages[2].role, crate::ir::Role::User);
 
-        let mut local = crate::ir::Conversation::default();
-        apply_auto_style(&mut local, "auto:local");
-        assert_eq!(local.messages.len(), 1);
+        let mut coding = crate::ir::Conversation::default();
+        coding.messages.push(crate::ir::Message::text(
+            crate::ir::Role::User,
+            "Implement a parser",
+        ));
+        apply_request_style(&mut coding, "openai.luna");
+        assert_eq!(coding.messages.len(), 2);
+        assert_eq!(coding.messages[0].text, profiles::CODEGEN_WORKFLOW_PROMPT);
 
-        let mut explicit = crate::ir::Conversation::default();
-        apply_auto_style(&mut explicit, "profile/docs");
-        assert!(explicit.messages.is_empty());
+        let mut chat = crate::ir::Conversation::default();
+        chat.messages.push(crate::ir::Message::text(
+            crate::ir::Role::User,
+            "What is a monad?",
+        ));
+        apply_request_style(&mut chat, "openai.luna");
+        assert_eq!(chat.messages.len(), 1);
+
+        let mut docs = crate::ir::Conversation::default();
+        docs.messages.push(crate::ir::Message::text(
+            crate::ir::Role::User,
+            "Write documentation for this crate",
+        ));
+        apply_request_style(&mut docs, "profile/docs");
+        assert_eq!(docs.messages.len(), 1);
     }
 
     #[test]

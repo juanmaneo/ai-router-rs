@@ -214,6 +214,17 @@ pub(crate) const AUTO_STYLE_PROMPT: &str = concat!(
     "(4) apply KISS: choose the simplest solution that meets the requirements.",
 );
 
+pub(crate) const CODEGEN_WORKFLOW_PROMPT: &str = concat!(
+    "For coding tasks, plan the work before implementation. ",
+    "Write or update tests first, then implement against those tests. ",
+    "Iterate on the implementation without changing the tests unless a test is genuinely incorrect or the requirements change. ",
+    "Continue until the tests pass; do not weaken tests to make broken code appear correct.",
+);
+
+pub(crate) fn is_router_style_prompt(text: &str) -> bool {
+    matches!(text, AUTO_STYLE_PROMPT | CODEGEN_WORKFLOW_PROMPT)
+}
+
 /// Extra system message for GLM Flash, which is prone to long preambles.
 pub(crate) const GLM_STYLE_PROMPT: &str = concat!(
     "Answer tersely. No preamble, no restating the request, no closing summary. ",
@@ -264,7 +275,7 @@ fn stage_conversation(
     let mut messages: Vec<Message> = conv
         .messages
         .iter()
-        .filter(|message| message.role == Role::System && message.text == AUTO_STYLE_PROMPT)
+        .filter(|message| message.role == Role::System && is_router_style_prompt(&message.text))
         .cloned()
         .collect();
     messages.push(Message::text(Role::User, text));
@@ -930,16 +941,21 @@ models = ["glm-4.7-flash:latest"]
     }
 
     #[test]
-    fn auto_style_instruction_survives_profile_prompt_rendering() {
+    fn router_style_instructions_survive_profile_prompt_rendering() {
         let c = cfg();
         let code = c.profiles.iter().find(|p| p.name == "code").unwrap();
         let mut conversation = conv("make a parser");
         conversation
             .messages
             .insert(0, Message::text(Role::System, AUTO_STYLE_PROMPT));
+        conversation
+            .messages
+            .insert(1, Message::text(Role::System, CODEGEN_WORKFLOW_PROMPT));
         let stage = stage_conversation(&c, &code.stages[0], &conversation, "", "rust", false);
         assert_eq!(stage.messages[0].role, Role::System);
         assert_eq!(stage.messages[0].text, AUTO_STYLE_PROMPT);
+        assert_eq!(stage.messages[1].role, Role::System);
+        assert_eq!(stage.messages[1].text, CODEGEN_WORKFLOW_PROMPT);
     }
 
     #[test]
