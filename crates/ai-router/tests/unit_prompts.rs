@@ -94,6 +94,22 @@ fn spanish_proverbs_are_kept_in_spanish() {
 }
 
 #[test]
+fn french_proverbs_are_kept_in_french() {
+    for proverb in [
+        "On ne peut pas être au four et au moulin.",
+        "Petit à petit, l'oiseau fait son nid.",
+        "Qui vivra verra.",
+        "Les jours se suivent et ne se ressemblent pas.",
+        "Qui trop embrasse mal étreint.",
+    ] {
+        assert!(
+            citations().iter().any(|entry| entry.text == proverb),
+            "{proverb}"
+        );
+    }
+}
+
+#[test]
 fn substituted_text_is_not_reinterpreted() {
     // user code containing a placeholder-looking token must survive as-is
     let out = render("{request}\n{previous}", "use {previous} here", "x", "rust");

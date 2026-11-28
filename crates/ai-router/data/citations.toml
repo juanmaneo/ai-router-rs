@@ -23,6 +23,12 @@
 #    Spanish; the site's English translations were not copied. The page reserves
 #    rights to its compilation, and these entries are not represented as licensed
 #    site content.
+#
+# 4. French proverbs are referenced from World of Proverbs' French label page:
+#    https://www.worldofproverbs.com/search/label/French. Entries here use
+#    customary French forms only; the site's English renderings were not copied.
+#    The page reserves rights to its compilation, and these entries are not
+#    represented as licensed site content.
 
 [[quote]]
 text = "The Analytical Engine has no pretensions whatever to originate anything. It can do whatever we know how to order it to perform."
@@ -191,3 +197,23 @@ source = "Traditional Spanish proverb, listed by World of Proverbs"
 [[quote]]
 text = "Dios tarda, pero no olvida."
 source = "Traditional Spanish proverb, listed by World of Proverbs"
+
+[[quote]]
+text = "On ne peut pas être au four et au moulin."
+source = "Traditional French proverb, listed by World of Proverbs"
+
+[[quote]]
+text = "Petit à petit, l'oiseau fait son nid."
+source = "Traditional French proverb, listed by World of Proverbs"
+
+[[quote]]
+text = "Qui vivra verra."
+source = "Traditional French proverb, listed by World of Proverbs"
+
+[[quote]]
+text = "Les jours se suivent et ne se ressemblent pas."
+source = "Traditional French proverb, listed by World of Proverbs"
+
+[[quote]]
+text = "Qui trop embrasse mal étreint."
+source = "Traditional French proverb, listed by World of Proverbs"

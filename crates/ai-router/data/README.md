@@ -21,6 +21,11 @@ pools. The TOML `source` fields provide the compact attributions displayed to us
   sayings in Spanish; the site's English translations were not copied. The site
   reserves rights to its compilation, and these entries are not represented as
   licensed site content.
+- [World of Proverbs' French label page](https://www.worldofproverbs.com/search/label/French)
+  lists English renderings corresponding to the traditional French proverbs in the
+  pool. The entries are kept in French; the site's English text was not copied.
+  The site reserves rights to its compilation, and these entries are not represented
+  as licensed site content.
 
 ## `haiku.toml`
 
