@@ -856,8 +856,13 @@ impl Config {
                     profile.name
                 ));
             }
-            let model = profile.model.take();
-            if model.is_none() || (profile.tier.is_none() && profile.provider.is_none()) {
+            let Some(model) = profile.model.take() else {
+                return invalid(format!(
+                    "profile `{}` inline stage settings require `model` and either `provider` or legacy `tier`",
+                    profile.name
+                ));
+            };
+            if profile.tier.is_none() && profile.provider.is_none() {
                 return invalid(format!(
                     "profile `{}` inline stage settings require `model` and either `provider` or legacy `tier`",
                     profile.name
@@ -866,7 +871,7 @@ impl Config {
             profile.stages.push(StageConfig {
                 name: profile.name.clone(),
                 tier: profile.tier,
-                model: model.expect("checked above"),
+                model,
                 prompt: profile.prompt.take().unwrap_or_else(d_prompt),
                 input: profile.input.take().unwrap_or_default(),
                 tools: profile.tools.take().unwrap_or_else(d_stage_tools),

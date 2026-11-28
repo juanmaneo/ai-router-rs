@@ -340,7 +340,9 @@ impl ResponseCache {
     }
 
     fn put_at<T: Serialize>(&self, key: Key, value: &T, now: u64) {
-        let body = serde_json::to_string(value).expect("cached answers serialize to JSON");
+        let Ok(body) = serde_json::to_string(value) else {
+            return;
+        };
         if body.len() > self.cfg.max_value_bytes {
             return;
         }

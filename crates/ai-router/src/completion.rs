@@ -313,10 +313,12 @@ async fn call(
         .chain(c.fallback_tiers.iter().copied())
         .collect();
     for tier in tiers {
-        let tc = app
-            .cfg
-            .tier(tier)
-            .expect("validated: completion tiers are configured");
+        let Some(tc) = app.cfg.tier(tier) else {
+            return Err((
+                503,
+                format!("completion tier `{}` is not configured", tier.as_str()),
+            ));
+        };
         for host in &tc.hosts {
             let target = Target::Ollama {
                 tier,

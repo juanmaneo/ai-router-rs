@@ -169,8 +169,9 @@ fn header_value(s: &str) -> HeaderValue {
         .map(|c| if (' '..='~').contains(&c) { c } else { '?' })
         .take(400)
         .collect();
-    // Only printable ASCII is left above, which is always a valid header value.
-    HeaderValue::from_str(&clean).expect("printable ASCII is a valid header value")
+    // The filter above leaves printable ASCII only; if a future change violates that,
+    // omit the value rather than panicking while constructing a response.
+    HeaderValue::from_str(&clean).unwrap_or_else(|_| HeaderValue::from_static(""))
 }
 
 fn add_route_headers(

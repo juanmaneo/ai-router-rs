@@ -521,13 +521,11 @@ impl App {
             .no_proxy()
             .connect_timeout(connect)
             .read_timeout(read)
-            .build()
-            .expect("the HTTP client builds with static settings");
+            .build()?;
         let cloud = reqwest::Client::builder()
             .connect_timeout(connect)
             .read_timeout(read)
-            .build()
-            .expect("the HTTP client builds with static settings");
+            .build()?;
         let log_path = (!r.log_decisions.trim().is_empty())
             .then(|| crate::config::expand_home(&r.log_decisions));
         Ok(App {
@@ -849,7 +847,10 @@ impl App {
                             .push("OpenAI fallback: not used (no primary cloud failure)".into());
                         continue;
                     }
-                    let (target, endpoint) = self.openai_fallback_target(model.clone());
+                    let Some((target, endpoint)) = self.openai_fallback_target(model.clone())
+                    else {
+                        continue;
+                    };
                     let host = reqwest::Url::parse(&endpoint.base_url)
                         .ok()
                         .and_then(|url| url.host_str().map(str::to_owned));
@@ -870,7 +871,9 @@ impl App {
                     vec![(Some(target), result)]
                 }
                 Step::OpenRouter { model } => {
-                    let (target, endpoint) = self.openrouter_target(model.clone());
+                    let Some((target, endpoint)) = self.openrouter_target(model.clone()) else {
+                        continue;
+                    };
                     let allowed = self.cfg.openrouter_enabled()
                         && self.cfg.model_allowed("openrouter", &model);
                     let result = if allowed {
@@ -923,7 +926,9 @@ impl App {
                                             && self.cfg.compat_model_allowed(host, &model)
                                     }))
                         });
-                    let t = self.fallback_target(model.clone());
+                    let Some(t) = self.fallback_target(model.clone()) else {
+                        continue;
+                    };
                     let result = if allowed {
                         self.try_target(&t, use_conv, opts).await
                     } else {
@@ -935,7 +940,9 @@ impl App {
                     vec![(Some(t), result)]
                 }
                 Step::ProfileProvider { provider, model } => {
-                    let (endpoint, label) = self.profile_endpoint(provider);
+                    let Some((endpoint, label)) = self.profile_endpoint(provider) else {
+                        continue;
+                    };
                     let target = Target::Compat {
                         tier: Tier::Cloud,
                         quota_fallback: false,
@@ -1118,12 +1125,10 @@ impl App {
 
     /// Only called when an enabled `openrouter` definition exists and its steps
     /// are in the chain.
-    fn openrouter_target(&self, model: String) -> (Target, Endpoint) {
-        let definition = self
-            .cfg
+    fn openrouter_target(&self, model: String) -> Option<(Target, Endpoint)> {
+        self.cfg
             .openrouter_definition()
-            .expect("OpenRouter steps exist only when the provider is defined");
-        self.provider_target(definition, model)
+            .map(|definition| self.provider_target(definition, model))
     }
 
     fn provider_target(
@@ -1162,13 +1167,12 @@ impl App {
     }
 
     /// Only called when the configured OpenAI fallback has been added to the chain.
-    fn openai_fallback_target(&self, model: String) -> (Target, Endpoint) {
+    fn openai_fallback_target(&self, model: String) -> Option<(Target, Endpoint)> {
         let fallback = self
             .cfg
             .cloud
             .as_ref()
-            .and_then(|c| c.openai_fallback.as_ref())
-            .expect("the OpenAI fallback step exists only when it is configured");
+            .and_then(|c| c.openai_fallback.as_ref())?;
         let provider = strip_scheme(&fallback.base_url).to_owned();
         let target = Target::Compat {
             tier: Tier::Cloud,
@@ -1191,23 +1195,22 @@ impl App {
                 max_tokens: fallback.max_tokens,
             },
         };
-        (target, endpoint)
+        Some((target, endpoint))
     }
 
     /// Only called when a fallback is configured and included in the chain.
-    fn fallback_target(&self, model: String) -> Target {
+    fn fallback_target(&self, model: String) -> Option<Target> {
         let qf = self
             .cfg
             .cloud
             .as_ref()
-            .and_then(|c| c.quota_fallback.as_ref())
-            .expect("the quota fallback step exists only when it is configured");
-        Target::Compat {
+            .and_then(|c| c.quota_fallback.as_ref())?;
+        Some(Target::Compat {
             tier: Tier::Cloud,
             quota_fallback: true,
             provider: provider_label(qf.backend, qf.dialect, &qf.base_url),
             model,
-        }
+        })
     }
 
     async fn try_ollama_host(
@@ -1498,10 +1501,14 @@ impl App {
             } => {
                 let configured_endpoint = endpoint_override
                     .is_none()
-                    .then(|| self.endpoint(*tier, *quota_fallback));
-                let ep = endpoint_override
-                    .or(configured_endpoint.as_ref())
-                    .expect("an endpoint override or configured cloud endpoint exists");
+                    .then(|| self.endpoint(*tier, *quota_fallback))
+                    .flatten();
+                let Some(ep) = endpoint_override.or(configured_endpoint.as_ref()) else {
+                    return Try::Skip {
+                        why: format!("no endpoint is configured for {}", t.backend_label()),
+                        unavailable: true,
+                    };
+                };
                 if needs_images && !ep.image_models.iter().any(|m| m == model) {
                     return Try::Skip {
                         why: "model does not support images".into(),
@@ -1669,7 +1676,7 @@ impl App {
 
     /// Resolves a profile stage from its provider definition. Legacy cloud endpoint
     /// overrides remain supported for existing configurations.
-    fn profile_endpoint(&self, provider: ProfileProvider) -> (Endpoint, String) {
+    fn profile_endpoint(&self, provider: ProfileProvider) -> Option<(Endpoint, String)> {
         let has_legacy_override = match provider {
             ProfileProvider::Openai => self
                 .cfg
@@ -1687,7 +1694,7 @@ impl App {
         };
         if !has_legacy_override && let Some(definition) = self.cfg.provider(provider.as_str()) {
             let (target, endpoint) = self.provider_target(definition, String::new());
-            return (endpoint, target.backend_label());
+            return Some((endpoint, target.backend_label()));
         }
         match provider {
             ProfileProvider::Openai => {
@@ -1712,7 +1719,7 @@ impl App {
                 };
                 let label = strip_scheme(&base_url).to_owned();
                 let dialect = Dialect::for_openai_base_url(&base_url);
-                (
+                Some((
                     Endpoint {
                         kind,
                         base_url,
@@ -1736,12 +1743,12 @@ impl App {
                         },
                     },
                     label,
-                )
+                ))
             }
             ProfileProvider::Mistral => {
                 let base_url = MISTRAL_BASE_URL.to_owned();
                 let label = strip_scheme(&base_url).to_owned();
-                (
+                Some((
                     Endpoint {
                         kind: BackendKind::Mistral,
                         dialect: Dialect::Generic,
@@ -1758,34 +1765,32 @@ impl App {
                         },
                     },
                     label,
-                )
+                ))
             }
             ProfileProvider::Anthropic => {
                 let fallback = self
                     .cfg
                     .cloud
                     .as_ref()
-                    .and_then(|c| c.quota_fallback.as_ref())
-                    .expect("legacy Anthropic override was checked above");
-                (
-                    self.endpoint(Tier::Cloud, true),
+                    .and_then(|c| c.quota_fallback.as_ref())?;
+                Some((
+                    self.endpoint(Tier::Cloud, true)?,
                     provider_label(fallback.backend, fallback.dialect, &fallback.base_url),
-                )
+                ))
             }
         }
     }
 
     /// Connection settings of a cloud target. These targets are only built for configured
     /// endpoints, and validation requires `base_url` on every non-Ollama tier.
-    fn endpoint(&self, tier: Tier, fallback: bool) -> Endpoint {
+    fn endpoint(&self, tier: Tier, fallback: bool) -> Option<Endpoint> {
         if fallback {
             let qf = self
                 .cfg
                 .cloud
                 .as_ref()
-                .and_then(|c| c.quota_fallback.as_ref())
-                .expect("the quota fallback step exists only when it is configured");
-            Endpoint {
+                .and_then(|c| c.quota_fallback.as_ref())?;
+            Some(Endpoint {
                 kind: qf.backend,
                 base_url: qf.base_url.clone(),
                 key_lit: qf.api_key.clone(),
@@ -1799,18 +1804,12 @@ impl App {
                     prompt_cache: qf.prompt_cache,
                     max_tokens: qf.max_tokens,
                 },
-            }
+            })
         } else {
-            let tc = self
-                .cfg
-                .tier(tier)
-                .expect("cloud targets are built from configured tiers");
-            Endpoint {
+            let tc = self.cfg.tier(tier)?;
+            Some(Endpoint {
                 kind: tc.backend,
-                base_url: tc
-                    .base_url
-                    .clone()
-                    .expect("validated: non-Ollama tiers have a base_url"),
+                base_url: tc.base_url.clone()?,
                 key_lit: tc.api_key.clone(),
                 key_env: tc.api_key_env.clone(),
                 dialect: tc.dialect,
@@ -1822,7 +1821,7 @@ impl App {
                     prompt_cache: tc.prompt_cache,
                     max_tokens: tc.max_tokens,
                 },
-            }
+            })
         }
     }
 
@@ -1921,9 +1920,8 @@ impl App {
             Step::Pinned(candidate) => return Self::same_provider_model(candidate, target),
             Step::Tier { .. } => return false,
             Step::OpenRouter { model } => self
-                .cfg
-                .openrouter_definition()
-                .map(|definition| self.provider_target(definition, model.clone()).0),
+                .openrouter_target(model.clone())
+                .map(|(target, _)| target),
             Step::Provider { name, model } => self
                 .cfg
                 .provider(name)
@@ -1933,21 +1931,22 @@ impl App {
                 .cloud
                 .as_ref()
                 .and_then(|cloud| cloud.openai_fallback.as_ref())
-                .map(|_| self.openai_fallback_target(model.clone()).0),
+                .and_then(|_| self.openai_fallback_target(model.clone()))
+                .map(|(target, _)| target),
             Step::QuotaFallback { model } => self
                 .cfg
                 .cloud
                 .as_ref()
                 .and_then(|cloud| cloud.quota_fallback.as_ref())
-                .map(|_| self.fallback_target(model.clone())),
+                .and_then(|_| self.fallback_target(model.clone())),
             Step::ProfileProvider { provider, model } => {
-                let (_, label) = self.profile_endpoint(*provider);
-                Some(Target::Compat {
-                    tier: Tier::Cloud,
-                    quota_fallback: false,
-                    provider: label,
-                    model: model.clone(),
-                })
+                self.profile_endpoint(*provider)
+                    .map(|(_, label)| Target::Compat {
+                        tier: Tier::Cloud,
+                        quota_fallback: false,
+                        provider: label,
+                        model: model.clone(),
+                    })
             }
         };
         candidate.is_some_and(|candidate| Self::same_provider_model(&candidate, target))
@@ -3334,7 +3333,9 @@ models = ["glm-4.7-flash:latest"]
         let mut c = cfg();
         c.cloud.as_mut().unwrap().openai_fallback = None;
         let app = App::new(c).unwrap();
-        let (endpoint, label) = app.profile_endpoint(ProfileProvider::Openai);
+        let (endpoint, label) = app
+            .profile_endpoint(ProfileProvider::Openai)
+            .expect("the built-in OpenAI profile endpoint is available");
         assert_eq!(endpoint.kind, BackendKind::Openai);
         assert_eq!(endpoint.base_url, "https://api.openai.com/v1");
         assert_eq!(endpoint.key_env.as_deref(), Some("OPENAI_API_KEY"));
@@ -3351,7 +3352,9 @@ models = ["glm-4.7-flash:latest"]
     #[test]
     fn anthropic_profile_provider_uses_the_configured_quota_fallback() {
         let app = App::new(cfg()).unwrap();
-        let (endpoint, label) = app.profile_endpoint(ProfileProvider::Anthropic);
+        let (endpoint, label) = app
+            .profile_endpoint(ProfileProvider::Anthropic)
+            .expect("the configured Anthropic endpoint is available");
         assert_eq!(endpoint.kind, BackendKind::Anthropic);
         assert_eq!(endpoint.base_url, "https://api.anthropic.com/v1");
         assert_eq!(endpoint.key_env.as_deref(), Some("ANTHROPIC_API_KEY"));
@@ -3364,7 +3367,9 @@ models = ["glm-4.7-flash:latest"]
         let mut official_config = cfg();
         official_config.cloud.as_mut().unwrap().openai_fallback = None;
         let app = App::new(official_config).unwrap();
-        let (official, _) = app.profile_endpoint(ProfileProvider::Openai);
+        let (official, _) = app
+            .profile_endpoint(ProfileProvider::Openai)
+            .expect("the built-in OpenAI profile endpoint is available");
         assert_eq!(official.dialect, Dialect::Openai);
 
         let mut c = cfg();
@@ -3376,7 +3381,9 @@ models = ["glm-4.7-flash:latest"]
             .unwrap()
             .base_url = "https://openrouter.ai/api/v1".into();
         let app = App::new(c).unwrap();
-        let (custom, _) = app.profile_endpoint(ProfileProvider::Openai);
+        let (custom, _) = app
+            .profile_endpoint(ProfileProvider::Openai)
+            .expect("the configured OpenAI profile endpoint is available");
         assert_eq!(custom.dialect, Dialect::Generic);
     }
 
@@ -3426,7 +3433,10 @@ models = ["glm-4.7-flash:latest"]
         secondary.models = vec!["secondary-model".into()];
         let app = App::new(config).unwrap();
         let steps = auto_chain(&app.cfg, Tier::Cloud, Restrict::None);
-        let active = app.openrouter_target("active".into()).0;
+        let active = app
+            .openrouter_target("active".into())
+            .expect("the test config defines OpenRouter")
+            .0;
 
         let advanced = app.advance_chain_after_target(steps, &active).await;
         let remaining_openrouter: Vec<_> = advanced
@@ -3450,7 +3460,10 @@ models = ["glm-4.7-flash:latest"]
         openrouter_def(&mut config, &["first", "last"], 10);
         let app = App::new(config).unwrap();
         let steps = auto_chain(&app.cfg, Tier::Cloud, Restrict::None);
-        let unknown = app.openrouter_target("not-in-chain".into()).0;
+        let unknown = app
+            .openrouter_target("not-in-chain".into())
+            .expect("the test config defines OpenRouter")
+            .0;
 
         assert!(
             app.advance_chain_after_target(steps, &unknown)
@@ -3715,7 +3728,9 @@ models = ["glm-4.7-flash:latest"]
         openrouter.effort = Some("high".into());
         openrouter.max_tokens = Some(512);
         let app = App::new(c).unwrap();
-        let (target, endpoint) = app.openrouter_target("openrouter/free".into());
+        let (target, endpoint) = app
+            .openrouter_target("openrouter/free".into())
+            .expect("the test config defines OpenRouter");
         assert_eq!(target.model(), "openrouter/free");
         assert_eq!(endpoint.base_url, "https://openrouter.ai/api/v1");
         assert_eq!(endpoint.key_env.as_deref(), Some("OPENROUTER_API_KEY"));
@@ -3754,7 +3769,9 @@ models = ["glm-4.7-flash:latest"]
     #[test]
     fn mistral_profile_provider_uses_the_mistral_endpoint() {
         let app = App::new(cfg()).unwrap();
-        let (endpoint, label) = app.profile_endpoint(ProfileProvider::Mistral);
+        let (endpoint, label) = app
+            .profile_endpoint(ProfileProvider::Mistral)
+            .expect("the built-in Mistral profile endpoint is available");
         assert_eq!(endpoint.kind, BackendKind::Mistral);
         assert_eq!(endpoint.base_url, "https://api.mistral.ai/v1");
         assert_eq!(endpoint.key_env.as_deref(), Some("MISTRAL_API_KEY"));
@@ -3933,7 +3950,10 @@ models = ["glm-4.7-flash:latest"]
         assert!(
             matches!(decision.steps.first(), Some(Step::OpenRouter { model }) if model == "first")
         );
-        let active = app.openrouter_target("active".into()).0;
+        let active = app
+            .openrouter_target("active".into())
+            .expect("the test config defines OpenRouter")
+            .0;
         let advanced = app
             .advance_chain_after_target(decision.steps, &active)
             .await;
@@ -3944,6 +3964,30 @@ models = ["glm-4.7-flash:latest"]
                 tier: Tier::Local,
                 ..
             })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_cloud_target_without_an_endpoint_is_skipped_without_panicking() {
+        let mut config = cfg();
+        config.tiers.retain(|tier| tier.name != Tier::Cloud);
+        let app = App::new(config).unwrap();
+        let target = Target::Compat {
+            tier: Tier::Cloud,
+            quota_fallback: false,
+            provider: "missing.example".into(),
+            model: "model".into(),
+        };
+
+        let result = app
+            .try_target(&target, &Conversation::default(), &CallOpts::default())
+            .await;
+        assert!(matches!(
+            result,
+            Try::Skip {
+                unavailable: true,
+                ..
+            }
         ));
     }
 

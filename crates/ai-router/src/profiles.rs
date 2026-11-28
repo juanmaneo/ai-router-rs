@@ -649,10 +649,9 @@ impl App {
         if profile.stages.iter().all(|s| s.model == c.model) {
             return;
         }
-        let tc = self
-            .cfg
-            .tier(c.tier)
-            .expect("validated: the completion tier is configured");
+        let Some(tc) = self.cfg.tier(c.tier) else {
+            return;
+        };
         let Some(host) = tc.hosts.first().cloned() else {
             return;
         };
