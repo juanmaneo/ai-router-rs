@@ -221,6 +221,28 @@ async fn models(State(app): State<Arc<App>>) -> Json<Value> {
             .iter()
             .map(|p| format!("profile/{}", p.name)),
     );
+    for provider in app
+        .cfg
+        .provider
+        .definition
+        .iter()
+        .filter(|provider| provider.enabled)
+    {
+        ids.extend(
+            provider
+                .aliases
+                .iter()
+                .filter(|(_, model)| app.cfg.model_allowed(&provider.name, model))
+                .map(|(alias, _)| format!("{}.{}", provider.name, alias)),
+        );
+        ids.extend(
+            provider
+                .models
+                .iter()
+                .filter(|model| app.cfg.model_allowed(&provider.name, model))
+                .map(|model| format!("{}.{}", provider.name, model)),
+        );
+    }
     if app.cfg.completion.is_some() {
         ids.push("autocomplete".into());
     }
@@ -515,6 +537,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         } else {
             &requested
         };
+        let cycle_mode = fallback_model == "cycle";
         let decision = app
             .chain_for(fallback_model, &conv)
             .map_err(|m| ApiError::new(404, "model_not_found", m))?;
@@ -561,11 +584,16 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
             let stream_opts = opts.clone();
             let stream_reason = reason.clone();
             let stream_min_tier = min_tier;
+            let stream_cycle_mode = cycle_mode;
             let mut response = Sse::new(async_stream::stream! {
                 // Flush headers immediately. KeepAlive then sends comments while the
                 // router waits for model startup / the first backend token.
                 yield Ok::<_, Infallible>(SseEvent::default().comment("ai-router is selecting a model"));
-                let started = match stream_app.walk(steps, &stream_conv, &stream_opts).await {
+                let started = match if stream_cycle_mode {
+                    stream_app.walk_cycle(steps, &stream_conv, &stream_opts).await
+                } else {
+                    stream_app.walk(steps, &stream_conv, &stream_opts).await
+                } {
                     Ok(started) => started,
                     Err(error) => {
                         let mut writer = ChunkWriter::new("ai-router", stream_app.cfg.server.reasoning_field);
@@ -618,10 +646,12 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
             return Ok(response);
         }
 
-        let started = app
-            .walk(steps, &conv, &opts)
-            .await
-            .map_err(ApiError::from_failure)?;
+        let started = if cycle_mode {
+            app.walk_cycle(steps, &conv, &opts).await
+        } else {
+            app.walk(steps, &conv, &opts).await
+        }
+        .map_err(ApiError::from_failure)?;
         if !started.skipped.is_empty() {
             reason = format!("{reason}; skipped: {}", started.skipped.join(" | "));
         }
@@ -748,6 +778,98 @@ async fn completions(State(app): State<Arc<App>>, body: Bytes) -> Result<Respons
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cycle_chat_skips_remaining_models_after_provider_unavailable() {
+        let mut config =
+            match Config::from_toml_str(include_str!("../../../config.cycle.example.toml")) {
+                Ok(config) => config,
+                Err(error) => panic!("cycle example must parse: {error}"),
+            };
+        if let Some(ollama) = config
+            .provider
+            .definition
+            .iter_mut()
+            .find(|provider| provider.name == "ollama")
+        {
+            ollama.enabled = false;
+        }
+        let Some(openrouter) = config
+            .provider
+            .definition
+            .iter_mut()
+            .find(|provider| provider.name == "openrouter")
+        else {
+            panic!("cycle example must define OpenRouter");
+        };
+        openrouter.base_url = Some("http://127.0.0.1:1/v1".into());
+        openrouter.api_key = Some("test-key".into());
+
+        let Some(openai) = config
+            .provider
+            .definition
+            .iter_mut()
+            .find(|provider| provider.name == "openai")
+        else {
+            panic!("cycle example must define OpenAI");
+        };
+        openai.enabled = true;
+        openai.models = vec!["gpt-6-luna".into()];
+        openai.api_key_env = Some("AI_ROUTER_CYCLE_TEST_MISSING_KEY".into());
+        config.global.cycling_models_order =
+            ["openrouter.luna", "openrouter.haiku", "openai.gpt-6-luna"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+
+        let app = match App::new(config) {
+            Ok(app) => Arc::new(app),
+            Err(error) => panic!("cycle test app must build: {error}"),
+        };
+        let body = match serde_json::to_vec(&json!({
+            "model": "cycle",
+            "messages": [{"role": "user", "content": "hello"}],
+        })) {
+            Ok(body) => body,
+            Err(error) => panic!("cycle request must serialize: {error}"),
+        };
+        let error = match chat(State(app), Bytes::from(body)).await {
+            Ok(_) => panic!("all configured cycle test backends must fail"),
+            Err(error) => error,
+        };
+
+        assert_eq!(error.attempts.len(), 3, "{:#?}", error.attempts);
+        assert!(error.attempts[0].contains("luna"), "{:#?}", error.attempts);
+        assert!(
+            error.attempts[1].contains("skipped after it was unavailable"),
+            "{:#?}",
+            error.attempts
+        );
+        assert!(
+            error.attempts[2].contains("no API key"),
+            "{:#?}",
+            error.attempts
+        );
+    }
+
+    #[tokio::test]
+    async fn model_listing_includes_enabled_provider_aliases() {
+        let config = crate::config::Config::from_toml_str(include_str!(
+            "../../../config.cycle.example.toml"
+        ))
+        .expect("cycle example parses");
+        let Json(response) = models(State(Arc::new(App::new(config).expect("app builds")))).await;
+        let ids: Vec<&str> = response["data"]
+            .as_array()
+            .expect("model list is an array")
+            .iter()
+            .filter_map(|model| model["id"].as_str())
+            .collect();
+
+        assert!(ids.contains(&"openrouter.le-chonk"));
+        assert!(ids.contains(&"openrouter.hydrogen"));
+        assert!(!ids.iter().any(|id| id.starts_with("openai.")));
+    }
 
     #[test]
     fn concise_style_is_added_only_to_auto_requests() {

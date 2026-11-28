@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use router_model::data::{self, Example};
@@ -229,7 +231,7 @@ fn main() -> Result<()> {
             let lines = data::review_lines(&records);
             let mut text = String::new();
             for e in &lines {
-                text.push_str(&serde_json::to_string(e).expect("an example always serializes"));
+                text.push_str(&serde_json::to_string(e)?);
                 text.push('\n');
             }
             write_new(&out, &text, force)?;

@@ -68,14 +68,14 @@ For edit predictions, Zed can use the router's `/v1/completions` endpoint with m
 | Model ID | Use |
 |---|---|
 | `auto` | Score the request and try configured candidates from its minimum route tier. |
-| `cycle` | Round-robin across cycle candidates; failures advance through the same routing chain. |
+| `cycle` | Round-robin across providers; models are tried in order within each provider before moving on. Unreachable providers are skipped. |
 | `auto:local` | Restrict routing to LAN candidates (Ollama providers and legacy LAN tiers). |
 | `auto:cloud` | Start with configured cloud candidates. |
 | `profile/<name>` | Run a configured profile. |
 | `local/<model>`, `remote/<model>` | Pin an Ollama model through a legacy tier. |
 | `<provider>.<model-or-alias>` | Pin a configured provider explicitly, e.g. `openai.luna`, `openrouter.luna`, or `anthropic.haiku`. |
 
-Declare aliases and optional model allowlists inside each `[[provider.definition]]`; the provider prefix disambiguates identical aliases. `[global].cycling_models_order` accepts `<provider>.<model-or-alias>` selectors; bare model IDs remain OpenRouter shorthand, and duplicates weight the starting model. For image requests, cloud providers use their `image_models` allowlist, while Ollama vision support is discovered per model.
+Declare aliases and optional model allowlists inside each `[[provider.definition]]`; the provider prefix disambiguates identical aliases. Enabled providers' qualified aliases and configured models are listed by `/v1/models`. `[global].cycling_models_order` accepts `<provider>.<model-or-alias>` selectors; bare model IDs remain OpenRouter shorthand. The selector order determines provider and model fallback order, while duplicate selectors weight which provider starts successive requests. All configured models for a provider stay together in the fallback chain; a provider outage skips its remaining models. For image requests, cloud providers use their `image_models` allowlist, while Ollama vision support is discovered per model.
 
 Profiles in `config.example.toml`:
 
@@ -85,7 +85,7 @@ Profiles in `config.example.toml`:
 - **Audit:** `profile/audit` is an explicit Mistral profile. Enable Mistral and configure `MISTRAL_API_KEY` before using it; its fallback uses the configured OpenRouter models.
 - **Sonnet escalation:** `profile/sonnet-xhigh` is an explicit Anthropic Sonnet 5.5 profile at xhigh effort, not an automatic fallback.
 
-The example enables OpenRouter, which needs `OPENROUTER_API_KEY`, and disables Ollama by default. Enable Ollama for LAN routing. When its `models` list is omitted, installed models are ranked by local size; the persistent catalog refreshes at `router.ollama_catalog_refresh_seconds` (daily by default), and the first eligible model is preloaded using `router.ollama_startup_keep_alive` (`30m` by default). A slow Ollama model is skipped after its provider's `first_event_timeout_seconds` (30s by default, capped by `router.first_event_timeout_seconds`).
+`config.example.toml` enables OpenRouter, which needs `OPENROUTER_API_KEY`, and disables Ollama by default; `config.cycle.example.toml` enables Ollama as a cycle provider. Enable Ollama in the main example for LAN routing. When its `models` list is omitted, installed models are ranked by local size; the persistent catalog refreshes at `router.ollama_catalog_refresh_seconds` (daily by default), and the first eligible model is preloaded using `router.ollama_startup_keep_alive` (`30m` by default). A slow Ollama model times out after its provider's `first_event_timeout_seconds` (30s by default, capped by `router.first_event_timeout_seconds`); in cycle mode, the remaining Ollama models are skipped after a timeout.
 
 Single-stage profiles put `provider`, `model`, and other stage settings directly on `[[profiles]]`; multi-stage pipelines use `[[profiles.stages]]` and run in order, passing successful output forward. Only the final stage streams to the client. Anthropic stages can set `effort`; use `tools = false` for stages that must not call tools. `tier` remains accepted for legacy profile configs.
 

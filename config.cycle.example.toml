@@ -1,7 +1,7 @@
-# OpenRouter-only cycle-mode configuration.
-# Failures advance through the configured OpenRouter models. `[[provider.definition]]`
-# is the common provider format for every backend; aliases are selected as
-# `<provider>.<alias>`.
+# Cycle-mode configuration. Provider groups rotate between requests; configured
+# selectors set model order within each provider and weight the starting provider.
+# An unreachable provider is skipped with its remaining models. `[[provider.definition]]`
+# is the common format; aliases are selected as `<provider>.<alias>`.
 
 [server]
 listen = "127.0.0.1:8787"
@@ -28,21 +28,21 @@ first_event_timeout_seconds = 120
 
 [router.timeout_estimator]
 enabled = true
-model = "openrouter.luna" # or openrouter.haiku
+model = "openrouter.luna"       # or openrouter.haiku
 timeout_seconds = 10
 min_stage_timeout_seconds = 15
 max_stage_timeout_seconds = 120
 
 [global]
 deny_models = ["claude-opus-5-5", "claude-sonnet-5-5"]
-# Provider-qualified selectors choose the preferred fallback order. Duplicate
-# entries weight which model leads successive requests; duplicates are removed per request.
+# Provider-qualified selectors set model order within providers. Duplicate entries
+# weight which provider starts successive requests; duplicates are removed per request.
 cycling_models_order = [
-  "openrouter.luna",
-  "openrouter.luna",
-  "openrouter.haiku",
-  "openrouter.hydrogen",
-  "openrouter.mistral-large-4",
+    "openrouter.luna",
+    "openrouter.luna",
+    "openrouter.haiku",
+    "openrouter.hydrogen",
+    "openrouter.le-chonk",
 ]
 
 [[provider.definition]]
@@ -58,15 +58,15 @@ enabled = true
 priority = 20
 backend = "openai_compat"
 api_key_env = "OPENROUTER_API_KEY"
-aliases = { luna = "openai/gpt-6-luna", haiku = "anthropic/claude-haiku-5.5", free = "openrouter/free", glm = "~z-ai/glm-flash-latest", hydrogen = "google/gemini-4-hydrogen", mistral-large-4 = "mistralai/mistral-large-4-0" }
+aliases = { luna = "openai/gpt-6-luna", haiku = "anthropic/claude-haiku-5.5", free = "openrouter/free", glm = "~z-ai/glm-flash-latest", hydrogen = "google/gemini-4-hydrogen", le-chonk = "mistralai/mistral-large-4-0" }
 image_models = ["openai/gpt-6-luna", "anthropic/claude-haiku-5.5"]
 models = [
-  "openrouter/free",
-  "~z-ai/glm-flash-latest",
-  "openai/gpt-6-luna",
-  "anthropic/claude-haiku-5.5",
-  "google/gemini-4-hydrogen",
-  "mistralai/mistral-large-4-0",
+    "openrouter/free",
+    "~z-ai/glm-flash-latest",
+    "openai/gpt-6-luna",
+    "anthropic/claude-haiku-5.5",
+    "google/gemini-4-hydrogen",
+    "mistralai/mistral-large-4-0",
 ]
 
 [[provider.definition]]

@@ -32,30 +32,70 @@ pub struct Citation {
 
 /// The bundled citation pool. The source and license of each entry are
 /// documented at the top of `data/citations.toml`.
-pub fn citations() -> &'static [Citation] {
-    static POOL: std::sync::OnceLock<Vec<Citation>> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        toml::from_str::<CitationFile>(CITATIONS_TOML)
-            .expect("data/citations.toml is valid")
-            .quote
+fn fallback_citation() -> &'static Citation {
+    static FALLBACK: std::sync::OnceLock<Citation> = std::sync::OnceLock::new();
+    FALLBACK.get_or_init(|| Citation {
+        text: String::new(),
+        source: String::new(),
     })
+}
+
+fn fallback_pool() -> &'static [Citation] {
+    std::slice::from_ref(fallback_citation())
+}
+
+fn parse_pool<T: serde::de::DeserializeOwned>(
+    source: &'static str,
+    extract: fn(T) -> Vec<Citation>,
+) -> Result<Vec<Citation>, String> {
+    let file = toml::from_str::<T>(source).map_err(|error| error.to_string())?;
+    let entries = extract(file);
+    if entries.is_empty() {
+        return Err("the bundled pool is empty".into());
+    }
+    Ok(entries)
+}
+
+fn cached_pool<T: serde::de::DeserializeOwned>(
+    pool: &'static std::sync::OnceLock<Result<Vec<Citation>, String>>,
+    source: &'static str,
+    name: &'static str,
+    extract: fn(T) -> Vec<Citation>,
+) -> &'static [Citation] {
+    match pool.get_or_init(|| {
+        let parsed = parse_pool(source, extract);
+        if let Err(error) = &parsed {
+            crate::warn!("cannot load bundled {name} prompt pool: {error}");
+        }
+        parsed
+    }) {
+        Ok(entries) => entries,
+        Err(_) => fallback_pool(),
+    }
+}
+
+/// The bundled citation pool. The source and license of each entry are
+/// documented at the top of `data/citations.toml`.
+pub fn citations() -> &'static [Citation] {
+    static POOL: std::sync::OnceLock<Result<Vec<Citation>, String>> = std::sync::OnceLock::new();
+    cached_pool::<CitationFile>(&POOL, CITATIONS_TOML, "citation", |file| file.quote)
 }
 
 /// The citation for the UTC day containing `unix_secs`.
 pub fn citation_at(unix_secs: u64) -> &'static Citation {
     let pool = citations();
-    &pool[(unix_secs / 86_400) as usize % pool.len()]
+    let index = (unix_secs / 86_400) as usize % pool.len();
+    match pool.get(index) {
+        Some(citation) => citation,
+        None => fallback_citation(),
+    }
 }
 
 /// The bundled haiku pool, used when the served model is a Claude Haiku.
 /// Sources and licenses are documented at the top of `data/haiku.toml`.
 pub fn haiku() -> &'static [Citation] {
-    static POOL: std::sync::OnceLock<Vec<Citation>> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        toml::from_str::<HaikuFile>(HAIKU_TOML)
-            .expect("data/haiku.toml is valid")
-            .haiku
-    })
+    static POOL: std::sync::OnceLock<Result<Vec<Citation>, String>> = std::sync::OnceLock::new();
+    cached_pool::<HaikuFile>(&POOL, HAIKU_TOML, "haiku", |file| file.haiku)
 }
 
 /// Whether `model` names a Claude Haiku model, e.g. `claude-haiku-5-5` or

@@ -56,24 +56,26 @@ pub fn canonical(name: &str) -> Option<&'static str> {
     Some(c)
 }
 
-fn fence_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?m)^\s*```([A-Za-z0-9_+#.-]+)\s*$").unwrap())
+fn fence_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?m)^\s*```([A-Za-z0-9_+#.-]+)\s*$").ok())
+        .as_ref()
 }
 
-fn path_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
+fn path_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"[\w./-]+\.(rs|jsx?|mjs|cjs|tsx?|mts|cts|py|go|java|kts?|cpp|cc|cxx|hpp|cs|rb|php|swift|sh|sql|html?|scss|css|lua|zig|c|h)\b")
-            .unwrap()
+        Regex::new(r"[\w./-]+\.(rs|jsx?|mjs|cjs|tsx?|mts|cts|py|go|java|kts?|cpp|cc|cxx|hpp|cs|rb|php|swift|sh|sql|html?|scss|css|lua|zig|c|h)\b").ok()
     })
+    .as_ref()
 }
 
-fn word_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
+fn word_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(rust|cargo|rustc|javascript|typescript|node\.?js|python|golang|kotlin|swift)\b").unwrap()
+        Regex::new(r"(?i)\b(rust|cargo|rustc|javascript|typescript|node\.?js|python|golang|kotlin|swift)\b").ok()
     })
+    .as_ref()
 }
 
 /// Detects the language a request is about, from (in order of strength) code
@@ -88,27 +90,27 @@ pub fn detect(text: &str) -> Option<&'static str> {
             counts.push((lang, by));
         }
     };
-    for l in fence_re()
-        .captures_iter(text)
-        .filter_map(|c| canonical(&c[1]))
-    {
-        bump(l, 3);
+    if let Some(re) = fence_re() {
+        for l in re.captures_iter(text).filter_map(|c| canonical(&c[1])) {
+            bump(l, 3);
+        }
     }
-    for l in path_re()
-        .captures_iter(text)
-        .filter_map(|c| canonical(&c[1]))
-    {
-        bump(l, 2);
+    if let Some(re) = path_re() {
+        for l in re.captures_iter(text).filter_map(|c| canonical(&c[1])) {
+            bump(l, 2);
+        }
     }
-    let words = word_re()
-        .captures_iter(text)
-        .map(|c| c[1].to_ascii_lowercase())
-        .map(|w| match w.as_str() {
-            "cargo" | "rustc" => "rust".to_owned(),
-            _ => w,
-        });
-    for l in words.filter_map(|w| canonical(&w)) {
-        bump(l, 1);
+    if let Some(re) = word_re() {
+        let words = re
+            .captures_iter(text)
+            .map(|c| c[1].to_ascii_lowercase())
+            .map(|w| match w.as_str() {
+                "cargo" | "rustc" => "rust".to_owned(),
+                _ => w,
+            });
+        for l in words.filter_map(|w| canonical(&w)) {
+            bump(l, 1);
+        }
     }
     counts.sort_by_key(|c| std::cmp::Reverse(c.1));
     match counts.as_slice() {

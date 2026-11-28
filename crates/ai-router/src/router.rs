@@ -772,12 +772,32 @@ impl App {
         Duration::from_secs(self.cfg.router.first_event_timeout_seconds)
     }
 
-    /// Walks the chain and returns the first backend that starts answering.
+    /// Walks a normal routing chain and returns the first backend that starts answering.
     pub async fn walk(
         &self,
         steps: Vec<Step>,
         conv: &Conversation,
         opts: &CallOpts,
+    ) -> Result<Started, RouteFailure> {
+        self.walk_with_provider_skip(steps, conv, opts, false).await
+    }
+
+    /// Cycle routing skips remaining steps from a provider after it is unavailable.
+    pub(crate) async fn walk_cycle(
+        &self,
+        steps: Vec<Step>,
+        conv: &Conversation,
+        opts: &CallOpts,
+    ) -> Result<Started, RouteFailure> {
+        self.walk_with_provider_skip(steps, conv, opts, true).await
+    }
+
+    async fn walk_with_provider_skip(
+        &self,
+        steps: Vec<Step>,
+        conv: &Conversation,
+        opts: &CallOpts,
+        skip_unavailable_provider: bool,
     ) -> Result<Started, RouteFailure> {
         let mut attempts: Vec<String> = Vec::new();
         let mut last_error = None;
@@ -819,7 +839,18 @@ impl App {
             c
         });
 
+        let mut unavailable_provider: Option<String> = None;
         for (i, step) in steps.into_iter().enumerate() {
+            let provider_key = self.cycle_provider_key(&step);
+            if skip_unavailable_provider
+                && unavailable_provider.as_deref() == Some(provider_key.as_str())
+            {
+                attempts.push(format!(
+                    "provider {provider_key}: skipped after it was unavailable"
+                ));
+                continue;
+            }
+            unavailable_provider = None;
             // A forced switch inside a tool loop: the new model gets the pending
             // exchange as text.
             let use_conv = match (&textualized, i) {
@@ -976,7 +1007,7 @@ impl App {
                     .as_ref()
                     .map(|t| format!("{} {}", t.backend_label(), t.model()))
                     .unwrap_or_default();
-                // OpenRouter steps are never a fallback source: any failure moves to the next step.
+                // OpenRouter failures do not unlock the legacy quota-fallback path.
                 let fallback_source = !is_openrouter_step
                     && target
                         .as_ref()
@@ -991,11 +1022,19 @@ impl App {
                         if fallback_source && unavailable {
                             fallback_allowed = true;
                         }
+                        if skip_unavailable_provider && unavailable {
+                            unavailable_provider = Some(provider_key.clone());
+                        }
                         attempts.push(format!("{label}: skipped ({why})"));
                     }
                     Try::Failed(e) => {
                         if fallback_source {
                             fallback_allowed = true;
+                        }
+                        if skip_unavailable_provider
+                            && matches!(&e, BackendError::Unreachable(_) | BackendError::Timeout(_))
+                        {
+                            unavailable_provider = Some(provider_key.clone());
                         }
                         attempts.push(format!("{label}: {e}"));
                         last_error = Some(e);
@@ -1112,9 +1151,17 @@ impl App {
                         model: model.clone(),
                     };
                     let result = self.try_target(&target, conv, opts).await;
-                    let next_model = !matches!(&result, Try::Started(_));
+                    let stop_provider = matches!(
+                        &result,
+                        Try::Started(_)
+                            | Try::Skip {
+                                unavailable: true,
+                                ..
+                            }
+                            | Try::Failed(BackendError::Unreachable(_) | BackendError::Timeout(_))
+                    );
                     out.push((Some(target), result));
-                    if !next_model {
+                    if stop_provider {
                         break;
                     }
                 }
@@ -1323,9 +1370,17 @@ impl App {
                 model,
             };
             let r = self.call_target_impl(&t, conv, opts, false, None).await;
-            let started = matches!(r, Try::Started(_));
+            let stop_host = matches!(
+                &r,
+                Try::Started(_)
+                    | Try::Skip {
+                        unavailable: true,
+                        ..
+                    }
+                    | Try::Failed(BackendError::Unreachable(_) | BackendError::Timeout(_))
+            );
             outcomes.push((Some(t), r));
-            if started {
+            if stop_host {
                 break;
             }
         }
@@ -2159,43 +2214,118 @@ impl App {
                 .is_some_and(|tier| tier.backend == BackendKind::Ollama))
     }
 
+    fn cycle_provider_key(&self, step: &Step) -> String {
+        match step {
+            Step::Tier { tier, .. } => self
+                .cfg
+                .tier(*tier)
+                .map(|config| {
+                    if config.backend == BackendKind::OpenaiCompat {
+                        config
+                            .base_url
+                            .as_deref()
+                            .map(strip_scheme)
+                            .unwrap_or(config.backend.as_str())
+                            .to_owned()
+                    } else {
+                        config.backend.as_str().to_owned()
+                    }
+                })
+                .or_else(|| {
+                    (tier == &Tier::Local)
+                        .then(|| self.cfg.provider("ollama"))
+                        .flatten()
+                        .map(|provider| provider.name.clone())
+                })
+                .unwrap_or_else(|| tier.as_str().to_owned()),
+            Step::OpenRouter { .. } => "openrouter".to_owned(),
+            Step::Provider { name, .. } => name.clone(),
+            Step::QuotaOpenaiFallback { .. } => self
+                .cfg
+                .cloud
+                .as_ref()
+                .and_then(|cloud| cloud.openai_fallback.as_ref())
+                .map(|fallback| strip_scheme(&fallback.base_url).to_owned())
+                .unwrap_or_else(|| "openai_fallback".to_owned()),
+            Step::QuotaFallback { .. } => self
+                .cfg
+                .cloud
+                .as_ref()
+                .and_then(|cloud| cloud.quota_fallback.as_ref())
+                .map(|fallback| {
+                    provider_label(fallback.backend, fallback.dialect, &fallback.base_url)
+                })
+                .unwrap_or_else(|| "quota_fallback".to_owned()),
+            Step::ProfileProvider { provider, .. } => provider.as_str().to_owned(),
+            Step::Pinned(target) => target.breaker_key(),
+        }
+    }
+
     fn order_cycle_steps(
         &self,
-        mut preferred: Vec<Step>,
+        preferred: Vec<Step>,
         fallback: Vec<Step>,
         loop_detected: bool,
     ) -> Vec<Step> {
+        let mut groups: Vec<(String, Vec<Step>)> = Vec::new();
+        let mut seen_steps = Vec::new();
+        let mut weighted_provider_order = Vec::new();
+
+        for step in preferred {
+            let provider = self.cycle_provider_key(&step);
+            if seen_steps.contains(&step) {
+                weighted_provider_order.push(provider);
+                continue;
+            }
+            seen_steps.push(step.clone());
+            if !weighted_provider_order.contains(&provider) {
+                weighted_provider_order.push(provider.clone());
+            }
+            if let Some((_, models)) = groups.iter_mut().find(|(key, _)| key == &provider) {
+                models.push(step);
+            } else {
+                groups.push((provider, vec![step]));
+            }
+        }
+
+        for step in fallback {
+            if seen_steps.contains(&step) {
+                continue;
+            }
+            seen_steps.push(step.clone());
+            let provider = self.cycle_provider_key(&step);
+            if !groups.iter().any(|(key, _)| key == &provider) {
+                weighted_provider_order.push(provider.clone());
+            }
+            if let Some((_, models)) = groups.iter_mut().find(|(key, _)| key == &provider) {
+                models.push(step);
+            } else {
+                groups.push((provider, vec![step]));
+            }
+        }
+
         if loop_detected {
-            preferred.extend(fallback);
-            sort_by_provider_priority(&self.cfg, &mut preferred);
-        } else if !preferred.is_empty() {
+            groups.sort_by_key(|(_, models)| {
+                models
+                    .first()
+                    .map_or(u32::MAX, |step| step_provider_priority(&self.cfg, step))
+            });
+        } else if !weighted_provider_order.is_empty() {
             let start = self
                 .cycle_cursor
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                % preferred.len();
-            preferred.rotate_left(start);
-            preferred.extend(fallback);
-        } else {
-            preferred.extend(fallback);
+                % weighted_provider_order.len();
+            let first_provider = &weighted_provider_order[start];
+            if let Some(position) = groups.iter().position(|(key, _)| key == first_provider) {
+                groups.rotate_left(position);
+            }
         }
 
-        let mut seen = HashSet::new();
-        preferred
-            .into_iter()
-            .filter(|step| {
-                let key = match step {
-                    Step::Tier { tier, models } => (0, tier.to_string(), models.clone()),
-                    Step::OpenRouter { model } => (1, String::new(), Some(vec![model.clone()])),
-                    Step::Provider { name, model } => (2, name.clone(), Some(vec![model.clone()])),
-                    _ => return true,
-                };
-                seen.insert(key)
-            })
-            .collect()
+        groups.into_iter().flat_map(|(_, models)| models).collect()
     }
 
-    /// A cycle is a round-robin fallback chain. Every candidate uses the normal
-    /// routing walk; repeated tool-call loops restore provider-priority ordering.
+    /// A cycle rotates provider groups while preserving each provider's model order.
+    /// Repeated tool-call loops restore provider-priority ordering.
     fn cycle_decision(&self, loop_detected: bool) -> Result<Decision, String> {
         let configured = !self.cfg.global.cycling_models_order.is_empty();
         let preferred = if configured {
@@ -3270,7 +3400,7 @@ models = ["glm-4.7-flash:latest"]
     }
 
     #[tokio::test]
-    async fn ollama_without_configured_models_uses_all_installed_models() {
+    async fn ollama_stops_after_an_unreachable_installed_model() {
         let host = "http://127.0.0.1:1";
         let app = App::new(ollama_config(host, "[]", None, false)).unwrap();
         cache_ollama_state(&app, host, &["alpha:latest", "beta:latest"]);
@@ -3288,7 +3418,11 @@ models = ["glm-4.7-flash:latest"]
             .iter()
             .filter_map(|(target, _)| target.as_ref().map(Target::model))
             .collect();
-        assert_eq!(models, ["alpha:latest", "beta:latest"]);
+        assert_eq!(models, ["alpha:latest"]);
+        assert!(matches!(
+            outcomes.first().map(|(_, outcome)| outcome),
+            Some(Try::Failed(BackendError::Unreachable(_)))
+        ));
     }
 
     #[test]
@@ -3811,24 +3945,41 @@ models = ["glm-4.7-flash:latest"]
     }
 
     #[test]
-    fn configured_cycle_order_resolves_aliases_and_uses_duplicates_as_weights() {
-        let config = Config::from_toml_str(include_str!("../../../config.cycle.example.toml"))
-            .expect("cycle example parses");
+    fn configured_cycle_order_resolves_aliases_and_weights_provider_start() {
+        let config = Config::from_toml_str(CYCLE_EXAMPLE).expect("cycle example parses");
         let app = App::new(config).unwrap();
         let conv = Conversation::default();
-        let expected = [
-            ["openai/gpt-6-luna", "anthropic/claude-haiku-5.5"],
-            ["openai/gpt-6-luna", "anthropic/claude-haiku-5.5"],
-            ["anthropic/claude-haiku-5.5", "openai/gpt-6-luna"],
+
+        let expected_ollama_first = [
+            ("ollama", "all-installed"),
+            ("openrouter", "openai/gpt-6-luna"),
+            ("openrouter", "anthropic/claude-haiku-5.5"),
+            ("openrouter", "google/gemini-4-hydrogen"),
+            ("openrouter", "mistralai/mistral-large-4-0"),
+        ];
+        let expected_openrouter_first = [
+            ("openrouter", "openai/gpt-6-luna"),
+            ("openrouter", "anthropic/claude-haiku-5.5"),
+            ("openrouter", "google/gemini-4-hydrogen"),
+            ("openrouter", "mistralai/mistral-large-4-0"),
+            ("ollama", "all-installed"),
         ];
 
-        for expected_order in expected {
+        for expected_order in [
+            expected_openrouter_first,
+            expected_openrouter_first,
+            expected_ollama_first,
+        ] {
             let decision = app.chain_for("cycle", &conv).unwrap();
-            let models: Vec<&str> = decision
+            let models: Vec<(&str, &str)> = decision
                 .steps
                 .iter()
                 .map(|step| match step {
-                    Step::OpenRouter { model } => model.as_str(),
+                    Step::Tier {
+                        tier: Tier::Local,
+                        models: None,
+                    } => ("ollama", "all-installed"),
+                    Step::OpenRouter { model } => ("openrouter", model.as_str()),
                     other => panic!("unexpected cycle step: {other:?}"),
                 })
                 .collect();
@@ -3839,6 +3990,7 @@ models = ["glm-4.7-flash:latest"]
     #[test]
     fn configured_cycle_order_is_provider_agnostic_and_reorders_loops_by_priority() {
         let mut config = Config::from_toml_str(CYCLE_EXAMPLE).unwrap();
+        provider_mut(&mut config, "ollama", BackendKind::Ollama, "").enabled = false;
         provider_mut(&mut config, "openai", BackendKind::Openai, "").enabled = true;
         provider_mut(&mut config, "anthropic", BackendKind::Anthropic, "").enabled = true;
         provider_mut(&mut config, "openai", BackendKind::Openai, "").priority = 20;
@@ -3880,7 +4032,41 @@ models = ["glm-4.7-flash:latest"]
     }
 
     #[test]
-    fn cycle_mode_round_robins_across_ollama_and_openrouter() {
+    fn interleaved_cycle_selectors_are_grouped_by_provider() {
+        let mut config = Config::from_toml_str(CYCLE_EXAMPLE).unwrap();
+        provider_mut(&mut config, "ollama", BackendKind::Ollama, "").enabled = false;
+        provider_mut(&mut config, "openai", BackendKind::Openai, "").enabled = true;
+        config.global.cycling_models_order = [
+            "openrouter.luna".into(),
+            "openai.gpt-6-luna".into(),
+            "openrouter.haiku".into(),
+        ]
+        .into();
+        let app = App::new(config).unwrap();
+        let steps = app
+            .chain_for("cycle", &Conversation::default())
+            .unwrap()
+            .steps;
+        let providers: Vec<(&str, &str)> = steps
+            .iter()
+            .map(|step| match step {
+                Step::OpenRouter { model } => ("openrouter", model.as_str()),
+                Step::Provider { name, model } => (name.as_str(), model.as_str()),
+                other => panic!("unexpected cycle step: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            providers,
+            [
+                ("openrouter", "openai/gpt-6-luna"),
+                ("openrouter", "anthropic/claude-haiku-5.5"),
+                ("openai", "gpt-6-luna"),
+            ]
+        );
+    }
+
+    #[test]
+    fn cycle_mode_round_robins_across_ollama_and_openrouter_provider_groups() {
         let mut c = cfg();
         openrouter_def(
             &mut c,
@@ -3895,14 +4081,21 @@ models = ["glm-4.7-flash:latest"]
         let app = App::new(c).unwrap();
         let conv = Conversation::default();
 
-        let expected = [
+        let local_first = [
             ("local", "all-installed"),
             ("openrouter", "openrouter/free"),
             ("openrouter", "~z-ai/glm-flash-latest"),
             ("openrouter", "openai/gpt-6-luna"),
             ("openrouter", "anthropic/claude-haiku-5.5"),
         ];
-        for start in 0..expected.len() {
+        let openrouter_first = [
+            ("openrouter", "openrouter/free"),
+            ("openrouter", "~z-ai/glm-flash-latest"),
+            ("openrouter", "openai/gpt-6-luna"),
+            ("openrouter", "anthropic/claude-haiku-5.5"),
+            ("local", "all-installed"),
+        ];
+        for expected in [local_first, openrouter_first, local_first, openrouter_first] {
             let d = app.chain_for("cycle", &conv).unwrap();
             let got: Vec<(&str, &str)> = d
                 .steps
@@ -3917,10 +4110,54 @@ models = ["glm-4.7-flash:latest"]
                     other => panic!("unexpected step in cycle mode: {other:?}"),
                 })
                 .collect();
-            let mut rotated = expected.to_vec();
-            rotated.rotate_left(start);
-            assert_eq!(got, rotated);
+            assert_eq!(got, expected);
         }
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_cycle_provider_skips_its_remaining_models() {
+        let mut config = Config::from_toml_str(CYCLE_EXAMPLE).unwrap();
+        let openrouter = provider_mut(
+            &mut config,
+            "openrouter",
+            BackendKind::OpenaiCompat,
+            "http://127.0.0.1:1/v1",
+        );
+        openrouter.base_url = Some("http://127.0.0.1:1/v1".into());
+        openrouter.api_key = Some("test-key".into());
+        let openai = provider_mut(&mut config, "openai", BackendKind::Openai, "");
+        openai.enabled = true;
+        openai.api_key_env = Some("AI_ROUTER_CYCLE_TEST_MISSING_KEY".into());
+        let app = App::new(config).unwrap();
+        let Err(failure) = app
+            .walk_cycle(
+                vec![
+                    Step::OpenRouter {
+                        model: "first".into(),
+                    },
+                    Step::OpenRouter {
+                        model: "second".into(),
+                    },
+                    Step::Provider {
+                        name: "openai".into(),
+                        model: "gpt-6-luna".into(),
+                    },
+                ],
+                &Conversation::default(),
+                &CallOpts::default(),
+            )
+            .await
+        else {
+            panic!("all test endpoints should fail without an upstream call");
+        };
+
+        assert_eq!(failure.attempts.len(), 3, "{failure:?}");
+        assert!(failure.attempts[0].contains("first"), "{failure:?}");
+        assert!(
+            failure.attempts[1].contains("skipped after it was unavailable"),
+            "{failure:?}"
+        );
+        assert!(failure.attempts[2].contains("no API key"), "{failure:?}");
     }
 
     #[tokio::test]

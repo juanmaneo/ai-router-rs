@@ -3,7 +3,8 @@
 # provider and model directly. No routing tiers are needed for this setup.
 #
 # `auto` uses the OpenRouter model list in order and falls back after errors.
-# `cycle` can round-robin the same list; see config.cycle.example.toml.
+# `cycle` rotates enabled providers and tries each provider's models in order;
+# see config.cycle.example.toml for an Ollama + OpenRouter example.
 # OpenAI and Anthropic are also configured directly for profile stages.
 
 [server]

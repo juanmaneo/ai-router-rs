@@ -9,39 +9,34 @@ use std::sync::OnceLock;
 /// Phrase `xtask coverage` prints when its gate fails; `percent_re` alone reads it as 100%.
 const GATE_FAILURE: &str = "coverage is not 100%";
 
-fn coverage_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
+fn coverage_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(
+        r"(?i)(100\s*%|\bfull(y)?\b|\bcomplete(ly)?\b).{0,40}\b(coverage|covered)\b|\b(coverage|covered)\b.{0,40}(100\s*%|\bfull(y)?\b|\bcomplete(ly)?\b)",
+    ).ok()).as_ref()
+}
+
+fn percent_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"(?i)(100\s*%|\bfull(y)?\b|\bcomplete(ly)?\b).{0,40}\b(coverage|covered)\b|\b(coverage|covered)\b.{0,40}(100\s*%|\bfull(y)?\b|\bcomplete(ly)?\b)",
-        )
-        .expect("valid regex")
+        r"(?i)\b(lines?|regions?|branch(?:es)?|functions?|coverage)\b[^\n%]{0,40}?(\d+(?:\.\d+)?)%",
+    ).ok()
     })
+    .as_ref()
 }
 
-fn percent_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(lines?|regions?|branch(?:es)?|functions?|coverage)\b[^\n%]{0,40}?(\d+(?:\.\d+)?)%")
-            .expect("valid regex")
-    })
+fn docs_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?i)\b(documentation|readme|write (the )?docs)\b").ok())
+        .as_ref()
 }
 
-fn docs_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(documentation|readme|write (the )?docs)\b").expect("valid regex")
-    })
-}
-
-fn codegen_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(
-            r"(?i)\b(write|implement|create|generate|add|build|code|refactor|fix|rewrite|port|convert)\b.{0,60}\b(function|fn|method|struct|enum|trait|class|module|crate|component|endpoint|test|tests|program|script|cli|parser|impl|code|bug|it|this)\b",
-        )
-        .expect("valid regex")
-    })
+fn codegen_re() -> Option<&'static Regex> {
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(
+        r"(?i)\b(write|implement|create|generate|add|build|code|refactor|fix|rewrite|port|convert)\b.{0,60}\b(function|fn|method|struct|enum|trait|class|module|crate|component|endpoint|test|tests|program|script|cli|parser|impl|code|bug|it|this)\b",
+    ).ok()).as_ref()
 }
 
 /// Task kind of the latest request; `Chat` when unsure.
@@ -66,11 +61,11 @@ pub fn task(conv: &Conversation) -> Task {
     } else {
         head.as_str()
     };
-    if coverage_re().is_match(head) {
+    if coverage_re().is_some_and(|re| re.is_match(head)) {
         Task::Coverage
-    } else if docs_re().is_match(head) {
+    } else if docs_re().is_some_and(|re| re.is_match(head)) {
         Task::Docs
-    } else if codegen_re().is_match(head) {
+    } else if codegen_re().is_some_and(|re| re.is_match(head)) {
         Task::Codegen
     } else {
         Task::Chat
@@ -88,7 +83,8 @@ pub fn coverage_report_is_short(text: &str) -> Option<bool> {
     if text.contains(GATE_FAILURE) {
         return Some(true);
     }
-    let values: Vec<f64> = percent_re()
+    let percent_re = percent_re()?;
+    let values: Vec<f64> = percent_re
         .captures_iter(text)
         .filter_map(|c| c.get(2))
         .filter_map(|m| m.as_str().parse().ok())

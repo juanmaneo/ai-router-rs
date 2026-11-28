@@ -501,7 +501,8 @@ impl ProviderDefinition {
 pub struct GlobalConfig {
     #[serde(default)]
     pub deny_models: Vec<String>,
-    /// Ordered provider models for cycle mode. Repeated entries weight which model leads requests.
+    /// Ordered provider models for cycle mode. Repeated identical selectors weight which
+    /// provider starts requests; unique models for each provider retain their configured order.
     /// Bare model IDs remain OpenRouter selectors for compatibility.
     #[serde(default, alias = "cyling_models_order")]
     pub cycling_models_order: Vec<String>,

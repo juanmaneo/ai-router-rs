@@ -69,13 +69,18 @@ impl Measures {
 
 /// Distinct file paths or `@`-mentions with a source or config extension.
 fn count_files(text: &str) -> usize {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| {
-        Regex::new(
-            r"[\w.\-/]+\.(rs|py|js|jsx|ts|tsx|go|java|kt|c|h|cc|cpp|hpp|cs|rb|php|swift|sh|sql|md|toml|yaml|yml|json|html|css)\b",
-        )
-        .expect("valid regex")
-    });
+    static RE: OnceLock<Option<Regex>> = OnceLock::new();
+    let Some(re) = RE
+        .get_or_init(|| {
+            Regex::new(
+                r"[\w.\-/]+\.(rs|py|js|jsx|ts|tsx|go|java|kt|c|h|cc|cpp|hpp|cs|rb|php|swift|sh|sql|md|toml|yaml|yml|json|html|css)\b",
+            )
+            .ok()
+        })
+        .as_ref()
+    else {
+        return 0;
+    };
     re.find_iter(text)
         .map(|m| m.as_str())
         .collect::<HashSet<_>>()
@@ -460,7 +465,20 @@ impl Scorer {
 
 impl Default for Scorer {
     fn default() -> Self {
-        Scorer::new(Weights::default()).expect("the built-in weights are valid")
+        let weights = Weights::default();
+        let regexes = (
+            compile(&weights.keywords.cloud, "cloud"),
+            compile(&weights.keywords.remote, "remote"),
+        );
+        let (cloud_re, remote_re) = match regexes {
+            (Ok(cloud), Ok(remote)) => (cloud, remote),
+            _ => (None, None),
+        };
+        Scorer {
+            weights,
+            cloud_re,
+            remote_re,
+        }
     }
 }
 

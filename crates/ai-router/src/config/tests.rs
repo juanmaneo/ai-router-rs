@@ -19,10 +19,10 @@ models = ["m"]
 "#;
 
 #[test]
-fn cycle_example_enables_only_openrouter_and_uses_alias_order() {
+fn cycle_example_enables_ollama_and_openrouter_with_alias_order() {
     let config =
         Config::from_toml_str(CYCLE_EXAMPLE).expect("config.cycle.example.toml must stay valid");
-    assert!(!config.provider_enabled("ollama") && config.openrouter_enabled());
+    assert!(config.provider_enabled("ollama") && config.openrouter_enabled());
     for provider in ["openai", "anthropic", "gemini", "mistral", "nebius"] {
         assert!(!config.provider_enabled(provider));
     }
@@ -38,7 +38,13 @@ fn cycle_example_enables_only_openrouter_and_uses_alias_order() {
     assert!(config.provider("ollama").unwrap().models.is_empty());
     assert_eq!(
         config.global.cycling_models_order,
-        ["openrouter.luna", "openrouter.luna", "openrouter.haiku"]
+        [
+            "openrouter.luna",
+            "openrouter.luna",
+            "openrouter.haiku",
+            "openrouter.hydrogen",
+            "openrouter.le-chonk"
+        ]
     );
     assert_eq!(
         config.router.timeout_estimator.model,
@@ -56,8 +62,16 @@ fn cycle_example_enables_only_openrouter_and_uses_alias_order() {
             "openrouter/free",
             "~z-ai/glm-flash-latest",
             "openai/gpt-6-luna",
-            "anthropic/claude-haiku-5.5"
+            "anthropic/claude-haiku-5.5",
+            "google/gemini-4-hydrogen",
+            "mistralai/mistral-large-4-0"
         ]
+    );
+    assert_eq!(
+        config
+            .resolve_cycle_selector("openrouter.le-chonk")
+            .map(|(_, model)| model.into_owned()),
+        Some("mistralai/mistral-large-4-0".to_owned())
     );
 }
 

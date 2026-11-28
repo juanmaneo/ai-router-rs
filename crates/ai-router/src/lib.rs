@@ -1,6 +1,8 @@
 //! ai-router: an OpenAI-compatible router for Ollama, OpenAI, Anthropic, Gemini,
 //! Mistral, OpenRouter, and other compatible providers. See the README.
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 pub mod artifacts;
 pub mod backends;
 pub mod cache;
