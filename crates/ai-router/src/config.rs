@@ -388,24 +388,44 @@ pub enum ProfileProvider {
 pub struct ProvidersConfig {
     #[serde(default = "d_true")]
     pub ollama: bool,
+    #[serde(default = "d_provider_priority")]
+    pub ollama_priority: u32,
     #[serde(default = "d_true")]
     pub openai: bool,
+    #[serde(default = "d_provider_priority")]
+    pub openai_priority: u32,
     #[serde(default = "d_true")]
     pub openai_compat: bool,
+    #[serde(default = "d_provider_priority")]
+    pub openai_compat_priority: u32,
     #[serde(default = "d_true")]
     pub openrouter: bool,
+    #[serde(default = "d_provider_priority")]
+    pub openrouter_priority: u32,
     #[serde(default = "d_true")]
     pub anthropic: bool,
+    #[serde(default = "d_provider_priority")]
+    pub anthropic_priority: u32,
     #[serde(default = "d_true")]
     pub gemini: bool,
+    #[serde(default = "d_provider_priority")]
+    pub gemini_priority: u32,
     #[serde(default = "d_true")]
     pub mistral: bool,
+    #[serde(default = "d_provider_priority")]
+    pub mistral_priority: u32,
     #[serde(default = "d_true")]
     pub cortecs: bool,
+    #[serde(default = "d_provider_priority")]
+    pub cortecs_priority: u32,
     #[serde(default = "d_true")]
     pub zenmux: bool,
+    #[serde(default = "d_provider_priority")]
+    pub zenmux_priority: u32,
     #[serde(default = "d_true")]
     pub tensorx: bool,
+    #[serde(default = "d_provider_priority")]
+    pub tensorx_priority: u32,
     /// Optional whitelist of exact model IDs per provider. Empty = all models allowed.
     #[serde(default)]
     pub models: BTreeMap<String, Vec<String>>,
@@ -415,15 +435,25 @@ impl Default for ProvidersConfig {
     fn default() -> Self {
         Self {
             ollama: true,
+            ollama_priority: d_provider_priority(),
             openai: true,
+            openai_priority: d_provider_priority(),
             openai_compat: true,
+            openai_compat_priority: d_provider_priority(),
             openrouter: true,
+            openrouter_priority: d_provider_priority(),
             anthropic: true,
+            anthropic_priority: d_provider_priority(),
             gemini: true,
+            gemini_priority: d_provider_priority(),
             mistral: true,
+            mistral_priority: d_provider_priority(),
             cortecs: true,
+            cortecs_priority: d_provider_priority(),
             zenmux: true,
+            zenmux_priority: d_provider_priority(),
             tensorx: true,
+            tensorx_priority: d_provider_priority(),
             models: BTreeMap::new(),
         }
     }
@@ -431,6 +461,10 @@ impl Default for ProvidersConfig {
 
 fn d_true() -> bool {
     true
+}
+
+fn d_provider_priority() -> u32 {
+    100
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -720,6 +754,41 @@ impl Config {
         }
     }
 
+    /// Provider priority for a backend. Lower values are preferred.
+    pub fn provider_priority(&self, kind: BackendKind) -> u32 {
+        match kind {
+            BackendKind::Ollama => self.providers.ollama_priority,
+            BackendKind::Openai => self.providers.openai_priority,
+            BackendKind::OpenaiCompat => self.providers.openai_compat_priority,
+            BackendKind::Anthropic => self.providers.anthropic_priority,
+            BackendKind::Gemini => self.providers.gemini_priority,
+            BackendKind::Mistral => self.providers.mistral_priority,
+        }
+    }
+
+    /// Priority for a known compatible host; specific provider values override the generic one.
+    pub fn compat_host_priority(&self, host: &str) -> u32 {
+        let host = host.to_ascii_lowercase();
+        if host.contains("cortecs") {
+            self.providers.cortecs_priority
+        } else if host.contains("zenmux") {
+            self.providers.zenmux_priority
+        } else if host.contains("tensorx") {
+            self.providers.tensorx_priority
+        } else {
+            self.providers.openai_compat_priority
+        }
+    }
+
+    /// Priority for a profile provider. Lower values are preferred.
+    pub fn profile_provider_priority(&self, provider: ProfileProvider) -> u32 {
+        match provider {
+            ProfileProvider::Openai => self.providers.openai_priority,
+            ProfileProvider::Anthropic => self.providers.anthropic_priority,
+            ProfileProvider::Mistral => self.providers.mistral_priority,
+        }
+    }
+
     /// Check if an OpenAI-compatible host (Cortecs, ZenMux, TensorX) is enabled.
     pub fn compat_host_enabled(&self, host: &str) -> bool {
         let host = host.to_ascii_lowercase();
@@ -810,6 +879,22 @@ impl Config {
                 return invalid(format!("tier `{}` is defined twice", t.name));
             }
             validate_tier(t)?;
+        }
+        for (provider, priority) in [
+            ("ollama", self.providers.ollama_priority),
+            ("openai", self.providers.openai_priority),
+            ("openai_compat", self.providers.openai_compat_priority),
+            ("openrouter", self.providers.openrouter_priority),
+            ("anthropic", self.providers.anthropic_priority),
+            ("gemini", self.providers.gemini_priority),
+            ("mistral", self.providers.mistral_priority),
+            ("cortecs", self.providers.cortecs_priority),
+            ("zenmux", self.providers.zenmux_priority),
+            ("tensorx", self.providers.tensorx_priority),
+        ] {
+            if priority == 0 {
+                return invalid(format!("providers.{provider}_priority must be positive"));
+            }
         }
         if self.coverage.attempts_per_rung == 0 {
             return invalid("coverage.attempts_per_rung must be positive");

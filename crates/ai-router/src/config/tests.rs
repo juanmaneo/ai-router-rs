@@ -760,6 +760,40 @@ fn provider_switches_and_host_specific_model_whitelists_work() {
 }
 
 #[test]
+fn provider_priorities_default_positive_and_reject_zero() {
+    let config = Config::from_toml_str(MIN).unwrap();
+    assert_eq!(config.providers.ollama_priority, 100);
+    assert_eq!(config.providers.openai_priority, 100);
+    assert_eq!(config.providers.openai_compat_priority, 100);
+    assert_eq!(config.providers.openrouter_priority, 100);
+    assert_eq!(config.providers.anthropic_priority, 100);
+    assert_eq!(config.providers.gemini_priority, 100);
+    assert_eq!(config.providers.mistral_priority, 100);
+    assert_eq!(config.providers.cortecs_priority, 100);
+    assert_eq!(config.providers.zenmux_priority, 100);
+    assert_eq!(config.providers.tensorx_priority, 100);
+
+    for provider in [
+        "ollama",
+        "openai",
+        "openai_compat",
+        "openrouter",
+        "anthropic",
+        "gemini",
+        "mistral",
+        "cortecs",
+        "zenmux",
+        "tensorx",
+    ] {
+        let error = err(&format!("{MIN}\n[providers]\n{provider}_priority = 0\n"));
+        assert!(
+            error.contains(&format!("providers.{provider}_priority must be positive")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn profile_names_are_unique() {
     let stage = "[[profiles.stages]]\nname=\"a\"\ntier=\"local\"\nmodel=\"m\"\n";
     let t = format!(

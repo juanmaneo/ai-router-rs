@@ -189,17 +189,20 @@ pub fn auto_chain(cfg: &Config, min: Tier, restrict: Restrict) -> Vec<Step> {
     match restrict {
         Restrict::LanOnly => {
             let min = min.min(Tier::Remote);
+            let mut candidates = Vec::new();
             for t in [Tier::Local, Tier::Remote]
                 .into_iter()
                 .filter(|t| *t >= min)
             {
                 if configured(t) {
-                    steps.push(tier(t));
+                    candidates.push(tier(t));
                 }
             }
             if min == Tier::Remote && configured(Tier::Local) {
-                steps.push(tier(Tier::Local));
+                candidates.push(tier(Tier::Local));
             }
+            sort_by_provider_priority(cfg, &mut candidates);
+            steps.extend(candidates);
         }
         Restrict::CloudFirst | Restrict::None => {
             let min = if restrict == Restrict::CloudFirst {
@@ -207,6 +210,9 @@ pub fn auto_chain(cfg: &Config, min: Tier, restrict: Restrict) -> Vec<Step> {
             } else {
                 min
             };
+            let mut preferred = Vec::new();
+            let mut quota_fallbacks = Vec::new();
+            let mut degraded = Vec::new();
             for t in Tier::ALL.into_iter().filter(|t| *t >= min) {
                 if t == Tier::Cloud
                     && cfg.openrouter_enabled()
@@ -216,7 +222,7 @@ pub fn auto_chain(cfg: &Config, min: Tier, restrict: Restrict) -> Vec<Step> {
                         .and_then(|c| c.openrouter.as_ref())
                         .map(|f| &f.models)
                 {
-                    steps.extend(
+                    preferred.extend(
                         models
                             .iter()
                             .filter(|m| cfg.model_allowed("openrouter", m))
@@ -225,7 +231,7 @@ pub fn auto_chain(cfg: &Config, min: Tier, restrict: Restrict) -> Vec<Step> {
                     );
                 }
                 if configured(t) {
-                    steps.push(tier(t));
+                    preferred.push(tier(t));
                 }
                 if t == Tier::Cloud {
                     if cfg.provider_enabled(BackendKind::OpenaiCompat)
@@ -235,7 +241,7 @@ pub fn auto_chain(cfg: &Config, min: Tier, restrict: Restrict) -> Vec<Step> {
                             .and_then(|c| c.openai_fallback.as_ref())
                             .map(|f| &f.models)
                     {
-                        steps.extend(
+                        quota_fallbacks.extend(
                             models
                                 .iter()
                                 .filter(|m| cfg.model_allowed("openai_compat", m))
@@ -245,9 +251,8 @@ pub fn auto_chain(cfg: &Config, min: Tier, restrict: Restrict) -> Vec<Step> {
                     }
                     if let Some(qf) = cfg.cloud.as_ref().and_then(|c| c.quota_fallback.as_ref())
                         && cfg.provider_enabled(qf.backend)
-                    // placeholder
                     {
-                        steps.extend(
+                        quota_fallbacks.extend(
                             qf.models
                                 .iter()
                                 .filter(|m| cfg.model_allowed(qf.backend.as_str(), m))
@@ -259,12 +264,58 @@ pub fn auto_chain(cfg: &Config, min: Tier, restrict: Restrict) -> Vec<Step> {
             }
             for t in Tier::ALL.into_iter().rev().filter(|t| *t < min) {
                 if configured(t) {
-                    steps.push(tier(t));
+                    degraded.push(tier(t));
                 }
             }
+            sort_by_provider_priority(cfg, &mut preferred);
+            sort_by_provider_priority(cfg, &mut quota_fallbacks);
+            sort_by_provider_priority(cfg, &mut degraded);
+            steps.extend(preferred);
+            steps.extend(quota_fallbacks);
+            steps.extend(degraded);
         }
     }
     steps
+}
+
+fn sort_by_provider_priority(cfg: &Config, steps: &mut [Step]) {
+    steps.sort_by_key(|step| step_provider_priority(cfg, step));
+}
+
+fn step_provider_priority(cfg: &Config, step: &Step) -> u32 {
+    let compat_priority = |base_url: &str| cfg.compat_host_priority(base_url);
+    match step {
+        Step::Tier { tier, .. } => cfg.tier(*tier).map_or(100, |tier| {
+            if tier.backend == BackendKind::OpenaiCompat {
+                tier.base_url
+                    .as_deref()
+                    .map_or(cfg.provider_priority(tier.backend), compat_priority)
+            } else {
+                cfg.provider_priority(tier.backend)
+            }
+        }),
+        Step::OpenRouter { .. } => cfg.providers.openrouter_priority,
+        Step::QuotaOpenaiFallback { .. } => cfg
+            .cloud
+            .as_ref()
+            .and_then(|cloud| cloud.openai_fallback.as_ref())
+            .map_or(cfg.providers.openai_compat_priority, |fallback| {
+                compat_priority(&fallback.base_url)
+            }),
+        Step::QuotaFallback { .. } => cfg
+            .cloud
+            .as_ref()
+            .and_then(|cloud| cloud.quota_fallback.as_ref())
+            .map_or(100, |fallback| {
+                if fallback.backend == BackendKind::OpenaiCompat {
+                    compat_priority(&fallback.base_url)
+                } else {
+                    cfg.provider_priority(fallback.backend)
+                }
+            }),
+        Step::ProfileProvider { provider, .. } => cfg.profile_provider_priority(*provider),
+        Step::Pinned(_) => 100,
+    }
 }
 
 /// Per-call options that may override the tier's defaults (pipeline stages).
@@ -2236,6 +2287,37 @@ mod tests {
             })
             .collect();
         assert_eq!(fallbacks, ["gpt-6-luna", "claude-haiku-5-5"]);
+    }
+
+    #[test]
+    fn automatic_candidates_follow_provider_priority_without_bypassing_quota_gates() {
+        let mut c = cfg();
+        c.providers.openrouter_priority = 5;
+        c.providers.openai_priority = 10;
+        c.providers.ollama_priority = 20;
+        c.providers.anthropic_priority = 1;
+        c.providers.openai_compat_priority = 30;
+        c.cloud.as_mut().unwrap().openrouter = Some(crate::config::OpenaiFallback {
+            base_url: "https://openrouter.ai/api/v1".into(),
+            api_key_env: Some("OPENROUTER_API_KEY".into()),
+            api_key: None,
+            models: vec!["openrouter/free".into()],
+            num_ctx: None,
+            effort: None,
+            max_tokens: None,
+        });
+
+        assert_eq!(
+            tiers(&auto_chain(&c, Tier::Local, Restrict::None)),
+            [
+                "openrouter",
+                "cloud",
+                "local",
+                "remote",
+                "cloud-fallback",
+                "openai"
+            ]
+        );
     }
 
     #[test]
