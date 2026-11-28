@@ -68,13 +68,14 @@ For edit predictions, Zed can use the router's `/v1/completions` endpoint with m
 | Model ID | Use |
 |---|---|
 | `auto` | Score the request and try configured candidates from its minimum route tier. |
+| `cycle` | Round-robin across cycle candidates; failures advance through the same routing chain. |
 | `auto:local` | Restrict routing to LAN candidates (Ollama providers and legacy LAN tiers). |
 | `auto:cloud` | Start with configured cloud candidates. |
 | `profile/<name>` | Run a configured profile. |
 | `local/<model>`, `remote/<model>` | Pin an Ollama model through a legacy tier. |
 | `<provider>.<model-or-alias>` | Pin a configured provider explicitly, e.g. `openai.luna`, `openrouter.luna`, or `anthropic.haiku`. |
 
-Declare aliases and optional model allowlists inside each `[[provider.definition]]`; the provider prefix disambiguates identical aliases. For image requests, cloud providers use their `image_models` allowlist, while Ollama vision support is discovered per model.
+Declare aliases and optional model allowlists inside each `[[provider.definition]]`; the provider prefix disambiguates identical aliases. `[global].cycling_models_order` accepts `<provider>.<model-or-alias>` selectors; bare model IDs remain OpenRouter shorthand, and duplicates weight the starting model. For image requests, cloud providers use their `image_models` allowlist, while Ollama vision support is discovered per model.
 
 Profiles in `config.example.toml`:
 

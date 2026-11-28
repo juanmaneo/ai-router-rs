@@ -35,8 +35,8 @@ max_stage_timeout_seconds = 120
 
 [global]
 deny_models = ["claude-opus-5-5", "claude-sonnet-5-5"]
-# Duplicate entries weight which model leads successive requests; duplicate
-# fallbacks are removed within a single request.
+# Provider-qualified selectors choose the preferred fallback order. Duplicate
+# entries weight which model leads successive requests; duplicates are removed per request.
 cycling_models_order = ["openrouter.luna", "openrouter.luna", "openrouter.haiku"]
 
 [[provider.definition]]

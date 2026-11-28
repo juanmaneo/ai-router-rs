@@ -2141,105 +2141,136 @@ impl App {
 }
 
 impl App {
-    /// Chain for a coverage goal: the ladder from the current rung on, then configured
-    /// LAN candidates. A failing rung falls through to the next one.
-    fn cycle_decision(&self, loop_detected: bool) -> Result<Decision, String> {
-        if !self.cfg.global.cycling_models_order.is_empty() {
-            let openrouter = self
-                .cfg
-                .openrouter()
-                .ok_or_else(|| "configured cycle order requires enabled OpenRouter".to_owned())?;
-            let mut models: Vec<String> = self
-                .cfg
-                .global
-                .cycling_models_order
-                .iter()
-                .filter_map(|selector| {
-                    let alias = selector.strip_prefix("openrouter.").unwrap_or(selector);
-                    openrouter
-                        .resolve_model(alias)
-                        .map(|model| model.into_owned())
-                })
-                .collect();
-            if models.is_empty() {
-                return Err("configured cycle order has no usable OpenRouter models".into());
-            }
-            let start = self
-                .cycle_cursor
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                % models.len();
-            models.rotate_left(start);
-            let mut seen = HashSet::new();
-            let mut steps: Vec<Step> = models
-                .into_iter()
-                .filter(|model| seen.insert(model.clone()))
-                .map(|model| Step::OpenRouter { model })
-                .collect();
-            let ollama_enabled = self.cfg.provider_enabled("ollama")
-                && (self.cfg.provider("ollama").is_some_and(|provider| {
-                    provider.backend == BackendKind::Ollama && !provider.hosts.is_empty()
-                }) || self
-                    .cfg
-                    .tier(Tier::Local)
-                    .is_some_and(|tier| tier.backend == BackendKind::Ollama));
-            if ollama_enabled {
-                steps.push(Step::Tier {
-                    tier: Tier::Local,
-                    models: None,
-                });
-            }
-            return Ok(Decision {
-                steps,
-                reason: if loop_detected {
-                    "cycle: configured model order after repeated tool-call loop".into()
-                } else {
-                    "cycle: configured model order".into()
-                },
-                min_tier: None,
-            });
-        }
-
-        let mut steps = Vec::new();
-        if self.cfg.provider_enabled("ollama")
+    fn cycle_ollama_enabled(&self) -> bool {
+        self.cfg.provider_enabled("ollama")
             && (self.cfg.provider("ollama").is_some_and(|provider| {
                 provider.backend == BackendKind::Ollama && !provider.hosts.is_empty()
             }) || self
                 .cfg
                 .tier(Tier::Local)
                 .is_some_and(|tier| tier.backend == BackendKind::Ollama))
-        {
-            steps.push(Step::Tier {
-                tier: Tier::Local,
-                models: None,
-            });
+    }
+
+    fn order_cycle_steps(
+        &self,
+        mut preferred: Vec<Step>,
+        fallback: Vec<Step>,
+        loop_detected: bool,
+    ) -> Vec<Step> {
+        if loop_detected {
+            preferred.extend(fallback);
+            sort_by_provider_priority(&self.cfg, &mut preferred);
+        } else if !preferred.is_empty() {
+            let start = self
+                .cycle_cursor
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                % preferred.len();
+            preferred.rotate_left(start);
+            preferred.extend(fallback);
+        } else {
+            preferred.extend(fallback);
         }
-        if let Some(openrouter) = self.cfg.openrouter() {
-            for model in &openrouter.models {
-                if self.cfg.model_allowed("openrouter", model) {
-                    steps.push(Step::OpenRouter {
-                        model: model.clone(),
-                    });
-                }
+
+        let mut seen = HashSet::new();
+        preferred
+            .into_iter()
+            .filter(|step| {
+                let key = match step {
+                    Step::Tier { tier, models } => (0, tier.to_string(), models.clone()),
+                    Step::OpenRouter { model } => (1, String::new(), Some(vec![model.clone()])),
+                    Step::Provider { name, model } => (2, name.clone(), Some(vec![model.clone()])),
+                    _ => return true,
+                };
+                seen.insert(key)
+            })
+            .collect()
+    }
+
+    /// A cycle is a round-robin fallback chain. Every candidate uses the normal
+    /// routing walk; repeated tool-call loops restore provider-priority ordering.
+    fn cycle_decision(&self, loop_detected: bool) -> Result<Decision, String> {
+        let configured = !self.cfg.global.cycling_models_order.is_empty();
+        let preferred = if configured {
+            self.cfg
+                .global
+                .cycling_models_order
+                .iter()
+                .map(|selector| {
+                    let (provider, model) =
+                        self.cfg.resolve_cycle_selector(selector).ok_or_else(|| {
+                            format!(
+                                "cycle selector `{selector}` does not resolve to an enabled model"
+                            )
+                        })?;
+                    let step = if provider.backend == BackendKind::Ollama {
+                        Step::Tier {
+                            tier: Tier::Local,
+                            models: Some(vec![model.into_owned()]),
+                        }
+                    } else if provider.name == "openrouter" {
+                        Step::OpenRouter {
+                            model: model.into_owned(),
+                        }
+                    } else {
+                        Step::Provider {
+                            name: provider.name.clone(),
+                            model: model.into_owned(),
+                        }
+                    };
+                    Ok(step)
+                })
+                .collect::<Result<Vec<_>, String>>()?
+        } else {
+            let mut steps = Vec::new();
+            if self.cycle_ollama_enabled() {
+                steps.push(Step::Tier {
+                    tier: Tier::Local,
+                    models: None,
+                });
             }
-        }
-        if steps.is_empty() {
+            if let Some(openrouter) = self.cfg.openrouter() {
+                steps.extend(
+                    openrouter
+                        .models
+                        .iter()
+                        .filter(|model| self.cfg.model_allowed("openrouter", model))
+                        .cloned()
+                        .map(|model| Step::OpenRouter { model }),
+                );
+            }
+            steps
+        };
+
+        if preferred.is_empty() {
             return Err(
                 "cycle mode requires an enabled Ollama provider or OpenRouter provider".into(),
             );
         }
-        if loop_detected {
-            sort_by_provider_priority(&self.cfg, &mut steps);
+        let fallback = if configured
+            && self.cycle_ollama_enabled()
+            && !preferred.iter().any(|step| {
+                matches!(
+                    step,
+                    Step::Tier {
+                        tier: Tier::Local,
+                        ..
+                    }
+                )
+            }) {
+            vec![Step::Tier {
+                tier: Tier::Local,
+                models: None,
+            }]
         } else {
-            let start = self
-                .cycle_cursor
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                % steps.len();
-            steps.rotate_left(start);
-        }
+            Vec::new()
+        };
+        let steps = self.order_cycle_steps(preferred, fallback, loop_detected);
         Ok(Decision {
             steps,
             reason: if loop_detected {
                 "cycle: provider priority after repeated tool-call loop".into()
+            } else if configured {
+                "cycle: configured provider order".into()
             } else {
                 "cycle: round-robin".into()
             },
@@ -3776,6 +3807,49 @@ models = ["glm-4.7-flash:latest"]
                 .collect();
             assert_eq!(models, expected_order);
         }
+    }
+
+    #[test]
+    fn configured_cycle_order_is_provider_agnostic_and_reorders_loops_by_priority() {
+        let mut config = Config::from_toml_str(CYCLE_EXAMPLE).unwrap();
+        provider_mut(&mut config, "openai", BackendKind::Openai, "").enabled = true;
+        provider_mut(&mut config, "anthropic", BackendKind::Anthropic, "").enabled = true;
+        provider_mut(&mut config, "openai", BackendKind::Openai, "").priority = 20;
+        provider_mut(&mut config, "anthropic", BackendKind::Anthropic, "").priority = 10;
+        config.global.cycling_models_order = [
+            "openai.gpt-6-luna".into(),
+            "anthropic.haiku".into(),
+            "openai.gpt-6-luna".into(),
+        ]
+        .into();
+        let app = App::new(config).unwrap();
+        let expected = [
+            [("openai", "gpt-6-luna"), ("anthropic", "claude-haiku-5-5")],
+            [("anthropic", "claude-haiku-5-5"), ("openai", "gpt-6-luna")],
+            [("openai", "gpt-6-luna"), ("anthropic", "claude-haiku-5-5")],
+        ];
+        for expected_order in expected {
+            let decision = app.chain_for("cycle", &Conversation::default()).unwrap();
+            let models: Vec<(&str, &str)> = decision
+                .steps
+                .iter()
+                .map(|step| match step {
+                    Step::Provider { name, model } => (name.as_str(), model.as_str()),
+                    other => panic!("unexpected cycle step: {other:?}"),
+                })
+                .collect();
+            assert_eq!(models, expected_order);
+        }
+        let loop_decision = app.cycle_decision(true).unwrap();
+        let loop_order: Vec<&str> = loop_decision
+            .steps
+            .iter()
+            .map(|step| match step {
+                Step::Provider { name, .. } => name.as_str(),
+                other => panic!("unexpected cycle step: {other:?}"),
+            })
+            .collect();
+        assert_eq!(loop_order, ["anthropic", "openai"]);
     }
 
     #[test]

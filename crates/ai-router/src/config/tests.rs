@@ -62,6 +62,42 @@ fn cycle_example_enables_only_openrouter_and_uses_alias_order() {
 }
 
 #[test]
+fn cycle_order_accepts_provider_scoped_models_and_aliases() {
+    let mut config = Config::from_toml_str(CYCLE_EXAMPLE).expect("cycle example parses");
+    config
+        .provider
+        .definition
+        .iter_mut()
+        .find(|provider| provider.name == "openai")
+        .unwrap()
+        .enabled = true;
+    config
+        .provider
+        .definition
+        .iter_mut()
+        .find(|provider| provider.name == "anthropic")
+        .unwrap()
+        .enabled = true;
+    config.global.cycling_models_order = ["openai.gpt-6-luna", "anthropic.haiku"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    config
+        .validate()
+        .expect("provider-scoped cycle order is valid");
+    let (openai, openai_model) = config
+        .resolve_cycle_selector("openai.gpt-6-luna")
+        .expect("OpenAI model selector");
+    assert_eq!(openai.name, "openai");
+    assert_eq!(openai_model, "gpt-6-luna");
+    let (anthropic, anthropic_model) = config
+        .resolve_cycle_selector("anthropic.haiku")
+        .expect("Anthropic alias selector");
+    assert_eq!(anthropic.name, "anthropic");
+    assert_eq!(anthropic_model, "claude-haiku-5-5");
+}
+
+#[test]
 fn example_config_parses_and_matches_the_decisions() {
     let c = Config::from_toml_str(EXAMPLE).expect("config.example.toml must stay valid");
     assert!(c.tiers.is_empty());

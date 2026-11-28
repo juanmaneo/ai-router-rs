@@ -498,7 +498,8 @@ impl ProviderDefinition {
 pub struct GlobalConfig {
     #[serde(default)]
     pub deny_models: Vec<String>,
-    /// Ordered OpenRouter models for cycle mode. Repeated entries weight which model leads requests.
+    /// Ordered provider models for cycle mode. Repeated entries weight which model leads requests.
+    /// Bare model IDs remain OpenRouter selectors for compatibility.
     #[serde(default, alias = "cyling_models_order")]
     pub cycling_models_order: Vec<String>,
 }
@@ -973,6 +974,25 @@ impl Config {
         self.openrouter_definition().filter(|d| d.enabled)
     }
 
+    /// Resolves a cycle selector as `<provider>.<model-or-alias>`. Bare selectors
+    /// retain their historic meaning as OpenRouter models.
+    pub fn resolve_cycle_selector<'a>(
+        &'a self,
+        selector: &'a str,
+    ) -> Option<(&'a ProviderDefinition, std::borrow::Cow<'a, str>)> {
+        let (name, requested) = selector
+            .split_once('.')
+            .filter(|(name, _)| self.provider(name).is_some())
+            .unwrap_or(("openrouter", selector));
+        let provider = self.provider(name).filter(|provider| provider.enabled)?;
+        if provider.backend == BackendKind::Ollama && provider.name != "ollama" {
+            return None;
+        }
+        let model = provider.resolve_model(requested)?;
+        self.model_allowed(name, &model)
+            .then_some((provider, model))
+    }
+
     /// Whether `model` is allowed for the provider named `provider`.
     /// Global denials take precedence over per-provider whitelists.
     pub fn model_allowed(&self, provider: &str, model: &str) -> bool {
@@ -1089,27 +1109,11 @@ impl Config {
                 }
             }
         }
-        if !self.global.cycling_models_order.is_empty() {
-            let Some(openrouter) = self
-                .provider("openrouter")
-                .filter(|provider| provider.enabled)
-            else {
-                return invalid(
-                    "global.cycling_models_order requires an enabled OpenRouter provider",
-                );
-            };
-            for selector in &self.global.cycling_models_order {
-                let alias = selector.strip_prefix("openrouter.").unwrap_or(selector);
-                let Some(model) = openrouter.resolve_model(alias) else {
-                    return invalid(format!(
-                        "global.cycling_models_order entry `{selector}` is not an allowed OpenRouter model or alias"
-                    ));
-                };
-                if !self.model_allowed("openrouter", &model) {
-                    return invalid(format!(
-                        "global.cycling_models_order entry `{selector}` is denied by configuration"
-                    ));
-                }
+        for selector in &self.global.cycling_models_order {
+            if self.resolve_cycle_selector(selector).is_none() {
+                return invalid(format!(
+                    "global.cycling_models_order entry `{selector}` must resolve to an enabled provider and allowed model; use `<provider>.<model-or-alias>`"
+                ));
             }
         }
         if self.coverage.attempts_per_rung == 0 {
