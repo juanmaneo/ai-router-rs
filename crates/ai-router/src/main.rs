@@ -9,7 +9,7 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(
     version,
-    about = "OpenAI/OpenRouter-compatible router: local Ollama -> remote Ollama -> cloud, with automatic fallback"
+    about = "OpenAI-compatible AI router with provider-first routing and legacy tier support"
 )]
 struct Cli {
     /// Path to config.toml. Default: $AI_ROUTER_CONFIG, then
@@ -129,8 +129,11 @@ fn summary(cfg: &Config) {
             c.model, c.tier, c.fallback_tiers
         );
     }
-    if cfg.tier(Tier::Local).is_none() {
-        warn!("no `local` tier configured");
+    let local_provider = cfg.provider("ollama").is_some_and(|provider| {
+        provider.enabled && provider.backend == BackendKind::Ollama && !provider.hosts.is_empty()
+    });
+    if cfg.tier(Tier::Local).is_none() && !local_provider {
+        warn!("no local Ollama provider or legacy `local` tier configured");
     }
 }
 

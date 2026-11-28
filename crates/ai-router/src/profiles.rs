@@ -278,8 +278,9 @@ fn stage_conversation(
     c
 }
 
-/// The steps one stage may use: its own model first; with `on_error = "fallback"`,
-/// remaining same-tier models and the other Ollama tier are tried before cloud.
+/// A stage starts with its configured provider or legacy tier. With
+/// `on_error = "fallback"`, it may continue through configured provider alternatives;
+/// tier-only stages also try the remaining models and configured tiers.
 fn stage_steps(stage: &StageConfig, cfg: &Config) -> Vec<Step> {
     if let Some(provider) = stage.provider {
         let mut steps = vec![Step::ProfileProvider {
@@ -375,8 +376,8 @@ fn fmt_secs(d: Duration) -> String {
     format!("{:.1}s", d.as_secs_f32())
 }
 
-/// Validation requires the tier an estimator model runs on; if it were missing
-/// anyway, the walk fails and the stage falls back to its hard cap.
+/// Resolve the estimator to a configured provider or legacy tier. If its walk still
+/// fails, the timeout estimator falls back to the fixed hard cap.
 fn timeout_estimator_steps(cfg: &Config) -> Vec<Step> {
     let model = cfg.router.timeout_estimator.model;
     let tier = match model {

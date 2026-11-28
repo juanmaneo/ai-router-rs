@@ -2,7 +2,7 @@
 //! OpenAI-compatible endpoint cannot do:
 //!
 //! - Thinking: `thinking: {type: "adaptive", display: "summarized"}`, so summaries
-//!   stream to the client as reasoning, with depth from the tier's `effort`.
+//!   stream to the client as reasoning, with depth from provider or tier `effort`.
 //! - Thinking blocks back in tool loops: each turn's blocks, signatures included, are
 //!   kept in [`Artifacts`] and sent back unchanged with that turn.
 //! - Prompt caching: one top-level `cache_control`, which Anthropic moves to the last
@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 pub const PROVIDER: &str = "anthropic";
 const VERSION: &str = "2023-06-01";
-/// Output limit when neither the request nor the tier sets one. Thinking counts toward it.
+/// Output limit when neither the request nor provider/tier config sets one. Thinking counts toward it.
 const DEFAULT_MAX_TOKENS: u64 = 16_384;
 
 pub struct Anthropic {

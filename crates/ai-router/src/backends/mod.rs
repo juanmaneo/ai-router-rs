@@ -21,7 +21,7 @@ use std::time::Duration;
 
 pub type EventStream = BoxStream<'static, Result<Event, BackendError>>;
 
-/// Settings of the native Anthropic and Gemini backends, from the tier's config.
+/// Settings for the native Anthropic and Gemini backends, from provider or tier config.
 #[derive(Debug, Clone, Default)]
 pub struct NativeOpts {
     pub effort: Option<String>,

@@ -55,7 +55,8 @@ provider = "anthropic"
 model = "claude-haiku-5-5"
 
 # Provider definitions own enablement, endpoints, credentials and model allowlists.
-# They are shared by automatic routing and profile stages.
+# OpenAI-compatible entries with models can supply auto candidates; profiles can
+# select providers directly.
 [[provider.definition]]
 name = "ollama"
 enabled = false

@@ -81,7 +81,7 @@ model = "JetBrains/Mellum-4b-sft-all:latest"
 fallback_tiers = ["remote"]
 "#;
 
-/// Keys missing, no local tier: the warnings the summary can print.
+/// Keys missing and no local Ollama config: the warnings the summary can print.
 const MISSING_KEYS: &str = r#"
 [router]
 log_decisions = ""
@@ -141,7 +141,7 @@ fn check_summarizes_every_section_and_says_ok() {
 }
 
 #[test]
-fn check_warns_about_missing_keys_and_a_missing_local_tier() {
+fn check_warns_about_missing_keys_and_missing_local_ollama_config() {
     let scratch = Scratch::new("check-missing");
     let config = scratch.write("config.toml", MISSING_KEYS);
     let (status, _, err) = run(
@@ -164,7 +164,41 @@ fn check_warns_about_missing_keys_and_a_missing_local_tier() {
     );
     assert!(err.contains("fallback:"), "{err}");
     assert!(err.contains("(API key: MISSING)"), "{err}");
-    assert!(err.contains("no `local` tier configured"), "{err}");
+    assert!(
+        err.contains("no local Ollama provider or legacy `local` tier configured"),
+        "{err}"
+    );
+}
+
+#[test]
+fn check_does_not_warn_when_an_ollama_provider_is_configured_without_a_tier() {
+    let scratch = Scratch::new("check-provider-ollama");
+    let config = scratch.write(
+        "config.toml",
+        r#"
+[router]
+log_decisions = ""
+
+[[provider.definition]]
+name = "ollama"
+enabled = true
+priority = 10
+backend = "ollama"
+hosts = ["http://127.0.0.1:11434"]
+"#,
+    );
+    let (status, _, err) = run(
+        ai_router(&scratch)
+            .arg("--config")
+            .arg(&config)
+            .arg("--check"),
+        &scratch,
+    );
+    assert!(status.success(), "{err}");
+    assert!(
+        !err.contains("no local Ollama provider or legacy `local` tier configured"),
+        "{err}"
+    );
 }
 
 #[test]

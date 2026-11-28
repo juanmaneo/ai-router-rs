@@ -1,5 +1,5 @@
-//! ai-router: an OpenAI/OpenRouter-compatible router in front of local Ollama,
-//! remote Ollama, Anthropic and Gemini with provider fallback. See the README.
+//! ai-router: an OpenAI-compatible router for Ollama, OpenAI, Anthropic, Gemini,
+//! Mistral, OpenRouter, and other compatible providers. See the README.
 
 pub mod artifacts;
 pub mod backends;

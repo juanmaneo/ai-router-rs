@@ -2,7 +2,7 @@
 
 # ai-router
 
-An OpenAI-compatible API router for Zed and other clients. The example config uses GPT-6 Luna as its primary cloud model, with Claude Haiku 5.5 as fallback. It also includes task profiles, an explicit Plan model, and optional autocomplete.
+An OpenAI-compatible API router for Zed and other clients. The example demonstrates provider-first routing, direct-provider profiles, and optional autocomplete.
 
 ## Quick start
 
@@ -67,36 +67,36 @@ For edit predictions, Zed can use the router's `/v1/completions` endpoint with m
 
 | Model ID | Use |
 |---|---|
-| `auto` | Score the request and route through configured tiers; the example uses GPT-6 Luna, then Claude Haiku 5.5 if needed. |
-| `auto:local` | Restrict routing to LAN tiers. |
-| `auto:cloud` | Start at the cloud tier. |
+| `auto` | Score the request and try configured candidates from its minimum route tier. |
+| `auto:local` | Restrict routing to LAN candidates (Ollama providers and legacy LAN tiers). |
+| `auto:cloud` | Start with configured cloud candidates. |
 | `profile/<name>` | Run a configured profile. |
-| `local/<model>`, `remote/<model>` | Pin an Ollama model. |
+| `local/<model>`, `remote/<model>` | Pin an Ollama model through a legacy tier. |
 | `<provider>.<model-or-alias>` | Pin a configured provider explicitly, e.g. `openai.luna`, `openrouter.luna`, or `anthropic.haiku`. |
 
-Provider aliases are declared inside their `[[provider.definition]]` entry. The provider prefix is required, so the same alias can safely resolve to different model IDs on different providers. A provider's `models` list restricts its models; aliases must point to an allowed model. For example, `openai.luna` and `openrouter.luna` can both be selected explicitly without confusing the provider. For cloud providers, list exact capable model IDs under `image_models`; other models are skipped for image requests. Ollama image support is discovered per model from its `vision` capability.
+Declare aliases and optional model allowlists inside each `[[provider.definition]]`; the provider prefix disambiguates identical aliases. For image requests, cloud providers use their `image_models` allowlist, while Ollama vision support is discovered per model.
 
 Profiles in `config.example.toml`:
 
-- **Code:** GPT-6 Luna followed by a Claude Haiku review for code-generation requests across languages.
-- **Chat / Docs:** Claude Haiku for requests classified as chat or documentation.
-- **Plan:** select `profile/plan` explicitly. Claude Opus 5.5 at high effort produces a plan only; this stage receives no tools. It is not selected by `auto`. After planning, switch back to `auto` to implement.
-- **Audit:** `profile/audit` is an explicit Mistral (`mistral-code-latest`) profile for tests and security audits. It needs `MISTRAL_API_KEY`; on failure it moves to the configured OpenRouter models.
-- **OpenRouter:** its `[[provider.definition]]` entry can be enabled with an ordered model list: `openrouter/free`, `~z-ai/glm-flash-latest`, `openai/gpt-6-luna`, `anthropic/claude-haiku-5.5`, `google/gemini-4-hydrogen`. Any failure advances to the next model; after the list, `auto` continues with other enabled providers. It needs `OPENROUTER_API_KEY`.
-- **Ollama:** configure its host under `[[provider.definition]]`. If its `models` list is omitted, installed models are ranked smallest-first by their local Ollama size; a provider model list can narrow and explicitly order that set. The catalog snapshot and ranking persist under `~/.local/share/ai-router/ollama-models.json` (or `$XDG_DATA_HOME/ai-router/ollama-models.json`) and are refreshed at startup plus every `router.ollama_catalog_refresh_seconds` (default daily; `3600` is hourly, `0` is startup-only). A changed model name, digest, or size rebuilds the ranking. Startup refresh and preloading run in the background; only the first eligible model is warmed, using `router.ollama_startup_keep_alive` (default `30m`). `config.example.toml` includes an optional `local` tier snippet for offline/LAN requests; it inherits hosts from the provider definition.
-- **Sonnet escalation:** `profile/sonnet-xhigh` is an explicit, one-stage Claude Sonnet 5.5 profile at xhigh effort. Use it only for a narrowly scoped part still unfinished after GPT-6 Luna and Haiku 5.5; then switch back to `auto` (GPT-6 Luna) for the remaining work and review. It is not an automatic fallback.
+- **Code:** OpenAI GPT-6 Luna followed by an Anthropic Haiku review for code-generation requests.
+- **Chat / Docs:** Anthropic Haiku for requests classified as chat or documentation.
+- **Plan:** select `profile/plan` explicitly. Anthropic Opus 5.5 at high effort produces a plan only and receives no tools; `auto` does not select it.
+- **Audit:** `profile/audit` is an explicit Mistral profile. Enable Mistral and configure `MISTRAL_API_KEY` before using it; its fallback uses the configured OpenRouter models.
+- **Sonnet escalation:** `profile/sonnet-xhigh` is an explicit Anthropic Sonnet 5.5 profile at xhigh effort, not an automatic fallback.
 
-A single-stage profile puts `tier`, `model`, and other stage settings directly on `[[profiles]]`. Use `[[profiles.stages]]` only for multi-stage pipelines; those stages run in order, passing each successful result to the next, and only the final stage streams to the client. Profiles may use templates such as `draft`, `refine`, `plan`, or `docs`. Anthropic stages can set `effort`; set `tools = false` for stages that must not call tools.
+The example enables OpenRouter, which needs `OPENROUTER_API_KEY`, and disables Ollama by default. Enable Ollama for LAN routing. When its `models` list is omitted, installed models are ranked by local size; the persistent catalog refreshes at `router.ollama_catalog_refresh_seconds` (daily by default), and the first eligible model is preloaded using `router.ollama_startup_keep_alive` (`30m` by default).
+
+Single-stage profiles put `provider`, `model`, and other stage settings directly on `[[profiles]]`; multi-stage pipelines use `[[profiles.stages]]` and run in order, passing successful output forward. Only the final stage streams to the client. Anthropic stages can set `effort`; use `tools = false` for stages that must not call tools. `tier` remains accepted for legacy profile configs.
 
 ## Routing behavior
 
-- The built-in scorer chooses a minimum tier without an extra model call. Configured tiers and provider fallbacks are tried in order. A tier tries its models in listed order and advances after any failure; configured provider fallbacks are also attempted after any primary failure, including request rejections. The OpenRouter list advances after any failure.
+- The built-in scorer chooses a minimum route tier without an extra model call. Candidates are ordered by provider priority; OpenRouter models follow the order in that provider definition's `models` list, and failures advance to the next configured candidate. Legacy tier configs still try their listed models in order.
 - Tool calls stay on the backend that created them for follow-up turns. If a backend fails mid-tool exchange, the router converts the pending exchange to text before switching.
-- `/v1/router/status` reports configured models, health, circuit breakers, and recent routing decisions. Responses include `x-ai-router-*` headers describing the route.
+- `/v1/router/status` reports configured models, health, circuit breakers, and recent routing decisions. Non-streaming responses include final `x-ai-router-*` route headers. Streaming responses send headers immediately, so the initial backend and tier are `routing` and `pending`.
 
 ## Configuration and privacy
 
-`config.example.toml` documents tiers, fallbacks, profiles, timeouts, caching, and decision logging. Every provider uses the same `[[provider.definition]]` format for its `name`, `enabled` flag, positive `priority`, backend, endpoint, credentials and optional model allowlist. `image_models` is an optional per-provider allowlist of models that accept images. Cloud endpoints default to text-only when the requested model is not listed. First-party OpenAI (`backend = "openai"`) and generic OpenAI-compatible endpoints (`backend = "openai_compat"`) are separate adapters. `[global]` holds the global `deny_models` list. The router listens on `127.0.0.1:8787` by default; set `[server].auth_token` before exposing it on another interface.
+`config.example.toml` shows provider definitions before profiles; profile stages select a provider and model directly, without legacy routing tiers or `[cloud]` fallback sections. Each `[[provider.definition]]` owns its enablement, priority, backend, endpoint, credentials, and optional model/image allowlists. First-party OpenAI (`backend = "openai"`) and OpenAI-compatible endpoints (`backend = "openai_compat"`) use separate adapters. Legacy `[[tiers]]` and `[cloud]` settings remain supported; `[completion]` still selects a tier. `[global]` holds the global `deny_models` list. The router listens on `127.0.0.1:8787` by default; set `[server].auth_token` before exposing it on another interface.
 
 The decision log stores the last user message in clear text; set `log_decisions = ""` to disable it. The optional disk response cache stores answers in clear text; set its `path = ""` to keep the cache in memory only.
 

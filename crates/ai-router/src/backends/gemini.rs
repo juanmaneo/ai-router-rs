@@ -2,7 +2,7 @@
 //! for what its OpenAI-compatible endpoint cannot do:
 //!
 //! - Thoughts: `thinkingConfig.includeThoughts`, so thought summaries stream to the
-//!   client as reasoning, with depth from the tier's `thinking_level`.
+//!   client as reasoning, with depth from provider or tier `thinking_level`.
 //! - Thought signatures: each turn's parts, signatures included, are kept in
 //!   [`Artifacts`] and sent back unchanged with that turn. A tool call Gemini did not
 //!   sign (another model's, or one from before a restart) gets Google's documented

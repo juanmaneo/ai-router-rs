@@ -41,7 +41,7 @@ pub enum Target {
         host: String,
         model: String,
     },
-    /// An OpenAI-compatible endpoint: a tier's or a configured cloud fallback.
+    /// An OpenAI-compatible endpoint reached through provider or legacy tier config.
     Compat {
         tier: Tier,
         quota_fallback: bool,
@@ -136,15 +136,16 @@ pub enum Step {
         tier: Tier,
         models: Option<Vec<String>>,
     },
-    /// OpenAI-compatible provider fallback configured for the cloud tier.
+    /// OpenAI-compatible fallback from legacy cloud-tier configuration.
     QuotaOpenaiFallback { model: String },
     /// One model of the OpenRouter provider definition.
     OpenRouter { model: String },
     /// A model from another configured OpenAI-compatible provider definition.
     Provider { name: String, model: String },
-    /// Configured provider fallback, unless the chain has no cloud step (explicit `gemini/...`).
+    /// Secondary provider from legacy cloud-fallback configuration, unless the chain
+    /// has no cloud step (explicit `gemini/...`).
     QuotaFallback { model: String },
-    /// A profile-only provider endpoint, independent of the configured cloud tier.
+    /// A built-in provider model, independent of legacy cloud-tier configuration.
     ProfileProvider {
         provider: ProfileProvider,
         model: String,
@@ -158,8 +159,9 @@ pub enum Restrict {
     CloudFirst,
 }
 
-/// Builds the chain for `auto` from the scorer's minimum tier: walk upward to
-/// cloud, use configured provider fallbacks, then degrade through lower tiers.
+/// Builds the `auto` chain from the scorer's minimum internal tier. Cloud provider
+/// candidates and configured tiers are ordered by provider priority; lower tiers
+/// follow as degradation candidates.
 pub fn auto_chain(cfg: &Config, min: Tier, restrict: Restrict) -> Vec<Step> {
     let configured = |t: Tier| {
         cfg.tier(t)
@@ -359,7 +361,7 @@ fn step_provider_priority(cfg: &Config, step: &Step) -> u32 {
     }
 }
 
-/// Per-call options that may override the tier's defaults (pipeline stages).
+/// Per-call options that may override backend defaults (including profile-stage settings).
 #[derive(Debug, Clone, Default)]
 pub struct CallOpts {
     pub params: Params,
@@ -1832,7 +1834,7 @@ impl App {
             .anthropic_tokens_per_month
     }
 
-    /// Accounts tokens used on the primary cloud tier (optional budget).
+    /// Accounts Anthropic tokens when the legacy monthly budget is configured.
     pub fn account_usage(&self, t: &Target, prompt: u64, completion: u64) {
         if t.is_primary_cloud() && self.token_budget().is_some() {
             self.health
@@ -2139,8 +2141,8 @@ impl App {
 }
 
 impl App {
-    /// Chain for a coverage goal: the ladder from the current rung on, then the LAN
-    /// tiers that are configured. A failing rung falls through to the next one.
+    /// Chain for a coverage goal: the ladder from the current rung on, then configured
+    /// LAN candidates. A failing rung falls through to the next one.
     fn cycle_decision(&self, loop_detected: bool) -> Result<Decision, String> {
         if !self.cfg.global.cycling_models_order.is_empty() {
             let openrouter = self
@@ -2437,8 +2439,8 @@ mod tests {
     const EXAMPLE: &str = include_str!("../../../config.example.toml");
     const CYCLE_EXAMPLE: &str = include_str!("../../../config.cycle.example.toml");
 
-    /// Extend the current example with LAN tiers and an OpenAI-compatible fallback
-    /// for tests that exercise the general multi-tier routing chain.
+    /// Extend the provider-first example with legacy tiers and fallbacks for tests
+    /// that exercise tier-based routing.
     fn cfg() -> Config {
         let text = format!(
             r#"{EXAMPLE}

@@ -263,6 +263,8 @@ impl Dialect {
     }
 }
 
+/// Legacy tier-based route configuration. Provider definitions are preferred for endpoint,
+/// credential, and model selection; tiers remain supported for existing routes and autocomplete.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TierConfig {
@@ -306,15 +308,17 @@ pub struct TierConfig {
     pub max_tokens: Option<u32>,
 }
 
+/// Legacy cloud-tier fallback configuration. Provider definitions are preferred for
+/// new configs; these overrides remain supported for existing tier-based routes.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CloudConfig {
-    /// Optional OpenAI-compatible hop after the cloud tier and before quota_fallback.
+    /// Optional OpenAI-compatible hop after the primary legacy cloud tier.
     pub openai_fallback: Option<OpenaiFallback>,
     pub quota_fallback: Option<QuotaFallback>,
 }
 
-/// OpenAI-compatible fallback used after the primary cloud tier.
+/// Legacy OpenAI-compatible fallback used after the primary cloud tier.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenaiFallback {
@@ -330,7 +334,7 @@ pub struct OpenaiFallback {
     pub max_tokens: Option<u32>,
 }
 
-/// Configured secondary cloud provider used after the primary tier and optional OpenAI fallback.
+/// Legacy secondary cloud provider used after the primary tier and optional OpenAI fallback.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuotaFallback {
@@ -675,9 +679,9 @@ fn d_cache_path() -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LadderProvider {
-    /// OpenAI, through `[cloud.openai_fallback]` or the official API with `OPENAI_API_KEY`.
+    /// OpenAI, through its provider definition or a legacy `[cloud.openai_fallback]`.
     Openai,
-    /// Anthropic, through the configured Anthropic `[cloud.quota_fallback]`.
+    /// Anthropic, through its provider definition or a legacy `[cloud.quota_fallback]`.
     Anthropic,
 }
 
@@ -1048,7 +1052,7 @@ impl Config {
                 }
                 if d.enabled && d.hosts.is_empty() && self.tier(Tier::Local).is_none() {
                     return invalid(format!(
-                        "provider `{}`: enabled Ollama needs hosts or a local [[tiers]] entry",
+                        "provider `{}`: enabled Ollama needs hosts or a legacy local [[tiers]] entry",
                         d.name
                     ));
                 }
