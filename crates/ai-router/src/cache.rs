@@ -194,7 +194,17 @@ impl Stored {
     fn decode(b: &[u8]) -> Option<Stored> {
         let (head, body) = b.split_at_checked(16)?;
         let body = std::str::from_utf8(body).ok()?;
-        let word = |at: usize| Some(u64::from_be_bytes(head.get(at..at + 8)?.try_into().ok()?));
+        Self::decode_parts(head, body)
+    }
+
+    /// The header words and the JSON body, split apart so a corrupt header is
+    /// testable: `head` may be short.
+    fn decode_parts(head: &[u8], body: &str) -> Option<Stored> {
+        let word = |at: usize| {
+            head.get(at..at + 8)
+                .and_then(|w| w.try_into().ok())
+                .map(u64::from_be_bytes)
+        };
         Some(Stored {
             expires: word(0)?,
             stamp: word(8)?,

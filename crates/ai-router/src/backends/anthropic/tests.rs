@@ -119,6 +119,29 @@ fn a_tool_exchange_renders_as_anthropic_blocks() {
 }
 
 #[test]
+fn tool_results_and_following_user_text_share_one_request_turn() {
+    let mut asked = Message::text(Role::Assistant, "");
+    asked.tool_calls = vec![call("rt_1", "{}")];
+    let mut result = Message::text(Role::Tool, "done");
+    result.tool_call_id = Some("rt_1".into());
+    let c = conv(vec![
+        Message::text(Role::User, "run it"),
+        asked,
+        result,
+        Message::text(Role::User, "what next?"),
+    ]);
+
+    let body = request_body("m", &c, &Params::default(), &NativeOpts::default());
+    assert_eq!(
+        body["messages"][2]["content"],
+        json!([
+            {"type": "tool_result", "tool_use_id": "rt_1", "content": "done"},
+            {"type": "text", "text": "what next?"}
+        ])
+    );
+}
+
+#[test]
 fn a_turn_with_its_own_blocks_is_sent_back_unchanged() {
     let blocks = vec![
         json!({"type": "thinking", "thinking": "hmm", "signature": "sig"}),

@@ -22,26 +22,26 @@ models = ["m"]
 fn cycle_example_enables_only_ollama_and_openrouter() {
     let config =
         Config::from_toml_str(CYCLE_EXAMPLE).expect("config.cycle.example.toml must stay valid");
-    assert!(config.providers.ollama && config.providers.openrouter);
-    assert!(!config.providers.openai);
-    assert!(!config.providers.openai_compat);
-    assert!(!config.providers.anthropic);
-    assert!(!config.providers.gemini);
-    assert!(!config.providers.mistral);
-    assert!(!config.providers.cortecs && !config.providers.zenmux && !config.providers.tensorx);
+    assert!(config.provider_enabled("ollama") && config.openrouter_enabled());
+    for provider in ["openai", "anthropic", "gemini", "mistral", "nebius"] {
+        assert!(!config.provider_enabled(provider));
+    }
+    for provider in ["ollama", "openrouter", "anthropic", "openai"] {
+        assert!(!config.model_allowed(provider, "claude-opus-5-5"));
+        assert!(!config.model_allowed(provider, "claude-sonnet-5-5"));
+    }
+    assert!(config.tier(Tier::Local).is_none());
     assert_eq!(
-        config.tier(Tier::Local).unwrap().models,
-        ["qwen3.6:35b-a3b"]
+        config.provider("ollama").unwrap().hosts,
+        ["http://127.0.0.1:11434"]
     );
+    assert!(config.provider("ollama").unwrap().models.is_empty());
+    let with_local_tier =
+        format!("{CYCLE_EXAMPLE}\n[[tiers]]\nname = \"local\"\nbackend = \"ollama\"\n");
+    Config::from_toml_str(&with_local_tier)
+        .expect("the local tier inherits its hosts from provider.definition");
     assert_eq!(
-        config
-            .cloud
-            .as_ref()
-            .unwrap()
-            .openrouter
-            .as_ref()
-            .unwrap()
-            .models,
+        config.provider("openrouter").unwrap().models,
         [
             "openrouter/free",
             "~z-ai/glm-flash-latest",
@@ -56,17 +56,22 @@ fn example_config_parses_and_matches_the_decisions() {
     let c = Config::from_toml_str(EXAMPLE).expect("config.example.toml must stay valid");
     assert_eq!(c.tiers.len(), 1);
     assert!(c.tier(Tier::Local).is_none());
-    assert!(c.tier(Tier::Remote).is_none());
+    assert!(c.provider("nebius").is_some_and(|d| !d.enabled));
     assert_eq!(c.tier(Tier::Cloud).unwrap().models, ["gpt-6-luna"]);
-    assert!(c.providers.openai && c.providers.anthropic && c.providers.gemini);
-    assert!(!c.providers.ollama);
-    assert!(!c.providers.openai_compat);
-    assert!(!c.providers.openrouter);
-    assert!(!c.providers.mistral);
-    assert!(!c.providers.cortecs && !c.providers.zenmux && !c.providers.tensorx);
+    assert!(
+        c.provider_enabled("openai")
+            && c.provider_enabled("anthropic")
+            && c.provider_enabled("gemini")
+    );
+    assert!(!c.provider_enabled("ollama"));
+    assert!(!c.openrouter_enabled());
+    assert!(!c.provider_enabled("mistral"));
     assert!(c.model_allowed("openai", "gpt-6-luna"));
-    assert!(!c.model_allowed("openai", "other-model"));
+    assert!(c.model_allowed("openai", "other-model"));
+    assert!(c.provider_models("openai").is_empty());
     assert!(c.model_allowed("anthropic", "claude-haiku-5-5"));
+    assert!(c.model_allowed("anthropic", "claude-opus-5-5"));
+    assert!(c.model_allowed("anthropic", "claude-sonnet-5-5"));
     assert!(c.model_allowed("gemini", "gemini-4-hydrogen"));
     let cloud = c.cloud.as_ref().unwrap();
     assert!(cloud.openai_fallback.is_none());
@@ -158,7 +163,7 @@ fn timeout_estimator_limits_and_models_are_validated() {
     assert!(err(&inverted).contains("must not exceed"));
 
     let no_cloud = format!("{MIN}\n[router.timeout_estimator]\nmodel = \"claude-haiku-5-5\"\n");
-    assert!(err(&no_cloud).contains("requires an Anthropic cloud tier or quota fallback"));
+    assert!(err(&no_cloud).contains("requires an Anthropic cloud tier or fallback"));
 
     let zero_minimum =
         format!("{MIN}\n[router.timeout_estimator]\nmin_stage_timeout_seconds = 0\n");
@@ -261,7 +266,7 @@ fn minimal_config_gets_defaults() {
     let c = Config::from_toml_str(MIN).unwrap();
     assert_eq!(c.server.listen, "127.0.0.1:8787");
     assert_eq!(c.router.breaker_failures, 3);
-    assert_eq!(c.server.reasoning_field, ReasoningField::ReasoningContent);
+    assert_eq!(c.server.reasoning_field, ReasoningField::Citation);
     assert!(c.profiles.is_empty() && c.completion.is_none());
 }
 
@@ -283,9 +288,78 @@ fn dialect_for_openai_base_url_is_openai_only_for_api_openai_com() {
 }
 
 #[test]
+fn provider_aliases_are_provider_scoped_and_restricted_to_allowed_models() {
+    let text = format!(
+        "{MIN}\n\
+         [[provider.definition]]\nname = \"openai\"\nbackend = \"openai\"\n\
+         models = [\"gpt-6-luna\"]\naliases = {{ luna = \"gpt-6-luna\" }}\n\
+         [[provider.definition]]\nname = \"openrouter\"\nbackend = \"openai_compat\"\n\
+         models = [\"openai/gpt-6-luna\"]\naliases = {{ luna = \"openai/gpt-6-luna\" }}\n"
+    );
+    let config = Config::from_toml_str(&text).unwrap();
+    assert_eq!(
+        config
+            .provider("openai")
+            .unwrap()
+            .resolve_model("luna")
+            .as_deref(),
+        Some("gpt-6-luna")
+    );
+    assert_eq!(
+        config
+            .provider("openrouter")
+            .unwrap()
+            .resolve_model("luna")
+            .as_deref(),
+        Some("openai/gpt-6-luna")
+    );
+    assert_eq!(
+        config.provider("openrouter").unwrap().endpoint_url(),
+        "https://openrouter.ai/api/v1"
+    );
+    assert_eq!(
+        config.provider("openai").unwrap().api_key_env(),
+        Some("OPENAI_API_KEY")
+    );
+
+    let invalid_target = format!(
+        "{MIN}\n[[provider.definition]]\nname = \"x\"\nbackend = \"openai\"\n\
+         models = [\"other\"]\naliases = {{ luna = \"gpt-6-luna\" }}\n"
+    );
+    assert!(err(&invalid_target).contains("which is not in models"));
+    let invalid_alias = format!(
+        "{MIN}\n[[provider.definition]]\nname = \"x\"\nbackend = \"openai\"\n\
+         aliases = {{ \"bad/name\" = \"model\" }}\n"
+    );
+    assert!(err(&invalid_alias).contains("without `/`"));
+}
+
+#[test]
 fn unknown_keys_are_rejected() {
     let e = err(&format!("{MIN}\n[server]\nlisen = \"x\"\n"));
     assert!(e.contains("lisen"), "{e}");
+}
+
+#[test]
+fn inline_single_stage_profiles_are_normalized_and_cannot_mix_with_stages() {
+    let text = format!(
+        "{MIN}\n[[profiles]]\nname = \"one\"\ntier = \"local\"\nmodel = \"m\"\nprompt = \"passthrough\"\n"
+    );
+    let config = Config::from_toml_str(&text).unwrap();
+    let stage = &config.profiles[0].stages[0];
+    assert_eq!(stage.name, "one");
+    assert_eq!(stage.model, "m");
+    assert_eq!(stage.prompt, "passthrough");
+    assert_eq!(stage.timeout_seconds, d_stage_timeout());
+
+    let mixed = format!(
+        "{MIN}\n[[profiles]]\nname = \"one\"\ntier = \"local\"\nmodel = \"m\"\n\
+         [[profiles.stages]]\nname = \"two\"\ntier = \"local\"\nmodel = \"m\"\n"
+    );
+    assert!(err(&mixed).contains("cannot combine inline stage settings"));
+
+    let incomplete = format!("{MIN}\n[[profiles]]\nname = \"one\"\nmodel = \"m\"\n");
+    assert!(err(&incomplete).contains("require both `tier` and `model`"));
 }
 
 #[test]
@@ -342,8 +416,10 @@ fn rejects_duplicate_and_incomplete_tiers() {
             .contains("base_url")
     );
     assert!(
-        err("[[tiers]]\nname=\"local\"\nbackend=\"ollama\"\nhosts=[\"http://h\"]")
-            .contains("models")
+        Config::from_toml_str(
+            "[[tiers]]\nname=\"local\"\nbackend=\"ollama\"\nhosts=[\"http://h\"]"
+        )
+        .is_ok()
     );
 }
 
@@ -365,8 +441,8 @@ fn stage_effort_is_anthropic_only_and_must_be_supported() {
     assert!(err(&bad_value).contains("effort must be low, medium, high, xhigh or max"));
 
     let wrong_provider = EXAMPLE.replace(
-        "provider = \"anthropic\"\n  model = \"claude-opus-5-5\"",
-        "provider = \"openai\"\n  model = \"claude-opus-5-5\"",
+        "provider = \"anthropic\"\nmodel = \"claude-opus-5-5\"",
+        "provider = \"openai\"\nmodel = \"claude-opus-5-5\"",
     );
     assert!(err(&wrong_provider).contains("effort requires provider = \"anthropic\""));
 }
@@ -388,7 +464,7 @@ fn first_stage_cannot_use_previous_and_passthrough_is_first_only() {
     assert!(e.contains("first stage"), "{e}");
 
     let two = "[[profiles.stages]]\nname=\"a\"\ntier=\"local\"\nmodel=\"m\"\n\
-               [[profiles.stages]]\nname=\"b\"\ntier=\"local\"\nmodel=\"m\"\ninput=\"previous\"\n";
+               [[profiles.stages]]\nname=\"b\"\ntier=\"local\"\nmodel=\"m\"\nprompt=\"passthrough\"\ninput=\"previous\"\n";
     let e = err(&profile(two));
     assert!(e.contains("passthrough"), "{e}");
 }
@@ -617,20 +693,22 @@ fn a_blank_weights_path_means_the_built_in_weights() {
 fn openrouter_needs_an_http_endpoint_and_models() {
     let openrouter = |extra: &str| {
         format!(
-            "{MIN}\n[cloud.openrouter]\nbase_url = \"https://openrouter.ai/api/v1\"\nmodels = [\"openrouter/free\"]\n{extra}"
+            "{MIN}\n[[provider.definition]]\nname = \"openrouter\"\nbackend = \"openai_compat\"\nmodels = [\"openrouter/free\"]\n{extra}"
         )
     };
     let ok = Config::from_toml_str(&openrouter("")).unwrap();
-    assert_eq!(
-        ok.cloud.unwrap().openrouter.unwrap().models,
-        ["openrouter/free"]
-    );
+    let definition = ok.provider("openrouter").unwrap();
+    assert_eq!(definition.models, ["openrouter/free"]);
+    assert_eq!(definition.endpoint_url(), "https://openrouter.ai/api/v1");
 
-    let e = err(&openrouter("").replace("https://openrouter.ai/api/v1", "openrouter.ai"));
-    assert!(e.contains("cloud.openrouter.base_url"), "{e}");
+    let e = err(&openrouter("base_url = \"openrouter.ai\"\n"));
+    assert!(
+        e.contains("provider `openrouter`: openai_compat needs base_url"),
+        "{e}"
+    );
     let e = err(&openrouter("").replace(r#"["openrouter/free"]"#, "[]"));
     assert!(
-        e.contains("cloud.openrouter.models must not be empty"),
+        e.contains("provider `openrouter`: models must not be empty"),
         "{e}"
     );
 }
@@ -755,7 +833,7 @@ fn native_tiers_need_a_base_url_and_take_their_settings() {
     assert!(e.contains("unknown variant `2h`"), "{e}");
     assert_eq!(BackendKind::Ollama.as_str(), "ollama");
 
-    // The example uses OpenAI as primary and Anthropic as the quota fallback.
+    // The example uses OpenAI as primary and Anthropic as a fallback.
     let c = Config::from_toml_str(EXAMPLE).unwrap();
     let cloud = c.tier(Tier::Cloud).unwrap();
     assert_eq!(cloud.backend, BackendKind::Openai);
@@ -789,10 +867,10 @@ fn completion_needs_a_model_and_configured_fallbacks() {
 #[test]
 fn provider_switches_and_host_specific_model_whitelists_work() {
     let config = Config::from_toml_str(&format!(
-        "{MIN}\n[providers]\nopenai = false\nopenai_compat = true\ncortecs = false\nzenmux = true\ntensorx = true\n[providers.models]\nopenai = [\"gpt-6-luna\"]\nopenai_compat = [\"shared-model\", \"zen-model\", \"tensor-model\"]\nzenmux = [\"zen-model\"]\ntensorx = [\"tensor-model\"]\n"
+        "{MIN}\n[[provider.definition]]\nname=\"openai\"\nbackend=\"openai\"\nenabled=false\n[[provider.definition]]\nname=\"cortecs\"\nbackend=\"openai_compat\"\nbase_url=\"https://api.cortecs.ai/v1\"\nenabled=false\n[[provider.definition]]\nname=\"zenmux\"\nbackend=\"openai_compat\"\nbase_url=\"https://zenmux.ai/api/v1\"\nenabled=true\nmodels=[\"zen-model\"]\n[[provider.definition]]\nname=\"tensorx\"\nbackend=\"openai_compat\"\nbase_url=\"https://api.tensorx.ai/v1\"\nenabled=true\nmodels=[\"tensor-model\"]\n"
     ))
     .unwrap();
-    assert!(!config.providers.openai);
+    assert!(!config.provider_enabled("openai"));
     assert!(!config.compat_host_enabled("api.cortecs.ai"));
     assert!(config.compat_host_enabled("zenmux.ai"));
     assert!(config.compat_host_enabled("api.tensorx.ai"));
@@ -804,37 +882,70 @@ fn provider_switches_and_host_specific_model_whitelists_work() {
 }
 
 #[test]
+fn explicit_anthropic_profile_models_must_be_whitelisted() {
+    let missing_sonnet = EXAMPLE.replace(
+        "models = [\"claude-haiku-5-5\", \"claude-opus-5-5\", \"claude-sonnet-5-5\"]",
+        "models = [\"claude-haiku-5-5\", \"claude-opus-5-5\"]",
+    );
+    let error = err(&missing_sonnet);
+    assert!(error.contains("claude-sonnet-5-5"), "{error}");
+    assert!(
+        error.contains("not allowed by provider whitelist"),
+        "{error}"
+    );
+}
+
+#[test]
+fn provider_model_denylist_applies_across_providers() {
+    let config = Config::from_toml_str(&format!(
+        "{MIN}\n[global]\ndeny_models = [\"blocked-model\"]\n"
+    ))
+    .unwrap();
+    assert!(!config.model_allowed("openai", "blocked-model"));
+    assert!(!config.model_allowed("anthropic", "blocked-model"));
+    assert!(!config.model_allowed("openrouter", "blocked-model"));
+    assert!(config.model_allowed("openai", "allowed-model"));
+}
+
+#[test]
+fn provider_definitions_reject_duplicates_and_compatible_endpoints_without_urls() {
+    let duplicate = format!(
+        "{MIN}\n[[provider.definition]]\nname=\"x\"\nbackend=\"openai\"\n[[provider.definition]]\nname=\"x\"\nbackend=\"openai\"\n"
+    );
+    assert!(err(&duplicate).contains("provider `x` is defined twice"));
+    let missing_url =
+        format!("{MIN}\n[[provider.definition]]\nname=\"custom\"\nbackend=\"openai_compat\"\n");
+    assert!(err(&missing_url).contains("provider `custom`: openai_compat needs base_url"));
+}
+
+#[test]
 fn provider_priorities_default_positive_and_reject_zero() {
     let config = Config::from_toml_str(MIN).unwrap();
-    assert_eq!(config.providers.ollama_priority, 100);
-    assert_eq!(config.providers.openai_priority, 100);
-    assert_eq!(config.providers.openai_compat_priority, 100);
-    assert_eq!(config.providers.openrouter_priority, 100);
-    assert_eq!(config.providers.anthropic_priority, 100);
-    assert_eq!(config.providers.gemini_priority, 100);
-    assert_eq!(config.providers.mistral_priority, 100);
-    assert_eq!(config.providers.cortecs_priority, 100);
-    assert_eq!(config.providers.zenmux_priority, 100);
-    assert_eq!(config.providers.tensorx_priority, 100);
+    for provider in ["ollama", "openai", "anthropic", "gemini", "mistral"] {
+        assert_eq!(config.provider_priority(provider), 100);
+    }
+    assert!(config.provider_models("openai").is_empty());
+    assert_eq!(config.openrouter_priority(), 100);
 
-    for provider in [
-        "ollama",
-        "openai",
-        "openai_compat",
-        "openrouter",
-        "anthropic",
-        "gemini",
-        "mistral",
-        "cortecs",
-        "zenmux",
-        "tensorx",
+    for (name, backend) in [
+        ("ollama", "ollama"),
+        ("openai", "openai"),
+        ("anthropic", "anthropic"),
+        ("gemini", "gemini"),
+        ("mistral", "mistral"),
     ] {
-        let error = err(&format!("{MIN}\n[providers]\n{provider}_priority = 0\n"));
+        let error = err(&format!(
+            "{MIN}\n[[provider.definition]]\nname=\"{name}\"\nbackend=\"{backend}\"\npriority=0\n"
+        ));
         assert!(
-            error.contains(&format!("providers.{provider}_priority must be positive")),
+            error.contains(&format!("provider `{name}`: priority must be positive")),
             "{error}"
         );
     }
+    let nebius = Config::from_toml_str(&format!(
+        "{MIN}\n[[provider.definition]]\nname=\"nebius\"\nbackend=\"openai_compat\"\nbase_url=\"https://api.studio.nebius.com/v1\"\nenabled=false\n"
+    )).unwrap();
+    assert!(!nebius.provider_enabled("nebius"));
 }
 
 #[test]

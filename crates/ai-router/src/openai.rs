@@ -339,6 +339,8 @@ pub fn render_tools(conv: &Conversation) -> Vec<Value> {
 pub enum Event {
     Text(String),
     Reasoning(String),
+    /// Router-generated status text, distinct from model-provided reasoning.
+    Progress(String),
     /// A complete tool call (router id already assigned).
     ToolCall(ToolCall),
     Usage {
@@ -374,7 +376,13 @@ pub struct ChunkWriter {
     model: String,
     created: u64,
     reasoning_field: crate::config::ReasoningField,
+    citation_emitted: bool,
     tool_index: usize,
+}
+
+fn append_reasoning_content(delta: &mut Value, text: &str) {
+    let previous = delta["reasoning_content"].as_str().unwrap_or_default();
+    delta["reasoning_content"] = format!("{previous}{text}").into();
 }
 
 impl ChunkWriter {
@@ -388,6 +396,7 @@ impl ChunkWriter {
             model: model.to_owned(),
             created,
             reasoning_field,
+            citation_emitted: false,
             tool_index: 0,
         }
     }
@@ -408,27 +417,50 @@ impl ChunkWriter {
     pub fn chunk(&mut self, ev: &Event) -> Option<Value> {
         use crate::config::ReasoningField as R;
         Some(match ev {
-            Event::Text(t) => self.envelope(serde_json::json!({"content": t}), None, None),
+            Event::Text(t) => {
+                let mut delta = serde_json::json!({"content": t});
+                self.add_citation(&mut delta);
+                self.envelope(delta, None, None)
+            }
             Event::Reasoning(t) => {
                 let delta = match self.reasoning_field {
-                    R::ReasoningContent => serde_json::json!({"reasoning_content": t}),
-                    R::Reasoning => serde_json::json!({"reasoning": t}),
-                    R::Both => serde_json::json!({"reasoning": t, "reasoning_content": t}),
+                    R::Citation => {
+                        let mut delta = serde_json::json!({});
+                        self.add_citation(&mut delta);
+                        if delta.as_object().is_some_and(serde_json::Map::is_empty) {
+                            return None;
+                        }
+                        delta
+                    }
+                    R::Reasoning => serde_json::json!({"reasoning": t, "reasoning_content": t}),
                     R::None => return None,
                 };
+                self.envelope(delta, None, None)
+            }
+            Event::Progress(text) => {
+                let mut delta = serde_json::json!({});
+                match self.reasoning_field {
+                    R::Citation => {
+                        self.add_citation(&mut delta);
+                        append_reasoning_content(&mut delta, text);
+                    }
+                    R::Reasoning => {
+                        delta["reasoning"] = text.as_str().into();
+                        delta["reasoning_content"] = text.as_str().into();
+                    }
+                    R::None => return None,
+                }
                 self.envelope(delta, None, None)
             }
             Event::ToolCall(c) => {
                 let i = self.tool_index;
                 self.tool_index += 1;
-                self.envelope(
-                    serde_json::json!({"tool_calls": [{
-                        "index": i, "id": c.id, "type": "function",
-                        "function": {"name": c.name, "arguments": c.arguments}
-                    }]}),
-                    None,
-                    None,
-                )
+                let mut delta = serde_json::json!({"tool_calls": [{
+                    "index": i, "id": c.id, "type": "function",
+                    "function": {"name": c.name, "arguments": c.arguments}
+                }]});
+                self.add_citation(&mut delta);
+                self.envelope(delta, None, None)
             }
             Event::Usage {
                 prompt_tokens,
@@ -445,10 +477,19 @@ impl ChunkWriter {
         })
     }
 
+    fn add_citation(&mut self, delta: &mut Value) {
+        if self.reasoning_field == crate::config::ReasoningField::Citation && !self.citation_emitted
+        {
+            delta["reasoning_content"] = crate::prompts::citation_of_the_day().into();
+            self.citation_emitted = true;
+        }
+    }
+
     /// Builds a single non-streaming response from all events.
     pub fn complete(&self, events: &[Event]) -> Value {
         let mut text = String::new();
         let mut reasoning = String::new();
+        let mut progress = String::new();
         let mut calls = Vec::new();
         let mut finish = FinishReason::Stop;
         let mut usage =
@@ -457,6 +498,7 @@ impl ChunkWriter {
             match ev {
                 Event::Text(t) => text.push_str(t),
                 Event::Reasoning(t) => reasoning.push_str(t),
+                Event::Progress(t) => progress.push_str(t),
                 Event::ToolCall(c) => calls.push(serde_json::json!({
                     "id": c.id, "type": "function",
                     "function": {"name": c.name, "arguments": c.arguments}
@@ -481,11 +523,19 @@ impl ChunkWriter {
             }
         }
         use crate::config::ReasoningField as R;
-        if !reasoning.is_empty() {
+        if self.reasoning_field == R::Citation {
+            let citation = crate::prompts::citation_of_the_day();
+            message["reasoning_content"] = if progress.is_empty() {
+                citation
+            } else {
+                format!("{citation}\n{progress}")
+            }
+            .into();
+        } else if !reasoning.is_empty() || !progress.is_empty() {
+            reasoning.push_str(&progress);
             match self.reasoning_field {
-                R::ReasoningContent => message["reasoning_content"] = reasoning.into(),
-                R::Reasoning => message["reasoning"] = reasoning.into(),
-                R::Both => {
+                R::Citation => {}
+                R::Reasoning => {
                     message["reasoning"] = reasoning.clone().into();
                     message["reasoning_content"] = reasoning.into();
                 }
@@ -623,11 +673,12 @@ pub(crate) mod tests {
 
     #[test]
     fn chunks_follow_openai_shape_and_hide_reasoning_when_asked() {
-        let mut w = ChunkWriter::new("auto", ReasoningField::ReasoningContent);
+        let mut w = ChunkWriter::new("auto", ReasoningField::Reasoning);
         let c = w.chunk(&Event::Text("hi".into())).unwrap();
         assert_eq!(c["object"], "chat.completion.chunk");
         assert_eq!(c["choices"][0]["delta"]["content"], "hi");
         let c = w.chunk(&Event::Reasoning("hmm".into())).unwrap();
+        assert_eq!(c["choices"][0]["delta"]["reasoning"], "hmm");
         assert_eq!(c["choices"][0]["delta"]["reasoning_content"], "hmm");
         let c = w
             .chunk(&Event::ToolCall(ToolCall {
@@ -664,6 +715,36 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn citation_replaces_backend_reasoning_in_stream_and_response() {
+        let events = [
+            Event::Reasoning("private thought".into()),
+            Event::Text("answer".into()),
+            Event::Done(FinishReason::Stop),
+        ];
+        let response = ChunkWriter::new("auto", ReasoningField::Citation).complete(&events);
+        let reasoning = response["choices"][0]["message"]["reasoning_content"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(reasoning.contains(crate::prompts::CITATION_SOURCE));
+        assert!(!reasoning.contains("private thought"));
+        assert_eq!(response["choices"][0]["message"]["content"], "answer");
+
+        let mut writer = ChunkWriter::new("auto", ReasoningField::Citation);
+        let first = writer.chunk(&events[0]).unwrap();
+        assert!(
+            first["choices"][0]["delta"]["reasoning_content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(crate::prompts::CITATION_SOURCE)
+        );
+        assert!(
+            writer.chunk(&events[1]).unwrap()["choices"][0]["delta"]
+                .get("reasoning_content")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn every_finish_reason_has_its_wire_name() {
         for (reason, name) in [
             (FinishReason::Stop, "stop"),
@@ -683,9 +764,10 @@ pub(crate) mod tests {
             Event::Done(FinishReason::Stop),
         ];
         let cases = [
-            (ReasoningField::ReasoningContent, vec!["reasoning_content"]),
-            (ReasoningField::Reasoning, vec!["reasoning"]),
-            (ReasoningField::Both, vec!["reasoning", "reasoning_content"]),
+            (
+                ReasoningField::Reasoning,
+                vec!["reasoning", "reasoning_content"],
+            ),
             (ReasoningField::None, vec![]),
         ];
         for (field, keys) in cases {

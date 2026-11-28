@@ -53,21 +53,19 @@ pub struct Config {
     #[serde(default)]
     pub prompts: BTreeMap<String, String>,
     #[serde(default)]
-    pub providers: ProvidersConfig,
+    pub provider: ProviderSection,
+    #[serde(default)]
+    pub global: GlobalConfig,
 }
 
-/// Which JSON field carries backend reasoning to the client. Zed's
-/// OpenAI-compatible provider reads both `reasoning` (OpenRouter style) and
-/// `reasoning_content` (DeepSeek style) from streamed deltas, so the default is
-/// the DeepSeek-style one; other clients may prefer the other, hence
-/// configurable. `none` hides reasoning.
+/// Whether to show a daily citation, backend reasoning, or neither. The
+/// protocol field used for reasoning is handled internally by the router.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningField {
     #[default]
-    ReasoningContent,
+    Citation,
     Reasoning,
-    Both,
     /// Hide reasoning from the client completely.
     None,
 }
@@ -296,8 +294,6 @@ pub struct TierConfig {
 pub struct CloudConfig {
     /// Optional OpenAI-compatible hop after the cloud tier and before quota_fallback.
     pub openai_fallback: Option<OpenaiFallback>,
-    /// Optional OpenRouter model list, tried in order before the cloud tier.
-    pub openrouter: Option<OpenaiFallback>,
     pub quota_fallback: Option<QuotaFallback>,
 }
 
@@ -383,80 +379,104 @@ pub enum ProfileProvider {
     Mistral,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProvidersConfig {
-    #[serde(default = "d_true")]
-    pub ollama: bool,
-    #[serde(default = "d_provider_priority")]
-    pub ollama_priority: u32,
-    #[serde(default = "d_true")]
-    pub openai: bool,
-    #[serde(default = "d_provider_priority")]
-    pub openai_priority: u32,
-    #[serde(default = "d_true")]
-    pub openai_compat: bool,
-    #[serde(default = "d_provider_priority")]
-    pub openai_compat_priority: u32,
-    #[serde(default = "d_true")]
-    pub openrouter: bool,
-    #[serde(default = "d_provider_priority")]
-    pub openrouter_priority: u32,
-    #[serde(default = "d_true")]
-    pub anthropic: bool,
-    #[serde(default = "d_provider_priority")]
-    pub anthropic_priority: u32,
-    #[serde(default = "d_true")]
-    pub gemini: bool,
-    #[serde(default = "d_provider_priority")]
-    pub gemini_priority: u32,
-    #[serde(default = "d_true")]
-    pub mistral: bool,
-    #[serde(default = "d_provider_priority")]
-    pub mistral_priority: u32,
-    #[serde(default = "d_true")]
-    pub cortecs: bool,
-    #[serde(default = "d_provider_priority")]
-    pub cortecs_priority: u32,
-    #[serde(default = "d_true")]
-    pub zenmux: bool,
-    #[serde(default = "d_provider_priority")]
-    pub zenmux_priority: u32,
-    #[serde(default = "d_true")]
-    pub tensorx: bool,
-    #[serde(default = "d_provider_priority")]
-    pub tensorx_priority: u32,
-    /// Optional whitelist of exact model IDs per provider. Empty = all models allowed.
-    #[serde(default)]
-    pub models: BTreeMap<String, Vec<String>>,
-}
-
-impl Default for ProvidersConfig {
-    fn default() -> Self {
-        Self {
-            ollama: true,
-            ollama_priority: d_provider_priority(),
-            openai: true,
-            openai_priority: d_provider_priority(),
-            openai_compat: true,
-            openai_compat_priority: d_provider_priority(),
-            openrouter: true,
-            openrouter_priority: d_provider_priority(),
-            anthropic: true,
-            anthropic_priority: d_provider_priority(),
-            gemini: true,
-            gemini_priority: d_provider_priority(),
-            mistral: true,
-            mistral_priority: d_provider_priority(),
-            cortecs: true,
-            cortecs_priority: d_provider_priority(),
-            zenmux: true,
-            zenmux_priority: d_provider_priority(),
-            tensorx: true,
-            tensorx_priority: d_provider_priority(),
-            models: BTreeMap::new(),
+impl ProfileProvider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProfileProvider::Openai => "openai",
+            ProfileProvider::Anthropic => "anthropic",
+            ProfileProvider::Mistral => "mistral",
         }
     }
+}
+
+/// One `[[provider.definition]]` entry: the single place holding a provider's
+/// enable switch, priority, endpoint and model allowlist. Built-in providers
+/// (openai, anthropic, gemini, mistral, ollama, openrouter) may omit optional
+/// endpoint details when defaults exist.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderDefinition {
+    pub name: String,
+    #[serde(default = "d_true")]
+    pub enabled: bool,
+    #[serde(default = "d_provider_priority")]
+    pub priority: u32,
+    pub backend: BackendKind,
+    /// Required for `openai_compat` definitions other than `openrouter`, whose
+    /// endpoint defaults to the OpenRouter API.
+    pub base_url: Option<String>,
+    pub api_key_env: Option<String>,
+    pub api_key: Option<String>,
+    /// Ollama base URLs, tried in order.
+    #[serde(default)]
+    pub hosts: Vec<String>,
+    /// Optional model allowlist; empty means every model the provider offers.
+    #[serde(default)]
+    pub models: Vec<String>,
+    /// Provider-local model aliases, selected as `<provider>.<alias>`.
+    #[serde(default)]
+    pub aliases: BTreeMap<String, String>,
+    pub num_ctx: Option<u32>,
+    pub effort: Option<String>,
+    pub max_tokens: Option<u32>,
+}
+
+impl ProviderDefinition {
+    /// The endpoint URL: the configured one, or the OpenRouter default for the
+    /// `openrouter` definition.
+    pub fn endpoint_url(&self) -> &str {
+        match &self.base_url {
+            Some(url) => url,
+            None => match self.backend {
+                BackendKind::Openai => OPENAI_BASE_URL,
+                BackendKind::OpenaiCompat if self.name == "openrouter" => OPENROUTER_BASE_URL,
+                BackendKind::Anthropic => ANTHROPIC_BASE_URL,
+                BackendKind::Gemini => GEMINI_BASE_URL,
+                BackendKind::Mistral => MISTRAL_BASE_URL,
+                BackendKind::Ollama | BackendKind::OpenaiCompat => "",
+            },
+        }
+    }
+
+    pub fn api_key_env(&self) -> Option<&str> {
+        self.api_key_env.as_deref().or_else(|| match self.backend {
+            BackendKind::Openai => Some("OPENAI_API_KEY"),
+            BackendKind::OpenaiCompat if self.name == "openrouter" => Some("OPENROUTER_API_KEY"),
+            BackendKind::Anthropic => Some("ANTHROPIC_API_KEY"),
+            BackendKind::Gemini => Some("GEMINI_API_KEY"),
+            BackendKind::Mistral => Some("MISTRAL_API_KEY"),
+            BackendKind::Ollama | BackendKind::OpenaiCompat => None,
+        })
+    }
+
+    /// Resolves an alias, or accepts a model ID directly when permitted.
+    pub fn resolve_model<'a>(&'a self, requested: &'a str) -> Option<std::borrow::Cow<'a, str>> {
+        if let Some(model) = self.aliases.get(requested) {
+            return Some(std::borrow::Cow::Borrowed(model));
+        }
+        (self.models.is_empty()
+            || self
+                .models
+                .iter()
+                .any(|allowed| model_matches(allowed, requested)))
+        .then_some(std::borrow::Cow::Borrowed(requested))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct GlobalConfig {
+    #[serde(default)]
+    pub deny_models: Vec<String>,
+}
+
+/// The `[[provider.definition]]` list: every provider, built-in or not, is
+/// declared here with its own `enabled`, `priority` and `models`.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderSection {
+    #[serde(default)]
+    pub definition: Vec<ProviderDefinition>,
 }
 
 fn d_true() -> bool {
@@ -466,6 +486,12 @@ fn d_true() -> bool {
 fn d_provider_priority() -> u32 {
     100
 }
+
+const OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
+const ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com/v1";
+const GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
+const MISTRAL_BASE_URL: &str = "https://api.mistral.ai/v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -479,7 +505,7 @@ pub struct StageConfig {
     pub name: String,
     pub tier: Tier,
     pub model: String,
-    #[serde(default = "d_passthrough")]
+    #[serde(default = "d_prompt")]
     pub prompt: String,
     #[serde(default)]
     pub input: InputMode,
@@ -499,7 +525,7 @@ pub struct StageConfig {
     pub guard: Option<Guard>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileConfig {
     pub name: String,
@@ -511,6 +537,38 @@ pub struct ProfileConfig {
     pub tasks: Vec<Task>,
     #[serde(default)]
     pub stages: Vec<StageConfig>,
+    /// Inline settings for a profile with exactly one stage.
+    pub tier: Option<Tier>,
+    pub model: Option<String>,
+    pub prompt: Option<String>,
+    pub input: Option<InputMode>,
+    pub tools: Option<bool>,
+    pub effort: Option<String>,
+    pub temperature: Option<f32>,
+    pub num_ctx: Option<u32>,
+    pub keep_alive: Option<String>,
+    pub timeout_seconds: Option<u64>,
+    pub on_error: Option<OnError>,
+    pub provider: Option<ProfileProvider>,
+    pub guard: Option<Guard>,
+}
+
+impl ProfileConfig {
+    fn has_inline_stage(&self) -> bool {
+        self.tier.is_some()
+            || self.model.is_some()
+            || self.prompt.is_some()
+            || self.input.is_some()
+            || self.tools.is_some()
+            || self.effort.is_some()
+            || self.temperature.is_some()
+            || self.num_ctx.is_some()
+            || self.keep_alive.is_some()
+            || self.timeout_seconds.is_some()
+            || self.on_error.is_some()
+            || self.provider.is_some()
+            || self.guard.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -681,8 +739,8 @@ fn d_quota_cooldown() -> u64 {
 fn d_gemini_dialect() -> Dialect {
     Dialect::Gemini
 }
-fn d_passthrough() -> String {
-    prompts::PASSTHROUGH.into()
+fn d_prompt() -> String {
+    prompts::CITATION.into()
 }
 fn d_stage_tools() -> bool {
     true
@@ -733,121 +791,161 @@ impl Config {
     }
 
     pub fn from_toml_str(text: &str) -> Result<Config, ConfigError> {
-        let cfg: Config = toml::from_str(text)?;
+        let mut cfg: Config = toml::from_str(text)?;
+        cfg.normalize_single_stage_profiles()?;
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    fn normalize_single_stage_profiles(&mut self) -> Result<(), ConfigError> {
+        for profile in &mut self.profiles {
+            if !profile.has_inline_stage() {
+                continue;
+            }
+            if !profile.stages.is_empty() {
+                return invalid(format!(
+                    "profile `{}` cannot combine inline stage settings with `[[profiles.stages]]`",
+                    profile.name
+                ));
+            }
+            let (Some(tier), Some(model)) = (profile.tier, profile.model.take()) else {
+                return invalid(format!(
+                    "profile `{}` inline stage settings require both `tier` and `model`",
+                    profile.name
+                ));
+            };
+            profile.stages.push(StageConfig {
+                name: profile.name.clone(),
+                tier,
+                model,
+                prompt: profile.prompt.take().unwrap_or_else(d_prompt),
+                input: profile.input.take().unwrap_or_default(),
+                tools: profile.tools.take().unwrap_or_else(d_stage_tools),
+                effort: profile.effort.take(),
+                temperature: profile.temperature.take(),
+                num_ctx: profile.num_ctx.take(),
+                keep_alive: profile.keep_alive.take(),
+                timeout_seconds: profile
+                    .timeout_seconds
+                    .take()
+                    .unwrap_or_else(d_stage_timeout),
+                on_error: profile.on_error.take().unwrap_or_default(),
+                provider: profile.provider.take(),
+                guard: profile.guard.take(),
+            });
+            profile.tier = None;
+        }
+        Ok(())
     }
 
     pub fn tier(&self, tier: Tier) -> Option<&TierConfig> {
         self.tiers.iter().find(|t| t.name == tier)
     }
 
-    /// Check if a provider is enabled in the config.
-    pub fn provider_enabled(&self, kind: BackendKind) -> bool {
-        match kind {
-            BackendKind::Ollama => self.providers.ollama,
-            BackendKind::Openai => self.providers.openai,
-            BackendKind::OpenaiCompat => self.providers.openai_compat,
-            BackendKind::Anthropic => self.providers.anthropic,
-            BackendKind::Gemini => self.providers.gemini,
-            BackendKind::Mistral => self.providers.mistral,
-        }
+    /// The definition named `name`, if the config declares one.
+    pub fn provider(&self, name: &str) -> Option<&ProviderDefinition> {
+        self.provider.definition.iter().find(|d| d.name == name)
     }
 
-    /// Provider priority for a backend. Lower values are preferred.
-    pub fn provider_priority(&self, kind: BackendKind) -> u32 {
-        match kind {
-            BackendKind::Ollama => self.providers.ollama_priority,
-            BackendKind::Openai => self.providers.openai_priority,
-            BackendKind::OpenaiCompat => self.providers.openai_compat_priority,
-            BackendKind::Anthropic => self.providers.anthropic_priority,
-            BackendKind::Gemini => self.providers.gemini_priority,
-            BackendKind::Mistral => self.providers.mistral_priority,
-        }
+    /// Whether the provider named `name` is enabled. Providers without a
+    /// definition default to enabled.
+    pub fn provider_enabled(&self, name: &str) -> bool {
+        self.provider(name).is_none_or(|d| d.enabled)
     }
 
-    /// Priority for a known compatible host; specific provider values override the generic one.
+    /// Priority of the provider named `name`. Lower values are preferred.
+    pub fn provider_priority(&self, name: &str) -> u32 {
+        self.provider(name)
+            .map_or_else(d_provider_priority, |d| d.priority)
+    }
+
+    /// The model allowlist of the provider named `name`; empty = no restriction.
+    pub fn provider_models(&self, name: &str) -> &[String] {
+        self.provider(name).map_or(&[], |d| d.models.as_slice())
+    }
+
+    /// The `openai_compat` definition serving `host`, matched by endpoint URL.
+    fn compat_definition(&self, host: &str) -> Option<&ProviderDefinition> {
+        let host = reqwest::Url::parse(host)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+            .unwrap_or_else(|| host.to_ascii_lowercase());
+        self.provider.definition.iter().find(|d| {
+            d.backend == BackendKind::OpenaiCompat
+                && reqwest::Url::parse(d.endpoint_url())
+                    .ok()
+                    .and_then(|u| u.host_str().map(str::to_owned))
+                    .is_some_and(|h| h.eq_ignore_ascii_case(&host))
+        })
+    }
+
+    /// Priority for an OpenAI-compatible host: its definition's priority when
+    /// one is declared, otherwise the default.
     pub fn compat_host_priority(&self, host: &str) -> u32 {
-        let host = host.to_ascii_lowercase();
-        if host.contains("cortecs") {
-            self.providers.cortecs_priority
-        } else if host.contains("zenmux") {
-            self.providers.zenmux_priority
-        } else if host.contains("tensorx") {
-            self.providers.tensorx_priority
-        } else {
-            self.providers.openai_compat_priority
-        }
+        self.compat_definition(host)
+            .map_or_else(d_provider_priority, |d| d.priority)
     }
 
     /// Priority for a profile provider. Lower values are preferred.
     pub fn profile_provider_priority(&self, provider: ProfileProvider) -> u32 {
-        match provider {
-            ProfileProvider::Openai => self.providers.openai_priority,
-            ProfileProvider::Anthropic => self.providers.anthropic_priority,
-            ProfileProvider::Mistral => self.providers.mistral_priority,
-        }
+        self.provider_priority(provider.as_str())
     }
 
-    /// Check if an OpenAI-compatible host (Cortecs, ZenMux, TensorX) is enabled.
+    /// Check if an OpenAI-compatible host is enabled: true unless a definition
+    /// for its endpoint disables it.
     pub fn compat_host_enabled(&self, host: &str) -> bool {
-        let host = host.to_ascii_lowercase();
-        self.providers.openai_compat
-            && if host.contains("cortecs") {
-                self.providers.cortecs
-            } else if host.contains("zenmux") {
-                self.providers.zenmux
-            } else if host.contains("tensorx") {
-                self.providers.tensorx
-            } else {
-                true
-            }
+        self.compat_definition(host).is_none_or(|d| d.enabled)
     }
 
     /// Model whitelist check for an OpenAI-compatible host.
     pub fn compat_model_allowed(&self, host: &str, model: &str) -> bool {
-        let host = host.to_ascii_lowercase();
-        self.model_allowed("openai_compat", model)
-            && if host.contains("cortecs") {
-                self.model_allowed("cortecs", model)
-            } else if host.contains("zenmux") {
-                self.model_allowed("zenmux", model)
-            } else if host.contains("tensorx") {
-                self.model_allowed("tensorx", model)
-            } else {
-                true
-            }
+        self.compat_definition(host)
+            .is_none_or(|d| self.model_allowed(&d.name, model))
     }
 
     pub fn profile_provider_enabled(&self, provider: ProfileProvider) -> bool {
-        match provider {
-            ProfileProvider::Openai => self.providers.openai,
-            ProfileProvider::Anthropic => self.providers.anthropic,
-            ProfileProvider::Mistral => self.providers.mistral,
-        }
+        self.provider_enabled(provider.as_str())
     }
 
     pub fn profile_model_allowed(&self, provider: ProfileProvider, model: &str) -> bool {
-        let provider = match provider {
-            ProfileProvider::Openai => "openai",
-            ProfileProvider::Anthropic => "anthropic",
-            ProfileProvider::Mistral => "mistral",
-        };
-        self.model_allowed(provider, model)
+        self.model_allowed(provider.as_str(), model)
     }
 
-    /// Check if OpenRouter is enabled.
+    /// Whether an `openrouter` definition is configured and enabled.
     pub fn openrouter_enabled(&self) -> bool {
-        self.providers.openrouter
+        self.provider("openrouter").is_some_and(|d| d.enabled)
+    }
+
+    pub fn openrouter_priority(&self) -> u32 {
+        self.provider("openrouter")
+            .map_or_else(d_provider_priority, |d| d.priority)
+    }
+
+    /// OpenRouter's definition, including disabled entries (used to construct
+    /// explicit skipped attempts).
+    pub fn openrouter_definition(&self) -> Option<&ProviderDefinition> {
+        self.provider("openrouter")
+    }
+
+    /// The enabled `openrouter` definition; automatic routing needs one.
+    pub fn openrouter(&self) -> Option<&ProviderDefinition> {
+        self.openrouter_definition().filter(|d| d.enabled)
     }
 
     /// Whether `model` is allowed for the provider named `provider`.
-    /// An absent or empty whitelist allows every model.
+    /// Global denials take precedence over per-provider whitelists.
     pub fn model_allowed(&self, provider: &str, model: &str) -> bool {
-        match self.providers.models.get(provider) {
-            Some(list) if !list.is_empty() => list.iter().any(|p| model_matches(p, model)),
-            _ => true,
-        }
+        !self
+            .global
+            .deny_models
+            .iter()
+            .any(|denied| model_matches(denied, model))
+            && self.model_whitelisted(provider, model)
+    }
+
+    fn model_whitelisted(&self, provider: &str, model: &str) -> bool {
+        let list = self.provider_models(provider);
+        list.is_empty() || list.iter().any(|allowed| model_matches(allowed, model))
     }
 
     /// Whether `model` is allowed for a backend kind (uses the backend's name).
@@ -870,30 +968,78 @@ impl Config {
                 self.server.listen
             ));
         }
-        if self.tiers.is_empty() {
-            return invalid("at least one [[tiers]] entry is required");
-        }
+
         let mut seen = HashSet::new();
         for t in &self.tiers {
             if !seen.insert(t.name) {
                 return invalid(format!("tier `{}` is defined twice", t.name));
             }
-            validate_tier(t)?;
+            validate_tier(t, self.provider("ollama"))?;
         }
-        for (provider, priority) in [
-            ("ollama", self.providers.ollama_priority),
-            ("openai", self.providers.openai_priority),
-            ("openai_compat", self.providers.openai_compat_priority),
-            ("openrouter", self.providers.openrouter_priority),
-            ("anthropic", self.providers.anthropic_priority),
-            ("gemini", self.providers.gemini_priority),
-            ("mistral", self.providers.mistral_priority),
-            ("cortecs", self.providers.cortecs_priority),
-            ("zenmux", self.providers.zenmux_priority),
-            ("tensorx", self.providers.tensorx_priority),
-        ] {
-            if priority == 0 {
-                return invalid(format!("providers.{provider}_priority must be positive"));
+        let mut seen_providers = HashSet::new();
+        if self.tiers.is_empty()
+            && !self.provider.definition.iter().any(|provider| {
+                provider.backend == BackendKind::Ollama && !provider.hosts.is_empty()
+            })
+        {
+            return invalid("at least one [[tiers]] entry or Ollama provider host is required");
+        }
+        for d in &self.provider.definition {
+            if d.name.trim().is_empty() {
+                return invalid("provider.definition needs a name");
+            }
+            if !seen_providers.insert(d.name.clone()) {
+                return invalid(format!("provider `{}` is defined twice", d.name));
+            }
+            if d.priority == 0 {
+                return invalid(format!("provider `{}`: priority must be positive", d.name));
+            }
+            if d.backend == BackendKind::Ollama {
+                for host in &d.hosts {
+                    if !is_http_url(host) {
+                        return invalid(format!(
+                            "provider `{}`: host `{host}` must start with http:// or https://",
+                            d.name
+                        ));
+                    }
+                }
+                if d.enabled && d.hosts.is_empty() && self.tier(Tier::Local).is_none() {
+                    return invalid(format!(
+                        "provider `{}`: enabled Ollama needs hosts or a local [[tiers]] entry",
+                        d.name
+                    ));
+                }
+            }
+            if d.backend == BackendKind::OpenaiCompat && !is_http_url(d.endpoint_url()) {
+                return invalid(format!(
+                    "provider `{}`: openai_compat needs base_url = \"https://...\"",
+                    d.name
+                ));
+            }
+            if d.name == "openrouter" && d.models.is_empty() {
+                return invalid("provider `openrouter`: models must not be empty");
+            }
+            for (alias, model) in &d.aliases {
+                if alias.trim().is_empty() || alias.contains('/') {
+                    return invalid(format!(
+                        "provider `{}`: aliases must be non-empty names without `/`",
+                        d.name
+                    ));
+                }
+                if model.trim().is_empty() {
+                    return invalid(format!(
+                        "provider `{}`: alias `{alias}` must point to a model",
+                        d.name
+                    ));
+                }
+                if !d.models.is_empty()
+                    && !d.models.iter().any(|allowed| model_matches(allowed, model))
+                {
+                    return invalid(format!(
+                        "provider `{}`: alias `{alias}` targets `{model}`, which is not in models",
+                        d.name
+                    ));
+                }
             }
         }
         if self.coverage.attempts_per_rung == 0 {
@@ -937,7 +1083,7 @@ impl Config {
         match estimator.model {
             TimeoutEstimatorModel::Haiku55 if !has_anthropic_endpoint => {
                 return invalid(
-                    "router.timeout_estimator.model = `claude-haiku-5-5` requires an Anthropic cloud tier or quota fallback",
+                    "router.timeout_estimator.model = `claude-haiku-5-5` requires an Anthropic cloud tier or fallback",
                 );
             }
             TimeoutEstimatorModel::Nemotron35Lightning
@@ -961,14 +1107,7 @@ impl Config {
                 return invalid("cloud.openai_fallback.models must not be empty");
             }
         }
-        if let Some(or) = self.cloud.as_ref().and_then(|c| c.openrouter.as_ref()) {
-            if !is_http_url(&or.base_url) {
-                return invalid("cloud.openrouter.base_url must start with http:// or https://");
-            }
-            if or.models.is_empty() {
-                return invalid("cloud.openrouter.models must not be empty");
-            }
-        }
+
         if let Some(qf) = self.cloud.as_ref().and_then(|c| c.quota_fallback.as_ref()) {
             if qf.backend == BackendKind::Ollama {
                 return invalid(
@@ -985,8 +1124,8 @@ impl Config {
             }
         }
         for (key, value) in &self.prompts {
-            if key == prompts::PASSTHROUGH {
-                return invalid("prompts.passthrough is reserved");
+            if key == prompts::PASSTHROUGH || key == prompts::CITATION {
+                return invalid(format!("prompts.{key} is reserved"));
             }
             if value.trim().is_empty() {
                 return invalid(format!("prompts.{key} is empty"));
@@ -1130,10 +1269,11 @@ impl Config {
                 "{at}: the first stage has no previous output, use input = \"request\""
             ));
         }
-        if s.prompt == prompts::PASSTHROUGH {
+        if s.prompt == prompts::PASSTHROUGH || s.prompt == prompts::CITATION {
             if idx != 0 || s.input != InputMode::Request {
                 return invalid(format!(
-                    "{at}: prompt = \"passthrough\" forwards the conversation, so it is only valid on the first stage with input = \"request\""
+                    "{at}: prompt = \"{}\" forwards the conversation, so it is only valid on the first stage with input = \"request\"",
+                    s.prompt
                 ));
             }
         } else if self.prompt_template(&s.prompt).is_none() {
@@ -1145,6 +1285,19 @@ impl Config {
 
         if s.provider.is_some() && s.tier != Tier::Cloud {
             return invalid(format!("{at}: provider override requires tier = \"cloud\""));
+        }
+        if let Some(provider) = s.provider {
+            let provider_name = match provider {
+                ProfileProvider::Openai => "openai",
+                ProfileProvider::Anthropic => "anthropic",
+                ProfileProvider::Mistral => "mistral",
+            };
+            if !self.model_whitelisted(provider_name, &s.model) {
+                return invalid(format!(
+                    "{at}: model `{}` is not allowed by provider whitelist `{provider_name}`",
+                    s.model
+                ));
+            }
         }
         if s.provider == Some(ProfileProvider::Anthropic)
             && !self
@@ -1184,16 +1337,21 @@ fn is_http_url(s: &str) -> bool {
     }
 }
 
-fn validate_tier(t: &TierConfig) -> Result<(), ConfigError> {
+fn validate_tier(
+    t: &TierConfig,
+    ollama_provider: Option<&ProviderDefinition>,
+) -> Result<(), ConfigError> {
     let n = t.name;
-    if t.models.is_empty() {
+    if t.backend != BackendKind::Ollama && t.models.is_empty() {
         return invalid(format!("tier `{n}`: models must not be empty"));
     }
     match t.backend {
         BackendKind::Ollama => {
-            if t.hosts.is_empty() {
+            if t.hosts.is_empty()
+                && ollama_provider.is_none_or(|provider| provider.hosts.is_empty())
+            {
                 return invalid(format!(
-                    "tier `{n}`: ollama backend needs hosts = [\"http://host:11434\", ...]"
+                    "tier `{n}`: Ollama hosts must be set on the tier or its provider definition"
                 ));
             }
             for h in &t.hosts {

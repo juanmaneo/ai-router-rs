@@ -91,33 +91,36 @@ pub fn parse_fim(prompt: &str, suffix_field: Option<&str>) -> Fim {
             marks.push((m.0, m.1, false));
         }
         marks.sort_by_key(|m| m.0);
-        let segment = |start_pos: usize| -> String {
-            let Some(&(pos, len, _)) = marks.iter().find(|m| m.0 == start_pos) else {
-                return String::new();
-            };
-            let begin = pos + len;
-            let end = marks
-                .iter()
-                .map(|m| m.0)
-                .filter(|e| *e > pos)
-                .min()
-                .unwrap_or(prompt.len());
-            let mut seg = &prompt[begin..end];
-            if f.padded {
-                seg = seg.strip_prefix(' ').unwrap_or(seg);
-                seg = seg.strip_suffix(' ').unwrap_or(seg);
-            }
-            seg.to_owned()
-        };
         return Fim {
-            prefix: segment(p),
-            suffix: segment(s),
+            prefix: segment(prompt, &marks, p, f.padded),
+            suffix: segment(prompt, &marks, s, f.padded),
         };
     }
     Fim {
         prefix: prompt.to_owned(),
         suffix: String::new(),
     }
+}
+
+/// The text between `start_pos`'s marker and the next marker (or the end of the
+/// prompt). A `start_pos` that is not a marker yields an empty segment.
+fn segment(prompt: &str, marks: &[(usize, usize, bool)], start_pos: usize, padded: bool) -> String {
+    let Some(&(pos, len, _)) = marks.iter().find(|m| m.0 == start_pos) else {
+        return String::new();
+    };
+    let begin = pos + len;
+    let end = marks
+        .iter()
+        .map(|m| m.0)
+        .filter(|e| *e > pos)
+        .min()
+        .unwrap_or(prompt.len());
+    let mut seg = &prompt[begin..end];
+    if padded {
+        seg = seg.strip_prefix(' ').unwrap_or(seg);
+        seg = seg.strip_suffix(' ').unwrap_or(seg);
+    }
+    seg.to_owned()
 }
 
 #[derive(Debug, Deserialize)]
@@ -465,5 +468,26 @@ mod tests {
         .unwrap();
         assert_eq!(r.prompt_text(), "ab");
         assert_eq!(r.stops(), ["x"]);
+    }
+
+    #[test]
+    fn a_segment_start_that_is_not_a_marker_is_empty() {
+        // parse_fim only asks for the two marker positions it found, so this
+        // branch is defensive; the helper is what makes it reachable.
+        assert_eq!(segment("abc", &[], 0, false), "");
+        assert_eq!(segment("abc", &[(0, 1, true)], 9, true), "");
+        // and the normal path still takes the text up to the next marker
+        assert_eq!(
+            segment("aXbY", &[(0, 1, true), (2, 1, false)], 0, false),
+            "X"
+        );
+        assert_eq!(
+            segment("aXbY", &[(0, 1, true), (2, 1, false)], 2, false),
+            "Y"
+        );
+        assert_eq!(
+            segment(" a b ", &[(0, 1, true), (4, 1, false)], 0, true),
+            "a b"
+        );
     }
 }

@@ -9,6 +9,9 @@ use serde_json::{Value, json};
 fn native_config(local: &str, cloud: &str, gemini: &str) -> String {
     format!(
         r#"
+[server]
+reasoning_field = "reasoning"
+
 [router]
 log_decisions = ""
 breaker_failures = 1

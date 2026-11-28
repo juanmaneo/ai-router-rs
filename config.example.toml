@@ -1,19 +1,21 @@
 # ai-router example configuration. Copy to ~/.ai-router-rs/config.toml
 # (or pass --config). See the README for how routing works.
 #
-# `auto` uses GPT-6 Luna, with Claude Haiku 5.5 as its quota/outage fallback.
-# `cycle` is a second auto mode that round-robins across local Ollama
-# (`qwen3.6:35b-a3b`) and OpenRouter (`openrouter/free`, `~z-ai/glm-flash-latest`,
+# `auto` uses GPT-6 Luna, with Claude Haiku 5.5 as its configured fallback.
+# `cycle` is a second auto mode that round-robins across installed local Ollama
+# models and OpenRouter (`openrouter/free`, `~z-ai/glm-flash-latest`,
 # `openai/gpt-6-luna`, `anthropic/claude-haiku-5.5`), falling back to the next on error.
 # Opus and Sonnet are available only through their explicit profiles below.
+# Explicit provider selection uses `<provider>.<alias>`; e.g. `openai.luna` and
+# `openrouter.luna` can point at the same underlying model without ambiguity.
 
 [server]
 listen = "127.0.0.1:8787"
 # Optional bearer token. Unset = any bearer is accepted (Zed still wants a dummy key).
 # auth_token = "change-me"
 # Which JSON field carries backend reasoning to the client:
-# "reasoning_content" (default) | "reasoning" | "both" | "none" (hide it)
-reasoning_field = "reasoning_content"
+# "citation" (default) | "reasoning" | "none" (hide it)
+reasoning_field = "none"
 
 [router]
 # Scoring weights that pick the minimum tier for an `auto` request, in-process
@@ -52,8 +54,8 @@ provider = "anthropic"
 model = "claude-haiku-5-5"
 # ---------------------------------------------------------------- tiers
 
-# GPT-6 Luna is the primary cloud model. `openai` is OpenAI's own API;
-# `openai_compat` is for other Chat-Completions hosts (Cortecs, ZenMux, TensorX).
+# Enablement, priority, endpoint and model allowlists are configured uniformly
+# through [[provider.definition]]. Tiers below define routing roles and settings.
 [[tiers]]
 name = "cloud"
 backend = "openai"
@@ -62,30 +64,6 @@ base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"
 models = ["gpt-6-luna"]
 
-# OpenAI-compatible hosts, each disabled with [providers] <name> = false.
-# Uncomment the ones you use; every tier needs its own name.
-# [[tiers]]
-# name = "cortecs"
-# backend = "openai_compat"
-# base_url = "https://api.cortecs.ai/v1"
-# api_key_env = "CORTECS_API_KEY"
-# models = ["gpt-6-luna"]
-
-# [[tiers]]
-# name = "zenmux"
-# backend = "openai_compat"
-# base_url = "https://zenmux.ai/api/v1"
-# api_key_env = "ZENMUX_API_KEY"
-# models = ["gpt-6-luna"]
-
-# [[tiers]]
-# name = "tensorx"
-# backend = "openai_compat"
-# base_url = "https://api.tensorx.ai/v1"
-# api_key_env = "TENSORX_API_KEY"
-# models = ["gpt-6-luna"]
-
-# fallback: GPT-6 Luna -> Claude Haiku 5.5.
 [cloud.quota_fallback]
 backend = "anthropic"
 base_url = "https://api.anthropic.com/v1"
@@ -95,77 +73,100 @@ models = ["claude-haiku-5-5"]
 effort = "medium"
 prompt_cache = "5m"
 
-# anthropic_tokens_per_month = 20000000   # optional router-side budget (in memory)
+# This default enables only OpenAI, Anthropic and Gemini.
+[[provider.definition]]
+name = "ollama"
+enabled = false
+priority = 100
+backend = "ollama"
+hosts = ["http://127.0.0.1:11434"]
 
-# Per-provider switches, routing priorities, and model whitelists. Lower positive
-# priorities are preferred; ties keep the existing routing order. Quota fallbacks
-# remain behind their primary failure gate. This example enables only the listed
-# OpenAI, Anthropic, and Gemini models; change these values to enable other providers.
-[providers]
-ollama = false
-ollama_priority = 100
-openai = true
-openai_priority = 100
-openai_compat = false
-openai_compat_priority = 100
-openrouter = false
-openrouter_priority = 100
-anthropic = true
-anthropic_priority = 100
-gemini = true
-gemini_priority = 100
-mistral = false
-mistral_priority = 100
-cortecs = false
-cortecs_priority = 100
-zenmux = false
-zenmux_priority = 100
-tensorx = false
-tensorx_priority = 100
+[[provider.definition]]
+name = "gemini"
+enabled = true
+priority = 200
+backend = "gemini"
 
-[providers.models]
-openai = ["gpt-6-luna"]
-anthropic = ["claude-haiku-5-5"]
-gemini = ["gemini-4-hydrogen"]
-# To restrict Nebius, add: openai_compat = ["<model-id-from-Nebius-catalog>"]
+[[provider.definition]]
+name = "openai"
+enabled = true
+priority = 300
+backend = "openai"
+aliases = { luna = "gpt-6-luna" }
 
-# Nebius OpenAI-compatible API (disabled by default). To enable, set
-# openai_compat = true above, provide NEBIUS_API_KEY, replace the model ID with
-# one from the Nebius catalog, and uncomment this tier. This uses the existing
-# openai_compat backend; no Rust provider implementation is needed.
-# [[tiers]]
-# name = "remote"
-# backend = "openai_compat"
-# base_url = "https://api.studio.nebius.com/v1/"
-# api_key_env = "NEBIUS_API_KEY"
-# models = ["<model-id-from-Nebius-catalog>"]
+[[provider.definition]]
+name = "anthropic"
+enabled = true
+priority = 400
+backend = "anthropic"
+models = ["claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5"]
+aliases = { luna = "claude-haiku-5-5", haiku = "claude-haiku-5-5" }
 
-# OpenRouter, tried in order before the cloud tier above. Any failure moves to the
-# next model. Needs OPENROUTER_API_KEY. Uncomment to enable.
-# [cloud.openrouter]
-# base_url = "https://openrouter.ai/api/v1"
-# api_key_env = "OPENROUTER_API_KEY"
-# models = [
-#   "openrouter/free",
-#   "~z-ai/glm-flash-latest",
-#   "openai/gpt-6-luna",
-#   "anthropic/claude-haiku-5.5",
-#   "google/gemini-4-hydrogen",
-# ]
+[[provider.definition]]
+name = "mistral"
+enabled = false
+priority = 500
+backend = "mistral"
 
-# Local-first draft for `auto`, only on a machine with an NVIDIA GPU and the model
-# installed (`ollama pull qwen3.6:35b-a3b`). Uncomment to enable.
-# [[tiers]]
-# name = "local"
-# backend = "ollama"
-# hosts = ["http://127.0.0.1:11434"]
-# models = ["qwen3.6:35b-a3b"]
+# OpenAI-compatible providers need their own URL definition. Nebius is off by
+# default; change enabled and replace the model placeholder to use it.
+[[provider.definition]]
+name = "nebius"
+enabled = false
+priority = 999
+backend = "openai_compat"
+base_url = "https://api.studio.nebius.com/v1/"
+api_key_env = "NEBIUS_API_KEY"
+models = ["<model-id-from-Nebius-catalog>"]
+
+# Optional OpenAI-compatible endpoints; add a model list to restrict each one.
+[[provider.definition]]
+name = "cortecs"
+enabled = false
+priority = 1000
+backend = "openai_compat"
+base_url = "https://api.cortecs.ai/v1"
+api_key_env = "CORTECS_API_KEY"
+
+[[provider.definition]]
+name = "zenmux"
+enabled = false
+priority = 2000
+backend = "openai_compat"
+base_url = "https://zenmux.ai/api/v1"
+api_key_env = "ZENMUX_API_KEY"
+
+[[provider.definition]]
+name = "tensorx"
+enabled = false
+priority = 3000
+backend = "openai_compat"
+base_url = "https://api.tensorx.ai/v1"
+api_key_env = "TENSORX_API_KEY"
+
+# OpenRouter is disabled by default. No base_url is needed.
+[[provider.definition]]
+name = "openrouter"
+enabled = false
+priority = 4000
+backend = "openai_compat"
+api_key_env = "OPENROUTER_API_KEY"
+aliases = { luna = "openai/gpt-6-luna", haiku = "anthropic/claude-haiku-5.5" }
+models = [
+  "openrouter/free",
+  "~z-ai/glm-flash-latest",
+  "openai/gpt-6-luna",
+  "anthropic/claude-haiku-5.5",
+  "google/gemini-4-hydrogen",
+]
+
 
 # ------------------------------------------------------- profiles / pipelines
-# A profile maps a kind of request (language and/or task) to an ordered list of
-# stages. Every stage runs in order and passes its output to the next. Profiles
-# can also be selected explicitly with the model id `profile/<name>`. OpenAI
-# stages use the official API unless [cloud.openai_fallback] overrides it.
+# A profile maps a kind of request (language and/or task) to one stage, configured
+# directly on [[profiles]], or a multi-stage pipeline under [[profiles.stages]].
+# Pipeline stages run in order and pass output to the next. Profiles can also be
+# selected explicitly with `profile/<name>`. OpenAI stages use the official API
+# unless [cloud.openai_fallback] overrides it.
 #
 # Selection: explicit id > task "docs" > language + task > normal routing.
 # Earlier stages are internal text steps; if the final stage is skipped, the last
@@ -180,6 +181,8 @@ gemini = ["gemini-4-hydrogen"]
 # prompt:   "passthrough" (forward the conversation as is; first stage only), a
 #           key under [prompts], or one of draft/refine/cleanup/optimize/plan/docs.
 
+# Multi-stage pipeline example: the stages below run in order. The first uses the
+# request; the second refines both the request and the first stage's result.
 [[profiles]]
 name = "code"
 tasks = ["codegen"]
@@ -205,27 +208,22 @@ tasks = ["codegen"]
   on_error = "skip"
 
 
+# Single-stage profiles put stage settings directly on the profile.
 [[profiles]]
 name = "chat"
 tasks = ["chat"]
-
-  [[profiles.stages]]
-  name = "main"
-  tier = "cloud"
-  provider = "anthropic"
-  model = "claude-haiku-5-5"
-  prompt = "passthrough"
+tier = "cloud"
+provider = "anthropic"
+model = "claude-haiku-5-5"
+prompt = "passthrough"
 
 [[profiles]]
 name = "docs"
 tasks = ["docs"]
-
-  [[profiles.stages]]
-  name = "main"
-  tier = "cloud"
-  provider = "anthropic"
-  model = "claude-haiku-5-5"
-  prompt = "passthrough"
+tier = "cloud"
+provider = "anthropic"
+model = "claude-haiku-5-5"
+prompt = "passthrough"
 
 # Explicit-only planning model.
 # ------------------------------------------------------------------ cache
@@ -249,43 +247,34 @@ path = "~/.local/share/ai-router/cache"   # "" = memory only
 # Explicit-only planning model. It returns a plan and receives no tools.
 [[profiles]]
 name = "plan"
-
-  [[profiles.stages]]
-  name = "plan"
-  tier = "cloud"
-  provider = "anthropic"
-  model = "claude-opus-5-5"
-  effort = "high"
-  tools = false
-  prompt = "plan"
-  timeout_seconds = 120
-  on_error = "fail"
+tier = "cloud"
+provider = "anthropic"
+model = "claude-opus-5-5"
+effort = "high"
+tools = false
+prompt = "plan"
+timeout_seconds = 120
+on_error = "fail"
 
 # Explicit-only tests and security audit with Mistral. Needs MISTRAL_API_KEY.
-# On failure it moves to the [cloud.openrouter] list when that is configured.
+# On failure it moves to the configured OpenRouter models when available.
 [[profiles]]
 name = "audit"
-
-  [[profiles.stages]]
-  name = "mistral-audit"
-  tier = "cloud"
-  provider = "mistral"
-  model = "mistral-code-latest"
-  prompt = "passthrough"
-  timeout_seconds = 120
-  on_error = "fallback"
+tier = "cloud"
+provider = "mistral"
+model = "mistral-code-latest"
+prompt = "passthrough"
+timeout_seconds = 120
+on_error = "fallback"
 
 # Explicit-only escalation for a narrowly scoped unfinished implementation.
-# After this stage, return to `auto` for further work and review.
+# After this stage, return to `auto` (GPT-6 Luna) for the remaining work and review.
 [[profiles]]
 name = "sonnet-xhigh"
-
-  [[profiles.stages]]
-  name = "sonnet-assist"
-  tier = "cloud"
-  provider = "anthropic"
-  model = "claude-sonnet-5-5"
-  effort = "xhigh"
-  prompt = "passthrough"
-  timeout_seconds = 120
-  on_error = "fail"
+tier = "cloud"
+provider = "anthropic"
+model = "claude-sonnet-5-5"
+effort = "xhigh"
+prompt = "passthrough"
+timeout_seconds = 120
+on_error = "fail"

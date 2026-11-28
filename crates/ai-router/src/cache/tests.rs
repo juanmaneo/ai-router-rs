@@ -131,6 +131,24 @@ fn stored_answers_round_trip_and_bad_bytes_are_refused() {
     assert_eq!(Stored::decode(&bad), None);
 }
 
+#[test]
+fn a_short_header_is_refused_word_by_word() {
+    let full = [0x11; 16];
+    assert_eq!(
+        Stored::decode_parts(&full, "\"hi\""),
+        Some(Stored {
+            expires: 0x1111_1111_1111_1111,
+            stamp: 0x1111_1111_1111_1111,
+            body: "\"hi\"".into(),
+        })
+    );
+    // no first word: the header is shorter than 8 bytes
+    assert_eq!(Stored::decode_parts(&full[..7], "\"hi\""), None);
+    // a first word but no second: the header is shorter than 16 bytes
+    assert_eq!(Stored::decode_parts(&full[..8], "\"hi\""), None);
+    assert_eq!(Stored::decode_parts(&[], ""), None);
+}
+
 fn memory(entries: usize, ttl: u64) -> ResponseCache {
     let cfg = CacheConfig {
         entries,

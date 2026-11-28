@@ -130,7 +130,7 @@ fn check_summarizes_every_section_and_says_ok() {
         "tier local: ollama [\"http://127.0.0.1:11434\"] models [\"qwen3.6:35b-a3b\"] num_ctx Some(32768)",
         "tier cloud: openai_compat https://api.anthropic.com/v1 models [\"claude-haiku-5-5\"] (API key: set)",
         "openai fallback: https://api.openai.com/v1 models [\"gpt-6-luna\"] (API key: set)",
-        "quota fallback: openai_compat https://generativelanguage.googleapis.com/v1beta/openai models [\"gemini-flash-latest\"] (API key: set)",
+        "fallback: openai_compat https://generativelanguage.googleapis.com/v1beta/openai models [\"gemini-flash-latest\"] (API key: set)",
         "profile rust: languages [\"rust\"] tasks [Codegen] stages devstral-small-2:latest@local -> lfm3:latest@local",
         "autocomplete: JetBrains/Mellum-4b-sft-all:latest on local (+[Remote])",
     ] {
@@ -162,7 +162,7 @@ fn check_warns_about_missing_keys_and_a_missing_local_tier() {
         ),
         "{err}"
     );
-    assert!(err.contains("quota fallback:"), "{err}");
+    assert!(err.contains("fallback:"), "{err}");
     assert!(err.contains("(API key: MISSING)"), "{err}");
     assert!(err.contains("no `local` tier configured"), "{err}");
 }
@@ -183,7 +183,7 @@ fn check_of_a_minimal_config_prints_only_what_is_configured() {
     assert!(err.contains("tier local: ollama"), "{err}");
     for absent in [
         "openai fallback",
-        "quota fallback",
+        "fallback",
         "profile ",
         "autocomplete",
         "no `local`",

@@ -44,7 +44,11 @@ async fn auto_prefers_local_and_streams_openai_chunks() {
     let r = w.h.chat("auto", user("rename this variable"), true).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.sse_text("content"), format!("reply from {QWEN}"));
-    assert_eq!(r.sse_text("reasoning_content"), "pondering");
+    assert!(
+        r.sse_text("reasoning_content")
+            .contains("brainyquote.com/topics/computers-quotes")
+    );
+    assert!(!r.sse_text("reasoning_content").contains("pondering"));
     assert!(
         r.sse()
             .iter()
@@ -347,16 +351,15 @@ async fn anthropic_and_gemini_offline_degrade_to_the_lan() {
 }
 
 #[tokio::test]
-async fn a_request_anthropic_rejects_is_reported_not_silently_rerouted() {
+async fn a_request_anthropic_rejection_falls_back_to_the_next_provider() {
     let w = world("").await;
     w.cloud.set(|b| {
         b.status = Some(400);
         b.error_body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"tools.0: bad schema"}}"#.into();
     });
     let r = w.h.chat("auto:cloud", user("hi"), false).await;
-    assert_eq!(r.status, 400);
-    assert!(r.body.contains("bad schema"), "{}", r.body);
-    assert_eq!(w.gem.count("/v1/chat/completions"), 0);
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(w.gem.count("/v1/chat/completions"), 1);
 }
 
 #[tokio::test]

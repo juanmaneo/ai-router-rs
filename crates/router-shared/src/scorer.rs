@@ -268,7 +268,16 @@ impl Weights {
     }
 
     pub fn to_toml_string(&self) -> Result<String, ScorerError> {
-        let body = toml::to_string_pretty(self)?;
+        Self::to_toml_with(self, &|w| toml::to_string_pretty(w))
+    }
+
+    /// `to_toml_string` with the TOML serializer injectable, so a failing one is
+    /// testable: `serialize` produces the document body.
+    fn to_toml_with(
+        weights: &Weights,
+        serialize: &dyn Fn(&Weights) -> Result<String, toml::ser::Error>,
+    ) -> Result<String, ScorerError> {
+        let body = serialize(weights)?;
         Ok(format!(
             "# ai-router scoring weights (see the README, \"How `auto` picks a tier\").\n\
              # score(tier) = bias + sum(weight * feature); the highest score is the minimum\n\
@@ -615,5 +624,20 @@ mod tests {
         let s = Scorer::new(w).unwrap();
         assert_eq!(s.decide("fix my Kubernetes setup", 0).tier, Tier::Cloud);
         assert_eq!(s.decide("why does this deadlock", 0).tier, Tier::Local);
+    }
+
+    #[test]
+    fn a_failing_toml_serializer_is_reported() {
+        use serde::ser::Error as _;
+        let failing = |_: &Weights| Err(toml::ser::Error::custom("serializer on fire"));
+        let e = Weights::to_toml_with(&Weights::default(), &failing).unwrap_err();
+        assert!(matches!(e, ScorerError::Serialize(_)), "{e:?}");
+        assert!(e.to_string().contains("serializer on fire"), "{e}");
+
+        // the real serializer still works through the same helper
+        let text =
+            Weights::to_toml_with(&Weights::default(), &|w| toml::to_string_pretty(w)).unwrap();
+        assert!(text.starts_with("# ai-router scoring weights"));
+        assert_eq!(Weights::from_toml_str(&text).unwrap(), Weights::default());
     }
 }

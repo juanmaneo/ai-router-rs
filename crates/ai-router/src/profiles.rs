@@ -211,6 +211,20 @@ pub(crate) const AUTO_STYLE_PROMPT: &str = concat!(
     "(4) apply KISS: choose the simplest solution that meets the requirements.",
 );
 
+/// Extra system message for GLM Flash, which is prone to long preambles.
+pub(crate) const GLM_STYLE_PROMPT: &str = concat!(
+    "Answer tersely. No preamble, no restating the request, no closing summary. ",
+    "Output the result or code first; add prose only when strictly required.",
+);
+
+/// Adds the model-specific system prompt for `model`, if it has one.
+pub(crate) fn add_model_style(conv: &mut Conversation, model: &str) {
+    if model.contains("glm-flash") {
+        conv.messages
+            .insert(0, Message::text(Role::System, GLM_STYLE_PROMPT));
+    }
+}
+
 pub struct Piped {
     pub stream: EventStream,
     /// Set when the last stage started; read after the stream ended.
@@ -226,7 +240,10 @@ fn stage_conversation(
     language: &str,
     is_last: bool,
 ) -> Conversation {
-    if stage.prompt == prompts::PASSTHROUGH {
+    if matches!(
+        stage.prompt.as_str(),
+        prompts::PASSTHROUGH | prompts::CITATION
+    ) {
         return conv.clone();
     }
     let template = cfg.prompt_template(&stage.prompt).unwrap_or_default();
@@ -290,7 +307,7 @@ fn stage_steps(stage: &StageConfig, cfg: &Config) -> Vec<Step> {
                     }
                 }
                 crate::config::ProfileProvider::Mistral => {
-                    if let Some(or) = cfg.cloud.as_ref().and_then(|c| c.openrouter.as_ref()) {
+                    if let Some(or) = cfg.openrouter() {
                         steps.extend(
                             or.models
                                 .iter()
@@ -498,7 +515,7 @@ pub fn run(
             let last = i + 1 == n;
             let label = format!("stage {}/{n} {} ({})", i + 1, stage.name, stage.model);
             if n > 1 || !last {
-                yield Ok(Event::Reasoning(format!("▸ {label}\n")));
+                yield Ok(Event::Progress(format!("▸ {label}\n")));
             }
             let sconv = stage_conversation(&app.cfg, stage, &conv, &previous, lang_name, last);
             let opts = CallOpts {
@@ -552,7 +569,7 @@ pub fn run(
                     Err(f) if stage.on_error == OnError::Skip && !previous.trim().is_empty() => {
                         lock(&sm).push(format!("{label}: unavailable; returning previous stage output ({f})"));
                         *lock(&ft) = previous_target.clone();
-                        yield Ok(Event::Reasoning("  unavailable; returning previous stage output\n".into()));
+                        yield Ok(Event::Progress("  unavailable; returning previous stage output\n".into()));
                         yield Ok(Event::Text(previous.clone()));
                         yield Ok(Event::Done(FinishReason::Stop));
                     }
@@ -581,7 +598,7 @@ pub fn run(
                 Ok((text, who, target)) => {
                     let note = format!("{label}: {who}, {}, {} chars", fmt_secs(begun.elapsed()), text.chars().count());
                     lock(&sm).push(note.clone());
-                    yield Ok(Event::Reasoning(format!("  done in {}\n", fmt_secs(begun.elapsed()))));
+                    yield Ok(Event::Progress(format!("  done in {}\n", fmt_secs(begun.elapsed()))));
                     previous = text;
                     previous_target = Some(target);
                 }
@@ -590,7 +607,7 @@ pub fn run(
                     match stage.on_error {
                         OnError::Skip => {
                             warn!("stage skipped: stage={} why={why}", stage.name);
-                            yield Ok(Event::Reasoning(format!("  skipped: {why}\n")));
+                            yield Ok(Event::Progress(format!("  skipped: {why}\n")));
                         }
                         _ => {
                             yield Err(BackendError::Stream(format!("{label} failed: {why}")));
@@ -707,6 +724,7 @@ mod tests {
             languages: vec![],
             tasks: vec![],
             stages: vec![],
+            ..ProfileConfig::default()
         });
         let c = conv("write a small function");
         assert_eq!(
@@ -734,6 +752,7 @@ mod tests {
             languages: vec![],
             tasks: vec![Task::Coverage],
             stages: vec![],
+            ..ProfileConfig::default()
         });
         assert_eq!(
             select(&config, "auto", &c)
@@ -885,6 +904,17 @@ mod tests {
     }
 
     #[test]
+    fn glm_style_prompt_is_added_only_for_glm_flash() {
+        let mut glm = conv("hi");
+        add_model_style(&mut glm, "~z-ai/glm-flash-latest");
+        assert_eq!(glm.messages[0].text, GLM_STYLE_PROMPT);
+        let mut other = conv("hi");
+        add_model_style(&mut other, "openai/gpt-6-luna");
+        assert_eq!(other.messages.len(), 1);
+        assert!(!AUTO_STYLE_PROMPT.contains("GLM"));
+    }
+
+    #[test]
     fn only_the_last_stage_gets_tools_and_passthrough_keeps_the_conversation() {
         let c = cfg();
         let chat = c.profiles.iter().find(|p| p.name == "chat").unwrap();
@@ -1004,15 +1034,14 @@ mod tests {
         stage.on_error = OnError::Fallback;
 
         let mut with_or = c.clone();
-        with_or.cloud.as_mut().unwrap().openrouter = Some(crate::config::OpenaiFallback {
-            base_url: "https://openrouter.ai/api/v1".into(),
-            api_key_env: Some("OPENROUTER_API_KEY".into()),
-            api_key: None,
-            models: vec!["openrouter/free".into(), "~z-ai/glm-flash-latest".into()],
-            num_ctx: None,
-            effort: None,
-            max_tokens: None,
-        });
+        let openrouter = with_or
+            .provider
+            .definition
+            .iter_mut()
+            .find(|definition| definition.name == "openrouter")
+            .expect("the example defines OpenRouter");
+        openrouter.enabled = true;
+        openrouter.models = vec!["openrouter/free".into(), "~z-ai/glm-flash-latest".into()];
         assert_eq!(
             stage_steps(&stage, &with_or),
             [
@@ -1029,7 +1058,7 @@ mod tests {
             ]
         );
 
-        // Without [cloud.openrouter] there is nothing to fall back to.
+        // Without an OpenRouter provider definition there is nothing to fall back to.
         assert_eq!(
             stage_steps(&stage, &c),
             [Step::ProfileProvider {

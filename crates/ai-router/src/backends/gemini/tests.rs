@@ -119,6 +119,29 @@ fn a_tool_exchange_renders_as_gemini_contents() {
 }
 
 #[test]
+fn tool_results_and_following_user_text_share_one_request_turn() {
+    let mut asked = Message::text(Role::Assistant, "");
+    asked.tool_calls = vec![call("rt_1", "lookup", "{}")];
+    let mut result = Message::text(Role::Tool, "{\"ok\":true}");
+    result.tool_call_id = Some("rt_1".into());
+    let c = conv(vec![
+        Message::text(Role::User, "look it up"),
+        asked,
+        result,
+        Message::text(Role::User, "thanks"),
+    ]);
+
+    let body = request_body(&c, &Params::default(), &NativeOpts::default());
+    assert_eq!(
+        body["contents"][2]["parts"],
+        json!([
+            {"functionResponse": {"name": "lookup", "response": {"ok": true}}},
+            {"text": "thanks"}
+        ])
+    );
+}
+
+#[test]
 fn a_turn_with_its_own_parts_is_sent_back_unchanged() {
     let parts =
         vec![json!({"functionCall": {"name": "ls", "args": {}}, "thoughtSignature": "REAL"})];

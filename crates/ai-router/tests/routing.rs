@@ -168,7 +168,7 @@ async fn a_failing_cloud_is_retried_once_then_skipped_while_its_circuit_is_open(
 }
 
 #[tokio::test]
-async fn a_cloud_that_does_not_know_the_model_moves_on_without_gemini() {
+async fn a_cloud_model_error_falls_back_to_the_configured_provider() {
     let cloud = spawn_compat().await;
     cloud.set(|b| {
         b.status = Some(404);
@@ -188,12 +188,9 @@ async fn a_cloud_that_does_not_know_the_model_moves_on_without_gemini() {
     let h = start(&toml).await;
     let r = h.chat("auto:cloud", user("hi"), false).await;
     assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(r.header("x-ai-router-tier"), "remote");
+    assert_eq!(r.header("x-ai-router-tier"), "cloud-fallback");
+    assert_eq!(openai.count("/v1/chat/completions"), 1);
     assert_eq!(gem.count("/v1/chat/completions"), 0);
-    assert_eq!(openai.count("/v1/chat/completions"), 0);
-    let reason = r.header("x-ai-router-reason");
-    assert!(reason.contains("quota fallback: not used"), "{reason}");
-    assert!(reason.contains("OpenAI fallback: not used"), "{reason}");
 }
 
 #[tokio::test]
@@ -228,7 +225,7 @@ async fn cloud_models_are_tried_in_order_until_one_answers() {
 }
 
 #[tokio::test]
-async fn an_ordinary_rejection_does_not_try_the_next_cloud_model() {
+async fn an_ordinary_rejection_falls_through_to_the_next_cloud_model() {
     let cloud = spawn_compat().await;
     cloud.set(|b| {
         b.model_errors.insert(
@@ -243,13 +240,13 @@ async fn an_ordinary_rejection_does_not_try_the_next_cloud_model() {
     );
     let h = start(&toml).await;
     let r = h.chat("auto:cloud", user("hi"), false).await;
-    assert_ne!(r.status, 200, "{}", r.body);
+    assert_eq!(r.status, 200, "{}", r.body);
     let asked: Vec<_> = cloud
         .seen("/v1/chat/completions")
         .iter()
         .map(|b| b["model"].clone())
         .collect();
-    assert_eq!(asked, ["gpt-6-luna"]);
+    assert_eq!(asked, ["gpt-6-luna", "gpt-6-sol"]);
 }
 
 #[tokio::test]

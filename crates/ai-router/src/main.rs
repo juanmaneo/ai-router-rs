@@ -9,7 +9,7 @@ use std::path::PathBuf;
 #[derive(Parser)]
 #[command(
     version,
-    about = "OpenAI/OpenRouter-compatible router: local Ollama -> remote Ollama -> cloud, with quota fallback"
+    about = "OpenAI/OpenRouter-compatible router: local Ollama -> remote Ollama -> cloud, with automatic fallback"
 )]
 struct Cli {
     /// Path to config.toml. Default: $AI_ROUTER_CONFIG, then
@@ -98,7 +98,7 @@ fn summary(cfg: &Config) {
     if let Some(q) = cfg.cloud.as_ref().and_then(|c| c.quota_fallback.as_ref()) {
         let key = config::resolve_secret(q.api_key.as_deref(), q.api_key_env.as_deref()).is_some();
         info!(
-            "quota fallback: {} {} models {:?} (API key: {})",
+            "fallback: {} {} models {:?} (API key: {})",
             q.backend.as_str(),
             q.base_url,
             q.models,

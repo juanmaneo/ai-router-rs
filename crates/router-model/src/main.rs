@@ -168,18 +168,46 @@ fn load_examples(paths: &[PathBuf]) -> Result<Vec<Example>> {
     Ok(examples)
 }
 
+/// `weights.to_toml_string()`, as an `anyhow` error.
+fn weights_toml(weights: &Weights) -> Result<String> {
+    weights.to_toml_string().map_err(anyhow::Error::msg)
+}
+
+/// The `init` command, with the TOML serializer injectable so a failing one is
+/// testable: the real serializer cannot fail on valid weights.
+fn init_cmd(out: Option<PathBuf>, force: bool) -> Result<()> {
+    init_cmd_with(out, force, &weights_toml)
+}
+
+fn init_cmd_with(
+    out: Option<PathBuf>,
+    force: bool,
+    serialize: &dyn Fn(&Weights) -> Result<String>,
+) -> Result<()> {
+    let text = serialize(&Weights::default())?;
+    match out {
+        None => print!("{text}"),
+        Some(p) => {
+            write_new(&p, &text, force)?;
+            eprintln!("wrote {}", p.display());
+        }
+    }
+    Ok(())
+}
+
+/// Writes the fitted weights as TOML, with the serializer injectable as in `init_cmd`.
+fn write_fitted(
+    out: &Path,
+    fitted: &Weights,
+    force: bool,
+    serialize: &dyn Fn(&Weights) -> Result<String>,
+) -> Result<()> {
+    write_new(out, &serialize(fitted)?, force)
+}
+
 fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Init { out, force } => {
-            let text = Weights::default().to_toml_string()?;
-            match out {
-                None => print!("{text}"),
-                Some(p) => {
-                    write_new(&p, &text, force)?;
-                    eprintln!("wrote {}", p.display());
-                }
-            }
-        }
+        Cmd::Init { out, force } => init_cmd(out, force)?,
         Cmd::Explain {
             weights,
             context_tokens,
@@ -281,7 +309,7 @@ fn main() -> Result<()> {
                     );
                 }
             }
-            write_new(&out, &fitted.to_toml_string()?, force)?;
+            write_fitted(&out, &fitted, force, &weights_toml)?;
             eprintln!("wrote {}", out.display());
             if let Some(p) = safetensors {
                 if p.exists() && !force {
@@ -297,4 +325,32 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The TOML serializer cannot fail on valid weights, so the error paths of
+    /// `init` and `fit` are driven with a controlled failing one.
+    #[test]
+    fn a_failing_weights_serializer_is_reported_by_init_and_fit() {
+        let failing = |_: &Weights| Err(anyhow::anyhow!("serializer on fire"));
+
+        let e = init_cmd_with(None, false, &failing).unwrap_err();
+        assert!(e.to_string().contains("serializer on fire"), "{e}");
+
+        let dir = std::env::temp_dir().join(format!("router-model-main-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("w.toml");
+        let e = write_fitted(&out, &Weights::default(), false, &failing).unwrap_err();
+        assert!(e.to_string().contains("serializer on fire"), "{e}");
+        assert!(!out.exists(), "nothing is written when serialization fails");
+
+        // the real serializer still works through both helpers
+        init_cmd_with(None, false, &weights_toml).unwrap();
+        write_fitted(&out, &Weights::default(), false, &weights_toml).unwrap();
+        assert!(Weights::from_toml_str(&std::fs::read_to_string(&out).unwrap()).is_ok());
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

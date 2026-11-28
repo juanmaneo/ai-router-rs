@@ -19,6 +19,7 @@ use crate::decisions::DecisionLog;
 use crate::health::{Health, month_index, now_unix};
 use crate::ir::{Conversation, ToolCall, ToolDef, new_tool_call_id};
 use crate::openai::{Event, Params};
+use crate::profiles;
 use crate::render;
 use crate::sync::lock;
 use crate::{debug, info};
@@ -134,12 +135,13 @@ pub enum Step {
         tier: Tier,
         models: Option<Vec<String>>,
     },
-    /// OpenAI fallback; used after a primary cloud quota, availability, or unsupported-parameter failure.
+    /// OpenAI-compatible provider fallback configured for the cloud tier.
     QuotaOpenaiFallback { model: String },
-    /// One model of `[cloud.openrouter]`, tried before the cloud tier. Any failure moves to the next step.
+    /// One model of the OpenRouter provider definition.
     OpenRouter { model: String },
-    /// Configured fallback provider; used after a cloud quota, availability, or unsupported-parameter
-    /// failure, unless the chain has no cloud step (explicit `gemini/...`).
+    /// A model from another configured OpenAI-compatible provider definition.
+    Provider { name: String, model: String },
+    /// Configured provider fallback, unless the chain has no cloud step (explicit `gemini/...`).
     QuotaFallback { model: String },
     /// A profile-only provider endpoint, independent of the configured cloud tier.
     ProfileProvider {
@@ -156,16 +158,29 @@ pub enum Restrict {
 }
 
 /// Builds the chain for `auto` from the scorer's minimum tier: walk upward to
-/// cloud, use the quota fallback when eligible, then degrade through lower tiers.
+/// cloud, use configured provider fallbacks, then degrade through lower tiers.
 pub fn auto_chain(cfg: &Config, min: Tier, restrict: Restrict) -> Vec<Step> {
     let configured = |t: Tier| {
         cfg.tier(t)
-            .is_some_and(|tc| cfg.provider_enabled(tc.backend))
+            .is_some_and(|tc| cfg.provider_enabled(tc.backend.as_str()))
+            || (t == Tier::Local
+                && cfg.provider("ollama").is_some_and(|provider| {
+                    provider.backend == BackendKind::Ollama
+                        && provider.enabled
+                        && !provider.hosts.is_empty()
+                }))
     };
     let tier = |t: Tier| {
         let tc = cfg.tier(t);
-        let models = tc.map(|tc| tc.models.clone()).unwrap_or_default();
-        let backend = tc.map(|tc| tc.backend).unwrap_or(BackendKind::Ollama);
+        let provider = (t == Tier::Local).then(|| cfg.provider("ollama")).flatten();
+        let models = tc
+            .map(|tc| tc.models.clone())
+            .or_else(|| provider.map(|provider| provider.models.clone()))
+            .unwrap_or_default();
+        let backend = tc
+            .map(|tc| tc.backend)
+            .or_else(|| provider.map(|provider| provider.backend))
+            .unwrap_or(BackendKind::Ollama);
         let allowed: Vec<String> = models
             .into_iter()
             .filter(|m| cfg.model_allowed_for(backend, m))
@@ -214,27 +229,47 @@ pub fn auto_chain(cfg: &Config, min: Tier, restrict: Restrict) -> Vec<Step> {
             let mut quota_fallbacks = Vec::new();
             let mut degraded = Vec::new();
             for t in Tier::ALL.into_iter().filter(|t| *t >= min) {
-                if t == Tier::Cloud
-                    && cfg.openrouter_enabled()
-                    && let Some(models) = cfg
-                        .cloud
-                        .as_ref()
-                        .and_then(|c| c.openrouter.as_ref())
-                        .map(|f| &f.models)
-                {
+                if t == Tier::Cloud {
+                    if let Some(models) = cfg
+                        .openrouter()
+                        .map(|f| f.models.as_slice())
+                        .filter(|models| !models.is_empty())
+                    {
+                        preferred.extend(
+                            models
+                                .iter()
+                                .filter(|m| cfg.model_allowed("openrouter", m))
+                                .cloned()
+                                .map(|model| Step::OpenRouter { model }),
+                        );
+                    }
                     preferred.extend(
-                        models
+                        cfg.provider
+                            .definition
                             .iter()
-                            .filter(|m| cfg.model_allowed("openrouter", m))
-                            .cloned()
-                            .map(|model| Step::OpenRouter { model }),
+                            .filter(|d| {
+                                d.enabled
+                                    && d.backend == BackendKind::OpenaiCompat
+                                    && d.name != "openrouter"
+                                    && !d.models.is_empty()
+                            })
+                            .flat_map(|d| {
+                                d.models
+                                    .iter()
+                                    .filter(|m| cfg.model_allowed(&d.name, m))
+                                    .cloned()
+                                    .map(|model| Step::Provider {
+                                        name: d.name.clone(),
+                                        model,
+                                    })
+                            }),
                     );
                 }
                 if configured(t) {
                     preferred.push(tier(t));
                 }
                 if t == Tier::Cloud {
-                    if cfg.provider_enabled(BackendKind::OpenaiCompat)
+                    if cfg.provider_enabled("openai_compat")
                         && let Some(models) = cfg
                             .cloud
                             .as_ref()
@@ -250,7 +285,7 @@ pub fn auto_chain(cfg: &Config, min: Tier, restrict: Restrict) -> Vec<Step> {
                         );
                     }
                     if let Some(qf) = cfg.cloud.as_ref().and_then(|c| c.quota_fallback.as_ref())
-                        && cfg.provider_enabled(qf.backend)
+                        && cfg.provider_enabled(qf.backend.as_str())
                     {
                         quota_fallbacks.extend(
                             qf.models
@@ -285,21 +320,26 @@ fn sort_by_provider_priority(cfg: &Config, steps: &mut [Step]) {
 fn step_provider_priority(cfg: &Config, step: &Step) -> u32 {
     let compat_priority = |base_url: &str| cfg.compat_host_priority(base_url);
     match step {
-        Step::Tier { tier, .. } => cfg.tier(*tier).map_or(100, |tier| {
-            if tier.backend == BackendKind::OpenaiCompat {
-                tier.base_url
-                    .as_deref()
-                    .map_or(cfg.provider_priority(tier.backend), compat_priority)
-            } else {
-                cfg.provider_priority(tier.backend)
-            }
-        }),
-        Step::OpenRouter { .. } => cfg.providers.openrouter_priority,
+        Step::Tier { tier, .. } => cfg.tier(*tier).map_or_else(
+            || cfg.provider_priority("ollama"),
+            |tier_config| {
+                if tier_config.backend == BackendKind::OpenaiCompat {
+                    tier_config.base_url.as_deref().map_or(
+                        cfg.provider_priority(tier_config.backend.as_str()),
+                        compat_priority,
+                    )
+                } else {
+                    cfg.provider_priority(tier_config.backend.as_str())
+                }
+            },
+        ),
+        Step::OpenRouter { .. } => cfg.openrouter_priority(),
+        Step::Provider { name, .. } => cfg.provider_priority(name),
         Step::QuotaOpenaiFallback { .. } => cfg
             .cloud
             .as_ref()
             .and_then(|cloud| cloud.openai_fallback.as_ref())
-            .map_or(cfg.providers.openai_compat_priority, |fallback| {
+            .map_or(cfg.provider_priority("openai_compat"), |fallback| {
                 compat_priority(&fallback.base_url)
             }),
         Step::QuotaFallback { .. } => cfg
@@ -310,7 +350,7 @@ fn step_provider_priority(cfg: &Config, step: &Step) -> u32 {
                 if fallback.backend == BackendKind::OpenaiCompat {
                     compat_priority(&fallback.base_url)
                 } else {
-                    cfg.provider_priority(fallback.backend)
+                    cfg.provider_priority(fallback.backend.as_str())
                 }
             }),
         Step::ProfileProvider { provider, .. } => cfg.profile_provider_priority(*provider),
@@ -372,8 +412,7 @@ impl RouteFailure {
 
 enum Try {
     Started(Started),
-    /// Not attempted. `unavailable` marks quota/availability reasons, which
-    /// open the way to the cloud fallback chain.
+    /// Not attempted. `unavailable` distinguishes skipped work from a backend error.
     Skip {
         why: String,
         unavailable: bool,
@@ -427,6 +466,14 @@ pub struct App {
 }
 
 /// How to reach a cloud target.
+struct OllamaHostTry<'a> {
+    tier: Tier,
+    host: &'a str,
+    wanted: &'a [String],
+    discover_all: bool,
+    breaker_was_open: bool,
+}
+
 struct Endpoint {
     kind: BackendKind,
     base_url: String,
@@ -596,12 +643,19 @@ impl App {
         // A breaker already open before this request still suppresses that host.
         // If it opens while trying this request's ordered models, finish the Ollama
         // fallback walk before letting cloud take over.
-        let initially_open_ollama: HashSet<String> = self
+        let ollama_hosts = self
             .cfg
             .tiers
             .iter()
             .filter(|tc| tc.backend == BackendKind::Ollama)
             .flat_map(|tc| tc.hosts.iter())
+            .chain(
+                self.cfg
+                    .provider("ollama")
+                    .into_iter()
+                    .flat_map(|provider| provider.hosts.iter()),
+            );
+        let initially_open_ollama: HashSet<String> = ollama_hosts
             .filter_map(|host| {
                 let key = format!("ollama@{}", strip_scheme(host));
                 self.health.open_for(&key).map(|_| key)
@@ -638,17 +692,15 @@ impl App {
                 }
                 Step::QuotaOpenaiFallback { model } => {
                     if !fallback_allowed {
-                        attempts.push(
-                            "OpenAI fallback: not used (cloud tier failure was not fallback-eligible)"
-                                .into(),
-                        );
+                        attempts
+                            .push("OpenAI fallback: not used (no primary cloud failure)".into());
                         continue;
                     }
                     let (target, endpoint) = self.openai_fallback_target(model.clone());
                     let host = reqwest::Url::parse(&endpoint.base_url)
                         .ok()
                         .and_then(|url| url.host_str().map(str::to_owned));
-                    let allowed = self.cfg.provider_enabled(BackendKind::OpenaiCompat)
+                    let allowed = self.cfg.provider_enabled("openai_compat")
                         && host.as_deref().is_none_or(|host| {
                             self.cfg.compat_host_enabled(host)
                                 && self.cfg.compat_model_allowed(host, &model)
@@ -679,12 +731,26 @@ impl App {
                     };
                     vec![(Some(target), result)]
                 }
+                Step::Provider { name, model } => {
+                    let Some(definition) = self.cfg.provider(&name) else {
+                        continue;
+                    };
+                    let (target, endpoint) = self.provider_target(definition, model.clone());
+                    let result = if definition.enabled && self.cfg.model_allowed(&name, &model) {
+                        self.try_target_with_endpoint(&target, use_conv, opts, &endpoint)
+                            .await
+                    } else {
+                        Try::Skip {
+                            why: format!("provider/model `{model}` is disabled or not allowed"),
+                            unavailable: true,
+                        }
+                    };
+                    vec![(Some(target), result)]
+                }
                 Step::QuotaFallback { model } => {
                     if !fallback_allowed {
-                        attempts.push(
-                            "quota fallback: not used (cloud tier failure was not fallback-eligible)"
-                                .into(),
-                        );
+                        attempts
+                            .push("provider fallback: not used (no primary cloud failure)".into());
                         continue;
                     }
                     let allowed = self
@@ -696,7 +762,7 @@ impl App {
                             let host = reqwest::Url::parse(&fallback.base_url)
                                 .ok()
                                 .and_then(|url| url.host_str().map(str::to_owned));
-                            self.cfg.provider_enabled(fallback.backend)
+                            self.cfg.provider_enabled(fallback.backend.as_str())
                                 && self.cfg.model_allowed_for(fallback.backend, &model)
                                 && (fallback.backend != BackendKind::OpenaiCompat
                                     || host.as_deref().is_none_or(|host| {
@@ -709,9 +775,7 @@ impl App {
                         self.try_target(&t, use_conv, opts).await
                     } else {
                         Try::Skip {
-                            why: format!(
-                                "quota-fallback model `{model}` is disabled or not allowed"
-                            ),
+                            why: format!("fallback model `{model}` is disabled or not allowed"),
                             unavailable: true,
                         }
                     };
@@ -763,31 +827,17 @@ impl App {
                         return Ok(s);
                     }
                     Try::Skip { why, unavailable } => {
+                        debug!("candidate skipped (unavailable={unavailable}): {why}");
                         if fallback_source && unavailable {
                             fallback_allowed = true;
                         }
                         attempts.push(format!("{label}: skipped ({why})"));
                     }
                     Try::Failed(e) => {
-                        let incompatible_parameter = e.is_unsupported_parameter();
-                        if fallback_source
-                            && (e.is_quota() || e.is_unavailable() || incompatible_parameter)
-                        {
+                        if fallback_source {
                             fallback_allowed = true;
                         }
                         attempts.push(format!("{label}: {e}"));
-                        // Ordinary request rejections (bad schema, too long...) are not
-                        // repaired by changing providers. Explicit parameter incompatibility
-                        // is different: let the configured fallback provider/model try it.
-                        if fallback_source
-                            && matches!(e, BackendError::Rejected { .. })
-                            && !incompatible_parameter
-                        {
-                            return Err(RouteFailure {
-                                attempts,
-                                last_error: Some(e),
-                            });
-                        }
                         last_error = Some(e);
                     }
                 }
@@ -807,15 +857,23 @@ impl App {
         opts: &CallOpts,
         initially_open_ollama: &HashSet<String>,
     ) -> Vec<(Option<Target>, Try)> {
-        let Some(tc) = self.cfg.tier(tier) else {
+        let tc = self.cfg.tier(tier);
+        let provider = (tier == Tier::Local)
+            .then(|| self.cfg.provider("ollama"))
+            .flatten()
+            .filter(|definition| definition.backend == BackendKind::Ollama);
+        let Some(backend) = tc
+            .map(|config| config.backend)
+            .or_else(|| provider.map(|definition| definition.backend))
+        else {
             return vec![];
         };
-        if !self.cfg.provider_enabled(tc.backend) {
+        if backend != BackendKind::OpenaiCompat && !self.cfg.provider_enabled(backend.as_str()) {
             return vec![];
         }
-        let compat_host = (tc.backend == BackendKind::OpenaiCompat)
-            .then_some(tc.base_url.as_deref())
-            .flatten()
+        let compat_host = tc
+            .filter(|config| config.backend == BackendKind::OpenaiCompat)
+            .and_then(|config| config.base_url.as_deref())
             .and_then(|url| reqwest::Url::parse(url).ok())
             .and_then(|url| url.host_str().map(str::to_owned));
         if let Some(host) = compat_host.as_deref()
@@ -823,33 +881,48 @@ impl App {
         {
             return vec![];
         }
-        let wanted: Vec<String> = models
+        let requested = models
             .map(<[String]>::to_vec)
-            .unwrap_or_else(|| tc.models.clone())
+            .or_else(|| tc.map(|config| config.models.clone()))
+            .or_else(|| provider.map(|definition| definition.models.clone()))
+            .unwrap_or_default();
+        let discover_all_ollama = backend == BackendKind::Ollama && requested.is_empty();
+        let wanted: Vec<String> = requested
             .into_iter()
-            .filter(|m| {
-                self.cfg.model_allowed_for(tc.backend, m)
+            .filter(|model| {
+                self.cfg.model_allowed_for(backend, model)
                     && compat_host
                         .as_deref()
-                        .is_none_or(|host| self.cfg.compat_model_allowed(host, m))
+                        .is_none_or(|host| self.cfg.compat_model_allowed(host, model))
             })
             .collect();
-        match tc.backend {
+        match backend {
             BackendKind::Ollama => {
+                let hosts = tc
+                    .filter(|config| config.backend == BackendKind::Ollama)
+                    .map(|config| config.hosts.as_slice())
+                    .filter(|hosts| !hosts.is_empty())
+                    .or_else(|| provider.map(|definition| definition.hosts.as_slice()))
+                    .unwrap_or_default();
                 let mut out = Vec::new();
-                for host in &tc.hosts {
+                for host in hosts {
                     let breaker_key = format!("ollama@{}", strip_scheme(host));
                     let outcomes = self
                         .try_ollama_host(
-                            tc,
-                            host,
-                            &wanted,
+                            OllamaHostTry {
+                                tier,
+                                host,
+                                wanted: &wanted,
+                                discover_all: discover_all_ollama,
+                                breaker_was_open: initially_open_ollama.contains(&breaker_key),
+                            },
                             conv,
                             opts,
-                            initially_open_ollama.contains(&breaker_key),
                         )
                         .await;
-                    let started = outcomes.iter().any(|(_, r)| matches!(r, Try::Started(_)));
+                    let started = outcomes
+                        .iter()
+                        .any(|(_, result)| matches!(result, Try::Started(_)));
                     out.extend(outcomes);
                     if started {
                         break;
@@ -862,30 +935,25 @@ impl App {
             | BackendKind::Anthropic
             | BackendKind::Gemini
             | BackendKind::Mistral => {
-                let provider =
-                    provider_label(tc.backend, tc.dialect, tc.base_url.as_deref().unwrap_or(""));
+                let Some(config) = tc else {
+                    return vec![];
+                };
+                let provider_name = provider_label(
+                    config.backend,
+                    config.dialect,
+                    config.base_url.as_deref().unwrap_or(""),
+                );
                 let mut out = Vec::new();
                 for model in &wanted {
-                    let t = Target::Compat {
+                    let target = Target::Compat {
                         tier,
                         quota_fallback: false,
-                        provider: provider.clone(),
+                        provider: provider_name.clone(),
                         model: model.clone(),
                     };
-                    let r = self.try_target(&t, conv, opts).await;
-                    // Only a model-specific or capacity failure can be repaired by the next
-                    // model of the same provider; an ordinary rejection would repeat.
-                    let next_model = match &r {
-                        Try::Started(_) => false,
-                        Try::Skip { .. } => true,
-                        Try::Failed(e) => {
-                            e.is_quota()
-                                || e.is_unavailable()
-                                || e.is_unsupported_parameter()
-                                || matches!(e, BackendError::ModelMissing(_))
-                        }
-                    };
-                    out.push((Some(t), r));
+                    let result = self.try_target(&target, conv, opts).await;
+                    let next_model = !matches!(&result, Try::Started(_));
+                    out.push((Some(target), result));
                     if !next_model {
                         break;
                     }
@@ -895,32 +963,45 @@ impl App {
         }
     }
 
-    /// Only called when `[cloud.openrouter]` is configured and its steps are in the chain.
+    /// Only called when an enabled `openrouter` definition exists and its steps
+    /// are in the chain.
     fn openrouter_target(&self, model: String) -> (Target, Endpoint) {
-        let or = self
+        let definition = self
             .cfg
-            .cloud
-            .as_ref()
-            .and_then(|c| c.openrouter.as_ref())
-            .expect("OpenRouter steps exist only when it is configured");
+            .openrouter_definition()
+            .expect("OpenRouter steps exist only when the provider is defined");
+        self.provider_target(definition, model)
+    }
+
+    fn provider_target(
+        &self,
+        definition: &crate::config::ProviderDefinition,
+        model: String,
+    ) -> (Target, Endpoint) {
+        let base_url = definition.endpoint_url();
         let target = Target::Compat {
             tier: Tier::Cloud,
             quota_fallback: false,
-            provider: strip_scheme(&or.base_url).to_owned(),
+            provider: strip_scheme(base_url).to_owned(),
             model,
         };
         let endpoint = Endpoint {
-            kind: BackendKind::OpenaiCompat,
-            base_url: or.base_url.clone(),
-            key_lit: or.api_key.clone(),
-            key_env: or.api_key_env.clone(),
-            dialect: Dialect::for_openai_base_url(&or.base_url),
-            num_ctx: or.num_ctx,
+            kind: definition.backend,
+            base_url: base_url.to_owned(),
+            key_lit: definition.api_key.clone(),
+            key_env: definition.api_key_env().map(str::to_owned),
+            dialect: match definition.backend {
+                BackendKind::Anthropic => Dialect::Anthropic,
+                BackendKind::Gemini => Dialect::Gemini,
+                BackendKind::Openai => Dialect::Openai,
+                _ => Dialect::for_openai_base_url(base_url),
+            },
+            num_ctx: definition.num_ctx,
             native: NativeOpts {
-                effort: or.effort.clone(),
+                effort: definition.effort.clone(),
                 thinking_level: None,
                 prompt_cache: PromptCache::Off,
-                max_tokens: or.max_tokens,
+                max_tokens: definition.max_tokens,
             },
         };
         (target, endpoint)
@@ -958,7 +1039,7 @@ impl App {
         (target, endpoint)
     }
 
-    /// Only called for a configured quota fallback: the chain has that step only then.
+    /// Only called when a fallback is configured and included in the chain.
     fn fallback_target(&self, model: String) -> Target {
         let qf = self
             .cfg
@@ -976,17 +1057,21 @@ impl App {
 
     async fn try_ollama_host(
         &self,
-        tc: &TierConfig,
-        host: &str,
-        wanted: &[String],
+        request: OllamaHostTry<'_>,
         conv: &Conversation,
         opts: &CallOpts,
-        breaker_was_open: bool,
     ) -> Vec<(Option<Target>, Try)> {
+        let OllamaHostTry {
+            tier,
+            host,
+            wanted,
+            discover_all,
+            breaker_was_open,
+        } = request;
         // a stored answer needs neither the host nor its model list
         for m in wanted {
             let t = Target::Ollama {
-                tier: tc.name,
+                tier,
                 host: host.into(),
                 model: ollama::normalize_model(m),
             };
@@ -997,7 +1082,7 @@ impl App {
         let key = format!("ollama@{}", strip_scheme(host));
         if breaker_was_open {
             let t = Target::Ollama {
-                tier: tc.name,
+                tier,
                 host: host.into(),
                 model: wanted.first().cloned().unwrap_or_default(),
             };
@@ -1019,7 +1104,7 @@ impl App {
                     self.cfg.router.breaker_failures,
                 );
                 let t = Target::Ollama {
-                    tier: tc.name,
+                    tier,
                     host: host.into(),
                     model: wanted.first().cloned().unwrap_or_default(),
                 };
@@ -1032,21 +1117,32 @@ impl App {
                 )];
             }
         };
-        let installed: Vec<String> = wanted
-            .iter()
-            .map(|m| ollama::normalize_model(m))
-            .filter(|m| tags.contains(m))
-            .collect();
+        let installed: Vec<String> = if discover_all {
+            tags.into_iter()
+                .filter(|model| self.cfg.model_allowed_for(BackendKind::Ollama, model))
+                .collect()
+        } else {
+            wanted
+                .iter()
+                .map(|m| ollama::normalize_model(m))
+                .filter(|m| tags.contains(m))
+                .collect()
+        };
         if installed.is_empty() {
             let t = Target::Ollama {
-                tier: tc.name,
+                tier,
                 host: host.into(),
                 model: wanted.first().cloned().unwrap_or_default(),
+            };
+            let why = if discover_all {
+                "no installed Ollama models are allowed by configuration".to_owned()
+            } else {
+                format!("none of {wanted:?} is pulled on this host")
             };
             return vec![(
                 Some(t),
                 Try::Skip {
-                    why: format!("none of {wanted:?} is pulled on this host"),
+                    why,
                     unavailable: true,
                 },
             )];
@@ -1054,7 +1150,7 @@ impl App {
         let mut outcomes = Vec::with_capacity(installed.len());
         for model in installed {
             let t = Target::Ollama {
-                tier: tc.name,
+                tier,
                 host: host.into(),
                 model,
             };
@@ -1082,8 +1178,16 @@ impl App {
         let (backend, num_ctx, think) = match t {
             Target::Ollama { tier, .. } => {
                 let tc = self.cfg.tier(*tier);
-                let num_ctx = opts.num_ctx.or(tc.and_then(|c| c.num_ctx));
-                ("ollama".to_owned(), num_ctx, tc.and_then(|c| c.think))
+                let provider = self.cfg.provider("ollama");
+                let num_ctx = opts
+                    .num_ctx
+                    .or(tc.and_then(|config| config.num_ctx))
+                    .or_else(|| provider.and_then(|definition| definition.num_ctx));
+                (
+                    "ollama".to_owned(),
+                    num_ctx,
+                    tc.and_then(|config| config.think),
+                )
             }
             Target::Compat { provider, .. } => (provider.clone(), None, None),
         };
@@ -1165,7 +1269,11 @@ impl App {
         match t {
             Target::Ollama { tier, host, model } => {
                 let tc = self.cfg.tier(*tier);
-                let num_ctx = opts.num_ctx.or(tc.and_then(|c| c.num_ctx));
+                let provider = self.cfg.provider("ollama");
+                let num_ctx = opts
+                    .num_ctx
+                    .or(tc.and_then(|config| config.num_ctx))
+                    .or_else(|| provider.and_then(|definition| definition.num_ctx));
                 if let Some(n) = num_ctx
                     && est > n as usize
                 {
@@ -1289,6 +1397,7 @@ impl App {
                 if !needs_tools {
                     c2.tools.clear();
                 }
+                profiles::add_model_style(&mut c2, model);
                 let artifacts = self.artifacts.clone();
                 let mut native = ep.native.clone();
                 if let Some(effort) = &opts.effort {
@@ -1538,6 +1647,32 @@ impl App {
                 min_tier: None,
             })
         };
+        if let Some((provider, requested)) = model.split_once('.')
+            && let Some(definition) = self.cfg.provider(provider)
+        {
+            let Some(resolved) = definition.resolve_model(requested) else {
+                return Err(format!(
+                    "unknown model or alias `{requested}` for provider `{provider}`"
+                ));
+            };
+            if definition.backend == BackendKind::Ollama {
+                if definition.hosts.is_empty() && self.cfg.tier(Tier::Local).is_none() {
+                    return Err(format!(
+                        "provider `{provider}` has no configured Ollama hosts"
+                    ));
+                }
+                return explicit(Tier::Local, resolved.as_ref());
+            }
+            let reason = format!("explicit {provider}/{requested} -> {resolved}");
+            return Ok(Decision {
+                steps: vec![Step::Provider {
+                    name: provider.to_owned(),
+                    model: resolved.into_owned(),
+                }],
+                reason,
+                min_tier: None,
+            });
+        }
         if let Some(m) = model.strip_prefix("local/") {
             return explicit(Tier::Local, m);
         }
@@ -1598,7 +1733,7 @@ impl App {
             "auto:cloud" => Restrict::CloudFirst,
             other => {
                 return Err(format!(
-                    "unknown model `{other}` (try auto, cycle, auto:local, auto:cloud, profile/<name>, local/<model>, remote/<model>, anthropic/<model>, gemini/<model>)"
+                    "unknown model `{other}` (try auto, cycle, auto:local, auto:cloud, profile/<name>, <provider>.<model-or-alias>, local/<model>, remote/<model>)"
                 ));
             }
         };
@@ -1636,43 +1771,33 @@ impl App {
     /// Chain for a coverage goal: the ladder from the current rung on, then the LAN
     /// tiers that are configured. A failing rung falls through to the next one.
     fn cycle_decision(&self) -> Result<Decision, String> {
-        const OPENROUTER_CYCLE_MODELS: [&str; 4] = [
-            "openrouter/free",
-            "~z-ai/glm-flash-latest",
-            "openai/gpt-6-luna",
-            "anthropic/claude-haiku-5.5",
-        ];
         let mut steps = Vec::new();
-        if self.cfg.providers.ollama
-            && self
+        if self.cfg.provider_enabled("ollama")
+            && (self.cfg.provider("ollama").is_some_and(|provider| {
+                provider.backend == BackendKind::Ollama && !provider.hosts.is_empty()
+            }) || self
                 .cfg
                 .tier(Tier::Local)
-                .is_some_and(|t| t.backend == BackendKind::Ollama)
+                .is_some_and(|tier| tier.backend == BackendKind::Ollama))
         {
-            let model = "qwen3.6:35b-a3b";
-            if self.cfg.model_allowed("ollama", model) {
-                steps.push(Step::Tier {
-                    tier: Tier::Local,
-                    models: Some(vec![model.into()]),
-                });
-            }
+            steps.push(Step::Tier {
+                tier: Tier::Local,
+                models: None,
+            });
         }
-        if self.cfg.providers.openrouter
-            && self
-                .cfg
-                .cloud
-                .as_ref()
-                .and_then(|c| c.openrouter.as_ref())
-                .is_some()
-        {
-            for m in OPENROUTER_CYCLE_MODELS {
-                if self.cfg.model_allowed("openrouter", m) {
-                    steps.push(Step::OpenRouter { model: m.into() });
+        if let Some(openrouter) = self.cfg.openrouter() {
+            for model in &openrouter.models {
+                if self.cfg.model_allowed("openrouter", model) {
+                    steps.push(Step::OpenRouter {
+                        model: model.clone(),
+                    });
                 }
             }
         }
         if steps.is_empty() {
-            return Err("cycle mode requires a local ollama tier or [cloud.openrouter]".into());
+            return Err(
+                "cycle mode requires an enabled Ollama provider or OpenRouter provider".into(),
+            );
         }
         let start = self
             .cycle_cursor
@@ -1722,7 +1847,13 @@ impl App {
             })
             .collect();
         for tier in [Tier::Remote, Tier::Local] {
-            if self.cfg.tier(tier).is_some() {
+            if self.cfg.tier(tier).is_some()
+                || (tier == Tier::Local
+                    && self
+                        .cfg
+                        .provider("ollama")
+                        .is_some_and(|provider| provider.enabled && !provider.hosts.is_empty()))
+            {
                 steps.push(Step::Tier { tier, models: None });
             }
         }
@@ -1842,6 +1973,7 @@ mod tests {
     use crate::ir::{Message, Role};
 
     const EXAMPLE: &str = include_str!("../../../config.example.toml");
+    const CYCLE_EXAMPLE: &str = include_str!("../../../config.cycle.example.toml");
 
     /// Extend the current example with LAN tiers and an OpenAI-compatible fallback
     /// for tests that exercise the general multi-tier routing chain.
@@ -1853,13 +1985,62 @@ mod tests {
              [[tiers]]\nname = \"remote\"\nbackend = \"ollama\"\nhosts = [\"http://127.0.0.1:11434\"]\nmodels = [\"glm-4.7-flash:latest\"]\n"
         );
         let mut c = Config::from_toml_str(&text).unwrap();
-        c.providers = Default::default();
+        c.provider = Default::default();
         c.cache
             .as_mut()
             .expect("the example has a [cache]")
             .path
             .clear();
         c
+    }
+
+    /// Find or create a `[[provider.definition]]` entry, for tests that flip
+    /// enable switches, priorities or whitelists.
+    fn provider_mut<'a>(
+        c: &'a mut Config,
+        name: &str,
+        backend: BackendKind,
+        base_url: &str,
+    ) -> &'a mut crate::config::ProviderDefinition {
+        let definitions = &mut c.provider.definition;
+        if let Some(pos) = definitions.iter().position(|d| d.name == name) {
+            &mut definitions[pos]
+        } else {
+            definitions.push(crate::config::ProviderDefinition {
+                name: name.to_owned(),
+                enabled: true,
+                priority: 100,
+                backend,
+                base_url: (!base_url.is_empty()).then(|| base_url.to_owned()),
+                api_key_env: None,
+                api_key: None,
+                hosts: Vec::new(),
+                models: Vec::new(),
+                aliases: Default::default(),
+                num_ctx: None,
+                effort: None,
+                max_tokens: None,
+            });
+            definitions.last_mut().expect("just pushed")
+        }
+    }
+
+    /// An enabled `openrouter` definition with an ordered model list.
+    fn openrouter_def<'a>(
+        c: &'a mut Config,
+        models: &[&str],
+        priority: u32,
+    ) -> &'a mut crate::config::ProviderDefinition {
+        let def = provider_mut(
+            c,
+            "openrouter",
+            BackendKind::OpenaiCompat,
+            "https://openrouter.ai/api/v1",
+        );
+        def.api_key_env = Some("OPENROUTER_API_KEY".into());
+        def.priority = priority;
+        def.models = models.iter().map(|m| (*m).to_owned()).collect();
+        def
     }
 
     fn mock_http(
@@ -1948,6 +2129,369 @@ mod tests {
         for model in models {
             app.health.store_caps(host, model, vec![]);
         }
+    }
+
+    #[test]
+    fn provider_priority_covers_profile_pinned_and_fallback_variants() {
+        let mut config = cfg();
+        provider_mut(&mut config, "openai", BackendKind::Openai, "").priority = 11;
+        provider_mut(&mut config, "anthropic", BackendKind::Anthropic, "").priority = 12;
+        provider_mut(&mut config, "mistral", BackendKind::Mistral, "").priority = 13;
+        let app = App::new(config).unwrap();
+        let pinned = Target::Ollama {
+            tier: Tier::Local,
+            host: "http://127.0.0.1:11434".into(),
+            model: "pinned".into(),
+        };
+        let cases = [
+            (
+                Step::ProfileProvider {
+                    provider: ProfileProvider::Openai,
+                    model: "m".into(),
+                },
+                11,
+            ),
+            (
+                Step::ProfileProvider {
+                    provider: ProfileProvider::Anthropic,
+                    model: "m".into(),
+                },
+                12,
+            ),
+            (
+                Step::ProfileProvider {
+                    provider: ProfileProvider::Mistral,
+                    model: "m".into(),
+                },
+                13,
+            ),
+            (Step::Pinned(pinned), 100),
+        ];
+        for (step, expected) in cases {
+            assert_eq!(step_provider_priority(&app.cfg, &step), expected);
+        }
+
+        let mut config = cfg();
+        let fallback = config
+            .cloud
+            .as_mut()
+            .unwrap()
+            .quota_fallback
+            .as_mut()
+            .unwrap();
+        fallback.backend = BackendKind::OpenaiCompat;
+        fallback.base_url = "https://api.cortecs.ai/v1".into();
+        provider_mut(
+            &mut config,
+            "cortecs",
+            BackendKind::OpenaiCompat,
+            "https://api.cortecs.ai/v1",
+        )
+        .priority = 3;
+        let app = App::new(config).unwrap();
+        assert_eq!(
+            step_provider_priority(&app.cfg, &Step::QuotaFallback { model: "m".into() }),
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_and_mistral_tier_adapters_stream_from_their_native_dispatches() {
+        let response = concat!(
+            "data: ",
+            r#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#,
+            "\n\ndata: [DONE]\n\n"
+        );
+        for (backend, model) in [
+            (BackendKind::Openai, "openai-model"),
+            (BackendKind::Mistral, "mistral-model"),
+        ] {
+            let (base, server) = mock_http(vec![(200, "text/event-stream", response.into())]);
+            let mut config = cfg();
+            let cloud = config
+                .tiers
+                .iter_mut()
+                .find(|tier| tier.name == Tier::Cloud)
+                .unwrap();
+            cloud.backend = backend;
+            cloud.base_url = Some(format!("{base}/v1"));
+            cloud.api_key = Some("test-key".into());
+            cloud.api_key_env = None;
+            cloud.models = vec![model.into()];
+            let app = App::new(config).unwrap();
+            let started = app
+                .walk(
+                    vec![Step::Tier {
+                        tier: Tier::Cloud,
+                        models: Some(vec![model.into()]),
+                    }],
+                    &Conversation::default(),
+                    &CallOpts::default(),
+                )
+                .await
+                .expect("the selected native adapter should start");
+            assert_eq!(started.target.model(), model);
+            assert!(matches!(&started.first, Event::Text(text) if text == "ok"));
+            let requests = server.join().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].0, "/v1/chat/completions");
+            assert_eq!(requests[0].1["model"], model);
+        }
+    }
+
+    #[tokio::test]
+    async fn tier_provider_host_and_whitelist_gates_return_no_candidates() {
+        let host = "http://127.0.0.1:1";
+        let mut config = ollama_config(host, r#"["blocked"]"#, None, true);
+        provider_mut(
+            &mut config,
+            "openai_compat",
+            BackendKind::OpenaiCompat,
+            &format!("{host}/v1"),
+        )
+        .enabled = false;
+        let app = App::new(config.clone()).unwrap();
+        assert!(
+            app.try_tier(
+                Tier::Cloud,
+                None,
+                &Conversation::default(),
+                &CallOpts::default(),
+                &HashSet::new(),
+            )
+            .await
+            .is_empty()
+        );
+
+        provider_mut(
+            &mut config,
+            "openai_compat",
+            BackendKind::OpenaiCompat,
+            &format!("{host}/v1"),
+        )
+        .models = vec!["allowed-only".into()];
+        let app = App::new(config).unwrap();
+        assert!(
+            app.try_tier(
+                Tier::Cloud,
+                None,
+                &Conversation::default(),
+                &CallOpts::default(),
+                &HashSet::new(),
+            )
+            .await
+            .is_empty()
+        );
+
+        let mut config = cfg();
+        let cloud = config
+            .tiers
+            .iter_mut()
+            .find(|tier| tier.name == Tier::Cloud)
+            .unwrap();
+        cloud.backend = BackendKind::OpenaiCompat;
+        cloud.base_url = Some("https://api.cortecs.invalid/v1".into());
+        provider_mut(
+            &mut config,
+            "cortecs",
+            BackendKind::OpenaiCompat,
+            "https://api.cortecs.invalid/v1",
+        )
+        .enabled = false;
+        let app = App::new(config).unwrap();
+        assert!(
+            app.try_tier(
+                Tier::Cloud,
+                None,
+                &Conversation::default(),
+                &CallOpts::default(),
+                &HashSet::new(),
+            )
+            .await
+            .is_empty()
+        );
+
+        let app = App::new(ollama_config(host, r#"["blocked"]"#, None, false)).unwrap();
+        app.health
+            .store_tags(host, Ok(vec!["installed:latest".into()]));
+        let outcomes = app
+            .try_tier(
+                Tier::Local,
+                None,
+                &Conversation::default(),
+                &CallOpts::default(),
+                &HashSet::new(),
+            )
+            .await;
+        assert!(matches!(
+            outcomes.as_slice(),
+            [(_, Try::Skip { why, unavailable: true })] if why.contains("none of [\"blocked\"]")
+        ));
+    }
+
+    #[tokio::test]
+    async fn provider_whitelists_skip_openrouter_quota_and_profile_steps() {
+        let mut config = cfg();
+        openrouter_def(&mut config, &["router-model"], 100).api_key_env =
+            Some("OPENROUTER_API_KEY".into());
+        let (base_url, server) = mock_http(vec![(
+            429,
+            "application/json",
+            r#"{"error":{"message":"quota exceeded","type":"insufficient_quota"}}"#.into(),
+        )]);
+        let cloud = config
+            .tiers
+            .iter_mut()
+            .find(|tier| tier.name == Tier::Cloud)
+            .unwrap();
+        cloud.base_url = Some(format!("{base_url}/v1"));
+        cloud.api_key = Some("test-key".into());
+        cloud.api_key_env = None;
+        openrouter_def(&mut config, &["router-model"], 100).enabled = false;
+        provider_mut(
+            &mut config,
+            "openai_compat",
+            BackendKind::OpenaiCompat,
+            "https://api.cortecs.ai/v1",
+        )
+        .enabled = false;
+        provider_mut(&mut config, "gemini", BackendKind::Gemini, "").enabled = false;
+        provider_mut(&mut config, "openai", BackendKind::Openai, "").enabled = true;
+
+        provider_mut(
+            &mut config,
+            "openai_compat",
+            BackendKind::OpenaiCompat,
+            "https://api.cortecs.ai/v1",
+        )
+        .models = vec!["other".into()];
+        provider_mut(&mut config, "gemini", BackendKind::Gemini, "").models = vec!["other".into()];
+        provider_mut(&mut config, "mistral", BackendKind::Mistral, "").models =
+            vec!["other".into()];
+        provider_mut(&mut config, "anthropic", BackendKind::Anthropic, "").models =
+            vec!["other".into()];
+        let app = App::new(config).unwrap();
+        let failure = app
+            .walk(
+                vec![
+                    Step::Tier {
+                        tier: Tier::Cloud,
+                        models: None,
+                    },
+                    Step::OpenRouter {
+                        model: "router-model".into(),
+                    },
+                    Step::QuotaOpenaiFallback {
+                        model: "fallback-model".into(),
+                    },
+                    Step::QuotaFallback {
+                        model: "gemini-model".into(),
+                    },
+                    Step::ProfileProvider {
+                        provider: ProfileProvider::Openai,
+                        model: "openai-model".into(),
+                    },
+                    Step::ProfileProvider {
+                        provider: ProfileProvider::Mistral,
+                        model: "mistral-model".into(),
+                    },
+                ],
+                &Conversation::default(),
+                &CallOpts::default(),
+            )
+            .await;
+        let failure = match failure {
+            Err(failure) => failure,
+            Ok(_) => panic!("all steps should be skipped"),
+        };
+        assert!(
+            failure
+                .attempts
+                .iter()
+                .any(|attempt| attempt.contains("OpenRouter model"))
+        );
+        assert!(
+            failure
+                .attempts
+                .iter()
+                .any(|attempt| attempt.contains("fallback-model"))
+        );
+        assert!(
+            failure
+                .attempts
+                .iter()
+                .any(|attempt| attempt.contains("gemini-model"))
+        );
+        assert!(
+            failure
+                .attempts
+                .iter()
+                .any(|attempt| attempt.contains("openai-model"))
+        );
+        assert!(
+            failure
+                .attempts
+                .iter()
+                .any(|attempt| attempt.contains("mistral-model"))
+        );
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, "/v1/chat/completions");
+    }
+
+    #[tokio::test]
+    async fn direct_compat_calls_honor_a_disabled_provider_host() {
+        let mut config = cfg();
+        let fallback = config
+            .cloud
+            .as_mut()
+            .unwrap()
+            .quota_fallback
+            .as_mut()
+            .unwrap();
+        fallback.backend = BackendKind::OpenaiCompat;
+        fallback.base_url = "https://api.cortecs.invalid/v1".into();
+        fallback.api_key = Some("test-key".into());
+        fallback.api_key_env = None;
+        provider_mut(
+            &mut config,
+            "cortecs",
+            BackendKind::OpenaiCompat,
+            "https://api.cortecs.invalid/v1",
+        )
+        .enabled = false;
+        let app = App::new(config).unwrap();
+        let target = Target::Compat {
+            tier: Tier::Cloud,
+            quota_fallback: true,
+            provider: "api.cortecs.invalid".into(),
+            model: "model".into(),
+        };
+        assert!(matches!(
+            app.call_target(&target, &Conversation::default(), &CallOpts::default()).await,
+            Try::Skip { why, unavailable: true } if why.contains("provider api.cortecs.invalid is disabled")
+        ));
+    }
+
+    #[test]
+    fn cycle_mode_rejects_a_configuration_with_no_allowed_candidates() {
+        let mut config = cfg();
+        provider_mut(&mut config, "ollama", BackendKind::Ollama, "").enabled = false;
+        if let Some(openrouter) = config
+            .provider
+            .definition
+            .iter_mut()
+            .find(|d| d.name == "openrouter")
+        {
+            openrouter.enabled = false;
+        }
+        let app = App::new(config).unwrap();
+        let error = app
+            .chain_for("cycle", &Conversation::default())
+            .unwrap_err();
+        assert!(
+            error.contains("cycle mode requires an enabled Ollama provider or OpenRouter provider")
+        );
     }
 
     #[tokio::test]
@@ -2116,6 +2660,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn configured_fallback_runs_after_a_request_rejection() {
+        let stream = concat!(
+            "data: ",
+            r#"{"choices":[{"delta":{"content":"fallback answered"},"index":0}]}"#,
+            "\n\ndata: [DONE]\n\n"
+        );
+        let (base, server) = mock_http(vec![
+            (
+                400,
+                "application/json",
+                r#"{"error":{"message":"request rejected"}}"#.into(),
+            ),
+            (200, "text/event-stream", stream.into()),
+        ]);
+        let mut config = cfg();
+        let cloud = config
+            .tiers
+            .iter_mut()
+            .find(|tier| tier.name == Tier::Cloud)
+            .unwrap();
+        cloud.base_url = Some(format!("{base}/v1"));
+        cloud.api_key = Some("test-key".into());
+        cloud.api_key_env = None;
+        let fallback = config
+            .cloud
+            .as_mut()
+            .unwrap()
+            .quota_fallback
+            .as_mut()
+            .unwrap();
+        fallback.backend = BackendKind::OpenaiCompat;
+        fallback.base_url = format!("{base}/v1");
+        fallback.api_key = Some("test-key".into());
+        fallback.api_key_env = None;
+        fallback.dialect = Dialect::Generic;
+        fallback.models = vec!["fallback-model".into()];
+
+        let app = App::new(config).unwrap();
+        let started = app
+            .walk(
+                vec![
+                    Step::Tier {
+                        tier: Tier::Cloud,
+                        models: None,
+                    },
+                    Step::QuotaFallback {
+                        model: "fallback-model".into(),
+                    },
+                ],
+                &Conversation::default(),
+                &CallOpts::default(),
+            )
+            .await
+            .expect("a configured fallback should run after any primary failure");
+        assert_eq!(started.target.model(), "fallback-model");
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].1["model"], "gpt-6-luna");
+        assert_eq!(requests[1].1["model"], "fallback-model");
+    }
+
+    #[tokio::test]
     async fn ollama_tier_skips_models_that_are_not_installed() {
         let host = "http://127.0.0.1:1";
         let app = App::new(ollama_config(host, r#"["a", "b"]"#, None, false)).unwrap();
@@ -2134,6 +2740,28 @@ mod tests {
             &outcomes[0].1,
             Try::Skip { why, .. } if why.contains("none of")
         ));
+    }
+
+    #[tokio::test]
+    async fn ollama_without_configured_models_uses_all_installed_models() {
+        let host = "http://127.0.0.1:1";
+        let app = App::new(ollama_config(host, "[]", None, false)).unwrap();
+        cache_ollama_state(&app, host, &["alpha:latest", "beta:latest"]);
+
+        let outcomes = app
+            .try_tier(
+                Tier::Local,
+                None,
+                &Conversation::default(),
+                &CallOpts::default(),
+                &HashSet::new(),
+            )
+            .await;
+        let models: Vec<_> = outcomes
+            .iter()
+            .filter_map(|(target, _)| target.as_ref().map(Target::model))
+            .collect();
+        assert_eq!(models, ["alpha:latest", "beta:latest"]);
     }
 
     #[test]
@@ -2161,6 +2789,7 @@ mod tests {
                 Step::Tier { tier, .. } => tier.to_string(),
                 Step::QuotaOpenaiFallback { .. } => "openai".into(),
                 Step::OpenRouter { .. } => "openrouter".into(),
+                Step::Provider { name, .. } => name.clone(),
                 Step::QuotaFallback { .. } => "cloud-fallback".into(),
                 Step::ProfileProvider { provider, .. } => match provider {
                     ProfileProvider::Openai => "openai".into(),
@@ -2226,15 +2855,7 @@ mod tests {
     #[test]
     fn openrouter_models_are_tried_in_order_before_the_cloud_tier() {
         let mut c = cfg();
-        c.cloud.as_mut().unwrap().openrouter = Some(crate::config::OpenaiFallback {
-            base_url: "https://openrouter.ai/api/v1".into(),
-            api_key_env: Some("OPENROUTER_API_KEY".into()),
-            api_key: None,
-            models: vec!["openrouter/free".into(), "~z-ai/glm-flash-latest".into()],
-            num_ctx: None,
-            effort: None,
-            max_tokens: None,
-        });
+        openrouter_def(&mut c, &["openrouter/free", "~z-ai/glm-flash-latest"], 100);
         let steps = auto_chain(&c, Tier::Cloud, Restrict::None);
         let names: Vec<_> = steps
             .iter()
@@ -2293,20 +2914,10 @@ mod tests {
     #[test]
     fn automatic_candidates_follow_provider_priority_without_bypassing_quota_gates() {
         let mut c = cfg();
-        c.providers.openrouter_priority = 5;
-        c.providers.openai_priority = 10;
-        c.providers.ollama_priority = 20;
-        c.providers.anthropic_priority = 1;
-        c.providers.openai_compat_priority = 30;
-        c.cloud.as_mut().unwrap().openrouter = Some(crate::config::OpenaiFallback {
-            base_url: "https://openrouter.ai/api/v1".into(),
-            api_key_env: Some("OPENROUTER_API_KEY".into()),
-            api_key: None,
-            models: vec!["openrouter/free".into()],
-            num_ctx: None,
-            effort: None,
-            max_tokens: None,
-        });
+        provider_mut(&mut c, "openai", BackendKind::Openai, "").priority = 10;
+        provider_mut(&mut c, "ollama", BackendKind::Ollama, "").priority = 20;
+        provider_mut(&mut c, "anthropic", BackendKind::Anthropic, "").priority = 1;
+        openrouter_def(&mut c, &["openrouter/free"], 5);
 
         assert_eq!(
             tiers(&auto_chain(&c, Tier::Local, Restrict::None)),
@@ -2397,6 +3008,74 @@ mod tests {
     }
 
     #[test]
+    fn provider_only_ollama_definition_routes_hosts_and_models() {
+        let config = Config::from_toml_str(CYCLE_EXAMPLE).unwrap();
+        assert!(config.tier(Tier::Local).is_none());
+        assert!(
+            auto_chain(&config, Tier::Local, Restrict::LanOnly).contains(&Step::Tier {
+                tier: Tier::Local,
+                models: None,
+            })
+        );
+
+        let app = App::new(config).unwrap();
+        assert_eq!(
+            app.chain_for("ollama.sample", &Conversation::default())
+                .unwrap()
+                .steps,
+            vec![Step::Tier {
+                tier: Tier::Local,
+                models: Some(vec!["sample".into()]),
+            }]
+        );
+    }
+
+    #[test]
+    fn provider_aliases_select_the_configured_provider_without_ambiguous_bare_models() {
+        let mut config = cfg();
+        let openrouter = provider_mut(&mut config, "openrouter", BackendKind::OpenaiCompat, "");
+        openrouter.models = vec!["openai/gpt-6-luna".into()];
+        openrouter
+            .aliases
+            .insert("luna".into(), "openai/gpt-6-luna".into());
+
+        let anthropic = provider_mut(&mut config, "anthropic", BackendKind::Anthropic, "");
+        anthropic.models = vec!["claude-haiku-5-5".into()];
+        anthropic
+            .aliases
+            .insert("luna".into(), "claude-haiku-5-5".into());
+
+        let app = App::new(config).unwrap();
+        let conv = Conversation::default();
+        assert_eq!(
+            app.chain_for("openrouter.luna", &conv).unwrap().steps,
+            vec![Step::Provider {
+                name: "openrouter".into(),
+                model: "openai/gpt-6-luna".into(),
+            }]
+        );
+        assert_eq!(
+            app.chain_for("anthropic.luna", &conv).unwrap().steps,
+            vec![Step::Provider {
+                name: "anthropic".into(),
+                model: "claude-haiku-5-5".into(),
+            }]
+        );
+        assert!(
+            app.chain_for("gpt-6-luna", &conv)
+                .unwrap_err()
+                .contains("unknown model")
+        );
+        let (target, endpoint) = app.provider_target(
+            app.cfg.provider("anthropic").unwrap(),
+            "claude-haiku-5-5".into(),
+        );
+        assert_eq!(target.model(), "claude-haiku-5-5");
+        assert_eq!(endpoint.base_url, "https://api.anthropic.com/v1");
+        assert_eq!(endpoint.key_env.as_deref(), Some("ANTHROPIC_API_KEY"));
+    }
+
+    #[test]
     fn explicit_ids() {
         let app = App::new(cfg()).unwrap();
         let conv = Conversation::default();
@@ -2449,15 +3128,10 @@ mod tests {
     #[test]
     fn openrouter_steps_use_the_openrouter_endpoint() {
         let mut c = cfg();
-        c.cloud.as_mut().unwrap().openrouter = Some(crate::config::OpenaiFallback {
-            base_url: "https://openrouter.ai/api/v1".into(),
-            api_key_env: Some("OPENROUTER_API_KEY".into()),
-            api_key: None,
-            models: vec!["openrouter/free".into()],
-            num_ctx: Some(4096),
-            effort: Some("high".into()),
-            max_tokens: Some(512),
-        });
+        let openrouter = openrouter_def(&mut c, &["openrouter/free"], 100);
+        openrouter.num_ctx = Some(4096);
+        openrouter.effort = Some("high".into());
+        openrouter.max_tokens = Some(512);
         let app = App::new(c).unwrap();
         let (target, endpoint) = app.openrouter_target("openrouter/free".into());
         assert_eq!(target.model(), "openrouter/free");
@@ -2466,6 +3140,33 @@ mod tests {
         assert_eq!(endpoint.native.effort.as_deref(), Some("high"));
         assert_eq!(endpoint.native.max_tokens, Some(512));
         assert_eq!(endpoint.num_ctx, Some(4096));
+    }
+
+    #[test]
+    fn configured_compatible_provider_routes_without_a_tier() {
+        let mut config = cfg();
+        let definition = provider_mut(
+            &mut config,
+            "nebius",
+            BackendKind::OpenaiCompat,
+            "https://api.studio.nebius.com/v1/",
+        );
+        definition.models = vec!["nebius-model".into()];
+        definition.api_key_env = Some("NEBIUS_API_KEY".into());
+        definition.priority = 15;
+
+        let steps = auto_chain(&config, Tier::Cloud, Restrict::None);
+        assert!(steps.contains(&Step::Provider {
+            name: "nebius".into(),
+            model: "nebius-model".into(),
+        }));
+        let app = App::new(config).unwrap();
+        let definition = app.cfg.provider("nebius").unwrap();
+        let (target, endpoint) = app.provider_target(definition, "nebius-model".into());
+        assert_eq!(target.model(), "nebius-model");
+        assert_eq!(endpoint.kind, BackendKind::OpenaiCompat);
+        assert_eq!(endpoint.base_url, "https://api.studio.nebius.com/v1/");
+        assert_eq!(endpoint.key_env.as_deref(), Some("NEBIUS_API_KEY"));
     }
 
     #[test]
@@ -2513,20 +3214,21 @@ mod tests {
     #[test]
     fn cycle_mode_round_robins_across_ollama_and_openrouter() {
         let mut c = cfg();
-        c.cloud.as_mut().unwrap().openrouter = Some(crate::config::OpenaiFallback {
-            base_url: "https://openrouter.ai/api/v1".into(),
-            api_key_env: Some("OPENROUTER_API_KEY".into()),
-            models: vec!["ignored".into()],
-            api_key: None,
-            num_ctx: None,
-            effort: None,
-            max_tokens: None,
-        });
+        openrouter_def(
+            &mut c,
+            &[
+                "openrouter/free",
+                "~z-ai/glm-flash-latest",
+                "openai/gpt-6-luna",
+                "anthropic/claude-haiku-5.5",
+            ],
+            100,
+        );
         let app = App::new(c).unwrap();
         let conv = Conversation::default();
 
         let expected = [
-            ("local", "qwen3.6:35b-a3b"),
+            ("local", "all-installed"),
             ("openrouter", "openrouter/free"),
             ("openrouter", "~z-ai/glm-flash-latest"),
             ("openrouter", "openai/gpt-6-luna"),
@@ -2538,10 +3240,12 @@ mod tests {
                 .steps
                 .iter()
                 .map(|s| match s {
-                    Step::Tier { tier, models } => {
-                        (tier.as_str(), models.as_deref().unwrap()[0].as_str())
-                    }
+                    Step::Tier { tier, models } => (
+                        tier.as_str(),
+                        models.as_deref().map_or("all-installed", |m| m[0].as_str()),
+                    ),
                     Step::OpenRouter { model } => ("openrouter", model.as_str()),
+                    Step::Provider { name, model } => (name.as_str(), model.as_str()),
                     other => panic!("unexpected step in cycle mode: {other:?}"),
                 })
                 .collect();
