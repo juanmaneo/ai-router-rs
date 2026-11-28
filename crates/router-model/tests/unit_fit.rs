@@ -1,0 +1,129 @@
+use router_model::data::Example;
+use router_model::eval::Metrics;
+use router_model::fit::*;
+use router_shared::Tier;
+use router_shared::scorer::{N_FEATURES, Scorer, Weights};
+use safetensors::tensor::Dtype;
+
+fn ex(text: String, label: Tier, files: usize) -> Example {
+    Example {
+        stats: Some(router_shared::scorer::Measures {
+            chars: text.chars().count(),
+            files,
+            code_lines: 0,
+        }),
+        text,
+        label,
+        context_tokens: Some(10),
+    }
+}
+
+/// Requests that touch many files were remote work, which the built-in
+/// weights (many_files = 0) send to local.
+fn many_files_need_remote() -> Vec<Example> {
+    (0..40)
+        .map(|i| {
+            if i % 2 == 0 {
+                ex(
+                    format!("change the parser across files, take {i}"),
+                    Tier::Remote,
+                    4,
+                )
+            } else {
+                ex(format!("rename variable number {i}"), Tier::Local, 0)
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn the_matrix_layout_roundtrips() {
+    let w = Weights::default();
+    assert_eq!(from_matrix(&w, &to_matrix(&w)), w);
+}
+
+#[test]
+fn the_fit_learns_a_missing_signal() {
+    let data = many_files_need_remote();
+    let refs: Vec<&Example> = data.iter().collect();
+    let start = Scorer::default();
+    assert!((Metrics::of(&start, &refs).accuracy() - 0.5).abs() < 1e-9);
+
+    let (w, report) = fit(&start, &refs, &FitOptions::default()).unwrap();
+    assert!(report.loss_after < report.loss_before, "{report:?}");
+    let fitted = Scorer::new(w.clone()).unwrap();
+    assert_eq!(Metrics::of(&fitted, &refs).accuracy(), 1.0);
+    assert!(w.remote.many_files > w.local.many_files, "{w:?}");
+    // the untouched hard-problem rule survives
+    assert_eq!(
+        fitted.decide("why does this deadlock", 10).tier,
+        Tier::Cloud
+    );
+}
+
+#[test]
+fn the_prior_bounds_the_drift() {
+    let data = many_files_need_remote();
+    let refs: Vec<&Example> = data.iter().collect();
+    let start = Scorer::default();
+    let drift = |prior: f64| {
+        let opts = FitOptions {
+            prior,
+            ..Default::default()
+        };
+        let (w, _) = fit(&start, &refs, &opts).unwrap();
+        to_matrix(&w)
+            .iter()
+            .zip(to_matrix(start.weights()))
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max)
+    };
+    let (weak, strong) = (drift(0.02), drift(50.0));
+    assert!(strong < 0.05, "{strong}");
+    assert!(weak > 10.0 * strong, "{weak} vs {strong}");
+}
+
+#[test]
+fn fitting_nothing_is_an_error() {
+    let err = fit(&Scorer::default(), &[], &FitOptions::default()).unwrap_err();
+    assert!(err.to_string().contains("no examples"), "{err}");
+}
+
+#[test]
+fn an_unwritable_export_path_is_an_error() {
+    let nowhere = std::env::temp_dir()
+        .join(format!("router-model-missing-{}", std::process::id()))
+        .join("weights.safetensors");
+    assert!(save_safetensors(&Weights::default(), &nowhere).is_err());
+}
+
+#[test]
+fn safetensors_export_has_linear_layer_shapes() {
+    let dir = std::env::temp_dir().join(format!("router-model-st-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("weights.safetensors");
+    save_safetensors(&Weights::default(), &path).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let tensors = safetensors::SafeTensors::deserialize(&bytes).unwrap();
+    let weight = tensors.tensor("weight").unwrap();
+    assert_eq!(weight.shape(), [3, N_FEATURES]);
+    assert_eq!(weight.dtype(), Dtype::F32);
+    let values: Vec<f32> = weight
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect();
+    assert_eq!(values[2 * N_FEATURES], 10.0); // cloud row, cloud_keyword column
+    let bias = tensors.tensor("bias").unwrap();
+    let values: Vec<f32> = bias
+        .data()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
+        .collect();
+    assert_eq!(values, [1.5, 0.0, 0.0]);
+    std::fs::remove_dir_all(&dir).ok();
+}

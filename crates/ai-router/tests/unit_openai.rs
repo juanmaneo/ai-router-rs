@@ -1,0 +1,357 @@
+//! Unit tests for `ai_router::openai`, exercising the public API.
+
+use super::*;
+use ai_router::config::ReasoningField;
+
+use serde_json::json;
+
+/// A history as a Zed thread might hold it after a cloud turn with
+/// thinking, a foreign tool id, an orphan tool result and an empty
+/// assistant turn. This fixture is shared with the render tests.
+pub fn messy_history() -> Vec<Value> {
+    vec![
+        json!({"role": "system", "content": "You are Zed."}),
+        json!({"role": "user", "content": [{"type": "text", "text": "read a.rs"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}),
+        json!({"role": "assistant", "content": null, "reasoning_content": "let me think",
+                   "reasoning_details": [{"type": "reasoning.encrypted", "data": "xxx"}],
+                   "tool_calls": [{"id": "toolu_01ABC", "type": "function",
+                                   "function": {"name": "read_file", "arguments": "{\"path\":\"a.rs\"}", "thought_signature": "sig"}}]}),
+        json!({"role": "tool", "tool_call_id": "toolu_01ABC", "content": "fn main() {}"}),
+        json!({"role": "assistant", "content": "", "reasoning": "only thinking here"}),
+        json!({"role": "tool", "tool_call_id": "call_unknown", "content": "stale result"}),
+        json!({"role": "assistant", "content": "It is a main function."}),
+        json!({"role": "user", "content": "thanks"}),
+    ]
+}
+
+#[test]
+fn ingest_sanitizes_everything_model_bound() {
+    let (conv, dropped) = ingest(
+        &messy_history(),
+        Some(&[
+            json!({"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}),
+        ]),
+    );
+    assert_eq!(conv.messages.len(), 7); // empty assistant removed
+    assert_eq!(conv.tools.len(), 1);
+
+    let call = &conv.messages[2];
+    assert_eq!(call.role, Role::Assistant);
+    assert_eq!(call.tool_calls.len(), 1);
+    assert!(call.tool_calls[0].id.starts_with("rt_"));
+    assert_eq!(call.tool_calls[0].name, "read_file");
+
+    let result = &conv.messages[3];
+    assert_eq!(result.role, Role::Tool);
+    assert_eq!(
+        result.tool_call_id.as_deref(),
+        Some(call.tool_calls[0].id.as_str())
+    );
+
+    let orphan = &conv.messages[4];
+    assert_eq!(orphan.role, Role::User);
+    assert!(orphan.text.contains("stale result"));
+
+    assert_eq!(conv.messages[1].images.len(), 1);
+    assert_eq!(conv.messages[1].text, "read a.rs");
+
+    assert_eq!(dropped.empty_assistant_messages, 1);
+    assert_eq!(dropped.orphan_tool_results, 1);
+    assert_eq!(dropped.remapped_tool_ids, 1);
+    for f in [
+        "reasoning",
+        "reasoning_content",
+        "reasoning_details",
+        "tool_calls.function.thought_signature",
+    ] {
+        assert!(
+            dropped.fields.contains(&f.to_string()),
+            "{f} in {:?}",
+            dropped.fields
+        );
+    }
+
+    // nothing model-bound survives a round trip to the wire
+    let wire = serde_json::to_string(&render_messages(&conv)).unwrap();
+    for forbidden in [
+        "reasoning",
+        "signature",
+        "thinking",
+        "toolu_",
+        "call_unknown",
+    ] {
+        assert!(!wire.contains(forbidden), "{forbidden} leaked: {wire}");
+    }
+}
+
+#[test]
+fn router_ids_are_kept_so_the_mapping_is_stable_across_turns() {
+    let msgs = vec![
+        json!({"role": "user", "content": "x"}),
+        json!({"role": "assistant", "tool_calls": [{"id": "rt_abc", "type": "function", "function": {"name": "f", "arguments": "{}"}}]}),
+        json!({"role": "tool", "tool_call_id": "rt_abc", "content": "r"}),
+    ];
+    let (conv, dropped) = ingest(&msgs, None);
+    assert_eq!(conv.messages[1].tool_calls[0].id, "rt_abc");
+    assert_eq!(conv.messages[2].tool_call_id.as_deref(), Some("rt_abc"));
+    assert_eq!(dropped.remapped_tool_ids, 0);
+    assert!(dropped.is_empty());
+}
+
+#[test]
+fn non_string_arguments_are_serialized() {
+    let msgs = vec![
+        json!({"role": "assistant", "tool_calls": [{"id": "1", "function": {"name": "f", "arguments": {"a": 1}}}]}),
+    ];
+    let (conv, _) = ingest(&msgs, None);
+    assert_eq!(conv.messages[0].tool_calls[0].arguments, r#"{"a":1}"#);
+}
+
+#[test]
+fn params_merge_max_tokens_variants_and_stop() {
+    let r: ChatRequest = serde_json::from_value(json!({
+        "model": "auto", "messages": [], "max_tokens": 10, "max_completion_tokens": 20,
+        "stop": ["a", "b"], "prompt_cache_key": "zed-thread"
+    }))
+    .unwrap();
+    let p = r.params();
+    assert_eq!(p.max_tokens, Some(20));
+    assert_eq!(p.stop, ["a", "b"]);
+    assert!(r.extra.contains_key("prompt_cache_key"));
+}
+
+#[test]
+fn chunks_follow_openai_shape_and_hide_reasoning_when_asked() {
+    let mut w = ChunkWriter::new("auto", ReasoningField::Reasoning);
+    let c = w.chunk(&Event::Text("hi".into())).unwrap();
+    assert_eq!(c["object"], "chat.completion.chunk");
+    assert_eq!(c["choices"][0]["delta"]["content"], "hi");
+    let c = w.chunk(&Event::Reasoning("hmm".into())).unwrap();
+    assert_eq!(c["choices"][0]["delta"]["reasoning"], "hmm");
+    assert_eq!(c["choices"][0]["delta"]["reasoning_content"], "hmm");
+    let c = w
+        .chunk(&Event::ToolCall(ToolCall {
+            id: "rt_1".into(),
+            name: "f".into(),
+            arguments: "{}".into(),
+        }))
+        .unwrap();
+    assert_eq!(c["choices"][0]["delta"]["tool_calls"][0]["index"], 0);
+    let c = w.chunk(&Event::Done(FinishReason::ToolCalls)).unwrap();
+    assert_eq!(c["choices"][0]["finish_reason"], "tool_calls");
+
+    let mut hidden = ChunkWriter::new("auto", ReasoningField::None);
+    assert!(hidden.chunk(&Event::Reasoning("x".into())).is_none());
+}
+
+#[test]
+fn complete_response_aggregates_events() {
+    let w = ChunkWriter::new("auto", ReasoningField::Reasoning);
+    let v = w.complete(&[
+        Event::Reasoning("r".into()),
+        Event::Text("a".into()),
+        Event::Text("b".into()),
+        Event::Usage {
+            prompt_tokens: 3,
+            completion_tokens: 2,
+        },
+        Event::Done(FinishReason::Stop),
+    ]);
+    assert_eq!(v["choices"][0]["message"]["content"], "ab");
+    assert_eq!(v["choices"][0]["message"]["reasoning"], "r");
+    assert_eq!(v["usage"]["total_tokens"], 5);
+    assert_eq!(v["choices"][0]["finish_reason"], "stop");
+}
+
+#[test]
+fn citation_replaces_backend_reasoning_in_stream_and_response() {
+    let events = [
+        Event::Reasoning("private thought".into()),
+        Event::Text("answer".into()),
+        Event::Done(FinishReason::Stop),
+    ];
+    let response = ChunkWriter::new("auto", ReasoningField::Citation).complete(&events);
+    let reasoning = response["choices"][0]["message"]["reasoning_content"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(reasoning.contains(ai_router::prompts::citation_of_the_day().as_str()));
+    assert!(!reasoning.contains("private thought"));
+    assert_eq!(response["choices"][0]["message"]["content"], "answer");
+
+    let mut writer = ChunkWriter::new("auto", ReasoningField::Citation);
+    let first = writer.chunk(&events[0]).unwrap();
+    assert!(
+        first["choices"][0]["delta"]["reasoning_content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(ai_router::prompts::citation_of_the_day().as_str())
+    );
+    assert!(
+        writer.chunk(&events[1]).unwrap()["choices"][0]["delta"]
+            .get("reasoning_content")
+            .is_none()
+    );
+}
+
+#[test]
+fn every_finish_reason_has_its_wire_name() {
+    for (reason, name) in [
+        (FinishReason::Stop, "stop"),
+        (FinishReason::ToolCalls, "tool_calls"),
+        (FinishReason::Length, "length"),
+        (FinishReason::ContentFilter, "content_filter"),
+    ] {
+        assert_eq!(reason.as_str(), name);
+    }
+}
+
+#[test]
+fn reasoning_reaches_the_client_only_in_the_configured_fields() {
+    let events = [
+        Event::Reasoning("hmm".into()),
+        Event::Text("ok".into()),
+        Event::Done(FinishReason::Stop),
+    ];
+    let cases = [
+        (
+            ReasoningField::Reasoning,
+            vec!["reasoning", "reasoning_content"],
+        ),
+        (ReasoningField::None, vec![]),
+    ];
+    for (field, keys) in cases {
+        let whole = ChunkWriter::new("m", field).complete(&events);
+        let message = &whole["choices"][0]["message"];
+        assert_eq!(message["content"], "ok", "{field:?}");
+        for key in ["reasoning", "reasoning_content"] {
+            assert_eq!(
+                message.get(key).is_some(),
+                keys.contains(&key),
+                "{field:?} {key}"
+            );
+        }
+
+        let mut streamer = ChunkWriter::new("m", field);
+        let reasoning_delta = events
+            .iter()
+            .filter_map(|e| streamer.chunk(e))
+            .map(|c| c["choices"][0]["delta"].clone())
+            .find(|d| d.get("reasoning").is_some() || d.get("reasoning_content").is_some());
+        let streamed: Vec<&str> = match &reasoning_delta {
+            Some(d) => ["reasoning", "reasoning_content"]
+                .into_iter()
+                .filter(|key| d.get(*key).is_some())
+                .collect(),
+            None => vec![],
+        };
+        assert_eq!(streamed, keys, "{field:?}");
+    }
+}
+
+#[test]
+fn a_non_streamed_tool_call_has_null_content_and_no_text() {
+    let call = ToolCall {
+        id: "rt_1".into(),
+        name: "ls".into(),
+        arguments: "{}".into(),
+    };
+    let whole = ChunkWriter::new("m", ReasoningField::None)
+        .complete(&[Event::ToolCall(call), Event::Done(FinishReason::ToolCalls)]);
+    let message = &whole["choices"][0]["message"];
+    assert!(message["content"].is_null());
+    assert_eq!(message["tool_calls"][0]["function"]["name"], "ls");
+    assert_eq!(whole["choices"][0]["finish_reason"], "tool_calls");
+}
+
+#[test]
+fn the_stop_sequence_may_be_one_string_or_a_list() {
+    let one: ChatRequest = serde_json::from_value(json!({"model": "m", "stop": "END"})).unwrap();
+    assert_eq!(one.params().stop, ["END"]);
+    let many: ChatRequest =
+        serde_json::from_value(json!({"model": "m", "stop": ["A", 3, "B"]})).unwrap();
+    assert_eq!(many.params().stop, ["A", "B"]);
+}
+
+#[test]
+fn ingest_skips_what_it_cannot_read_and_keeps_the_rest() {
+    let messages = vec![
+        json!("just a string"),
+        json!({"role": "function", "content": "not a role we know"}),
+        json!({"role": "assistant", "content": null, "tool_calls": [
+            {"id": "x", "type": "function", "function": {"name": "", "arguments": "{}"}},
+            {"id": "y", "type": "function", "function": {"name": "ls"}}
+        ]}),
+        json!({"role": "user", "content": [
+            {"type": "text"},
+            {"type": "image_url", "image_url": {}},
+            {"type": "input_audio", "data": "AAAA"}
+        ]}),
+        json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}),
+    ];
+    let tools = [json!({"type": "function", "function": {"description": "no name"}})];
+    let (conv, _) = ingest(&messages, Some(&tools));
+
+    assert!(conv.tools.is_empty(), "a tool without a name is dropped");
+    let roles: Vec<Role> = conv.messages.iter().map(|m| m.role).collect();
+    assert_eq!(roles, [Role::Assistant, Role::User, Role::User]);
+    let calls = &conv.messages[0].tool_calls;
+    assert_eq!(calls.len(), 1, "the call without a name is dropped");
+    assert_eq!(calls[0].name, "ls");
+    assert_eq!(
+        calls[0].arguments, "{}",
+        "missing arguments default to {{}}"
+    );
+    assert_eq!(conv.messages[1].text, "");
+    assert_eq!(conv.messages[2].images.len(), 1);
+}
+
+#[test]
+fn an_assistant_turn_with_text_and_calls_keeps_its_text() {
+    let mut conv = Conversation::default();
+    let mut turn = Message::text(Role::Assistant, "let me look");
+    turn.tool_calls.push(ToolCall {
+        id: "rt_1".into(),
+        name: "ls".into(),
+        arguments: "{}".into(),
+    });
+    conv.messages.push(turn);
+    let rendered = render_messages(&conv);
+    assert_eq!(rendered[0]["content"], "let me look");
+    assert_eq!(rendered[0]["tool_calls"][0]["id"], "rt_1");
+}
+
+#[test]
+fn edge_shapes_of_tool_calls_and_images_render_as_expected() {
+    // a call with no id from the client gets a fresh router id
+    let messages = vec![
+        json!({"role": "assistant", "content": "checking", "tool_calls": [
+            {"type": "function", "function": {"name": "ls", "arguments": "{}"}}
+        ]}),
+    ];
+    let (conv, _) = ingest(&messages, None);
+    assert!(conv.messages[0].tool_calls[0].id.starts_with("rt_"));
+
+    // an image without text renders as image parts only
+    let mut images = Conversation::default();
+    let mut picture = Message::text(Role::User, "");
+    picture.images.push(Image {
+        url: "data:image/png;base64,AAAA".into(),
+    });
+    images.messages.push(picture);
+    let rendered = render_messages(&images);
+    assert_eq!(rendered[0]["content"][0]["type"], "image_url");
+    assert_eq!(rendered[0]["content"].as_array().unwrap().len(), 1);
+
+    // a text answer that also made calls keeps its text
+    let mut with_text = ChunkWriter::new("m", ReasoningField::None).complete(&[
+        Event::Text("here".into()),
+        Event::ToolCall(ToolCall {
+            id: "rt_1".into(),
+            name: "ls".into(),
+            arguments: "{}".into(),
+        }),
+        Event::Done(FinishReason::ToolCalls),
+    ]);
+    assert_eq!(with_text["choices"][0]["message"]["content"], "here");
+    with_text["choices"][0]["message"]["tool_calls"][0]["id"].take();
+}

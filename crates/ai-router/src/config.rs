@@ -1559,10 +1559,8 @@ fn model_matches(allowed: &str, model: &str) -> bool {
     allowed == model
 }
 
-/// [`resolve_secret`] with the environment lookup passed in, without reading
-/// the host-local secrets file (used by unit tests).
-#[cfg(test)]
-fn resolve_secret_with(
+#[doc(hidden)]
+pub fn resolve_secret_with(
     literal: Option<&str>,
     env_name: Option<&str>,
     lookup: impl FnOnce(&str) -> Option<String>,
@@ -1570,20 +1568,21 @@ fn resolve_secret_with(
     resolve_secret_with_sources(literal, env_name, lookup, |_| None)
 }
 
-fn resolve_secret_with_sources(
+#[doc(hidden)]
+pub fn resolve_secret_with_sources(
     literal: Option<&str>,
     env_name: Option<&str>,
     lookup_env: impl FnOnce(&str) -> Option<String>,
     lookup_file: impl FnOnce(&str) -> Option<String>,
 ) -> Option<String> {
-    if let Some(k) = literal.map(str::trim).filter(|k| !k.is_empty()) {
-        return Some(k.to_owned());
+    if let Some(key) = literal.map(str::trim).filter(|key| !key.is_empty()) {
+        return Some(key.to_owned());
     }
     let name = env_name?;
     lookup_file(name)
         .or_else(|| lookup_env(name))
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 /// Expands a leading `~/` using `$HOME`.
@@ -1591,8 +1590,8 @@ pub fn expand_home(path: &str) -> PathBuf {
     expand_home_in(path, std::env::var_os("HOME").map(PathBuf::from).as_deref())
 }
 
-/// [`expand_home`] with the home directory passed in.
-fn expand_home_in(path: &str, home: Option<&Path>) -> PathBuf {
+#[doc(hidden)]
+pub fn expand_home_in(path: &str, home: Option<&Path>) -> PathBuf {
     match (path.strip_prefix("~/"), home) {
         (Some(rest), Some(home)) => home.join(rest),
         _ => PathBuf::from(path),
@@ -1600,4 +1599,5 @@ fn expand_home_in(path: &str, home: Option<&Path>) -> PathBuf {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit_config.rs"]
 mod tests;

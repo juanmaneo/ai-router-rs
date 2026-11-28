@@ -1,0 +1,400 @@
+//! Anthropic's own Messages API (`POST {base_url}/messages`, streamed), for what its
+//! OpenAI-compatible endpoint cannot do:
+//!
+//! - Thinking: `thinking: {type: "adaptive", display: "summarized"}`, so summaries
+//!   stream to the client as reasoning, with depth from provider or tier `effort`.
+//! - Thinking blocks back in tool loops: each turn's blocks, signatures included, are
+//!   kept in [`Artifacts`] and sent back unchanged with that turn.
+//! - Prompt caching: one top-level `cache_control`, which Anthropic moves to the last
+//!   cacheable block, so a growing thread reads its earlier prefix from the cache.
+//!
+//! `temperature` and `top_p` are not sent: Claude 5 models reject any non-default value.
+
+use super::{
+    BackendError, EventStream, NativeOpts, classify_http_error, from_reqwest, lines, retry_after,
+};
+use crate::artifacts::{Artifacts, Finished};
+use crate::config::{Dialect, PromptCache};
+use crate::ir::{Conversation, Image, Message, Role, ToolCall, new_tool_call_id};
+use crate::openai::{Event, FinishReason, Params};
+use crate::render;
+use futures_util::StreamExt;
+use serde_json::{Map, Value, json};
+use std::sync::Arc;
+
+pub const PROVIDER: &str = "anthropic";
+const VERSION: &str = "2023-06-01";
+/// Output limit when neither the request nor provider/tier config sets one. Thinking counts toward it.
+const DEFAULT_MAX_TOKENS: u64 = 16_384;
+
+pub struct Anthropic {
+    client: reqwest::Client,
+    base_url: String,
+    api_key: String,
+    opts: NativeOpts,
+    artifacts: Arc<Artifacts>,
+}
+
+impl Anthropic {
+    pub fn new(
+        client: reqwest::Client,
+        base_url: &str,
+        api_key: String,
+        opts: NativeOpts,
+        artifacts: Arc<Artifacts>,
+    ) -> Anthropic {
+        Anthropic {
+            client,
+            base_url: base_url.trim_end_matches('/').to_owned(),
+            api_key,
+            opts,
+            artifacts,
+        }
+    }
+
+    /// `conv` should carry this provider's artifacts ([`Artifacts::attach`]).
+    pub async fn chat(
+        &self,
+        model: &str,
+        conv: &Conversation,
+        params: &Params,
+    ) -> Result<EventStream, BackendError> {
+        let body = request_body(model, conv, params, &self.opts);
+        let what = format!("{} {model}", self.base_url);
+        let r = self
+            .client
+            .post(format!("{}/messages", self.base_url))
+            .header("x-api-key", &self.api_key)
+            .header("anthropic-version", VERSION)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| from_reqwest(e, &what))?;
+        let status = r.status().as_u16();
+        if status >= 400 {
+            let ra = retry_after(r.headers());
+            let text = r.text().await.unwrap_or_default();
+            return Err(classify_http_error(status, &text, ra));
+        }
+        let mut ls = Box::pin(lines(r.bytes_stream()));
+        let (artifacts, before) = (self.artifacts.clone(), conv.messages.clone());
+        Ok(Box::pin(async_stream::try_stream! {
+            let mut st = State::default();
+            while let Some(line) = ls.next().await {
+                let events = parse_line(&line?, &mut st)?;
+                if st.stopped {
+                    // before `Done` goes out: a client may hang up right after it
+                    artifacts.record(PROVIDER, st.finished(&before));
+                }
+                for ev in events {
+                    yield ev;
+                }
+                if st.stopped {
+                    break;
+                }
+            }
+            if !st.stopped {
+                Err(BackendError::Stream("the stream ended before message_stop".into()))?;
+            }
+        }))
+    }
+}
+
+// ------------------------------------------------------------------ request
+
+/// The full request body. Pure.
+pub fn request_body(model: &str, conv: &Conversation, params: &Params, opts: &NativeOpts) -> Value {
+    let shaped = render::conversation_for(Dialect::Anthropic, conv);
+    let mut system = None;
+    let mut messages: Vec<Value> = Vec::new();
+    for m in &shaped.messages {
+        let (role, blocks) = match m.role {
+            Role::System => {
+                system = Some(json!([{"type": "text", "text": m.text}]));
+                continue;
+            }
+            Role::User => ("user", user_blocks(m)),
+            Role::Tool => (
+                "user",
+                vec![
+                    json!({"type": "tool_result", "tool_use_id": m.tool_call_id, "content": m.text}),
+                ],
+            ),
+            Role::Assistant => ("assistant", assistant_blocks(m)),
+        };
+        // tool results and the user text after them form one user turn
+        match messages.last_mut() {
+            Some(last) if last["role"] == role && last["content"].is_array() => {
+                if let Some(content) = last["content"].as_array_mut() {
+                    content.extend(blocks);
+                }
+            }
+            _ => messages.push(json!({"role": role, "content": blocks})),
+        }
+    }
+    let mut body = Map::new();
+    body.insert("model".into(), model.into());
+    let max_tokens = params
+        .max_tokens
+        .or(opts.max_tokens.map(u64::from))
+        .unwrap_or(DEFAULT_MAX_TOKENS);
+    body.insert("max_tokens".into(), max_tokens.into());
+    body.insert("stream".into(), true.into());
+    if let Some(s) = system {
+        body.insert("system".into(), s);
+    }
+    body.insert("messages".into(), Value::Array(messages));
+    body.insert(
+        "thinking".into(),
+        json!({"type": "adaptive", "display": "summarized"}),
+    );
+    if let Some(e) = &opts.effort {
+        body.insert("output_config".into(), json!({"effort": e}));
+    }
+    match opts.prompt_cache {
+        PromptCache::FiveMinutes => {
+            body.insert("cache_control".into(), json!({"type": "ephemeral"}));
+        }
+        PromptCache::OneHour => {
+            body.insert(
+                "cache_control".into(),
+                json!({"type": "ephemeral", "ttl": "1h"}),
+            );
+        }
+        PromptCache::Off => {}
+    }
+    if !params.stop.is_empty() {
+        body.insert("stop_sequences".into(), json!(params.stop));
+    }
+    if !shaped.tools.is_empty() {
+        let tools: Vec<Value> = shaped
+            .tools
+            .iter()
+            .map(|t| {
+                let mut tool = json!({
+                    "name": t.name,
+                    "input_schema": t.parameters.clone().unwrap_or_else(|| json!({"type": "object"})),
+                });
+                if let Some(d) = &t.description {
+                    tool["description"] = json!(d);
+                }
+                tool
+            })
+            .collect();
+        body.insert("tools".into(), Value::Array(tools));
+        if let Some(c) = params.tool_choice.as_ref().and_then(tool_choice) {
+            body.insert("tool_choice".into(), c);
+        }
+    }
+    Value::Object(body)
+}
+
+/// OpenAI's `tool_choice` in Anthropic's terms. `auto` is the default, so it is not sent.
+fn tool_choice(v: &Value) -> Option<Value> {
+    match v.as_str() {
+        Some("none") => Some(json!({"type": "none"})),
+        Some("required") => Some(json!({"type": "any"})),
+        Some(_) => None,
+        None => v
+            .pointer("/function/name")
+            .map(|n| json!({"type": "tool", "name": n})),
+    }
+}
+
+fn image_block(i: &Image) -> Value {
+    match i
+        .url
+        .strip_prefix("data:")
+        .and_then(|u| u.split_once(";base64,"))
+    {
+        Some((media_type, data)) => {
+            json!({"type": "image", "source": {"type": "base64", "media_type": media_type, "data": data}})
+        }
+        None => json!({"type": "image", "source": {"type": "url", "url": i.url}}),
+    }
+}
+
+fn user_blocks(m: &Message) -> Vec<Value> {
+    let mut blocks = Vec::new();
+    if !m.text.trim().is_empty() {
+        blocks.push(json!({"type": "text", "text": m.text}));
+    }
+    blocks.extend(m.images.iter().map(image_block));
+    if blocks.is_empty() {
+        // Anthropic rejects empty and whitespace-only content
+        blocks.push(json!({"type": "text", "text": "(empty)"}));
+    }
+    blocks
+}
+
+fn assistant_blocks(m: &Message) -> Vec<Value> {
+    if let Some(turn) = m.artifact.as_ref().filter(|t| t.provider == PROVIDER) {
+        return turn.blocks.clone();
+    }
+    let mut blocks = Vec::new();
+    if !m.text.is_empty() {
+        blocks.push(json!({"type": "text", "text": m.text}));
+    }
+    for c in &m.tool_calls {
+        let input: Value = serde_json::from_str(&c.arguments)
+            .ok()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        blocks.push(json!({"type": "tool_use", "id": c.id, "name": c.name, "input": input}));
+    }
+    blocks
+}
+
+// ----------------------------------------------------------------- response
+
+/// What the stream has said so far.
+#[derive(Default)]
+pub struct State {
+    /// Content blocks as they will be sent back, tool ids already the router's.
+    blocks: Vec<Value>,
+    /// The streamed JSON of the tool call being built.
+    partial_json: String,
+    call_ids: Vec<String>,
+    text: String,
+    input_tokens: u64,
+    cache_read: u64,
+    cache_written: u64,
+    output_tokens: u64,
+    stop: Option<FinishReason>,
+    /// `message_stop` arrived.
+    pub stopped: bool,
+}
+
+impl State {
+    /// The finished turn. Its blocks are kept only when it thought: without thinking
+    /// blocks the plain rendering is the same.
+    fn finished<'a>(&'a self, before: &'a [Message]) -> Finished<'a> {
+        let thought = self
+            .blocks
+            .iter()
+            .any(|b| matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")));
+        Finished {
+            before,
+            call_ids: &self.call_ids,
+            text: &self.text,
+            blocks: thought.then(|| self.blocks.clone()),
+            cache_read: self.cache_read,
+            cache_written: self.cache_written,
+        }
+    }
+}
+
+fn number(v: &Value, key: &str) -> u64 {
+    v.get(key).and_then(Value::as_u64).unwrap_or(0)
+}
+
+fn append(block: &mut Value, key: &str, more: &str) {
+    let mut s = block[key].as_str().unwrap_or("").to_owned();
+    s.push_str(more);
+    block[key] = json!(s);
+}
+
+/// One SSE line -> events. Only `data:` lines matter: each carries its event type.
+pub fn parse_line(line: &str, st: &mut State) -> Result<Vec<Event>, BackendError> {
+    let Some(data) = line.strip_prefix("data:") else {
+        return Ok(vec![]);
+    };
+    let v: Value = serde_json::from_str(data.trim())
+        .map_err(|e| BackendError::Stream(format!("bad SSE data: {e}")))?;
+    let mut out = Vec::new();
+    match v["type"].as_str().unwrap_or("") {
+        "message_start" => {
+            let u = &v["message"]["usage"];
+            st.input_tokens = number(u, "input_tokens");
+            st.cache_read = number(u, "cache_read_input_tokens");
+            st.cache_written = number(u, "cache_creation_input_tokens");
+            st.output_tokens = number(u, "output_tokens");
+        }
+        "content_block_start" => {
+            let mut block = v["content_block"].clone();
+            if block["type"] == "tool_use" {
+                let id = new_tool_call_id();
+                block["id"] = json!(id);
+                st.call_ids.push(id);
+                st.partial_json.clear();
+            }
+            st.blocks.push(block);
+        }
+        "content_block_delta" => {
+            let Some(block) = st.blocks.last_mut() else {
+                return Err(BackendError::Stream("a delta before any block".into()));
+            };
+            let d = &v["delta"];
+            let s = |key: &str| d[key].as_str().unwrap_or("");
+            match s("type") {
+                "text_delta" => {
+                    append(block, "text", s("text"));
+                    st.text.push_str(s("text"));
+                    out.push(Event::Text(s("text").to_owned()));
+                }
+                "thinking_delta" if !s("thinking").is_empty() => {
+                    append(block, "thinking", s("thinking"));
+                    out.push(Event::Reasoning(s("thinking").to_owned()));
+                }
+                "signature_delta" => append(block, "signature", s("signature")),
+                "input_json_delta" => st.partial_json.push_str(s("partial_json")),
+                _ => {}
+            }
+        }
+        "content_block_stop" => {
+            if let Some(block) = st.blocks.last_mut().filter(|b| b["type"] == "tool_use") {
+                let args = match st.partial_json.trim() {
+                    "" => "{}".to_owned(),
+                    a => a.to_owned(),
+                };
+                block["input"] = serde_json::from_str(&args).unwrap_or_else(|_| json!({}));
+                out.push(Event::ToolCall(ToolCall {
+                    id: block["id"].as_str().unwrap_or("").to_owned(),
+                    name: block["name"].as_str().unwrap_or("").to_owned(),
+                    arguments: args,
+                }));
+            }
+        }
+        "message_delta" => {
+            if let Some(r) = v["delta"]["stop_reason"].as_str() {
+                st.stop = Some(match r {
+                    "max_tokens" | "model_context_window_exceeded" => FinishReason::Length,
+                    "tool_use" => FinishReason::ToolCalls,
+                    "refusal" => FinishReason::ContentFilter,
+                    _ => FinishReason::Stop,
+                });
+            }
+            if let Some(o) = v["usage"]["output_tokens"].as_u64() {
+                st.output_tokens = o;
+            }
+        }
+        "message_stop" => {
+            st.stopped = true;
+            out.push(Event::Usage {
+                prompt_tokens: st.input_tokens + st.cache_read + st.cache_written,
+                completion_tokens: st.output_tokens,
+            });
+            out.push(Event::Done(st.stop.unwrap_or(FinishReason::Stop)));
+        }
+        "error" => {
+            let e = &v["error"];
+            let status = match e["type"].as_str() {
+                Some("overloaded_error") => 529,
+                Some("rate_limit_error") => 429,
+                Some("api_error") => 500,
+                _ => 400,
+            };
+            return Err(classify_http_error(
+                status,
+                &json!({ "error": e }).to_string(),
+                None,
+            ));
+        }
+        _ => {} // ping
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+#[path = "../tests/unit_backend_anthropic.rs"]
+mod tests;

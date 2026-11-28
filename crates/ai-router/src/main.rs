@@ -1,3 +1,5 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+
 use ai_router::config::{self, BackendKind, Config};
 use ai_router::server;
 use ai_router::{info, warn};

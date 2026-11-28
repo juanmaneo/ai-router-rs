@@ -2,6 +2,7 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod command;
 pub mod data;
 pub mod eval;
 pub mod fit;

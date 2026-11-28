@@ -1,11 +1,12 @@
 [package]
 name = "ai-router"
-description = "OpenAI/OpenRouter-compatible router: local Ollama, remote Ollama, Anthropic, then Gemini"
+description = "OpenAI-compatible router with configurable Ollama and cloud providers"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
+autotests = false
 
 [lints]
 workspace = true
@@ -20,6 +21,58 @@ path = "src/main.rs"
 # No unit tests in the binary. Without this, cargo also builds it as a test harness that runs
 # zero tests, and its copy of main.rs would count as uncovered in the coverage report.
 test = false
+
+[[test]]
+name = "unit_autocomplete"
+path = "tests/unit_autocomplete.rs"
+
+[[test]]
+name = "unit_binary"
+path = "tests/unit_binary.rs"
+
+[[test]]
+name = "unit_cache_integration"
+path = "tests/unit_cache_integration.rs"
+
+[[test]]
+name = "unit_e2e"
+path = "tests/unit_e2e.rs"
+
+[[test]]
+name = "unit_http"
+path = "tests/unit_http.rs"
+
+[[test]]
+name = "unit_llama_cpp"
+path = "tests/unit_llama_cpp.rs"
+
+[[test]]
+name = "unit_logging"
+path = "tests/unit_logging.rs"
+
+[[test]]
+name = "unit_native"
+path = "tests/unit_native.rs"
+
+[[test]]
+name = "unit_network"
+path = "tests/unit_network.rs"
+
+[[test]]
+name = "unit_profiles_integration"
+path = "tests/unit_profiles_integration.rs"
+
+[[test]]
+name = "unit_routing"
+path = "tests/unit_routing.rs"
+
+[[test]]
+name = "unit_scorer"
+path = "tests/unit_scorer.rs"
+
+[[test]]
+name = "unit_serve"
+path = "tests/unit_serve.rs"
 
 [dependencies]
 anyhow.workspace = true

@@ -14,8 +14,8 @@
 //! Every `src/**/*.rs` file of the workspace must also appear in the report, so a file that is
 //! never compiled into any test binary cannot pass by being absent.
 //!
-//! cargo-llvm-cov excludes `tests/`, `examples/` and `benches/`. "All code" therefore means the
-//! product code under `src/` (inline `#[cfg(test)]` modules included) plus this crate.
+//! cargo-llvm-cov excludes `tests/`, `examples/` and `benches`. "All code" therefore means the
+//! product code under each crate's `src/` directory; tests live in separate `tests/unit_*.rs` files.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -29,24 +29,24 @@ use crate::Error;
 use crate::cli::CoverageOptions;
 use crate::runner::{Cmd, Runner, say, step};
 
-const REPORT_DIR: &str = "target/llvm-cov";
-const LLVM_BUILD_DIR: &str = "target/llvm-cov-target";
-const EXPORT_JSON: &str = "target/llvm-cov/export.json";
-const LCOV: &str = "target/llvm-cov/lcov.info";
-const TEXT: &str = "target/llvm-cov/coverage.txt";
-const HTML_INDEX: &str = "target/llvm-cov/html/index.html";
+pub const REPORT_DIR: &str = "target/llvm-cov";
+pub const LLVM_BUILD_DIR: &str = "target/llvm-cov-target";
+pub const EXPORT_JSON: &str = "target/llvm-cov/export.json";
+pub const LCOV: &str = "target/llvm-cov/lcov.info";
+pub const TEXT: &str = "target/llvm-cov/coverage.txt";
+pub const HTML_INDEX: &str = "target/llvm-cov/html/index.html";
 
-const MISSING_TOOL: &str = "cargo-llvm-cov is not installed. Install it with:\n  \
+pub const MISSING_TOOL: &str = "cargo-llvm-cov is not installed. Install it with:\n  \
                             cargo install cargo-llvm-cov --locked";
-const MISSING_COMPONENT: &str = "the llvm-tools component is not installed. Install it with:\n  \
+pub const MISSING_COMPONENT: &str = "the llvm-tools component is not installed. Install it with:\n  \
                                  rustup component add llvm-tools-preview";
 
 /// Directory names cargo-llvm-cov leaves out of its report. (It also leaves out
 /// `tests.rs` and `*_tests.rs` files; see [`is_product_source`].)
-const NOT_REPORTED: [&str; 3] = ["tests", "examples", "benches"];
+pub const NOT_REPORTED: [&str; 3] = ["tests", "examples", "benches"];
 
 /// Region kind of an ordinary code region (the others are expansions, gaps and skips).
-const CODE_REGION: u8 = 0;
+pub const CODE_REGION: u8 = 0;
 
 pub fn run(
     options: &CoverageOptions,
@@ -58,7 +58,7 @@ pub fn run(
 }
 
 /// [`run`] with the source-file lister injected.
-fn run_with(
+pub fn run_with(
     options: &CoverageOptions,
     root: &Path,
     runner: &mut dyn Runner,
@@ -111,7 +111,7 @@ fn run_with(
 }
 
 /// Checks the tools are present before a long test run, with an actionable message.
-fn preflight(runner: &mut dyn Runner) -> Result<(), Error> {
+pub fn preflight(runner: &mut dyn Runner) -> Result<(), Error> {
     let tool = runner.capture(&Cmd::cargo(&["llvm-cov", "--version"]));
     if !tool.is_ok_and(|tool| tool.success) {
         return Err(Error::Failure(MISSING_TOOL.into()));
@@ -128,7 +128,7 @@ fn preflight(runner: &mut dyn Runner) -> Result<(), Error> {
 
 /// The commands to run, in order. The JSON export is always written: it is what the gate
 /// reads, and it holds the region records the summary would otherwise hide.
-fn plan(options: &CoverageOptions) -> Vec<Cmd> {
+pub fn plan(options: &CoverageOptions) -> Vec<Cmd> {
     let mut steps = Vec::new();
     if !options.report_only {
         // Artifacts left by an earlier run make the merged report lose most of its regions, and
@@ -153,7 +153,7 @@ fn plan(options: &CoverageOptions) -> Vec<Cmd> {
     steps
 }
 
-fn report(args: &[&str]) -> Cmd {
+pub fn report(args: &[&str]) -> Cmd {
     let mut all = vec!["llvm-cov", "report"];
     all.extend_from_slice(args);
     Cmd::cargo(&all)
@@ -163,33 +163,33 @@ fn report(args: &[&str]) -> Cmd {
 
 /// `cargo llvm-cov report --json`, reduced to the records the gate merges.
 #[derive(Debug, Deserialize)]
-struct Export {
-    data: Vec<Data>,
+pub struct Export {
+    pub data: Vec<Data>,
 }
 
 #[derive(Debug, Deserialize)]
-struct Data {
-    functions: Vec<Function>,
+pub struct Data {
+    pub functions: Vec<Function>,
 }
 
 #[derive(Debug, Deserialize)]
-struct Function {
-    count: u64,
+pub struct Function {
+    pub count: u64,
     /// Files that the regions below refer to by index.
-    filenames: Vec<String>,
-    regions: Vec<Region>,
+    pub filenames: Vec<String>,
+    pub regions: Vec<Region>,
 }
 
 /// `[line_start, col_start, line_end, col_end, count, file_id, expanded_file_id, kind]`. The
 /// expanded file id is part of the record but the gate has no use for it.
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
-struct Region(u64, u64, u64, u64, u64, usize, usize, u8);
+pub struct Region(u64, u64, u64, u64, u64, usize, usize, u8);
 
 /// A source span as llvm-cov writes it: start line, start column, end line, end column.
-type Span = (u64, u64, u64, u64);
+pub type Span = (u64, u64, u64, u64);
 
-fn parse_export(json: &str) -> Result<Export, Error> {
+pub fn parse_export(json: &str) -> Result<Export, Error> {
     let export: Export = serde_json::from_str(json)
         .map_err(|error| Error::Failure(format!("cannot parse {EXPORT_JSON}: {error}")))?;
     if export.data.is_empty() {
@@ -202,16 +202,16 @@ fn parse_export(json: &str) -> Result<Export, Error> {
 
 /// Everything the copies of one source file say, merged.
 #[derive(Debug, Default, PartialEq, Eq)]
-struct Merged {
+pub struct Merged {
     /// Each code region, with the highest count any copy gave it.
-    spans: BTreeMap<Span, u64>,
+    pub spans: BTreeMap<Span, u64>,
     /// Each function, keyed by where its first region starts, with the highest count.
-    functions: BTreeMap<(u64, u64), u64>,
+    pub functions: BTreeMap<(u64, u64), u64>,
 }
 
 /// Merges every copy of every function into one view per source file, keyed by the file's
 /// path relative to `root` (with `/` separators).
-fn merge(export: &Export, root: &Path) -> BTreeMap<String, Merged> {
+pub fn merge(export: &Export, root: &Path) -> BTreeMap<String, Merged> {
     let mut files: BTreeMap<String, Merged> = BTreeMap::new();
     for function in export.data.iter().flat_map(|d| &d.functions) {
         let mut first: Option<(String, (u64, u64))> = None;
@@ -250,7 +250,7 @@ fn merge(export: &Export, root: &Path) -> BTreeMap<String, Merged> {
     files
 }
 
-fn slashed(path: &Path) -> String {
+pub fn slashed(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
@@ -258,22 +258,22 @@ fn slashed(path: &Path) -> String {
 
 /// Counts, not percentages: "covered == count" is the exact statement the gate wants.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct Metric {
-    count: u64,
-    covered: u64,
+pub struct Metric {
+    pub count: u64,
+    pub covered: u64,
 }
 
 impl Metric {
-    fn missed(self) -> u64 {
+    pub fn missed(self) -> u64 {
         self.count.saturating_sub(self.covered)
     }
 
-    fn complete(self) -> bool {
+    pub fn complete(self) -> bool {
         self.missed() == 0
     }
 
     /// Truncated, never rounded up, so that anything short of 100% cannot print as 100.00.
-    fn percent(self) -> f64 {
+    pub fn percent(self) -> f64 {
         if self.count == 0 {
             return 100.0;
         }
@@ -295,24 +295,24 @@ impl Add for Metric {
 
 /// A region no test ran, with the start of its source line.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Missed {
-    line: u64,
-    column: u64,
-    text: String,
+pub struct Missed {
+    pub line: u64,
+    pub column: u64,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct FileCoverage {
+pub struct FileCoverage {
     /// Relative to the workspace root, with `/` separators.
-    path: String,
-    lines: Metric,
-    regions: Metric,
-    functions: Metric,
-    missed: Vec<Missed>,
+    pub path: String,
+    pub lines: Metric,
+    pub regions: Metric,
+    pub functions: Metric,
+    pub missed: Vec<Missed>,
 }
 
 impl FileCoverage {
-    fn metrics(&self) -> [(&'static str, Metric); 3] {
+    pub fn metrics(&self) -> [(&'static str, Metric); 3] {
         [
             ("lines", self.lines),
             ("regions", self.regions),
@@ -320,13 +320,13 @@ impl FileCoverage {
         ]
     }
 
-    fn complete(&self) -> bool {
+    pub fn complete(&self) -> bool {
         self.metrics().iter().all(|(_, metric)| metric.complete())
     }
 }
 
 /// A line is executable when a region starts on it; it is covered when such a region ran.
-fn coverage_of(path: &str, merged: &Merged, source: &str) -> FileCoverage {
+pub fn coverage_of(path: &str, merged: &Merged, source: &str) -> FileCoverage {
     let mut lines: BTreeMap<u64, bool> = BTreeMap::new();
     let mut missed = Vec::new();
     for (&(line, column, _, _), &count) in &merged.spans {
@@ -363,7 +363,7 @@ fn coverage_of(path: &str, merged: &Merged, source: &str) -> FileCoverage {
 }
 
 /// The source line a missed region starts on, shortened for the report.
-fn snippet(source: &str, line: u64) -> String {
+pub fn snippet(source: &str, line: u64) -> String {
     let text = source
         .lines()
         .nth(line.saturating_sub(1) as usize)
@@ -402,13 +402,13 @@ pub fn find_sources(root: &Path) -> io::Result<Vec<String>> {
     Ok(sources)
 }
 
-fn is_skipped_dir(name: &str) -> bool {
+pub fn is_skipped_dir(name: &str) -> bool {
     name == "target" || name.starts_with('.')
 }
 
 /// A `.rs` file under a `src` directory that cargo-llvm-cov does not leave out: not in
 /// `tests`, `examples` or `benches`, and not a `tests.rs` / `*_tests.rs` test module.
-fn is_product_source(relative: &Path) -> bool {
+pub fn is_product_source(relative: &Path) -> bool {
     let names: Vec<String> = relative
         .components()
         .map(|part| part.as_os_str().to_string_lossy().into_owned())
@@ -427,11 +427,11 @@ fn is_product_source(relative: &Path) -> bool {
 /// True for a file that only declares modules and imports, such as a `lib.rs` that lists
 /// `pub mod ...;`. It has no executable code, so llvm-cov never reports it and there is
 /// nothing to cover. An unreadable file is not exempt.
-fn has_no_code(path: &Path) -> bool {
+pub fn has_no_code(path: &Path) -> bool {
     fs::read_to_string(path).is_ok_and(|source| only_declarations(&source))
 }
 
-fn only_declarations(source: &str) -> bool {
+pub fn only_declarations(source: &str) -> bool {
     const DECLARATIONS: [&str; 5] = ["mod ", "pub mod ", "pub(crate) mod ", "use ", "pub use "];
     source
         .lines()
@@ -446,31 +446,31 @@ fn only_declarations(source: &str) -> bool {
 
 // ---- verdict ---------------------------------------------------------------------------
 
-struct Verdict {
-    files: Vec<FileCoverage>,
-    missing: Vec<String>,
+pub struct Verdict {
+    pub files: Vec<FileCoverage>,
+    pub missing: Vec<String>,
 }
 
-fn verify(files: Vec<FileCoverage>, missing: Vec<String>) -> Verdict {
+pub fn verify(files: Vec<FileCoverage>, missing: Vec<String>) -> Verdict {
     Verdict { files, missing }
 }
 
 impl Verdict {
-    fn total(&self, pick: fn(&FileCoverage) -> Metric) -> Metric {
+    pub fn total(&self, pick: fn(&FileCoverage) -> Metric) -> Metric {
         self.files
             .iter()
             .fold(Metric::default(), |total, file| total + pick(file))
     }
 
-    fn below(&self) -> Vec<&FileCoverage> {
+    pub fn below(&self) -> Vec<&FileCoverage> {
         self.files.iter().filter(|file| !file.complete()).collect()
     }
 
-    fn problems(&self) -> usize {
+    pub fn problems(&self) -> usize {
         self.below().len() + self.missing.len()
     }
 
-    fn summary(&self) -> String {
+    pub fn summary(&self) -> String {
         format!(
             "coverage is not 100%: {} file(s) below it, {} source file(s) missing from the report",
             self.below().len(),
@@ -478,7 +478,7 @@ impl Verdict {
         )
     }
 
-    fn render(&self) -> Vec<String> {
+    pub fn render(&self) -> Vec<String> {
         let mut lines = vec![format!(
             "coverage over {} source files",
             self.files.len() + self.missing.len()
@@ -523,6 +523,3 @@ impl Verdict {
         lines
     }
 }
-
-#[cfg(test)]
-mod tests;

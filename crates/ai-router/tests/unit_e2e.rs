@@ -1,0 +1,1243 @@
+#[path = "unit_support.rs"]
+mod common;
+
+use common::*;
+use serde_json::{Value, json};
+
+fn user(t: &str) -> Value {
+    json!([{"role": "user", "content": t}])
+}
+
+struct World {
+    local: Mock,
+    remote: Mock,
+    cloud: Mock,
+    gem: Mock,
+    h: Harness,
+}
+
+async fn world(extra: &str) -> World {
+    let local = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let cloud = spawn_compat().await;
+    let gem = spawn_compat().await;
+    let h = start(&config(
+        &local.url,
+        &remote.url,
+        &cloud.url,
+        &gem.url,
+        extra,
+    ))
+    .await;
+    World {
+        local,
+        remote,
+        cloud,
+        gem,
+        h,
+    }
+}
+
+#[tokio::test]
+async fn auto_prefers_local_and_streams_openai_chunks() {
+    let w = world("").await;
+    w.local.set(|b| b.thinking = Some("pondering".into()));
+    let r = w.h.chat("auto", user("rename this variable"), true).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.sse_text("content"), format!("reply from {QWEN}"));
+    assert!(r.sse_text("reasoning_content").contains(" ("));
+    assert!(!r.sse_text("reasoning_content").contains("pondering"));
+    assert!(
+        r.sse()
+            .iter()
+            .any(|c| c["choices"][0]["finish_reason"] == "stop")
+    );
+    assert!(r.body.trim_end().ends_with("data: [DONE]"), "{}", r.body);
+    // SSE headers are flushed before the backend is selected so slow model
+    // startup cannot leave the HTTP request idle.
+    assert_eq!(r.header("x-ai-router-tier"), "pending");
+    assert_eq!(r.header("x-ai-router-backend"), "routing");
+    assert_eq!(w.local.seen("/api/chat")[0]["options"]["num_ctx"], 32768);
+    assert_eq!(
+        w.remote.count("/api/chat") + w.cloud.count("/v1/chat/completions"),
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_mid_stream_backend_error_closes_with_a_completion_chunk() {
+    let w = world("").await;
+    w.cloud.set(|b| {
+        b.raw = Some(
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+                "data: {malformed}\n\n"
+            )
+            .into(),
+        );
+    });
+    let r = w.h.chat("cloud/claude-haiku-5-5", user("hi"), true).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let chunks = r.sse();
+    assert!(
+        chunks
+            .iter()
+            .any(|c| c["choices"][0]["delta"]["content"] == "partial")
+    );
+    assert!(chunks.iter().any(|c| {
+        c["choices"][0]["delta"]["content"]
+            .as_str()
+            .is_some_and(|text| text.contains("ai-router error"))
+    }));
+    assert!(
+        chunks
+            .iter()
+            .any(|c| c["choices"][0]["finish_reason"] == "stop")
+    );
+    assert!(r.body.trim_end().ends_with("data: [DONE]"), "{}", r.body);
+}
+
+#[tokio::test]
+async fn non_streaming_response_is_a_normal_completion() {
+    let w = world("").await;
+    let r = w.h.chat("auto", user("hi"), false).await;
+    let v = r.json();
+    assert_eq!(v["object"], "chat.completion");
+    assert_eq!(
+        v["choices"][0]["message"]["content"],
+        format!("reply from {QWEN}")
+    );
+    assert_eq!(v["usage"]["total_tokens"], 10);
+}
+
+#[tokio::test]
+async fn local_down_falls_back_to_remote() {
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    let h = start(&config(
+        &dead_url().await,
+        &remote.url,
+        &cloud.url,
+        &gem.url,
+        "",
+    ))
+    .await;
+    let r = h.chat("auto", user("hi"), false).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.header("x-ai-router-tier"), "remote");
+    assert!(
+        r.header("x-ai-router-reason").contains("unreachable"),
+        "{}",
+        r.header("x-ai-router-reason")
+    );
+}
+
+#[tokio::test]
+async fn image_requests_skip_ollama_without_vision_and_use_an_allowed_cloud_model() {
+    let local = spawn_ollama_with_vision(&[QWEN], &[QWEN], &[QWEN], &[]).await;
+    let remote = spawn_ollama_with_vision(&[QWEN], &[QWEN], &[QWEN], &[]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    let h = start(&config(&local.url, &remote.url, &cloud.url, &gem.url, "")).await;
+    let request = json!([{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "What is in this picture?"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+        ]
+    }]);
+    let r = h.chat("auto", request, false).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.header("x-ai-router-tier"), "cloud");
+    assert_eq!(local.count("/api/chat") + remote.count("/api/chat"), 0);
+    assert_eq!(cloud.count("/v1/chat/completions"), 1);
+    assert!(
+        cloud.seen("/v1/chat/completions")[0]
+            .to_string()
+            .contains("AAAA")
+    );
+}
+
+#[tokio::test]
+async fn oversized_prompt_skips_lan_tiers_by_hard_rule() {
+    let w = world("").await;
+    let big = "x ".repeat(70_000); // ~35k tokens > num_ctx 32768
+    let r = w.h.chat("auto", user(&big), false).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.header("x-ai-router-tier"), "cloud");
+    assert!(r.header("x-ai-router-reason").contains("exceed num_ctx"));
+    assert_eq!(w.local.count("/api/chat") + w.remote.count("/api/chat"), 0);
+}
+
+#[tokio::test]
+async fn openai_cloud_primary_falls_back_to_the_configured_anthropic_model() {
+    let (openai, anthropic) = (spawn_compat().await, spawn_compat().await);
+    openai.set(|b| b.status = Some(503));
+    let config = format!(
+        r#"
+[router]
+log_decisions = ""
+breaker_failures = 1
+[router.timeout_estimator]
+enabled = false
+
+[[tiers]]
+name = "cloud"
+backend = "openai_compat"
+dialect = "openai"
+base_url = "{}"
+api_key = "openai-key"
+models = ["gpt-6-luna"]
+
+[cloud.quota_fallback]
+backend = "openai_compat"
+base_url = "{}"
+api_key = "anthropic-key"
+models = ["claude-haiku-5-5"]
+"#,
+        openai.url, anthropic.url
+    );
+    let h = start(&config).await;
+    let r = h.chat("auto", user("hi"), false).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        r.json()["choices"][0]["message"]["content"],
+        "reply from claude-haiku-5-5"
+    );
+    assert_eq!(r.header("x-ai-router-tier"), "cloud-fallback");
+    assert_eq!(
+        openai.seen("/v1/chat/completions")[0]["model"],
+        "gpt-6-luna"
+    );
+    assert_eq!(
+        anthropic.seen("/v1/chat/completions")[0]["model"],
+        "claude-haiku-5-5"
+    );
+}
+
+#[tokio::test]
+async fn anthropic_quota_goes_to_gemini_and_stays_there_during_cooldown() {
+    let w = world("").await;
+    w.cloud.set(|b| {
+        b.status = Some(429);
+        b.error_body = r#"{"type":"error","error":{"type":"rate_limit_error","message":"usage limit reached"}}"#.into();
+    });
+    let r = w.h.chat("auto:cloud", user("hi"), false).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.header("x-ai-router-backend"), "gemini");
+    assert_eq!(r.header("x-ai-router-tier"), "cloud-fallback");
+    assert_eq!(
+        r.json()["choices"][0]["message"]["content"],
+        "reply from gemini-flash-latest"
+    );
+
+    let r2 = w.h.chat("auto:cloud", user("again"), false).await;
+    assert_eq!(r2.header("x-ai-router-backend"), "gemini");
+    assert_eq!(
+        w.cloud.count("/v1/chat/completions"),
+        1,
+        "Anthropic must not be hammered during the cooldown"
+    );
+    assert_eq!(w.gem.count("/v1/chat/completions"), 2);
+
+    let st = w.h.get("/v1/router/status").await.json();
+    assert_eq!(st["anthropic_quota"]["exhausted"], true);
+}
+
+#[tokio::test]
+async fn anthropic_quota_tries_openai_before_gemini() {
+    let (local, remote, cloud, openai, gemini) = (
+        spawn_ollama(&[QWEN], &[QWEN]).await,
+        spawn_ollama(&[QWEN], &[QWEN]).await,
+        spawn_compat().await,
+        spawn_compat().await,
+        spawn_compat().await,
+    );
+    cloud.set(|b| {
+        b.status = Some(429);
+        b.error_body = r#"{"type":"error","error":{"type":"rate_limit_error","message":"usage limit reached"}}"#.into();
+    });
+    let extra = format!(
+        r#"[cloud.openai_fallback]
+base_url = "{}"
+api_key = "test-openai-key"
+models = ["gpt-6-luna"]"#,
+        openai.url
+    );
+    let h = start(&config(
+        &local.url,
+        &remote.url,
+        &cloud.url,
+        &gemini.url,
+        &extra,
+    ))
+    .await;
+
+    let response = h.chat("auto:cloud", user("hi"), false).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(
+        response.header("x-ai-router-backend"),
+        openai.url.trim_start_matches("http://")
+    );
+    assert_eq!(response.header("x-ai-router-tier"), "cloud-fallback");
+    assert_eq!(
+        response.json()["choices"][0]["message"]["content"],
+        "reply from gpt-6-luna"
+    );
+    assert_eq!(openai.count("/v1/chat/completions"), 1);
+    assert_eq!(gemini.count("/v1/chat/completions"), 0);
+}
+
+#[tokio::test]
+async fn unsupported_parameter_rejection_switches_provider_and_model() {
+    let (local, remote, cloud, openai, gemini) = (
+        spawn_ollama(&[QWEN], &[QWEN]).await,
+        spawn_ollama(&[QWEN], &[QWEN]).await,
+        spawn_compat().await,
+        spawn_compat().await,
+        spawn_compat().await,
+    );
+    cloud.set(|b| {
+        b.status = Some(400);
+        b.error_body = r#"{"error":{"message":"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead."}}"#.into();
+    });
+    let extra = format!(
+        r#"[cloud.openai_fallback]
+base_url = "{}"
+api_key = "test-openai-key"
+models = ["gpt-6-luna"]"#,
+        openai.url
+    );
+    let h = start(&config(
+        &local.url,
+        &remote.url,
+        &cloud.url,
+        &gemini.url,
+        &extra,
+    ))
+    .await;
+
+    let response = h.chat("auto:cloud", user("hi"), false).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(
+        response.header("x-ai-router-backend"),
+        openai.url.trim_start_matches("http://")
+    );
+    assert_eq!(response.header("x-ai-router-tier"), "cloud-fallback");
+    assert_eq!(
+        openai.seen("/v1/chat/completions")[0]["model"],
+        "gpt-6-luna"
+    );
+    assert_eq!(cloud.count("/v1/chat/completions"), 1);
+    assert_eq!(openai.count("/v1/chat/completions"), 1);
+    assert_eq!(gemini.count("/v1/chat/completions"), 0);
+}
+
+#[tokio::test]
+async fn failed_openai_fallback_continues_to_gemini() {
+    let (local, remote, cloud, openai, gemini) = (
+        spawn_ollama(&[QWEN], &[QWEN]).await,
+        spawn_ollama(&[QWEN], &[QWEN]).await,
+        spawn_compat().await,
+        spawn_compat().await,
+        spawn_compat().await,
+    );
+    cloud.set(|b| {
+        b.status = Some(429);
+        b.error_body = r#"{"type":"error","error":{"type":"rate_limit_error","message":"usage limit reached"}}"#.into();
+    });
+    openai.set(|b| {
+        b.status = Some(503);
+        b.error_body = r#"{"error":{"message":"unavailable"}}"#.into();
+    });
+    let extra = format!(
+        r#"[cloud.openai_fallback]
+base_url = "{}"
+api_key = "test-openai-key"
+models = ["gpt-6-luna"]"#,
+        openai.url
+    );
+    let h = start(&config(
+        &local.url,
+        &remote.url,
+        &cloud.url,
+        &gemini.url,
+        &extra,
+    ))
+    .await;
+
+    let response = h.chat("auto:cloud", user("hi"), false).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.header("x-ai-router-backend"), "gemini");
+    assert_eq!(openai.count("/v1/chat/completions"), 2);
+    assert_eq!(gemini.count("/v1/chat/completions"), 1);
+}
+
+#[tokio::test]
+async fn anthropic_offline_goes_to_gemini() {
+    let (local, remote, gem) = (
+        spawn_ollama(&[QWEN], &[QWEN]).await,
+        spawn_ollama(&[QWEN], &[QWEN]).await,
+        spawn_compat().await,
+    );
+    let dead = format!("{}/v1", dead_url().await);
+    let h = start(&config(&local.url, &remote.url, &dead, &gem.url, "")).await;
+    let r = h.chat("auto:cloud", user("hi"), false).await;
+    assert_eq!(r.header("x-ai-router-backend"), "gemini", "{}", r.body);
+}
+
+#[tokio::test]
+async fn anthropic_and_gemini_offline_degrade_to_the_lan() {
+    let (local, remote) = (
+        spawn_ollama(&[QWEN], &[QWEN]).await,
+        spawn_ollama(&[QWEN], &[QWEN]).await,
+    );
+    let (dead_a, dead_g) = (
+        format!("{}/v1", dead_url().await),
+        format!("{}/v1", dead_url().await),
+    );
+    let h = start(&config(&local.url, &remote.url, &dead_a, &dead_g, "")).await;
+    let r = h.chat("auto:cloud", user("hi"), false).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        r.header("x-ai-router-tier"),
+        "remote",
+        "cloud tiers failed, remote is the first LAN tier after them"
+    );
+}
+
+#[tokio::test]
+async fn a_request_anthropic_rejection_falls_back_to_the_next_provider() {
+    let w = world("").await;
+    w.cloud.set(|b| {
+        b.status = Some(400);
+        b.error_body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"tools.0: bad schema"}}"#.into();
+    });
+    let r = w.h.chat("auto:cloud", user("hi"), false).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(w.gem.count("/v1/chat/completions"), 1);
+}
+
+#[tokio::test]
+async fn gemini_is_never_used_while_anthropic_is_healthy() {
+    let w = world("").await;
+    let r = w.h.chat("auto:cloud", user("hi"), false).await;
+    assert_eq!(r.header("x-ai-router-backend"), "anthropic");
+    assert_eq!(w.gem.count("/v1/chat/completions"), 0);
+}
+
+#[tokio::test]
+async fn a_history_with_model_bound_artifacts_is_replayable_on_every_backend() {
+    let w = world("").await;
+    for model in [
+        "cloud/claude-haiku-5-5",
+        "gemini/gemini-flash-latest",
+        &format!("local/{QWEN}"),
+        &format!("remote/{QWEN}"),
+    ] {
+        let r = w.h.chat(model, messy_history(), false).await;
+        assert_eq!(r.status, 200, "{model}: {}", r.body);
+    }
+    for (name, body) in [
+        ("anthropic", w.cloud.seen("/v1/chat/completions").remove(0)),
+        ("gemini", w.gem.seen("/v1/chat/completions").remove(0)),
+        ("local", w.local.seen("/api/chat").remove(0)),
+        ("remote", w.remote.seen("/api/chat").remove(0)),
+    ] {
+        // Gemini's own marker for calls it did not sign is deliberate (see
+        // `render::sign_tool_calls_for_gemini`); any other signature is a leak.
+        const MARKER: &str = r#""extra_content":{"google":{"thought_signature":"skip_thought_signature_validator"}}"#;
+        let raw = body.to_string();
+        assert_eq!(raw.contains(MARKER), name == "gemini", "{name}: {raw}");
+        let s = raw.replace(MARKER, "");
+        for forbidden in [
+            "reasoning",
+            "signature",
+            "thinking",
+            "toolu_",
+            "call_unknown",
+        ] {
+            assert!(
+                !s.contains(forbidden),
+                "{name}: `{forbidden}` leaked into {s}"
+            );
+        }
+        assert!(
+            s.contains("rt_"),
+            "{name}: tool ids must be router ids: {s}"
+        );
+    }
+    // Anthropic: system first, strict alternation, never ends on assistant, max_tokens set
+    let a = w.cloud.seen("/v1/chat/completions").remove(0);
+    assert_eq!(a["messages"][0]["role"], "system");
+    assert_eq!(a["max_tokens"], 8192);
+    let roles: Vec<&str> = a["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles.last(), Some(&"user"));
+    for w2 in roles[1..].windows(2) {
+        assert!(
+            !(w2[0] == w2[1] && w2[0] != "tool"),
+            "consecutive {} turns in {roles:?}",
+            w2[0]
+        );
+    }
+    // Ollama: the image became base64 and the tool result knows its tool
+    let l = w.local.seen("/api/chat").remove(0);
+    assert_eq!(l["messages"][1]["images"][0], "AAAA");
+    assert!(
+        l["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["tool_name"] == "read_file")
+    );
+}
+
+#[tokio::test]
+async fn tool_loop_is_sticky_and_a_forced_switch_is_textualized() {
+    let w = world("").await;
+    w.local.set(|b| {
+        b.reply = Reply::ToolCall {
+            name: "ls".into(),
+            args: json!({}),
+        }
+    });
+    let first = w
+        .h
+        .post("/v1/chat/completions", json!({"model": "auto", "stream": false, "tools": tools(), "messages": user("list the files")}))
+        .await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert_eq!(first.header("x-ai-router-tier"), "local");
+    let call = first.json()["choices"][0]["message"]["tool_calls"][0].clone();
+    let id = call["id"].as_str().unwrap().to_owned();
+    assert!(id.starts_with("rt_"), "{id}");
+
+    let history = json!([
+        {"role": "user", "content": "list the files"},
+        {"role": "assistant", "content": null, "tool_calls": [{"id": id, "type": "function", "function": {"name": "ls", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": id, "content": "a.txt b.txt"}
+    ]);
+    let body =
+        |m: &Value| json!({"model": "auto", "stream": false, "tools": tools(), "messages": m});
+
+    // continuation stays on the model that made the call, with structured tool messages
+    w.local.set(|b| b.reply = Reply::Text("two files".into()));
+    let second = w.h.post("/v1/chat/completions", body(&history)).await;
+    assert_eq!(
+        second.header("x-ai-router-tier"),
+        "local",
+        "{}",
+        second.header("x-ai-router-reason")
+    );
+    assert!(second.header("x-ai-router-reason").contains("sticky"));
+    let sent = w.local.seen("/api/chat").pop().unwrap();
+    assert!(
+        sent["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool")
+    );
+    assert_eq!(w.remote.count("/api/chat"), 0);
+
+    // local dies in the middle of the loop: the remote gets the exchange as text
+    w.local.set(|b| {
+        b.status = Some(500);
+        b.error_body = r#"{"error":"boom"}"#.into();
+    });
+    let third = w.h.post("/v1/chat/completions", body(&history)).await;
+    assert_eq!(third.status, 200, "{}", third.body);
+    assert_eq!(third.header("x-ai-router-tier"), "remote");
+    let sent = w.remote.seen("/api/chat").pop().unwrap();
+    let msgs = sent["messages"].as_array().unwrap();
+    assert!(
+        msgs.iter()
+            .all(|m| m["role"] != "tool" && m.get("tool_calls").is_none()),
+        "{sent}"
+    );
+    let last = msgs.last().unwrap();
+    assert_eq!(last["role"], "user");
+    let text = last["content"].as_str().unwrap();
+    assert!(
+        text.contains("was called with") && text.contains("a.txt b.txt") && text.contains("ls"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn gemini_gets_the_unsigned_call_marker_and_nobody_else_does() {
+    let w = world("").await;
+    let history = json!([
+        {"role": "user", "content": "list the files"},
+        {"role": "assistant", "content": null, "tool_calls": [{"id": "toolu_FOREIGN", "type": "function", "function": {"name": "ls", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "toolu_FOREIGN", "content": "a.txt"}
+    ]);
+    for model in ["gemini/gemini-flash-latest", "cloud/claude-haiku-5-5"] {
+        let r =
+            w.h.post(
+                "/v1/chat/completions",
+                json!({"model": model, "stream": false, "tools": tools(), "messages": history}),
+            )
+            .await;
+        assert_eq!(r.status, 200, "{model}: {}", r.body);
+    }
+
+    let call_of = |mock: &Mock| {
+        let sent = mock.seen("/v1/chat/completions").pop().unwrap();
+        sent["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m.get("tool_calls").is_some())
+            .unwrap()["tool_calls"][0]
+            .clone()
+    };
+    let to_gemini = call_of(&w.gem);
+    assert_eq!(
+        to_gemini["extra_content"]["google"]["thought_signature"],
+        "skip_thought_signature_validator"
+    );
+    assert!(to_gemini["id"].as_str().unwrap().starts_with("rt_"));
+    let to_anthropic = call_of(&w.cloud);
+    assert!(
+        to_anthropic.get("extra_content").is_none(),
+        "{to_anthropic}"
+    );
+}
+
+const RUST_PIPELINE: &str = r#"
+[[profiles]]
+name = "rust"
+languages = ["rust"]
+tasks = ["codegen"]
+
+  [[profiles.stages]]
+  name = "draft"
+  tier = "local"
+  model = "draft-m"
+  prompt = "draft"
+
+  [[profiles.stages]]
+  name = "refine"
+  tier = "local"
+  model = "refine-m"
+  prompt = "refine"
+  input = "request+previous"
+  on_error = "skip"
+
+  [[profiles.stages]]
+  name = "optimize"
+  tier = "local"
+  model = "opt-m"
+  prompt = "optimize"
+  input = "previous"
+  on_error = "skip"
+"#;
+
+async fn pipeline_world(extra: &str) -> (Mock, Harness) {
+    let local = spawn_ollama(
+        &[
+            QWEN,
+            "draft-m:latest",
+            "refine-m:latest",
+            "opt-m:latest",
+            "clean-m:latest",
+        ],
+        &[QWEN],
+    )
+    .await;
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    let h = start(&config(
+        &local.url,
+        &remote.url,
+        &cloud.url,
+        &gem.url,
+        extra,
+    ))
+    .await;
+    (local, h)
+}
+
+fn per_model(pairs: &[(&str, &str)]) -> Reply {
+    Reply::PerModel(
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+    )
+}
+
+const ASK: &str = "Write a function in Rust that adds two numbers";
+
+#[tokio::test]
+async fn rust_pipeline_chains_stages_and_streams_only_the_last() {
+    let (local, h) = pipeline_world(RUST_PIPELINE).await;
+    local.set(|b| {
+        b.reply = per_model(&[
+            ("draft-m:latest", "DRAFT_CODE"),
+            ("refine-m:latest", "REFINED_CODE"),
+            ("opt-m:latest", "FINAL_CODE"),
+        ])
+    });
+    let r = h.chat("auto", user(ASK), true).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        r.sse_text("content"),
+        "FINAL_CODE",
+        "intermediate output must not reach the client"
+    );
+    let progress = r.sse_text("reasoning_content");
+    assert!(
+        progress.contains("stage 1/3 draft (draft-m)")
+            && progress.contains("stage 3/3 optimize (opt-m)"),
+        "{progress}"
+    );
+    assert_eq!(r.header("x-ai-router-profile"), "rust");
+    assert_eq!(r.header("x-ai-router-backend"), "pipeline:rust");
+
+    let sent = local.seen("/api/chat");
+    let models: Vec<&str> = sent.iter().map(|b| b["model"].as_str().unwrap()).collect();
+    assert_eq!(
+        models,
+        ["draft-m:latest", "refine-m:latest", "opt-m:latest"]
+    );
+    let prompt = |i: usize| {
+        sent[i]["messages"].as_array().unwrap().last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(prompt(0).contains(ASK));
+    assert!(prompt(1).contains(ASK) && prompt(1).contains("DRAFT_CODE"));
+    assert!(
+        prompt(2).contains("REFINED_CODE") && !prompt(2).contains(ASK),
+        "input = previous must not include the request"
+    );
+    assert!(sent.iter().all(|b| b.get("tools").is_none()));
+}
+
+#[tokio::test]
+async fn pipeline_non_streaming_returns_the_last_stage_only() {
+    let (local, h) = pipeline_world(RUST_PIPELINE).await;
+    local.set(|b| {
+        b.reply = per_model(&[
+            ("draft-m:latest", "D"),
+            ("refine-m:latest", "R"),
+            ("opt-m:latest", "FINAL"),
+        ])
+    });
+    let r = h.chat("profile/rust", user("anything"), false).await;
+    assert_eq!(r.json()["choices"][0]["message"]["content"], "FINAL");
+}
+
+#[tokio::test]
+async fn a_chat_question_about_rust_does_not_start_the_pipeline() {
+    let (local, h) = pipeline_world(RUST_PIPELINE).await;
+    let r = h
+        .chat("auto", user("what is a lifetime in Rust?"), false)
+        .await;
+    assert_eq!(r.header("x-ai-router-profile"), "");
+    assert_eq!(local.seen("/api/chat")[0]["model"], QWEN);
+}
+
+#[tokio::test]
+async fn the_cleanup_guard_rejects_a_mangled_stage_and_the_chain_continues() {
+    let extra = r#"
+[[profiles]]
+name = "rust"
+languages = ["rust"]
+tasks = ["codegen"]
+  [[profiles.stages]]
+  name = "draft"
+  tier = "local"
+  model = "draft-m"
+  prompt = "draft"
+  [[profiles.stages]]
+  name = "cleanup"
+  tier = "local"
+  model = "clean-m"
+  prompt = "cleanup"
+  input = "previous"
+  guard = "code_preserving"
+  on_error = "skip"
+  [[profiles.stages]]
+  name = "optimize"
+  tier = "local"
+  model = "opt-m"
+  prompt = "optimize"
+  input = "previous"
+"#;
+    let (local, h) = pipeline_world(extra).await;
+    let draft = "```rust\nfn add(a: i32, b: i32) -> i32 { a + b }\n```";
+    local.set(|b| {
+        b.reply = per_model(&[
+            ("draft-m:latest", draft),
+            ("clean-m:latest", "x"),
+            ("opt-m:latest", "DONE"),
+        ])
+    });
+    let r = h.chat("auto", user(ASK), true).await;
+    assert_eq!(r.sse_text("content"), "DONE");
+    assert!(
+        r.sse_text("reasoning_content")
+            .contains("skipped: guard rejected"),
+        "{}",
+        r.sse_text("reasoning_content")
+    );
+    let sent = local.seen("/api/chat");
+    let last = sent.last().unwrap()["messages"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        last.contains("fn add"),
+        "the optimize stage must receive the un-mangled draft: {last}"
+    );
+}
+
+#[tokio::test]
+async fn a_failing_stage_with_on_error_fail_surfaces_the_stage() {
+    let extra = RUST_PIPELINE.replace("model = \"draft-m\"", "model = \"not-pulled\"");
+    let (_local, h) = pipeline_world(&extra).await;
+    let r = h.chat("auto", user(ASK), false).await;
+    assert_eq!(r.status, 502, "{}", r.body);
+    assert!(r.body.contains("stage 1/3"), "{}", r.body);
+}
+
+#[tokio::test]
+async fn a_stage_the_backend_cut_off_is_passed_on_as_it_is() {
+    let (local, h) = pipeline_world(RUST_PIPELINE).await;
+    // Every stage answers with text and then stops without `done`.
+    local.set(|b| {
+        b.raw = Some(
+            "{\"message\":{\"role\":\"assistant\",\"content\":\"partial\"},\"done\":false}\n"
+                .into(),
+        )
+    });
+    let r = h.chat("auto", user(ASK), true).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.sse_text("content"), "partial", "{}", r.body);
+}
+
+#[tokio::test]
+async fn a_stage_that_breaks_off_mid_answer_fails_at_that_stage() {
+    let (local, h) = pipeline_world(RUST_PIPELINE).await;
+    local.set(|b| {
+        b.raw = Some(
+            "{\"message\":{\"role\":\"assistant\",\"content\":\"half\"},\"done\":false}\nnot json\n"
+                .into(),
+        )
+    });
+    let r = h.chat("auto", user(ASK), false).await;
+    assert_eq!(r.status, 502, "{}", r.body);
+    assert!(r.body.contains("stage 1/3"), "{}", r.body);
+}
+
+const JS_PROFILE: &str = r#"
+[[profiles]]
+name = "javascript"
+languages = ["javascript", "typescript"]
+  [[profiles.stages]]
+  name = "main"
+  tier = "local"
+  model = "glm-m"
+  prompt = "passthrough"
+"#;
+
+#[tokio::test]
+async fn tools_restrict_a_profile_to_tool_capable_last_stages() {
+    let local = spawn_ollama(&[QWEN, "glm-m:latest"], &[QWEN]).await; // glm-m has no tools
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    let h = start(&config(
+        &local.url,
+        &remote.url,
+        &cloud.url,
+        &gem.url,
+        JS_PROFILE,
+    ))
+    .await;
+    let ask = "how does array.map work in javascript?";
+
+    let plain = h.chat("auto", user(ask), false).await;
+    assert_eq!(plain.header("x-ai-router-profile"), "javascript");
+    assert_eq!(local.seen("/api/chat")[0]["model"], "glm-m:latest");
+
+    let with_tools = h
+        .post(
+            "/v1/chat/completions",
+            json!({"model": "auto", "stream": false, "tools": tools(), "messages": user(ask)}),
+        )
+        .await;
+    assert_eq!(with_tools.status, 200, "{}", with_tools.body);
+    assert_eq!(with_tools.header("x-ai-router-profile"), "");
+    assert!(
+        with_tools
+            .header("x-ai-router-reason")
+            .contains("cannot use tools"),
+        "{}",
+        with_tools.header("x-ai-router-reason")
+    );
+    assert_eq!(local.seen("/api/chat")[1]["model"], QWEN);
+    assert!(local.seen("/api/chat")[1].get("tools").is_some());
+}
+
+#[tokio::test]
+async fn a_tool_capable_profile_serves_requests_with_tools() {
+    let local = spawn_ollama(&[QWEN, "glm-m:latest"], &[QWEN, "glm-m:latest"]).await;
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    let h = start(&config(
+        &local.url,
+        &remote.url,
+        &cloud.url,
+        &gem.url,
+        JS_PROFILE,
+    ))
+    .await;
+    let r = h
+        .post("/v1/chat/completions", json!({"model": "auto", "stream": false, "tools": tools(), "messages": user("fix this javascript bug")}))
+        .await;
+    assert_eq!(
+        r.header("x-ai-router-profile"),
+        "javascript",
+        "{}",
+        r.header("x-ai-router-reason")
+    );
+    let sent = &local.seen("/api/chat")[0];
+    assert_eq!(sent["model"], "glm-m:latest");
+    assert_eq!(sent["tools"][0]["function"]["name"], "ls");
+}
+
+#[tokio::test]
+async fn documentation_goes_to_the_docs_profile_and_comments_in_code_stay_code() {
+    let extra = format!(
+        "{JS_PROFILE}\n[[profiles]]\nname = \"docs\"\ntasks = [\"docs\"]\n  [[profiles.stages]]\n  name = \"main\"\n  tier = \"local\"\n  model = \"gemma-m\"\n  prompt = \"passthrough\"\n"
+    );
+    let local = spawn_ollama(&[QWEN, "glm-m:latest", "gemma-m:latest"], &[QWEN]).await;
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    let h = start(&config(
+        &local.url,
+        &remote.url,
+        &cloud.url,
+        &gem.url,
+        &extra,
+    ))
+    .await;
+    let r = h
+        .chat(
+            "auto",
+            user("Add doc comments to this javascript function"),
+            false,
+        )
+        .await;
+    assert_eq!(r.header("x-ai-router-profile"), "javascript");
+    assert_eq!(local.seen("/api/chat")[0]["model"], "glm-m:latest");
+    let r = h
+        .chat(
+            "auto",
+            user("write the README for this javascript project"),
+            false,
+        )
+        .await;
+    assert_eq!(r.header("x-ai-router-profile"), "docs");
+    assert_eq!(local.seen("/api/chat")[1]["model"], "gemma-m:latest");
+}
+
+const COMPLETION: &str =
+    "\n[completion]\ntier = \"local\"\nmodel = \"mellum\"\nfallback_tiers = [\"remote\"]\n";
+
+#[tokio::test]
+async fn completions_endpoint_parses_fim_and_calls_generate() {
+    let local = spawn_ollama(&[QWEN, "mellum:latest"], &[QWEN]).await;
+    let remote = spawn_ollama(&[QWEN, "mellum:latest"], &[QWEN]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    let h = start(&config(
+        &local.url,
+        &remote.url,
+        &cloud.url,
+        &gem.url,
+        COMPLETION,
+    ))
+    .await;
+    let r = h
+        .post(
+            "/v1/completions",
+            json!({"model": "autocomplete", "prompt": "<fim_prefix>fn a() {<fim_suffix>}<fim_middle>", "max_tokens": 64, "stop": ["<|endoftext|>"]}),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["choices"][0]["text"], "completion!");
+    assert_eq!(r.header("x-ai-router-tier"), "local");
+    let g = &local.seen("/api/generate")[0];
+    assert_eq!(g["model"], "mellum:latest");
+    assert_eq!(g["prompt"], "fn a() {");
+    assert_eq!(g["suffix"], "}");
+    assert_eq!(g["options"]["num_predict"], 64);
+    assert_eq!(g["options"]["stop"][0], "<|endoftext|>");
+    assert_eq!(g["keep_alive"], -1);
+    assert_eq!(g["stream"], false);
+    assert_eq!(g["options"]["num_gpu"], 0);
+}
+
+#[tokio::test]
+async fn completion_num_gpu_is_passed_to_ollama() {
+    let local = spawn_ollama(&[QWEN, "mellum:latest"], &[QWEN]).await;
+    let remote = spawn_ollama(&[QWEN, "mellum:latest"], &[QWEN]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    let extra = format!("{COMPLETION}num_gpu = 12\n");
+    let h = start(&config(
+        &local.url,
+        &remote.url,
+        &cloud.url,
+        &gem.url,
+        &extra,
+    ))
+    .await;
+    let r = h
+        .post(
+            "/v1/completions",
+            json!({"model": "autocomplete", "prompt": "<fim_prefix>fn a() {<fim_suffix>}<fim_middle>"}),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(local.seen("/api/generate")[0]["options"]["num_gpu"], 12);
+}
+
+#[tokio::test]
+async fn thinking_models_are_asked_to_think() {
+    let w = world("").await;
+    let r = w.h.chat(&format!("local/{QWEN}"), user("hi"), false).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(w.local.seen("/api/chat")[0]["think"], true);
+}
+
+#[tokio::test]
+async fn a_tier_can_turn_thinking_off() {
+    let local = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    // the first num_ctx in the template belongs to the local tier
+    let toml = config(&local.url, &remote.url, &cloud.url, &gem.url, "").replacen(
+        "num_ctx = 32768\n",
+        "num_ctx = 32768\nthink = false\n",
+        1,
+    );
+    let h = start(&toml).await;
+    let r = h.chat(&format!("local/{QWEN}"), user("hi"), false).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(local.seen("/api/chat")[0]["think"], false);
+}
+
+#[tokio::test]
+async fn models_without_the_thinking_capability_get_no_think_field() {
+    let local = spawn_ollama_with(&[QWEN], &[QWEN], &[]).await;
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    let h = start(&config(&local.url, &remote.url, &cloud.url, &gem.url, "")).await;
+    let r = h.chat(&format!("local/{QWEN}"), user("hi"), false).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(local.seen("/api/chat")[0].get("think").is_none());
+}
+
+#[tokio::test]
+async fn completions_fall_back_to_remote_and_never_to_cloud() {
+    let remote = spawn_ollama(&[QWEN, "mellum:latest"], &[QWEN]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    let h = start(&config(
+        &dead_url().await,
+        &remote.url,
+        &cloud.url,
+        &gem.url,
+        COMPLETION,
+    ))
+    .await;
+    let r = h
+        .post("/v1/completions", json!({"prompt": "fn a() {"}))
+        .await;
+    assert_eq!(r.header("x-ai-router-tier"), "remote", "{}", r.body);
+
+    let h2 = start(&config(
+        &dead_url().await,
+        &dead_url().await,
+        &cloud.url,
+        &gem.url,
+        COMPLETION,
+    ))
+    .await;
+    let r = h2
+        .post("/v1/completions", json!({"prompt": "fn a() {"}))
+        .await;
+    assert_eq!(r.status, 503);
+    assert_eq!(cloud.count("/v1/chat/completions"), 0);
+}
+
+#[tokio::test]
+async fn completions_without_config_is_404() {
+    let w = world("").await;
+    assert_eq!(
+        w.h.post("/v1/completions", json!({"prompt": "x"}))
+            .await
+            .status,
+        404
+    );
+}
+
+#[tokio::test]
+async fn bearer_token_is_enforced_except_for_health() {
+    let w = world("\n[server]\nauth_token = \"secret\"\n").await;
+    assert_eq!(w.h.get("/health").await.status, 200);
+    assert_eq!(w.h.get("/v1/models").await.status, 401);
+    let ok =
+        w.h.client
+            .get(format!("{}/v1/models", w.h.base))
+            .bearer_auth("secret")
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(ok.status().as_u16(), 200);
+    let bad =
+        w.h.client
+            .get(format!("{}/v1/models", w.h.base))
+            .bearer_auth("nope")
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(bad.status().as_u16(), 401);
+}
+
+#[tokio::test]
+async fn models_and_status_describe_the_setup() {
+    let plan_profile = r#"
+[[profiles]]
+name = "plan"
+
+  [[profiles.stages]]
+  name = "plan"
+  tier = "cloud"
+  provider = "openai"
+  model = "gpt-6-luna"
+  prompt = "plan"
+  on_error = "fallback"
+"#;
+    let w = world(&format!("{JS_PROFILE}{COMPLETION}{plan_profile}")).await;
+    let ids: Vec<String> = w.h.get("/v1/models").await.json()["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_owned())
+        .collect();
+    for want in [
+        "auto",
+        "auto:local",
+        "auto:cloud",
+        "profile/javascript",
+        "profile/plan",
+        "autocomplete",
+        &format!("local/{QWEN}"),
+        "anthropic/claude-haiku-5-5",
+        "gemini/gemini-flash-latest",
+    ] {
+        assert!(ids.iter().any(|i| i == want), "{want} missing from {ids:?}");
+    }
+    let st = w.h.get("/v1/router/status").await.json();
+    let hosts = st["ollama"].as_array().unwrap();
+    assert_eq!(hosts.len(), 2);
+    assert!(
+        hosts
+            .iter()
+            .all(|h| h["reachable"] == true && h["models"][0]["pulled"] == true)
+    );
+    assert_eq!(st["anthropic"]["api_key_configured"], true);
+    assert!(
+        !st.to_string().contains("anthropic-key"),
+        "secrets must never appear in the status"
+    );
+}
+
+#[tokio::test]
+async fn bad_requests_get_openai_style_errors() {
+    let w = world("").await;
+    let r =
+        w.h.post(
+            "/v1/chat/completions",
+            json!({"model": "gpt-9", "messages": [{"role": "user", "content": "x"}]}),
+        )
+        .await;
+    assert_eq!(r.status, 404);
+    assert_eq!(r.json()["error"]["type"], "model_not_found");
+    let r =
+        w.h.post(
+            "/v1/chat/completions",
+            json!({"model": "auto", "messages": []}),
+        )
+        .await;
+    assert_eq!(r.status, 400);
+    let r =
+        w.h.post("/v1/chat/completions", json!("not an object"))
+            .await;
+    assert_eq!(r.status, 400);
+    let r = w.h.chat("profile/nope", user("x"), false).await;
+    assert_eq!(r.status, 404);
+}
+
+#[tokio::test]
+async fn nothing_reachable_is_a_503_with_the_attempts() {
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    cloud.set(|b| b.status = Some(503));
+    gem.set(|b| b.status = Some(503));
+    let h = start(&config(
+        &dead_url().await,
+        &dead_url().await,
+        &cloud.url,
+        &gem.url,
+        "",
+    ))
+    .await;
+    let r = h.chat("auto", user("hi"), false).await;
+    assert!(
+        r.status == 502 || r.status == 503,
+        "{} {}",
+        r.status,
+        r.body
+    );
+    assert!(!r.json()["error"]["attempts"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn decisions_are_logged_with_the_prompt() {
+    let dir = std::env::temp_dir().join(format!("ai-router-e2e-{}", std::process::id()));
+    let path = dir.join("decisions.jsonl");
+    let local = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    let toml = config(&local.url, &remote.url, &cloud.url, &gem.url, "").replace(
+        "log_decisions = \"\"",
+        &format!("log_decisions = \"{}\"", path.display()),
+    );
+    let h = start(&toml).await;
+    let r = h.chat("auto", user("rename foo to bar"), false).await;
+    assert_eq!(r.status, 200);
+    let mut line = String::new();
+    for _ in 0..40 {
+        line = std::fs::read_to_string(&path).unwrap_or_default();
+        if !line.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let rec: Value = serde_json::from_str(line.lines().next().expect("a log line")).unwrap();
+    assert_eq!(rec["prompt"], "rename foo to bar");
+    assert_eq!(rec["tier"], "local");
+    assert_eq!(rec["ok"], true);
+    std::fs::remove_dir_all(dir).ok();
+}

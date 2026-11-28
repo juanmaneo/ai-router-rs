@@ -1,0 +1,443 @@
+//! The `ai-router` binary as a process: config discovery, `--check`, startup errors and
+//! Ctrl-C shutdown. The serving logic itself is tested in process in `serve.rs`.
+
+#[path = "unit_support.rs"]
+mod common;
+
+use common::process::*;
+use std::net::TcpListener;
+
+/// One local Ollama tier and the given `[server]` settings. The server never calls it.
+fn serve_toml(listen: &str, server_extra: &str) -> String {
+    format!(
+        "[server]\nlisten = \"{listen}\"\n{server_extra}\n\
+         [router]\nlog_decisions = \"\"\n\n\
+         [[tiers]]\nname = \"local\"\nbackend = \"ollama\"\n\
+         hosts = [\"http://127.0.0.1:9\"]\nmodels = [\"m\"]\n"
+    )
+}
+
+/// Every section the startup summary can print.
+const FULL: &str = r#"
+[server]
+listen = "127.0.0.1:8787"
+
+[router]
+log_decisions = ""
+
+[[tiers]]
+name = "local"
+backend = "ollama"
+hosts = ["http://127.0.0.1:11434"]
+models = ["qwen3.6:35b-a3b"]
+num_ctx = 32768
+
+[[tiers]]
+name = "remote"
+backend = "ollama"
+hosts = ["http://192.168.1.20:11434"]
+models = ["qwen3.6:35b-a3b"]
+
+[[tiers]]
+name = "cloud"
+backend = "openai_compat"
+dialect = "anthropic"
+base_url = "https://api.anthropic.com/v1"
+api_key_env = "AI_ROUTER_TEST_ANTHROPIC_KEY"
+models = ["claude-haiku-5-5"]
+
+[cloud.openai_fallback]
+base_url = "https://api.openai.com/v1"
+api_key_env = "AI_ROUTER_TEST_OPENAI_KEY"
+models = ["gpt-6-luna"]
+
+[cloud.quota_fallback]
+backend = "openai_compat"
+dialect = "gemini"
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+api_key = "literal-key-in-the-file"
+models = ["gemini-flash-latest"]
+
+[[profiles]]
+name = "rust"
+languages = ["rust"]
+tasks = ["codegen"]
+
+[[profiles.stages]]
+name = "draft"
+tier = "local"
+model = "devstral-small-2:latest"
+prompt = "draft"
+
+[[profiles.stages]]
+name = "clean"
+tier = "local"
+model = "lfm3:latest"
+prompt = "cleanup"
+input = "previous"
+
+[completion]
+tier = "local"
+model = "JetBrains/Mellum-4b-sft-all:latest"
+fallback_tiers = ["remote"]
+"#;
+
+/// Keys missing and no local Ollama config: the warnings the summary can print.
+const MISSING_KEYS: &str = r#"
+[router]
+log_decisions = ""
+
+[[tiers]]
+name = "remote"
+backend = "ollama"
+hosts = ["http://192.168.1.20:11434"]
+models = ["qwen3.6:35b-a3b"]
+
+[[tiers]]
+name = "cloud"
+backend = "openai_compat"
+base_url = "https://api.anthropic.com/v1"
+api_key_env = "AI_ROUTER_TEST_NOT_SET_ANYWHERE"
+models = ["claude-haiku-5-5"]
+
+[cloud.openai_fallback]
+base_url = "https://api.openai.com/v1"
+api_key_env = "AI_ROUTER_TEST_NOT_SET_ANYWHERE"
+models = ["gpt-6-luna"]
+
+[cloud.quota_fallback]
+backend = "openai_compat"
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+api_key_env = "AI_ROUTER_TEST_NOT_SET_ANYWHERE"
+models = ["gemini-flash-latest"]
+"#;
+
+#[test]
+fn check_summarizes_every_section_and_says_ok() {
+    let scratch = Scratch::new("check-full");
+    let config = scratch.write("config.toml", FULL);
+    let (status, out, err) = run(
+        ai_router(&scratch)
+            .arg("--config")
+            .arg(&config)
+            .arg("--check")
+            .env("AI_ROUTER_TEST_ANTHROPIC_KEY", "sk-test")
+            .env("AI_ROUTER_TEST_OPENAI_KEY", "sk-openai-test"),
+        &scratch,
+    );
+    assert!(status.success(), "{err}");
+    assert!(out.contains("config OK: "), "{out}");
+    for line in [
+        "tier local: ollama [\"http://127.0.0.1:11434\"] models [\"qwen3.6:35b-a3b\"] num_ctx Some(32768)",
+        "tier cloud: openai_compat https://api.anthropic.com/v1 models [\"claude-haiku-5-5\"] (API key: set)",
+        "openai fallback: https://api.openai.com/v1 models [\"gpt-6-luna\"] (API key: set)",
+        "fallback: openai_compat https://generativelanguage.googleapis.com/v1beta/openai models [\"gemini-flash-latest\"] (API key: set)",
+        "profile rust: languages [\"rust\"] tasks [Codegen] stages devstral-small-2:latest@local -> lfm3:latest@local",
+        "autocomplete: JetBrains/Mellum-4b-sft-all:latest on local (+[Remote])",
+    ] {
+        assert!(err.contains(line), "missing `{line}` in:\n{err}");
+    }
+    assert!(!err.contains("MISSING"), "{err}");
+    assert!(!err.contains("no `local` tier"), "{err}");
+}
+
+#[test]
+fn check_warns_about_missing_keys_and_missing_local_ollama_config() {
+    let scratch = Scratch::new("check-missing");
+    let config = scratch.write("config.toml", MISSING_KEYS);
+    let (status, _, err) = run(
+        ai_router(&scratch)
+            .arg("--config")
+            .arg(&config)
+            .arg("--check"),
+        &scratch,
+    );
+    assert!(status.success(), "{err}");
+    assert!(
+        err.contains("(API key: MISSING, tier will be skipped)"),
+        "{err}"
+    );
+    assert!(
+        err.contains(
+            "openai fallback: https://api.openai.com/v1 models [\"gpt-6-luna\"] (API key: MISSING)"
+        ),
+        "{err}"
+    );
+    assert!(err.contains("fallback:"), "{err}");
+    assert!(err.contains("(API key: MISSING)"), "{err}");
+    assert!(
+        err.contains("no local Ollama provider or legacy `local` tier configured"),
+        "{err}"
+    );
+}
+
+#[test]
+fn check_does_not_warn_when_an_ollama_provider_is_configured_without_a_tier() {
+    let scratch = Scratch::new("check-provider-ollama");
+    let config = scratch.write(
+        "config.toml",
+        r#"
+[router]
+log_decisions = ""
+
+[[provider.definition]]
+name = "ollama"
+enabled = true
+priority = 10
+backend = "ollama"
+hosts = ["http://127.0.0.1:11434"]
+"#,
+    );
+    let (status, _, err) = run(
+        ai_router(&scratch)
+            .arg("--config")
+            .arg(&config)
+            .arg("--check"),
+        &scratch,
+    );
+    assert!(status.success(), "{err}");
+    assert!(
+        !err.contains("no local Ollama provider or legacy `local` tier configured"),
+        "{err}"
+    );
+}
+
+#[test]
+fn check_of_a_minimal_config_prints_only_what_is_configured() {
+    let scratch = Scratch::new("check-minimal");
+    let config = scratch.write("config.toml", &serve_toml("127.0.0.1:8787", ""));
+    let (status, out, err) = run(
+        ai_router(&scratch)
+            .arg("--config")
+            .arg(&config)
+            .arg("--check"),
+        &scratch,
+    );
+    assert!(status.success(), "{err}");
+    assert!(out.contains("config OK: "), "{out}");
+    assert!(err.contains("tier local: ollama"), "{err}");
+    for absent in [
+        "openai fallback",
+        "fallback",
+        "profile ",
+        "autocomplete",
+        "no `local`",
+    ] {
+        assert!(!err.contains(absent), "unexpected `{absent}` in:\n{err}");
+    }
+}
+
+#[test]
+fn config_is_found_through_ai_router_config() {
+    let scratch = Scratch::new("discover-env");
+    let config = scratch.write("from-env.toml", &serve_toml("127.0.0.1:8787", ""));
+    let (status, out, err) = run(
+        ai_router(&scratch)
+            .arg("--check")
+            .env("AI_ROUTER_CONFIG", &config),
+        &scratch,
+    );
+    assert!(status.success(), "{err}");
+    assert!(out.contains("from-env.toml"), "{out}");
+}
+
+#[test]
+fn config_is_found_under_ai_router_home() {
+    let scratch = Scratch::new("discover-ai-router-home");
+    scratch.write(
+        ".ai-router-rs/config.toml",
+        &serve_toml("127.0.0.1:8787", ""),
+    );
+    let (status, out, err) = run(ai_router(&scratch).arg("--check"), &scratch);
+    assert!(status.success(), "{err}");
+    assert!(out.contains(".ai-router-rs/config.toml"), "{out}");
+}
+
+#[test]
+fn config_is_found_under_xdg_config_home_then_under_home() {
+    let scratch = Scratch::new("discover-xdg");
+    scratch.write(
+        "xdg/ai-router/config.toml",
+        &serve_toml("127.0.0.1:8787", ""),
+    );
+    let (status, out, err) = run(
+        ai_router(&scratch)
+            .arg("--check")
+            .env("XDG_CONFIG_HOME", scratch.path("xdg")),
+        &scratch,
+    );
+    assert!(status.success(), "{err}");
+    assert!(out.contains("xdg/ai-router/config.toml"), "{out}");
+
+    // Without XDG_CONFIG_HOME the default is ~/.config
+    scratch.write(
+        ".config/ai-router/config.toml",
+        &serve_toml("127.0.0.1:8787", ""),
+    );
+    let (status, out, err) = run(ai_router(&scratch).arg("--check"), &scratch);
+    assert!(status.success(), "{err}");
+    assert!(out.contains(".config/ai-router/config.toml"), "{out}");
+}
+
+#[test]
+fn config_is_found_in_the_working_directory_last() {
+    let scratch = Scratch::new("discover-cwd");
+    scratch.write("config.toml", &serve_toml("127.0.0.1:8787", ""));
+    let (status, out, err) = run(ai_router(&scratch).arg("--check"), &scratch);
+    assert!(status.success(), "{err}");
+    assert!(out.contains("config OK: config.toml"), "{out}");
+}
+
+#[test]
+fn a_missing_config_lists_where_it_looked() {
+    let scratch = Scratch::new("discover-none");
+    let (status, _, err) = run(ai_router(&scratch).arg("--check"), &scratch);
+    assert_eq!(status.code(), Some(1), "{err}");
+    assert!(err.contains("no config file found (looked in:"), "{err}");
+    assert!(
+        err.contains("config.toml") && err.contains("--config"),
+        "{err}"
+    );
+}
+
+#[test]
+fn unreadable_and_invalid_configs_exit_1_with_the_reason() {
+    let scratch = Scratch::new("config-errors");
+    let missing = scratch.path("missing.toml");
+    let (status, _, err) = run(
+        ai_router(&scratch)
+            .arg("--config")
+            .arg(&missing)
+            .arg("--check"),
+        &scratch,
+    );
+    assert_eq!(status.code(), Some(1), "{err}");
+    assert!(err.contains("loading "), "{err}");
+    assert!(err.contains("cannot read config file"), "{err}");
+
+    let broken = scratch.write("broken.toml", "[[tiers\n");
+    let (status, _, err) = run(
+        ai_router(&scratch)
+            .arg("--config")
+            .arg(&broken)
+            .arg("--check"),
+        &scratch,
+    );
+    assert_eq!(status.code(), Some(1), "{err}");
+    assert!(err.contains("invalid TOML"), "{err}");
+
+    let empty = scratch.write("empty.toml", "");
+    let (status, _, err) = run(
+        ai_router(&scratch)
+            .arg("--config")
+            .arg(&empty)
+            .arg("--check"),
+        &scratch,
+    );
+    assert_eq!(status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("at least one enabled provider definition or [[tiers]]"),
+        "{err}"
+    );
+}
+
+#[test]
+fn the_listen_flag_must_be_a_socket_address() {
+    let scratch = Scratch::new("listen-flag");
+    let config = scratch.write("config.toml", &serve_toml("127.0.0.1:8787", ""));
+    let (status, _, err) = run(
+        ai_router(&scratch)
+            .arg("--config")
+            .arg(&config)
+            .args(["--listen", "nope", "--check"]),
+        &scratch,
+    );
+    assert_eq!(status.code(), Some(1), "{err}");
+    assert!(err.contains("server.listen `nope`"), "{err}");
+}
+
+#[test]
+fn serves_health_and_stops_cleanly_on_ctrl_c() {
+    let scratch = Scratch::new("serve");
+    let port = free_port();
+    let config = scratch.write("config.toml", &serve_toml(&format!("127.0.0.1:{port}"), ""));
+    let server = Server::start(ai_router(&scratch).arg("--config").arg(&config), &scratch);
+    wait_healthy(port);
+    let (status, err) = server.stop();
+    assert!(status.success(), "{err}");
+    assert!(
+        err.contains(&format!("listening on http://127.0.0.1:{port}")),
+        "{err}"
+    );
+    assert!(err.contains("shutting down"), "{err}");
+}
+
+#[test]
+fn the_listen_flag_overrides_the_config_file() {
+    let scratch = Scratch::new("listen-override");
+    let (port, configured) = (free_port(), free_port());
+    let config = scratch.write(
+        "config.toml",
+        &serve_toml(&format!("127.0.0.1:{configured}"), ""),
+    );
+    let server = Server::start(
+        ai_router(&scratch)
+            .arg("--config")
+            .arg(&config)
+            .arg("--listen")
+            .arg(format!("127.0.0.1:{port}")),
+        &scratch,
+    );
+    wait_healthy(port);
+    assert!(get(configured, "/health").is_none());
+    let (status, err) = server.stop();
+    assert!(status.success(), "{err}");
+}
+
+#[test]
+fn exposed_servers_warn_unless_they_require_a_token() {
+    for (name, token, warned) in [
+        ("exposed-open", "", true),
+        ("exposed-token", "auth_token = \"t\"\n", false),
+    ] {
+        let scratch = Scratch::new(name);
+        let port = free_port();
+        let config = scratch.write(
+            "config.toml",
+            &serve_toml(&format!("0.0.0.0:{port}"), token),
+        );
+        let server = Server::start(ai_router(&scratch).arg("--config").arg(&config), &scratch);
+        wait_healthy(port);
+        let (status, err) = server.stop();
+        assert!(status.success(), "{err}");
+        assert_eq!(
+            err.contains("without [server].auth_token"),
+            warned,
+            "{name}: {err}"
+        );
+    }
+}
+
+#[test]
+fn a_listen_address_that_is_taken_exits_1() {
+    let scratch = Scratch::new("busy");
+    let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = busy.local_addr().unwrap();
+    let config = scratch.write("config.toml", &serve_toml(&addr.to_string(), ""));
+    let (status, _, err) = run(ai_router(&scratch).arg("--config").arg(&config), &scratch);
+    assert_eq!(status.code(), Some(1), "{err}");
+    assert!(err.contains(&format!("cannot bind {addr}")), "{err}");
+    drop(busy);
+}
+
+#[test]
+fn config_is_found_in_the_working_directory_without_a_home() {
+    let scratch = Scratch::new("discover-no-home");
+    scratch.write("config.toml", &serve_toml("127.0.0.1:8787", ""));
+    let (status, out, err) = run(
+        ai_router(&scratch).arg("--check").env_remove("HOME"),
+        &scratch,
+    );
+    assert!(status.success(), "{err}");
+    assert!(out.contains("config OK: config.toml"), "{out}");
+}

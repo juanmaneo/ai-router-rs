@@ -1,12 +1,13 @@
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use router_model::command::{init_cmd_with, weights_toml, write_fitted, write_new};
 use router_model::data::{self, Example};
 use router_model::eval::Metrics;
 use router_model::fit::{self, FitOptions};
 use router_shared::Tier;
-use router_shared::scorer::{FEATURES, Measures, Scorer, Weights};
+use router_shared::scorer::{FEATURES, Measures, Scorer};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -110,16 +111,6 @@ fn load_scorer(path: Option<&Path>) -> Result<Scorer> {
     }
 }
 
-fn write_new(path: &Path, text: &str, force: bool) -> Result<()> {
-    if path.exists() && !force {
-        bail!("{} exists (use --force to overwrite)", path.display());
-    }
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(path, text).with_context(|| format!("cannot write {}", path.display()))
-}
-
 fn explain(scorer: &Scorer, text: &str, context_tokens: Option<usize>) {
     let stats = Measures::of(text);
     let ctx = context_tokens.unwrap_or_else(|| text.chars().count().div_ceil(4));
@@ -170,46 +161,9 @@ fn load_examples(paths: &[PathBuf]) -> Result<Vec<Example>> {
     Ok(examples)
 }
 
-/// `weights.to_toml_string()`, as an `anyhow` error.
-fn weights_toml(weights: &Weights) -> Result<String> {
-    weights.to_toml_string().map_err(anyhow::Error::msg)
-}
-
-/// The `init` command, with the TOML serializer injectable so a failing one is
-/// testable: the real serializer cannot fail on valid weights.
-fn init_cmd(out: Option<PathBuf>, force: bool) -> Result<()> {
-    init_cmd_with(out, force, &weights_toml)
-}
-
-fn init_cmd_with(
-    out: Option<PathBuf>,
-    force: bool,
-    serialize: &dyn Fn(&Weights) -> Result<String>,
-) -> Result<()> {
-    let text = serialize(&Weights::default())?;
-    match out {
-        None => print!("{text}"),
-        Some(p) => {
-            write_new(&p, &text, force)?;
-            eprintln!("wrote {}", p.display());
-        }
-    }
-    Ok(())
-}
-
-/// Writes the fitted weights as TOML, with the serializer injectable as in `init_cmd`.
-fn write_fitted(
-    out: &Path,
-    fitted: &Weights,
-    force: bool,
-    serialize: &dyn Fn(&Weights) -> Result<String>,
-) -> Result<()> {
-    write_new(out, &serialize(fitted)?, force)
-}
-
 fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Init { out, force } => init_cmd(out, force)?,
+        Cmd::Init { out, force } => init_cmd_with(out, force, &weights_toml)?,
         Cmd::Explain {
             weights,
             context_tokens,
@@ -327,32 +281,4 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The TOML serializer cannot fail on valid weights, so the error paths of
-    /// `init` and `fit` are driven with a controlled failing one.
-    #[test]
-    fn a_failing_weights_serializer_is_reported_by_init_and_fit() {
-        let failing = |_: &Weights| Err(anyhow::anyhow!("serializer on fire"));
-
-        let e = init_cmd_with(None, false, &failing).unwrap_err();
-        assert!(e.to_string().contains("serializer on fire"), "{e}");
-
-        let dir = std::env::temp_dir().join(format!("router-model-main-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let out = dir.join("w.toml");
-        let e = write_fitted(&out, &Weights::default(), false, &failing).unwrap_err();
-        assert!(e.to_string().contains("serializer on fire"), "{e}");
-        assert!(!out.exists(), "nothing is written when serialization fails");
-
-        // the real serializer still works through both helpers
-        init_cmd_with(None, false, &weights_toml).unwrap();
-        write_fitted(&out, &Weights::default(), false, &weights_toml).unwrap();
-        assert!(Weights::from_toml_str(&std::fs::read_to_string(&out).unwrap()).is_ok());
-        std::fs::remove_dir_all(&dir).ok();
-    }
 }

@@ -377,4 +377,5 @@ impl ResponseCache {
 }
 
 #[cfg(test)]
+#[path = "../tests/unit_cache.rs"]
 mod tests;

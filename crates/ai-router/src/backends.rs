@@ -1,0 +1,236 @@
+//! Backend adapters. Every backend turns a request into a stream of
+//! provider-neutral [`Event`]s; nothing provider-specific leaves this module.
+
+#[path = "backend_anthropic.rs"]
+pub mod anthropic;
+#[path = "backend_compat.rs"]
+pub mod compat;
+#[path = "backend_gemini.rs"]
+pub mod gemini;
+#[path = "backend_llama_cpp.rs"]
+pub mod llama_cpp;
+#[path = "backend_mistral.rs"]
+pub mod mistral;
+#[path = "backend_ollama.rs"]
+pub mod ollama;
+#[path = "backend_openai.rs"]
+pub mod openai;
+#[path = "backend_think.rs"]
+mod think;
+
+pub use think::ThinkSplitter;
+
+use crate::config::PromptCache;
+use crate::openai::Event;
+use bytes::Bytes;
+use futures_util::stream::BoxStream;
+use futures_util::{Stream, StreamExt};
+use std::time::Duration;
+
+pub type EventStream = BoxStream<'static, Result<Event, BackendError>>;
+
+/// Settings for the native Anthropic and Gemini backends, from provider or tier config.
+#[derive(Debug, Clone, Default)]
+pub struct NativeOpts {
+    pub effort: Option<String>,
+    pub thinking_level: Option<String>,
+    pub prompt_cache: PromptCache,
+    pub max_tokens: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum BackendError {
+    #[error("not configured: {0}")]
+    NotConfigured(String),
+    #[error("unreachable: {0}")]
+    Unreachable(String),
+    #[error("timed out: {0}")]
+    Timeout(String),
+    #[error("out of quota: {message}")]
+    Quota {
+        message: String,
+        retry_after: Option<Duration>,
+    },
+    #[error("authentication failed (HTTP {status}): {message}")]
+    Auth { status: u16, message: String },
+    #[error("server error (HTTP {status}): {message}")]
+    Server { status: u16, message: String },
+    #[error("model `{0}` not found")]
+    ModelMissing(String),
+    #[error("request rejected (HTTP {status}): {message}")]
+    Rejected { status: u16, message: String },
+    #[error("stream error: {0}")]
+    Stream(String),
+}
+
+impl BackendError {
+    pub fn is_quota(&self) -> bool {
+        matches!(self, BackendError::Quota { .. })
+    }
+
+    /// A different provider may accept a parameter this provider rejected.
+    pub fn is_unsupported_parameter(&self) -> bool {
+        matches!(
+            self,
+            BackendError::Rejected { message, .. }
+                if message.to_ascii_lowercase().contains("unsupported parameter")
+        )
+    }
+
+    /// "Unavailable": the provider cannot serve us right now for reasons that
+    /// are not the request's fault.
+    pub fn is_unavailable(&self) -> bool {
+        matches!(
+            self,
+            BackendError::NotConfigured(_)
+                | BackendError::Unreachable(_)
+                | BackendError::Timeout(_)
+                | BackendError::Server { .. }
+                | BackendError::Auth { .. }
+        )
+    }
+
+    /// Worth one immediate retry on the same backend (not when offline).
+    pub fn retry_once(&self) -> bool {
+        matches!(self, BackendError::Server { .. } | BackendError::Timeout(_))
+    }
+
+    /// Counts towards opening the circuit breaker.
+    pub fn trips_breaker(&self) -> bool {
+        matches!(
+            self,
+            BackendError::Unreachable(_) | BackendError::Timeout(_) | BackendError::Server { .. }
+        )
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self {
+            BackendError::NotConfigured(_) => "not_configured",
+            BackendError::Unreachable(_) => "unreachable",
+            BackendError::Timeout(_) => "timeout",
+            BackendError::Quota { .. } => "quota",
+            BackendError::Auth { .. } => "auth",
+            BackendError::Server { .. } => "server",
+            BackendError::ModelMissing(_) => "model_missing",
+            BackendError::Rejected { .. } => "rejected",
+            BackendError::Stream(_) => "stream",
+        }
+    }
+}
+
+pub fn from_reqwest(e: reqwest::Error, what: &str) -> BackendError {
+    if e.is_timeout() {
+        BackendError::Timeout(format!("{what}: {e}"))
+    } else if e.is_connect() || e.is_request() {
+        BackendError::Unreachable(format!("{what}: {e}"))
+    } else {
+        BackendError::Stream(format!("{what}: {e}"))
+    }
+}
+
+const QUOTA_MARKERS: &[&str] = &[
+    "quota",
+    "rate_limit",
+    "resource_exhausted",
+    "insufficient",
+    "billing",
+    "credit",
+    "usage_limit",
+    "usage limit",
+    "exceeded your",
+];
+
+/// Maps an HTTP error response to a [`BackendError`]. Quota detection is
+/// generous on purpose: a false positive only routes this request to another eligible provider.
+pub fn classify_http_error(status: u16, body: &str, retry_after: Option<Duration>) -> BackendError {
+    let message = error_message(body);
+    let lower = body.to_ascii_lowercase();
+    let quota_hint = QUOTA_MARKERS.iter().any(|m| lower.contains(m));
+    match status {
+        402 | 429 => BackendError::Quota {
+            message,
+            retry_after,
+        },
+        400..=499 if quota_hint => BackendError::Quota {
+            message,
+            retry_after,
+        },
+        401 | 403 => BackendError::Auth { status, message },
+        404 if lower.contains("model") => BackendError::ModelMissing(message),
+        500..=599 => BackendError::Server { status, message },
+        _ => BackendError::Rejected { status, message },
+    }
+}
+
+/// Best-effort extraction of a human-readable message from the error bodies
+/// of OpenAI, Anthropic, Gemini (sometimes a JSON array) and Ollama.
+fn error_message(body: &str) -> String {
+    let v: serde_json::Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(_) => return truncate(body.trim(), 500),
+    };
+    let v = if let Some(first) = v.as_array().and_then(|a| a.first()) {
+        first.clone()
+    } else {
+        v
+    };
+    let msg = v
+        .pointer("/error/message")
+        .or_else(|| v.get("message"))
+        .or_else(|| v.get("error").filter(|e| e.is_string()))
+        .and_then(|m| m.as_str());
+    truncate(msg.unwrap_or(body).trim(), 500)
+}
+
+pub fn truncate(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_owned();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &s[..end])
+}
+
+pub fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(Duration::from_secs)
+}
+
+/// Splits a byte stream into lines (`\n`, with an optional `\r`), across chunk
+/// boundaries, without assuming chunks end on a UTF-8 boundary.
+pub fn lines<S>(body: S) -> impl Stream<Item = Result<String, BackendError>>
+where
+    S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+{
+    async_stream::try_stream! {
+        let mut buf: Vec<u8> = Vec::new();
+        futures_util::pin_mut!(body);
+        while let Some(chunk) = body.next().await {
+            let chunk = chunk.map_err(|e| from_reqwest(e, "reading response"))?;
+            buf.extend_from_slice(&chunk);
+            while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                let mut line: Vec<u8> = buf.drain(..=pos).collect();
+                line.pop();
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                yield String::from_utf8_lossy(&line).into_owned();
+            }
+        }
+        if !buf.is_empty() {
+            yield String::from_utf8_lossy(&buf).into_owned();
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/unit_backend_mod.rs"]
+mod tests;

@@ -1,0 +1,222 @@
+use super::*;
+
+use ai_router::config::Dialect;
+use ai_router::ir::ToolCall;
+use ai_router::openai::{Event, FinishReason};
+use serde_json::json;
+
+fn tool_calls(evs: &[Event]) -> Vec<ToolCall> {
+    evs.iter()
+        .filter_map(|e| match e {
+            Event::ToolCall(c) => Some(c.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn run(lines: &[&str]) -> Vec<Event> {
+    let mut st = SseState::default();
+    let mut out = Vec::new();
+    for l in lines {
+        out.extend(parse_sse_line(l, &mut st).unwrap());
+    }
+    out.extend(st.finish());
+    out
+}
+
+#[test]
+fn text_reasoning_usage_and_done() {
+    let evs = run(&[
+        r#"data: {"choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"hm"}}]}"#,
+        r#"data: {"choices":[{"index":0,"delta":{"content":"Hel"}}]}"#,
+        "",
+        r#"data: {"choices":[{"index":0,"delta":{"content":"lo"},"finish_reason":"stop"}]}"#,
+        r#"data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#,
+        "data: [DONE]",
+    ]);
+    assert_eq!(
+        evs,
+        vec![
+            Event::Reasoning("hm".into()),
+            Event::Text("Hel".into()),
+            Event::Text("lo".into()),
+            Event::Usage {
+                prompt_tokens: 3,
+                completion_tokens: 2
+            },
+            Event::Done(FinishReason::Stop),
+        ]
+    );
+}
+
+#[test]
+fn streamed_tool_call_arguments_are_assembled_and_reidentified() {
+    let evs = run(&[
+        r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"toolu_1","type":"function","function":{"name":"read_file","arguments":""}}]}}]}"#,
+        r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":"}}]}}]}"#,
+        r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a\"}"}}]}}]}"#,
+        r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+    ]);
+    let calls = tool_calls(&evs);
+    assert_eq!(calls.len(), 1);
+    let id = calls[0].id.clone();
+    assert!(id.starts_with("rt_"), "{id}");
+    assert_eq!(calls[0].name, "read_file");
+    assert_eq!(calls[0].arguments, r#"{"path":"a"}"#);
+    assert_eq!(evs.last(), Some(&Event::Done(FinishReason::ToolCalls)));
+}
+
+#[test]
+fn parallel_calls_by_index() {
+    let evs = run(&[
+        r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"f","arguments":"{}"}},{"index":1,"id":"b","function":{"name":"g","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+    ]);
+    let names: Vec<_> = evs
+        .iter()
+        .filter_map(|e| {
+            if let Event::ToolCall(c) = e {
+                Some(c.name.as_str())
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(names, ["f", "g"]);
+}
+
+#[test]
+fn missing_finish_is_a_cutoff() {
+    let evs = run(&[r#"data: {"choices":[{"delta":{"content":"x"}}]}"#]);
+    assert_eq!(evs.last(), Some(&Event::Done(FinishReason::Length)));
+}
+
+#[test]
+fn in_stream_quota_error_stays_a_quota_error() {
+    let mut st = SseState::default();
+    let e = parse_sse_line(
+        r#"data: {"error":{"code":429,"message":"quota exceeded","status":"RESOURCE_EXHAUSTED"}}"#,
+        &mut st,
+    )
+    .unwrap_err();
+    assert!(e.is_quota(), "{e:?}");
+    let e = parse_sse_line(r#"data: {"error":{"message":"boom"}}"#, &mut st).unwrap_err();
+    assert_eq!(e.kind(), "stream");
+}
+
+#[test]
+fn mistral_style_content_parts() {
+    let evs = run(&[
+        r#"data: {"choices":[{"delta":{"content":[{"type":"thinking","thinking":[{"type":"text","text":"t"}]},{"type":"text","text":"x"}]},"finish_reason":"stop"}]}"#,
+    ]);
+    assert_eq!(
+        evs,
+        vec![
+            Event::Reasoning("t".into()),
+            Event::Text("x".into()),
+            Event::Done(FinishReason::Stop)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_missing_key_is_a_configuration_error_before_any_request() {
+    let c = Compat::new(
+        reqwest::Client::new(),
+        "https://example.test/v1",
+        None,
+        Dialect::Generic,
+    );
+    let e = c.chat(json!({})).await.err().expect("no key is an error");
+    assert_eq!(e.kind(), "not_configured");
+    assert!(e.to_string().contains("https://example.test/v1"), "{e}");
+}
+
+#[test]
+fn tool_call_fragments_find_their_call_by_id_or_by_position() {
+    let evs = run(&[
+        r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"a","function":{"name":"f","arguments":"{"}}]}}]}"#,
+        r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"b","function":{"name":"g","arguments":"{}"}}]}}]}"#,
+        r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"a","function":{"arguments":"}"}}]}}]}"#,
+        r#"data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":""}}]}}]}"#,
+        r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+    ]);
+    let calls = tool_calls(&evs);
+    let shape: Vec<(&str, &str)> = calls
+        .iter()
+        .map(|c| (c.name.as_str(), c.arguments.as_str()))
+        .collect();
+    assert_eq!(shape, [("f", "{}"), ("g", "{}")]);
+}
+
+#[test]
+fn a_fragment_with_neither_index_nor_id_starts_a_call_and_empty_arguments_become_an_object() {
+    let evs = run(&[
+        r#"data: {"choices":[{"delta":{"tool_calls":[{"function":{"name":"h"}}]}}]}"#,
+        r#"data: {"choices":[{"delta":{"tool_calls":[{"index":5,"function":{"arguments":"x"}}]}}]}"#,
+        r#"data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+    ]);
+    let calls = tool_calls(&evs);
+    assert_eq!(calls.len(), 1, "the call without a name is dropped");
+    assert_eq!(calls[0].name, "h");
+    assert_eq!(calls[0].arguments, "{}");
+}
+
+#[test]
+fn errors_inside_the_stream_keep_their_meaning_and_bad_json_is_a_stream_error() {
+    let kind = |line: &str| {
+        parse_sse_line(line, &mut SseState::default())
+            .unwrap_err()
+            .kind()
+    };
+    assert_eq!(kind("data: {not json"), "stream");
+    assert_eq!(kind(r#"data: {"error":{"message":"boom"}}"#), "stream");
+    assert_eq!(
+        kind(r#"data: {"error":{"code":200,"message":"odd"}}"#),
+        "stream"
+    );
+    assert_eq!(
+        kind(r#"data: {"error":{"code":429,"message":"slow down"}}"#),
+        "quota"
+    );
+}
+
+#[test]
+fn content_parts_without_text_add_nothing() {
+    let evs = run(&[
+        r#"data: {"choices":[{"delta":{"content":[{"type":"text"},{"type":"image","url":"x"},{"type":"thinking","thinking":[{"type":"text"},{"type":"text","text":""}]}]}}]}"#,
+        r#"data: {"choices":[{"delta":{"content":""}}]}"#,
+        r#"data: {"choices":[]}"#,
+        r#"data: {"choices":[{"delta":{"content":null}}]}"#,
+    ]);
+    assert_eq!(evs, vec![Event::Done(FinishReason::Length)]);
+}
+
+#[test]
+fn finish_reasons_map_to_the_router_vocabulary() {
+    for (wire, want) in [
+        ("length", FinishReason::Length),
+        ("content_filter", FinishReason::ContentFilter),
+        ("function_call", FinishReason::ToolCalls),
+        ("something_new", FinishReason::Stop),
+    ] {
+        let line = format!(r#"data: {{"choices":[{{"delta":{{}},"finish_reason":"{wire}"}}]}}"#);
+        assert_eq!(run(&[&line]), vec![Event::Done(want)], "{wire}");
+    }
+}
+
+#[test]
+fn partial_chunks_without_their_usual_fields_are_passed_over() {
+    let evs = run(&[
+        r#"data: {"choices":[{"index":0,"finish_reason":"stop"}]}"#,
+        r#"data: {"choices":[{"index":0,"delta":{"reasoning":""}}]}"#,
+        r#"data: {"choices":[{"index":0,"delta":{"reasoning":"weighing it"}}]}"#,
+        r#"data: {"choices":[],"usage":{"prompt_tokens":1}}"#,
+    ]);
+    assert_eq!(
+        evs,
+        vec![
+            Event::Reasoning("weighing it".into()),
+            Event::Done(FinishReason::Stop),
+        ]
+    );
+}
