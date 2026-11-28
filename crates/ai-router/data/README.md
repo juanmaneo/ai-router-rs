@@ -46,3 +46,10 @@ pools. The TOML `source` fields provide the compact attributions displayed to us
   Goodreads lists the saying under a profile named “Zen,” but the page is user-generated,
   duplicates this entry, and includes unrelated spam; this does not establish authorship
   or grant reuse rights. The saying's author and license remain unknown.
+- The additional Buddhist passages are from verses 65, 76, and 103 of the
+  *Dhammapada*, translated by Friedrich Max Müller and published in 1881. The Taoist
+  passages are from chapters 27 and 33 of the *Tâo Teh King*, translated by James
+  Legge and published in 1891; the work is traditionally attributed to Laozi, though
+  that authorship is uncertain. The Wikisource editions identify both translations as
+  public domain worldwide. The displayed attributions identify the specific verses,
+  chapters, translators, and publication dates.

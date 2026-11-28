@@ -1,6 +1,6 @@
 # Citation pool selected for Claude Haiku models by the `citation` reasoning field
 # (crates/ai-router/src/prompts.rs). One entry is chosen uniformly at random per
-# response. It contains Bashō haiku and a traditional Zen proverb.
+# response. It contains Bashō haiku, the user's Zen saying, and Buddhist/Taoist passages.
 #
 # Bashō's original works (d. 1694) are public domain. Japanese texts were checked
 # against the Wikiquote page "Matsuo Bashō" (https://en.wikiquote.org/wiki/Matsuo_Bash%C5%8D)
@@ -11,10 +11,11 @@
 # no published English translation was copied, and a specialist translator has
 # not reviewed them.
 #
-# The saying at the end has no verified individual author or reuse license.
+# The user's Zen saying has no verified individual author or reuse license.
 # World of Proverbs lists it as a Zen proverb but notes missing citations;
 # Goodreads lists it under a profile named "Zen" (with a duplicate listing),
-# which does not establish authorship. See data/README.md for provenance details.
+# which does not establish authorship. Buddhist and Taoist passages below are
+# from 19th-century translations marked public domain; see data/README.md.
 
 [[haiku]]
 text = "At the old pond—a frog breaks the stillness; water answers."
@@ -92,3 +93,23 @@ walk with the master,
 see through the master,
 become the master."""
 source = "Zen proverb listed by World of Proverbs; Goodreads profile 'Zen' (author and reuse rights unverified)"
+
+[[haiku]]
+text = "If you see an intelligent man who tells you where true treasures are to be found, who shows what is to be avoided, and administers reproofs, follow that wise man; it will be better, not worse, for those who follow him."
+source = "Dhammapada 76, translated by F. Max Müller (1881); public domain"
+
+[[haiku]]
+text = "If one man conquer in battle a thousand times thousand men, and if another conquer himself, he is the greatest of conquerors."
+source = "Dhammapada 103, translated by F. Max Müller (1881); public domain"
+
+[[haiku]]
+text = "If an intelligent man be associated for one minute only with a wise man, he will soon perceive the truth, as the tongue perceives the taste of soup."
+source = "Dhammapada 65, translated by F. Max Müller (1881); public domain"
+
+[[haiku]]
+text = "He who knows other men is discerning; he who knows himself is intelligent. He who overcomes others is strong; he who overcomes himself is mighty."
+source = "Tâo Teh King 33, traditionally attributed to Laozi; translated by James Legge (1891), public domain"
+
+[[haiku]]
+text = "The man of skill is a master (to be looked up to) by him who has not the skill; and he who has not the skill is the helper of the reputation of him who has the skill."
+source = "Tâo Teh King 27, traditionally attributed to Laozi; translated by James Legge (1891), public domain"

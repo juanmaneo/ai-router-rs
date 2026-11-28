@@ -110,6 +110,41 @@ fn french_proverbs_are_kept_in_french() {
 }
 
 #[test]
+fn buddhist_and_taoist_passages_have_precise_attributions() {
+    let cited_passages = [
+        (
+            "follow that wise man; it will be better, not worse, for those who follow him.",
+            "Dhammapada 76, translated by F. Max Müller (1881)",
+        ),
+        (
+            "he is the greatest of conquerors.",
+            "Dhammapada 103, translated by F. Max Müller (1881)",
+        ),
+        (
+            "as the tongue perceives the taste of soup.",
+            "Dhammapada 65, translated by F. Max Müller (1881)",
+        ),
+        (
+            "He who overcomes others is strong; he who overcomes himself is mighty.",
+            "Tâo Teh King 33, traditionally attributed to Laozi; translated by James Legge (1891)",
+        ),
+        (
+            "The man of skill is a master (to be looked up to)",
+            "Tâo Teh King 27, traditionally attributed to Laozi; translated by James Legge (1891)",
+        ),
+    ];
+
+    for (text_fragment, source_fragment) in cited_passages {
+        assert!(
+            haiku().iter().any(|entry| {
+                entry.text.contains(text_fragment) && entry.source.contains(source_fragment)
+            }),
+            "missing sourced passage: {text_fragment}"
+        );
+    }
+}
+
+#[test]
 fn substituted_text_is_not_reinterpreted() {
     // user code containing a placeholder-looking token must survive as-is
     let out = render("{request}\n{previous}", "use {previous} here", "x", "rust");
