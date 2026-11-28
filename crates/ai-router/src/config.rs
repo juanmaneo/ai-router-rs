@@ -188,20 +188,25 @@ impl Default for RouterConfig {
 #[serde(rename_all = "snake_case")]
 pub enum BackendKind {
     Ollama,
+    Openai,
     OpenaiCompat,
     /// Anthropic's own Messages API: thinking, signatures, prompt caching.
     Anthropic,
     /// Gemini's own `streamGenerateContent`: thoughts and thought signatures.
     Gemini,
+    /// Mistral's OpenAI-compatible API, with `MISTRAL_API_KEY`.
+    Mistral,
 }
 
 impl BackendKind {
     pub fn as_str(self) -> &'static str {
         match self {
             BackendKind::Ollama => "ollama",
+            BackendKind::Openai => "openai",
             BackendKind::OpenaiCompat => "openai_compat",
             BackendKind::Anthropic => "anthropic",
             BackendKind::Gemini => "gemini",
+            BackendKind::Mistral => "mistral",
         }
     }
 }
@@ -384,6 +389,8 @@ pub struct ProvidersConfig {
     #[serde(default = "d_true")]
     pub ollama: bool,
     #[serde(default = "d_true")]
+    pub openai: bool,
+    #[serde(default = "d_true")]
     pub openai_compat: bool,
     #[serde(default = "d_true")]
     pub openrouter: bool,
@@ -391,6 +398,14 @@ pub struct ProvidersConfig {
     pub anthropic: bool,
     #[serde(default = "d_true")]
     pub gemini: bool,
+    #[serde(default = "d_true")]
+    pub mistral: bool,
+    #[serde(default = "d_true")]
+    pub cortecs: bool,
+    #[serde(default = "d_true")]
+    pub zenmux: bool,
+    #[serde(default = "d_true")]
+    pub tensorx: bool,
     /// Optional whitelist of model names/patterns per provider. Empty = all models allowed.
     #[serde(default)]
     pub models: BTreeMap<String, Vec<String>>,
@@ -400,10 +415,15 @@ impl Default for ProvidersConfig {
     fn default() -> Self {
         Self {
             ollama: true,
+            openai: true,
             openai_compat: true,
             openrouter: true,
             anthropic: true,
             gemini: true,
+            mistral: true,
+            cortecs: true,
+            zenmux: true,
+            tensorx: true,
             models: BTreeMap::new(),
         }
     }
@@ -692,9 +712,25 @@ impl Config {
     pub fn provider_enabled(&self, kind: BackendKind) -> bool {
         match kind {
             BackendKind::Ollama => self.providers.ollama,
+            BackendKind::Openai => self.providers.openai,
             BackendKind::OpenaiCompat => self.providers.openai_compat,
             BackendKind::Anthropic => self.providers.anthropic,
             BackendKind::Gemini => self.providers.gemini,
+            BackendKind::Mistral => self.providers.mistral,
+        }
+    }
+
+    /// Check if an OpenAI-compatible host (Cortecs, ZenMux, TensorX) is enabled.
+    pub fn compat_host_enabled(&self, host: &str) -> bool {
+        let host = host.to_ascii_lowercase();
+        if host.contains("cortecs") {
+            self.providers.cortecs
+        } else if host.contains("zenmux") {
+            self.providers.zenmux
+        } else if host.contains("tensorx") {
+            self.providers.tensorx
+        } else {
+            self.providers.openai_compat
         }
     }
 

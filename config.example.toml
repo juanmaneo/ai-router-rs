@@ -52,16 +52,40 @@ provider = "anthropic"
 model = "claude-haiku-5-5"
 # ---------------------------------------------------------------- tiers
 
-# GPT-6 Luna is the primary cloud model.
+# GPT-6 Luna is the primary cloud model. `openai` is OpenAI's own API;
+# `openai_compat` is for other Chat-Completions hosts (Cortecs, ZenMux, TensorX).
 [[tiers]]
 name = "cloud"
-backend = "openai_compat"
+backend = "openai"
 dialect = "openai"
 base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"
 models = ["gpt-6-luna"]
 
-# Quota/outage fallback: GPT-6 Luna -> Claude Haiku 5.5.
+# OpenAI-compatible hosts, each disabled with [providers] <name> = false.
+# Uncomment the ones you use; every tier needs its own name.
+# [[tiers]]
+# name = "cortecs"
+# backend = "openai_compat"
+# base_url = "https://api.cortecs.ai/v1"
+# api_key_env = "CORTECS_API_KEY"
+# models = ["gpt-6-luna"]
+
+# [[tiers]]
+# name = "zenmux"
+# backend = "openai_compat"
+# base_url = "https://zenmux.ai/api/v1"
+# api_key_env = "ZENMUX_API_KEY"
+# models = ["gpt-6-luna"]
+
+# [[tiers]]
+# name = "tensorx"
+# backend = "openai_compat"
+# base_url = "https://api.tensorx.ai/v1"
+# api_key_env = "TENSORX_API_KEY"
+# models = ["gpt-6-luna"]
+
+# fallback: GPT-6 Luna -> Claude Haiku 5.5.
 [cloud.quota_fallback]
 backend = "anthropic"
 base_url = "https://api.anthropic.com/v1"
@@ -72,6 +96,24 @@ effort = "medium"
 prompt_cache = "5m"
 
 # anthropic_tokens_per_month = 20000000   # optional router-side budget (in memory)
+
+# Per-provider switches and model whitelists. All default to true; set false to
+# disable a provider everywhere (tiers, fallbacks, profiles). Whitelist keys are
+# provider names (ollama, openai, openai_compat, openrouter, anthropic, gemini,
+# mistral, cortecs, zenmux, tensorx); an empty or missing list allows every model.
+# [providers]
+# ollama = true
+# openai = true
+# openai_compat = true
+# openrouter = true
+# anthropic = true
+# gemini = true
+# mistral = true
+# cortecs = true
+# zenmux = true
+# tensorx = true
+# [providers.models]
+# openai = ["gpt-6-luna"]
 
 # OpenRouter, tried in order before the cloud tier above. Any failure moves to the
 # next model. Needs OPENROUTER_API_KEY. Uncomment to enable.

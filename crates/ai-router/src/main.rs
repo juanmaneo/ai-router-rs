@@ -64,7 +64,11 @@ fn summary(cfg: &Config) {
                     t.name, t.hosts, t.models, t.num_ctx
                 )
             }
-            BackendKind::OpenaiCompat | BackendKind::Anthropic | BackendKind::Gemini => {
+            BackendKind::Openai
+            | BackendKind::OpenaiCompat
+            | BackendKind::Anthropic
+            | BackendKind::Gemini
+            | BackendKind::Mistral => {
                 let key = config::resolve_secret(t.api_key.as_deref(), t.api_key_env.as_deref())
                     .is_some();
                 info!(

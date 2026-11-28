@@ -97,7 +97,7 @@ struct PendingCall {
 pub struct SseState {
     calls: Vec<PendingCall>,
     think: ThinkSplitter,
-    finished: bool,
+    pub finished: bool,
     finish: Option<FinishReason>,
 }
 
@@ -151,7 +151,7 @@ impl SseState {
         out
     }
 
-    fn finish(&mut self) -> Vec<Event> {
+    pub fn finish(&mut self) -> Vec<Event> {
         let mut out = Vec::new();
         if !self.finished {
             // no finish_reason seen: flush what we have and call it a cut-off

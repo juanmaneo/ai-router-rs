@@ -6,6 +6,7 @@ use crate::artifacts::Artifacts;
 use crate::backends::anthropic::{self, Anthropic};
 use crate::backends::compat::Compat;
 use crate::backends::gemini::{self, Gemini};
+use crate::backends::mistral::{self, Mistral};
 use crate::backends::ollama::{self, ChatOptions, Ollama};
 use crate::backends::{BackendError, EventStream, NativeOpts};
 use crate::cache::{Key, ResponseCache};
@@ -389,6 +390,7 @@ enum Cloud {
     Compat(Compat, Value),
     Anthropic(Anthropic, Conversation),
     Gemini(Gemini, Conversation),
+    Mistral(Mistral, Value),
 }
 
 impl Cloud {
@@ -397,6 +399,7 @@ impl Cloud {
             Cloud::Compat(c, body) => c.chat(body.clone()).await,
             Cloud::Anthropic(a, conv) => a.chat(model, conv, params).await,
             Cloud::Gemini(g, conv) => g.chat(model, conv, params).await,
+            Cloud::Mistral(m, body) => m.chat(body.clone()).await,
         }
     }
 }
@@ -723,7 +726,11 @@ impl App {
                 }
                 out
             }
-            BackendKind::OpenaiCompat | BackendKind::Anthropic | BackendKind::Gemini => {
+            BackendKind::Openai
+            | BackendKind::OpenaiCompat
+            | BackendKind::Anthropic
+            | BackendKind::Gemini
+            | BackendKind::Mistral => {
                 let provider =
                     provider_label(tc.backend, tc.dialect, tc.base_url.as_deref().unwrap_or(""));
                 let mut out = Vec::new();
@@ -1105,6 +1112,18 @@ impl App {
                         unavailable: true,
                     };
                 };
+                // Compat hosts (Cortecs, ZenMux, TensorX) can be disabled individually.
+                if ep.kind == BackendKind::OpenaiCompat
+                    && let Some(host) = reqwest::Url::parse(&ep.base_url)
+                        .ok()
+                        .and_then(|u| u.host_str().map(str::to_owned))
+                    && !self.cfg.compat_host_enabled(&host)
+                {
+                    return Try::Skip {
+                        why: format!("provider {host} is disabled"),
+                        unavailable: true,
+                    };
+                }
                 // Loopback and private-network endpoints (a local llama-server used as
                 // an openai_compat tier, say) never go through an HTTP proxy.
                 let host = reqwest::Url::parse(&ep.base_url)
@@ -1152,6 +1171,10 @@ impl App {
                     BackendKind::Gemini => Cloud::Gemini(
                         Gemini::new(client, &ep.base_url, api_key, native, artifacts),
                         self.artifacts.attach(gemini::PROVIDER, &c2),
+                    ),
+                    BackendKind::Mistral => Cloud::Mistral(
+                        Mistral::new(client, &ep.base_url, api_key),
+                        render::openai_body(Dialect::Generic, model, &c2, &opts.params, true),
                     ),
                     _ => Cloud::Compat(
                         Compat::new(client, &ep.base_url, Some(api_key), ep.dialect),
@@ -1236,7 +1259,7 @@ impl App {
                 let dialect = Dialect::for_openai_base_url(&base_url);
                 (
                     Endpoint {
-                        kind: BackendKind::OpenaiCompat,
+                        kind: BackendKind::Openai,
                         base_url,
                         key_lit,
                         key_env,
@@ -1257,8 +1280,8 @@ impl App {
                 let label = strip_scheme(&base_url).to_owned();
                 (
                     Endpoint {
-                        kind: BackendKind::OpenaiCompat,
-                        dialect: Dialect::for_openai_base_url(&base_url),
+                        kind: BackendKind::Mistral,
+                        dialect: Dialect::Generic,
                         base_url,
                         key_lit: None,
                         key_env: Some("MISTRAL_API_KEY".to_owned()),
@@ -1597,6 +1620,8 @@ fn provider_label(kind: BackendKind, dialect: Dialect, base_url: &str) -> String
     match (kind, dialect) {
         (BackendKind::Anthropic, _) | (_, Dialect::Anthropic) => anthropic::PROVIDER.into(),
         (BackendKind::Gemini, _) | (_, Dialect::Gemini) => gemini::PROVIDER.into(),
+        (BackendKind::Mistral, _) => mistral::PROVIDER.into(),
+        (BackendKind::Openai, _) => "openai".into(),
         _ => strip_scheme(base_url).to_owned(),
     }
 }

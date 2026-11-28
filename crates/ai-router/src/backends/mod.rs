@@ -5,6 +5,7 @@ pub mod anthropic;
 pub mod compat;
 pub mod gemini;
 pub mod llama_cpp;
+pub mod mistral;
 pub mod ollama;
 mod think;
 

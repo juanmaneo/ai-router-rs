@@ -116,7 +116,11 @@ pub async fn tools_ok(app: &App, p: &ProfileConfig, conv: &Conversation) -> bool
         return false;
     };
     match tc.backend {
-        BackendKind::OpenaiCompat | BackendKind::Anthropic | BackendKind::Gemini => true,
+        BackendKind::Openai
+        | BackendKind::OpenaiCompat
+        | BackendKind::Anthropic
+        | BackendKind::Gemini
+        | BackendKind::Mistral => true,
         BackendKind::Ollama => {
             let model = crate::backends::ollama::normalize_model(&last.model);
             for host in &tc.hosts {

@@ -717,7 +717,7 @@ fn native_tiers_need_a_base_url_and_take_their_settings() {
     // The example uses OpenAI as primary and Anthropic as the quota fallback.
     let c = Config::from_toml_str(EXAMPLE).unwrap();
     let cloud = c.tier(Tier::Cloud).unwrap();
-    assert_eq!(cloud.backend, BackendKind::OpenaiCompat);
+    assert_eq!(cloud.backend, BackendKind::Openai);
     assert_eq!(cloud.dialect, Dialect::Openai);
     let fallback = c.cloud.unwrap().quota_fallback.unwrap();
     assert_eq!(fallback.backend, BackendKind::Anthropic);
