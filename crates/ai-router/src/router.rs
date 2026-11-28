@@ -1306,7 +1306,7 @@ impl App {
                 };
                 let ollama = self.ollama(host);
                 let timeout = self.first_event_timeout().min(Duration::from_secs(30));
-                let r = start(timeout, ollama.chat(conv, &chat)).await;
+                let r = start(timeout, is_answer, ollama.chat(conv, &chat)).await;
                 self.finish_try(t, r, self.cfg.router.breaker_failures, record)
             }
             Target::Compat {
@@ -1426,13 +1426,13 @@ impl App {
                     ),
                 };
                 let first_timeout = self.first_event_timeout();
-                let mut r = start(first_timeout, cloud.open(model, &opts.params)).await;
+                let mut r = start(first_timeout, |_| true, cloud.open(model, &opts.params)).await;
                 if t.tier() == Tier::Cloud && matches!(&r, Err(e) if e.retry_once()) {
                     info!(
                         "retrying {key} once after {}",
                         r.as_ref().err().map(|e| e.to_string()).unwrap_or_default()
                     );
-                    r = start(first_timeout, cloud.open(model, &opts.params)).await;
+                    r = start(first_timeout, |_| true, cloud.open(model, &opts.params)).await;
                 }
                 if t.is_primary_cloud()
                     && let Err(e @ BackendError::Quota { retry_after, .. }) = &r
@@ -2114,27 +2114,51 @@ fn tee(cache: Arc<ResponseCache>, key: Key, first: &Event, mut rest: EventStream
     })
 }
 
-/// Starts a backend call and waits (bounded) for its first event, so that a
-/// failure before any output can still fall back to the next backend.
+/// Starts a backend call and waits (bounded) for its first answer event, so that a
+/// failure or silent stall before any answer can still fall back to the next backend.
+/// Reasoning and usage events do not count: a model that thinks silently is stalled
+/// from the client's point of view. Events held back are replayed in front of the stream.
 async fn start(
     first_timeout: Duration,
+    is_answer: fn(&Event) -> bool,
     call: impl std::future::Future<Output = Result<EventStream, BackendError>>,
 ) -> Result<(Event, EventStream), BackendError> {
     let run = async {
         let mut s = call.await?;
-        match s.next().await {
-            Some(Ok(ev)) => Ok((ev, s)),
-            Some(Err(e)) => Err(e),
-            None => Err(BackendError::Stream("empty response".into())),
+        let mut held = Vec::new();
+        loop {
+            match s.next().await {
+                Some(Ok(ev)) => {
+                    let answered = is_answer(&ev);
+                    held.push(ev);
+                    if answered {
+                        break;
+                    }
+                }
+                Some(Err(e)) => return Err(e),
+                None if held.is_empty() => {
+                    return Err(BackendError::Stream("empty response".into()));
+                }
+                None => return Err(BackendError::Stream("no answer".into())),
+            }
         }
+        let first = held.remove(0);
+        let rest = futures_util::stream::iter(held.into_iter().map(Ok::<_, BackendError>)).chain(s);
+        Ok((first, Box::pin(rest) as EventStream))
     };
     match tokio::time::timeout(first_timeout, run).await {
         Ok(r) => r,
         Err(_) => Err(BackendError::Timeout(format!(
-            "no output within {}s",
+            "no answer within {}s",
             first_timeout.as_secs()
         ))),
     }
+}
+
+/// Events that show the model is actually answering. Reasoning, usage and router
+/// progress do not: a silent thinking model would otherwise pass as started.
+fn is_answer(ev: &Event) -> bool {
+    matches!(ev, Event::Text(_) | Event::ToolCall(_) | Event::Done(_))
 }
 
 #[cfg(test)]
@@ -3621,9 +3645,45 @@ mod tests {
     #[tokio::test]
     async fn start_reports_a_stream_that_yields_nothing() {
         let empty: EventStream = Box::pin(futures_util::stream::empty());
-        let r = start(Duration::from_secs(5), async { Ok(empty) }).await;
+        let r = start(Duration::from_secs(5), |_| true, async { Ok(empty) }).await;
         let e = r.err().expect("an empty stream is not a success");
         assert_eq!(e.to_string(), "stream error: empty response");
+    }
+
+    #[tokio::test]
+    async fn start_does_not_count_reasoning_as_an_answer() {
+        let thinking: EventStream = Box::pin(
+            futures_util::stream::iter(vec![Ok(Event::Reasoning("hmm".into()))])
+                .chain(futures_util::stream::pending()),
+        );
+        let r = start(Duration::from_millis(50), is_answer, async { Ok(thinking) }).await;
+        let e = r.err().expect("silent thinking is a stall, not a start");
+        assert!(matches!(e, BackendError::Timeout(_)));
+    }
+
+    #[tokio::test]
+    async fn start_replays_reasoning_before_the_first_answer() {
+        let stream: EventStream = Box::pin(futures_util::stream::iter(vec![
+            Ok(Event::Reasoning("hmm".into())),
+            Ok(Event::Text("hi".into())),
+            Ok(Event::Done(crate::openai::FinishReason::Stop)),
+        ]));
+        let (first, mut rest) = start(Duration::from_secs(5), is_answer, async { Ok(stream) })
+            .await
+            .unwrap();
+        assert!(matches!(first, Event::Reasoning(ref t) if t == "hmm"));
+        assert!(matches!(rest.next().await, Some(Ok(Event::Text(t))) if t == "hi"));
+        assert!(matches!(rest.next().await, Some(Ok(Event::Done(_)))));
+    }
+
+    #[tokio::test]
+    async fn start_reports_reasoning_that_ends_without_an_answer() {
+        let stream: EventStream = Box::pin(futures_util::stream::iter(vec![Ok(Event::Reasoning(
+            "hmm".into(),
+        ))]));
+        let r = start(Duration::from_secs(5), is_answer, async { Ok(stream) }).await;
+        let e = r.err().expect("no answer is not a start");
+        assert_eq!(e.to_string(), "stream error: no answer");
     }
 
     #[tokio::test]

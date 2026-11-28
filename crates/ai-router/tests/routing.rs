@@ -492,7 +492,7 @@ async fn a_backend_slower_than_the_first_event_timeout_is_skipped() {
     assert_eq!(r.header("x-ai-router-tier"), "remote");
     assert!(
         r.header("x-ai-router-reason")
-            .contains("no output within 1s"),
+            .contains("no answer within 1s"),
         "{}",
         r.header("x-ai-router-reason")
     );
