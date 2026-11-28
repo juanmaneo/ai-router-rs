@@ -52,6 +52,8 @@ pub struct Config {
     pub coverage: CoverageConfig,
     #[serde(default)]
     pub prompts: BTreeMap<String, String>,
+    #[serde(default)]
+    pub providers: ProvidersConfig,
 }
 
 /// Which JSON field carries backend reasoning to the client. Zed's
@@ -376,6 +378,37 @@ pub enum ProfileProvider {
     Mistral,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProvidersConfig {
+    #[serde(default = "d_true")]
+    pub ollama: bool,
+    #[serde(default = "d_true")]
+    pub openai_compat: bool,
+    #[serde(default = "d_true")]
+    pub openrouter: bool,
+    #[serde(default = "d_true")]
+    pub anthropic: bool,
+    #[serde(default = "d_true")]
+    pub gemini: bool,
+}
+
+impl Default for ProvidersConfig {
+    fn default() -> Self {
+        Self {
+            ollama: true,
+            openai_compat: true,
+            openrouter: true,
+            anthropic: true,
+            gemini: true,
+        }
+    }
+}
+
+fn d_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Guard {
@@ -649,6 +682,21 @@ impl Config {
 
     pub fn tier(&self, tier: Tier) -> Option<&TierConfig> {
         self.tiers.iter().find(|t| t.name == tier)
+    }
+
+    /// Check if a provider is enabled in the config.
+    pub fn provider_enabled(&self, kind: BackendKind) -> bool {
+        match kind {
+            BackendKind::Ollama => self.providers.ollama,
+            BackendKind::OpenaiCompat => self.providers.openai_compat,
+            BackendKind::Anthropic => self.providers.anthropic,
+            BackendKind::Gemini => self.providers.gemini,
+        }
+    }
+
+    /// Check if OpenRouter is enabled.
+    pub fn openrouter_enabled(&self) -> bool {
+        self.providers.openrouter
     }
 
     /// The template for a prompt key: user override first, then the default.

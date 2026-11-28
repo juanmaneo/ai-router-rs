@@ -156,7 +156,10 @@ pub enum Restrict {
 /// Builds the chain for `auto` from the scorer's minimum tier: walk upward to
 /// cloud, use the quota fallback when eligible, then degrade through lower tiers.
 pub fn auto_chain(cfg: &Config, min: Tier, restrict: Restrict) -> Vec<Step> {
-    let configured = |t: Tier| cfg.tier(t).is_some();
+    let configured = |t: Tier| {
+        cfg.tier(t)
+            .is_some_and(|tc| cfg.provider_enabled(tc.backend))
+    };
     let tier = |t: Tier| Step::Tier {
         tier: t,
         models: None,
@@ -191,6 +194,7 @@ pub fn auto_chain(cfg: &Config, min: Tier, restrict: Restrict) -> Vec<Step> {
             };
             for t in Tier::ALL.into_iter().filter(|t| *t >= min) {
                 if t == Tier::Cloud
+                    && cfg.openrouter_enabled()
                     && let Some(models) = cfg
                         .cloud
                         .as_ref()
@@ -208,11 +212,12 @@ pub fn auto_chain(cfg: &Config, min: Tier, restrict: Restrict) -> Vec<Step> {
                     steps.push(tier(t));
                 }
                 if t == Tier::Cloud {
-                    if let Some(models) = cfg
-                        .cloud
-                        .as_ref()
-                        .and_then(|c| c.openai_fallback.as_ref())
-                        .map(|f| &f.models)
+                    if cfg.provider_enabled(BackendKind::OpenaiCompat)
+                        && let Some(models) = cfg
+                            .cloud
+                            .as_ref()
+                            .and_then(|c| c.openai_fallback.as_ref())
+                            .map(|f| &f.models)
                     {
                         steps.extend(
                             models
@@ -221,14 +226,11 @@ pub fn auto_chain(cfg: &Config, min: Tier, restrict: Restrict) -> Vec<Step> {
                                 .map(|model| Step::QuotaOpenaiFallback { model }),
                         );
                     }
-                    if let Some(models) = cfg
-                        .cloud
-                        .as_ref()
-                        .and_then(|c| c.quota_fallback.as_ref())
-                        .map(|f| &f.models)
+                    if let Some(qf) = cfg.cloud.as_ref().and_then(|c| c.quota_fallback.as_ref())
+                        && cfg.provider_enabled(qf.backend)
                     {
                         steps.extend(
-                            models
+                            qf.models
                                 .iter()
                                 .cloned()
                                 .map(|model| Step::QuotaFallback { model }),
@@ -672,6 +674,9 @@ impl App {
         let Some(tc) = self.cfg.tier(tier) else {
             return vec![];
         };
+        if !self.cfg.provider_enabled(tc.backend) {
+            return vec![];
+        }
         let wanted: Vec<String> = models
             .map(<[String]>::to_vec)
             .unwrap_or_else(|| tc.models.clone());
@@ -1454,22 +1459,24 @@ impl App {
             "anthropic/claude-haiku-5.5",
         ];
         let mut steps = Vec::new();
-        if self
-            .cfg
-            .tier(Tier::Local)
-            .is_some_and(|t| t.backend == BackendKind::Ollama)
+        if self.cfg.providers.ollama
+            && self
+                .cfg
+                .tier(Tier::Local)
+                .is_some_and(|t| t.backend == BackendKind::Ollama)
         {
             steps.push(Step::Tier {
                 tier: Tier::Local,
                 models: Some(vec!["qwen3.6:35b-a3b".into()]),
             });
         }
-        if self
-            .cfg
-            .cloud
-            .as_ref()
-            .and_then(|c| c.openrouter.as_ref())
-            .is_some()
+        if self.cfg.providers.openrouter
+            && self
+                .cfg
+                .cloud
+                .as_ref()
+                .and_then(|c| c.openrouter.as_ref())
+                .is_some()
         {
             for m in OPENROUTER_CYCLE_MODELS {
                 steps.push(Step::OpenRouter { model: m.into() });
