@@ -2,6 +2,9 @@
 # (or pass --config). See the README for how routing works.
 #
 # `auto` uses GPT-6 Luna, with Claude Haiku 5.5 as its quota/outage fallback.
+# `cycle` is a second auto mode that round-robins across local Ollama
+# (`qwen3.6:35b-a3b`) and OpenRouter (`openrouter/free`, `~z-ai/glm-flash-latest`,
+# `openai/gpt-6-luna`, `anthropic/claude-haiku-5.5`), falling back to the next on error.
 # Opus and Sonnet are available only through their explicit profiles below.
 
 [server]

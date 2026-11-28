@@ -207,7 +207,12 @@ async fn health() -> Json<Value> {
 
 async fn models(State(app): State<Arc<App>>) -> Json<Value> {
     let created = crate::health::now_unix();
-    let mut ids: Vec<String> = vec!["auto".into(), "auto:local".into(), "auto:cloud".into()];
+    let mut ids: Vec<String> = vec![
+        "auto".into(),
+        "cycle".into(),
+        "auto:local".into(),
+        "auto:cloud".into(),
+    ];
     ids.extend(
         app.cfg
             .profiles
@@ -375,7 +380,7 @@ fn is_auto_or_profile(model: &str) -> bool {
 }
 
 fn apply_auto_style(conv: &mut crate::ir::Conversation, model: &str) {
-    if matches!(model, "auto" | "auto:local" | "auto:cloud") {
+    if matches!(model, "auto" | "cycle" | "auto:local" | "auto:cloud") {
         let position = conv
             .messages
             .iter()

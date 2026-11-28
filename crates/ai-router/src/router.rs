@@ -350,8 +350,8 @@ pub struct App {
     pub scorer: Scorer,
     /// Prompt/response cache in front of every model call (`[cache]` in the config).
     pub cache: Option<Arc<ResponseCache>>,
-    /// What Anthropic and Gemini need back from their own earlier turns.
     pub artifacts: Arc<Artifacts>,
+    cycle_cursor: std::sync::atomic::AtomicUsize,
 }
 
 /// How to reach a cloud target.
@@ -413,6 +413,7 @@ impl App {
             scorer: cfg.load_scorer()?,
             cache: cfg.cache.clone().map(|c| Arc::new(ResponseCache::open(c))),
             artifacts: Arc::new(Artifacts::new(4096)),
+            cycle_cursor: std::sync::atomic::AtomicUsize::new(0),
             lan,
             cloud,
             cfg,
@@ -1398,13 +1399,16 @@ impl App {
                 min_tier: None,
             });
         }
+        if model == "cycle" {
+            return self.cycle_decision();
+        }
         let restrict = match model {
             "auto" => Restrict::None,
             "auto:local" => Restrict::LanOnly,
             "auto:cloud" => Restrict::CloudFirst,
             other => {
                 return Err(format!(
-                    "unknown model `{other}` (try auto, auto:local, auto:cloud, profile/<name>, local/<model>, remote/<model>, anthropic/<model>, gemini/<model>)"
+                    "unknown model `{other}` (try auto, cycle, auto:local, auto:cloud, profile/<name>, local/<model>, remote/<model>, anthropic/<model>, gemini/<model>)"
                 ));
             }
         };
@@ -1441,6 +1445,50 @@ impl App {
 impl App {
     /// Chain for a coverage goal: the ladder from the current rung on, then the LAN
     /// tiers that are configured. A failing rung falls through to the next one.
+    fn cycle_decision(&self) -> Result<Decision, String> {
+        const OPENROUTER_CYCLE_MODELS: [&str; 4] = [
+            "openrouter/free",
+            "~z-ai/glm-flash-latest",
+            "openai/gpt-6-luna",
+            "anthropic/claude-haiku-5.5",
+        ];
+        let mut steps = Vec::new();
+        if self
+            .cfg
+            .tier(Tier::Local)
+            .is_some_and(|t| t.backend == BackendKind::Ollama)
+        {
+            steps.push(Step::Tier {
+                tier: Tier::Local,
+                models: Some(vec!["qwen3.6:35b-a3b".into()]),
+            });
+        }
+        if self
+            .cfg
+            .cloud
+            .as_ref()
+            .and_then(|c| c.openrouter.as_ref())
+            .is_some()
+        {
+            for m in OPENROUTER_CYCLE_MODELS {
+                steps.push(Step::OpenRouter { model: m.into() });
+            }
+        }
+        if steps.is_empty() {
+            return Err("cycle mode requires a local ollama tier or [cloud.openrouter]".into());
+        }
+        let start = self
+            .cycle_cursor
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            % steps.len();
+        steps.rotate_left(start);
+        Ok(Decision {
+            steps,
+            reason: "cycle: round-robin".into(),
+            min_tier: None,
+        })
+    }
+
     fn coverage_decision(&self, conv: &Conversation) -> Decision {
         let coverage = &self.cfg.coverage;
         let rung = classify::coverage_rung(conv, coverage.attempts_per_rung, coverage.ladder.len());
@@ -2227,6 +2275,47 @@ mod tests {
             tiers(&auto_chain(&c, Tier::Local, Restrict::None)),
             ["local", "remote", "cloud", "openai"]
         );
+    }
+
+    #[test]
+    fn cycle_mode_round_robins_across_ollama_and_openrouter() {
+        let mut c = cfg();
+        c.cloud.as_mut().unwrap().openrouter = Some(crate::config::OpenaiFallback {
+            base_url: "https://openrouter.ai/api/v1".into(),
+            api_key_env: Some("OPENROUTER_API_KEY".into()),
+            models: vec!["ignored".into()],
+            api_key: None,
+            num_ctx: None,
+            effort: None,
+            max_tokens: None,
+        });
+        let app = App::new(c).unwrap();
+        let conv = Conversation::default();
+
+        let expected = [
+            ("local", "qwen3.6:35b-a3b"),
+            ("openrouter", "openrouter/free"),
+            ("openrouter", "~z-ai/glm-flash-latest"),
+            ("openrouter", "openai/gpt-6-luna"),
+            ("openrouter", "anthropic/claude-haiku-5.5"),
+        ];
+        for start in 0..expected.len() {
+            let d = app.chain_for("cycle", &conv).unwrap();
+            let got: Vec<(&str, &str)> = d
+                .steps
+                .iter()
+                .map(|s| match s {
+                    Step::Tier { tier, models } => {
+                        (tier.as_str(), models.as_deref().unwrap()[0].as_str())
+                    }
+                    Step::OpenRouter { model } => ("openrouter", model.as_str()),
+                    other => panic!("unexpected step in cycle mode: {other:?}"),
+                })
+                .collect();
+            let mut rotated = expected.to_vec();
+            rotated.rotate_left(start);
+            assert_eq!(got, rotated);
+        }
     }
 
     #[test]
