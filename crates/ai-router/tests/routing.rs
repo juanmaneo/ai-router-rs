@@ -499,6 +499,28 @@ async fn a_backend_slower_than_the_first_event_timeout_is_skipped() {
 }
 
 #[tokio::test]
+async fn a_provider_first_event_timeout_skips_a_slow_ollama_host() {
+    let local = spawn_ollama(&[QWEN], &[QWEN]).await;
+    local.set(|b| b.delay = Some(Duration::from_secs(3)));
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let toml = format!(
+        "{}\n[[provider.definition]]\nname = \"ollama\"\nenabled = true\npriority = 10\nbackend = \"ollama\"\nhosts = [\"{}\", \"{}\"]\nmodels = [\"{QWEN}\"]\nfirst_event_timeout_seconds = 1\n",
+        router_section(120),
+        local.url,
+        remote.url,
+    );
+    let h = start(&toml).await;
+    let r = h.chat("auto", user("rename x"), false).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(
+        r.header("x-ai-router-reason")
+            .contains("no answer within 1s"),
+        "{}",
+        r.header("x-ai-router-reason")
+    );
+}
+
+#[tokio::test]
 async fn a_dead_ollama_host_opens_its_circuit_for_the_next_request() {
     let dead = dead_url().await;
     let remote = spawn_ollama(&[QWEN], &[QWEN]).await;

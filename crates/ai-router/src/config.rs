@@ -449,6 +449,9 @@ pub struct ProviderDefinition {
     pub num_ctx: Option<u32>,
     pub effort: Option<String>,
     pub max_tokens: Option<u32>,
+    /// Ollama only: how long to wait for the first answer before skipping this
+    /// model, capped by `router.first_event_timeout_seconds`.
+    pub first_event_timeout_seconds: Option<u64>,
 }
 
 impl ProviderDefinition {
@@ -758,12 +761,16 @@ fn d_net_ttl() -> u64 {
 fn d_sticky_ttl() -> u64 {
     1800
 }
+/// Ollama first-event wait when a provider does not set its own. It is still capped
+/// by `router.first_event_timeout_seconds`.
+pub const DEFAULT_OLLAMA_FIRST_EVENT_TIMEOUT_SECS: u64 = 30;
 fn d_connect_timeout() -> u64 {
     3
 }
 fn d_first_event_timeout() -> u64 {
     120
 }
+
 fn d_estimator_timeout() -> u64 {
     10
 }
@@ -1060,6 +1067,12 @@ impl Config {
             }
             if d.priority == 0 {
                 return invalid(format!("provider `{}`: priority must be positive", d.name));
+            }
+            if d.first_event_timeout_seconds == Some(0) {
+                return invalid(format!(
+                    "provider `{}`: first_event_timeout_seconds must be positive",
+                    d.name
+                ));
             }
             if d.backend == BackendKind::Ollama {
                 for host in &d.hosts {

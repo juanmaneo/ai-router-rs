@@ -85,7 +85,7 @@ Profiles in `config.example.toml`:
 - **Audit:** `profile/audit` is an explicit Mistral profile. Enable Mistral and configure `MISTRAL_API_KEY` before using it; its fallback uses the configured OpenRouter models.
 - **Sonnet escalation:** `profile/sonnet-xhigh` is an explicit Anthropic Sonnet 5.5 profile at xhigh effort, not an automatic fallback.
 
-The example enables OpenRouter, which needs `OPENROUTER_API_KEY`, and disables Ollama by default. Enable Ollama for LAN routing. When its `models` list is omitted, installed models are ranked by local size; the persistent catalog refreshes at `router.ollama_catalog_refresh_seconds` (daily by default), and the first eligible model is preloaded using `router.ollama_startup_keep_alive` (`30m` by default).
+The example enables OpenRouter, which needs `OPENROUTER_API_KEY`, and disables Ollama by default. Enable Ollama for LAN routing. When its `models` list is omitted, installed models are ranked by local size; the persistent catalog refreshes at `router.ollama_catalog_refresh_seconds` (daily by default), and the first eligible model is preloaded using `router.ollama_startup_keep_alive` (`30m` by default). A slow Ollama model is skipped after its provider's `first_event_timeout_seconds` (30s by default, capped by `router.first_event_timeout_seconds`).
 
 Single-stage profiles put `provider`, `model`, and other stage settings directly on `[[profiles]]`; multi-stage pipelines use `[[profiles.stages]]` and run in order, passing successful output forward. Only the final stage streams to the client. Anthropic stages can set `effort`; use `tools = false` for stages that must not call tools. `tier` remains accepted for legacy profile configs.
 

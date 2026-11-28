@@ -1477,7 +1477,16 @@ impl App {
                     with_tools: needs_tools,
                 };
                 let ollama = self.ollama(host);
-                let timeout = self.first_event_timeout().min(Duration::from_secs(30));
+                let timeout = provider
+                    .and_then(|definition| definition.first_event_timeout_seconds)
+                    .map_or_else(
+                        || {
+                            self.first_event_timeout().min(Duration::from_secs(
+                                crate::config::DEFAULT_OLLAMA_FIRST_EVENT_TIMEOUT_SECS,
+                            ))
+                        },
+                        Duration::from_secs,
+                    );
                 let r = start(timeout, is_answer, ollama.chat(conv, &chat)).await;
                 self.finish_try(t, r, self.cfg.router.breaker_failures, record)
             }
@@ -2537,6 +2546,7 @@ models = ["glm-4.7-flash:latest"]
                 image_models: Vec::new(),
                 num_ctx: None,
                 effort: None,
+                first_event_timeout_seconds: None,
                 max_tokens: None,
             });
             definitions.last_mut().expect("just pushed")
