@@ -532,7 +532,8 @@ pub enum Guard {
 #[serde(deny_unknown_fields)]
 pub struct StageConfig {
     pub name: String,
-    pub tier: Tier,
+    /// Legacy routing tier. New configurations should select a provider directly.
+    pub tier: Option<Tier>,
     pub model: String,
     #[serde(default = "d_prompt")]
     pub prompt: String,
@@ -843,16 +844,17 @@ impl Config {
                     profile.name
                 ));
             }
-            let (Some(tier), Some(model)) = (profile.tier, profile.model.take()) else {
+            let model = profile.model.take();
+            if model.is_none() || (profile.tier.is_none() && profile.provider.is_none()) {
                 return invalid(format!(
-                    "profile `{}` inline stage settings require both `tier` and `model`",
+                    "profile `{}` inline stage settings require `model` and either `provider` or legacy `tier`",
                     profile.name
                 ));
-            };
+            }
             profile.stages.push(StageConfig {
                 name: profile.name.clone(),
-                tier,
-                model,
+                tier: profile.tier,
+                model: model.expect("checked above"),
                 prompt: profile.prompt.take().unwrap_or_else(d_prompt),
                 input: profile.input.take().unwrap_or_default(),
                 tools: profile.tools.take().unwrap_or_else(d_stage_tools),
@@ -1017,10 +1019,13 @@ impl Config {
         let mut seen_providers = HashSet::new();
         if self.tiers.is_empty()
             && !self.provider.definition.iter().any(|provider| {
-                provider.backend == BackendKind::Ollama && !provider.hosts.is_empty()
+                provider.enabled
+                    && (provider.backend != BackendKind::Ollama || !provider.hosts.is_empty())
             })
         {
-            return invalid("at least one [[tiers]] entry or Ollama provider host is required");
+            return invalid(
+                "at least one enabled provider definition or [[tiers]] entry is required",
+            );
         }
         for d in &self.provider.definition {
             if d.name.trim().is_empty() {
@@ -1132,19 +1137,23 @@ impl Config {
                 "router.timeout_estimator.min_stage_timeout_seconds must not exceed max_stage_timeout_seconds",
             );
         }
-        let has_anthropic_endpoint = self.tier(Tier::Cloud).is_some_and(|tier| {
-            tier.backend == BackendKind::Anthropic || tier.dialect == Dialect::Anthropic
-        }) || self
-            .cloud
-            .as_ref()
-            .and_then(|cloud| cloud.quota_fallback.as_ref())
-            .is_some_and(|fallback| {
-                fallback.backend == BackendKind::Anthropic || fallback.dialect == Dialect::Anthropic
-            });
+        let has_anthropic_endpoint =
+            self.provider("anthropic").is_some_and(|provider| {
+                provider.enabled && provider.backend == BackendKind::Anthropic
+            }) || self.tier(Tier::Cloud).is_some_and(|tier| {
+                tier.backend == BackendKind::Anthropic || tier.dialect == Dialect::Anthropic
+            }) || self
+                .cloud
+                .as_ref()
+                .and_then(|cloud| cloud.quota_fallback.as_ref())
+                .is_some_and(|fallback| {
+                    fallback.backend == BackendKind::Anthropic
+                        || fallback.dialect == Dialect::Anthropic
+                });
         match estimator.model {
             TimeoutEstimatorModel::Haiku55 if !has_anthropic_endpoint => {
                 return invalid(
-                    "router.timeout_estimator.model = `claude-haiku-5-5` requires an Anthropic cloud tier or fallback",
+                    "router.timeout_estimator.model = `claude-haiku-5-5` requires an enabled Anthropic provider or legacy Anthropic tier/fallback",
                 );
             }
             TimeoutEstimatorModel::Nemotron35Lightning
@@ -1323,8 +1332,13 @@ impl Config {
         if s.name.trim().is_empty() || !names.insert(s.name.clone()) {
             return invalid(format!("{at}: stage name must be unique and non-empty"));
         }
-        if self.tier(s.tier).is_none() {
-            return invalid(format!("{at}: tier `{}` is not a configured tier", s.tier));
+        if let Some(tier) = s.tier
+            && self.tier(tier).is_none()
+        {
+            return invalid(format!("{at}: tier `{tier}` is not a configured tier"));
+        }
+        if s.tier.is_none() && s.provider.is_none() {
+            return invalid(format!("{at}: define a provider (or a legacy tier)"));
         }
         if s.model.trim().is_empty() {
             return invalid(format!("{at}: model must not be empty"));
@@ -1361,9 +1375,6 @@ impl Config {
             ));
         }
 
-        if s.provider.is_some() && s.tier != Tier::Cloud {
-            return invalid(format!("{at}: provider override requires tier = \"cloud\""));
-        }
         if let Some(provider) = s.provider {
             let provider_name = match provider {
                 ProfileProvider::Openai => "openai",
@@ -1377,20 +1388,7 @@ impl Config {
                 ));
             }
         }
-        if s.provider == Some(ProfileProvider::Anthropic)
-            && !self
-                .cloud
-                .as_ref()
-                .and_then(|cloud| cloud.quota_fallback.as_ref())
-                .is_some_and(|fallback| {
-                    fallback.backend == BackendKind::Anthropic
-                        || fallback.dialect == Dialect::Anthropic
-                })
-        {
-            return invalid(format!(
-                "{at}: provider = \"anthropic\" requires an Anthropic [cloud.quota_fallback]"
-            ));
-        }
+
         Ok(())
     }
 }

@@ -64,41 +64,36 @@ fn cycle_example_enables_only_openrouter_and_uses_alias_order() {
 #[test]
 fn example_config_parses_and_matches_the_decisions() {
     let c = Config::from_toml_str(EXAMPLE).expect("config.example.toml must stay valid");
-    assert_eq!(c.tiers.len(), 1);
+    assert!(c.tiers.is_empty());
     assert!(c.tier(Tier::Local).is_none());
     assert!(c.provider("nebius").is_some_and(|d| !d.enabled));
-    assert_eq!(c.tier(Tier::Cloud).unwrap().models, ["gpt-6-luna"]);
     assert!(
         c.provider_enabled("openai")
             && c.provider_enabled("anthropic")
-            && c.provider_enabled("gemini")
+            && !c.provider_enabled("gemini")
     );
     assert!(!c.provider_enabled("ollama"));
-    assert!(!c.openrouter_enabled());
+    assert!(c.openrouter_enabled());
     assert!(!c.provider_enabled("mistral"));
     assert!(c.model_allowed("openai", "gpt-6-luna"));
-    assert!(c.model_allowed("openai", "other-model"));
-    assert!(c.provider_models("openai").is_empty());
+    assert!(!c.model_allowed("openai", "other-model"));
+    assert_eq!(c.provider_models("openai"), ["gpt-6-luna"]);
     assert!(c.model_allowed("anthropic", "claude-haiku-5-5"));
     assert!(c.model_allowed("anthropic", "claude-opus-5-5"));
     assert!(c.model_allowed("anthropic", "claude-sonnet-5-5"));
     assert!(c.model_allowed("gemini", "gemini-4-hydrogen"));
-    let cloud = c.cloud.as_ref().unwrap();
-    assert!(cloud.openai_fallback.is_none());
-    assert_eq!(
-        cloud.quota_fallback.as_ref().unwrap().models,
-        ["claude-haiku-5-5"]
-    );
+    assert!(c.cloud.is_none());
     assert!(c.router.timeout_estimator.enabled);
     assert_eq!(
         c.router.timeout_estimator.model,
-        TimeoutEstimatorModel::Gpt6Luna
+        TimeoutEstimatorModel::OpenRouterLuna
     );
     assert_eq!(c.router.timeout_estimator.timeout_seconds, 10);
     assert_eq!(c.router.timeout_estimator.min_stage_timeout_seconds, 15);
     assert_eq!(c.router.timeout_estimator.max_stage_timeout_seconds, 120);
 
     let code = c.profiles.iter().find(|p| p.name == "code").unwrap();
+    assert!(code.stages.iter().all(|stage| stage.tier.is_none()));
     let models: Vec<_> = code.stages.iter().map(|s| s.model.as_str()).collect();
     assert_eq!(models, ["gpt-6-luna", "claude-haiku-5-5"]);
     assert_eq!(code.languages, Vec::<String>::new());
@@ -173,7 +168,7 @@ fn timeout_estimator_limits_and_models_are_validated() {
     assert!(err(&inverted).contains("must not exceed"));
 
     let no_cloud = format!("{MIN}\n[router.timeout_estimator]\nmodel = \"claude-haiku-5-5\"\n");
-    assert!(err(&no_cloud).contains("requires an Anthropic cloud tier or fallback"));
+    assert!(err(&no_cloud).contains("requires an enabled Anthropic provider"));
 
     let zero_minimum =
         format!("{MIN}\n[router.timeout_estimator]\nmin_stage_timeout_seconds = 0\n");
@@ -371,7 +366,7 @@ fn inline_single_stage_profiles_are_normalized_and_cannot_mix_with_stages() {
     assert!(err(&mixed).contains("cannot combine inline stage settings"));
 
     let incomplete = format!("{MIN}\n[[profiles]]\nname = \"one\"\nmodel = \"m\"\n");
-    assert!(err(&incomplete).contains("require both `tier` and `model`"));
+    assert!(err(&incomplete).contains("require `model` and either `provider` or legacy `tier`"));
 }
 
 #[test]
@@ -392,9 +387,9 @@ fn stage_count_is_free() {
 }
 
 #[test]
-fn rejects_bad_listen_and_missing_tiers() {
+fn rejects_bad_listen_and_missing_providers_or_tiers() {
     assert!(err("[server]\nlisten = \"nope\"\n[[tiers]]\nname=\"local\"\nbackend=\"ollama\"\nhosts=[\"http://h\"]\nmodels=[\"m\"]").contains("server.listen"));
-    assert!(err("").contains("at least one [[tiers]]"));
+    assert!(err("").contains("at least one enabled provider definition or [[tiers]]"));
 }
 
 #[test]
@@ -734,14 +729,16 @@ fn an_unreadable_config_file_is_reported_with_its_path() {
 }
 
 #[test]
-fn a_provider_override_is_only_valid_on_a_cloud_stage() {
-    let e = err(&profile(
-        "[[profiles.stages]]\nname=\"a\"\ntier=\"local\"\nprovider=\"openai\"\nmodel=\"gpt-6-luna\"\n",
-    ));
-    assert!(
-        e.contains("provider override requires tier = \"cloud\""),
-        "{e}"
+fn a_profile_stage_can_select_a_provider_without_a_tier() {
+    let config = Config::from_toml_str(&profile(
+        "[[profiles.stages]]\nname=\"a\"\nprovider=\"openai\"\nmodel=\"gpt-6-luna\"\n",
+    ))
+    .unwrap();
+    assert_eq!(
+        config.profiles[0].stages[0].provider,
+        Some(ProfileProvider::Openai)
     );
+    assert_eq!(config.profiles[0].stages[0].tier, None);
 }
 
 #[test]
@@ -845,15 +842,15 @@ fn native_tiers_need_a_base_url_and_take_their_settings() {
     assert!(e.contains("unknown variant `2h`"), "{e}");
     assert_eq!(BackendKind::Ollama.as_str(), "ollama");
 
-    // The example uses OpenAI as primary and Anthropic as a fallback.
+    // The example uses provider definitions directly; it no longer needs tiers.
     let c = Config::from_toml_str(EXAMPLE).unwrap();
-    let cloud = c.tier(Tier::Cloud).unwrap();
-    assert_eq!(cloud.backend, BackendKind::Openai);
-    assert_eq!(cloud.dialect, Dialect::Openai);
-    let fallback = c.cloud.unwrap().quota_fallback.unwrap();
-    assert_eq!(fallback.backend, BackendKind::Anthropic);
-    assert_eq!(fallback.effort.as_deref(), Some("medium"));
-    assert_eq!(fallback.prompt_cache, PromptCache::FiveMinutes);
+    assert!(c.tiers.is_empty());
+    assert!(c.cloud.is_none());
+    assert_eq!(c.provider("openai").unwrap().backend, BackendKind::Openai);
+    assert_eq!(
+        c.provider("anthropic").unwrap().backend,
+        BackendKind::Anthropic
+    );
 }
 
 #[test]
@@ -895,10 +892,15 @@ fn provider_switches_and_host_specific_model_whitelists_work() {
 
 #[test]
 fn explicit_anthropic_profile_models_must_be_whitelisted() {
-    let missing_sonnet = EXAMPLE.replace(
-        "models = [\"claude-haiku-5-5\", \"claude-opus-5-5\", \"claude-sonnet-5-5\"]",
-        "models = [\"claude-haiku-5-5\", \"claude-opus-5-5\"]",
-    );
+    let missing_sonnet = EXAMPLE
+        .replace(
+            "models = [\"claude-haiku-5-5\", \"claude-opus-5-5\", \"claude-sonnet-5-5\"]",
+            "models = [\"claude-haiku-5-5\", \"claude-opus-5-5\"]",
+        )
+        .replace(
+            "aliases = { haiku = \"claude-haiku-5-5\", opus = \"claude-opus-5-5\", sonnet = \"claude-sonnet-5-5\" }",
+            "aliases = { haiku = \"claude-haiku-5-5\", opus = \"claude-opus-5-5\" }",
+        );
     let error = err(&missing_sonnet);
     assert!(error.contains("claude-sonnet-5-5"), "{error}");
     assert!(

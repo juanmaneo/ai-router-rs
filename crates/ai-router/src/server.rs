@@ -302,7 +302,12 @@ async fn status(State(app): State<Arc<App>>) -> Json<Value> {
         "provider_artifacts": app.artifacts.stats(),
         "profiles": app.cfg.profiles.iter().map(|p| json!({
             "name": p.name, "languages": p.languages,
-            "stages": p.stages.iter().map(|s| json!({"name": s.name, "tier": s.tier.as_str(), "model": s.model})).collect::<Vec<_>>(),
+            "stages": p.stages.iter().map(|s| json!({
+                "name": s.name,
+                "tier": s.tier.map(Tier::as_str),
+                "provider": s.provider.map(crate::config::ProfileProvider::as_str),
+                "model": s.model
+            })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
         "decision_log": app.log.path().map(|p| p.display().to_string()),
         "recent_decisions": app.log.recent(),

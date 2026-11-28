@@ -52,11 +52,10 @@ async fn auto_prefers_local_and_streams_openai_chunks() {
             .any(|c| c["choices"][0]["finish_reason"] == "stop")
     );
     assert!(r.body.trim_end().ends_with("data: [DONE]"), "{}", r.body);
-    assert_eq!(r.header("x-ai-router-tier"), "local");
-    assert!(
-        r.header("x-ai-router-backend")
-            .starts_with("ollama@127.0.0.1:")
-    );
+    // SSE headers are flushed before the backend is selected so slow model
+    // startup cannot leave the HTTP request idle.
+    assert_eq!(r.header("x-ai-router-tier"), "pending");
+    assert_eq!(r.header("x-ai-router-backend"), "routing");
     assert_eq!(w.local.seen("/api/chat")[0]["options"]["num_ctx"], 32768);
     assert_eq!(
         w.remote.count("/api/chat") + w.cloud.count("/v1/chat/completions"),

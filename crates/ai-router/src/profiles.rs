@@ -112,7 +112,10 @@ pub async fn tools_ok(app: &App, p: &ProfileConfig, conv: &Conversation) -> bool
     let Some(last) = p.stages.last() else {
         return false;
     };
-    let Some(tc) = app.cfg.tier(last.tier) else {
+    if last.provider.is_some() {
+        return true;
+    }
+    let Some(tc) = last.tier.and_then(|tier| app.cfg.tier(tier)) else {
         return false;
     };
     match tc.backend {
@@ -283,46 +286,44 @@ fn stage_steps(stage: &StageConfig, cfg: &Config) -> Vec<Step> {
             provider,
             model: stage.model.clone(),
         }];
-        if stage.on_error == OnError::Fallback && stage.tier == Tier::Cloud {
-            match provider {
-                crate::config::ProfileProvider::Openai => {
-                    if let Some(fallback) =
-                        cfg.cloud.as_ref().and_then(|c| c.quota_fallback.as_ref())
-                    {
-                        steps.extend(
-                            fallback
-                                .models
-                                .iter()
-                                .cloned()
-                                .map(|model| Step::QuotaFallback { model }),
-                        );
-                    }
-                }
-                crate::config::ProfileProvider::Anthropic => {
-                    if let Some(tier) = cfg.tier(Tier::Cloud) {
-                        steps.push(Step::Tier {
-                            tier: Tier::Cloud,
-                            models: Some(tier.models.clone()),
-                        });
-                    }
-                }
-                crate::config::ProfileProvider::Mistral => {
-                    if let Some(or) = cfg.openrouter() {
-                        steps.extend(
-                            or.models
-                                .iter()
-                                .cloned()
-                                .map(|model| Step::OpenRouter { model }),
-                        );
-                    }
-                }
+        if stage.on_error == OnError::Fallback {
+            if provider == crate::config::ProfileProvider::Openai
+                && let Some(fallback) = cfg.cloud.as_ref().and_then(|c| c.quota_fallback.as_ref())
+            {
+                steps.extend(
+                    fallback
+                        .models
+                        .iter()
+                        .cloned()
+                        .map(|model| Step::QuotaFallback { model }),
+                );
+            }
+            if provider == crate::config::ProfileProvider::Anthropic
+                && let Some(tier) = stage.tier.and_then(|tier| cfg.tier(tier))
+            {
+                steps.push(Step::Tier {
+                    tier: stage.tier.unwrap_or(Tier::Cloud),
+                    models: Some(tier.models.clone()),
+                });
+            }
+            if let Some(or) = cfg.openrouter() {
+                steps.extend(
+                    or.models
+                        .iter()
+                        .filter(|model| {
+                            !or.resolve_model(model)
+                                .is_some_and(|resolved| resolved == stage.model)
+                        })
+                        .cloned()
+                        .map(|model| Step::OpenRouter { model }),
+                );
             }
         }
         return steps;
     }
     let mut models = vec![stage.model.clone()];
     if stage.on_error == OnError::Fallback
-        && let Some(tier) = cfg.tier(stage.tier)
+        && let Some(tier) = stage.tier.and_then(|tier| cfg.tier(tier))
     {
         models.extend(
             tier.models
@@ -331,12 +332,15 @@ fn stage_steps(stage: &StageConfig, cfg: &Config) -> Vec<Step> {
                 .cloned(),
         );
     }
+    let Some(tier) = stage.tier else {
+        return vec![];
+    };
     let mut steps = vec![Step::Tier {
-        tier: stage.tier,
+        tier,
         models: Some(models),
     }];
-    if stage.on_error == OnError::Fallback && stage.tier != Tier::Cloud {
-        let fallback_order = if stage.tier == Tier::Local {
+    if stage.on_error == OnError::Fallback && tier != Tier::Cloud {
+        let fallback_order = if tier == Tier::Local {
             [Tier::Remote, Tier::Cloud]
         } else {
             [Tier::Local, Tier::Cloud]
@@ -388,15 +392,18 @@ fn timeout_estimator_steps(cfg: &Config) -> Vec<Step> {
             }];
         }
         TimeoutEstimatorModel::Haiku55 => {
-            let has_anthropic_fallback = cfg
-                .cloud
-                .as_ref()
-                .and_then(|cloud| cloud.quota_fallback.as_ref())
-                .is_some_and(|fallback| {
-                    fallback.backend == crate::config::BackendKind::Anthropic
-                        || fallback.dialect == crate::config::Dialect::Anthropic
-                });
-            if has_anthropic_fallback {
+            let has_anthropic_provider = cfg
+                .profile_provider_enabled(crate::config::ProfileProvider::Anthropic)
+                && (cfg.provider("anthropic").is_some()
+                    || cfg
+                        .cloud
+                        .as_ref()
+                        .and_then(|cloud| cloud.quota_fallback.as_ref())
+                        .is_some_and(|fallback| {
+                            fallback.backend == crate::config::BackendKind::Anthropic
+                                || fallback.dialect == crate::config::Dialect::Anthropic
+                        }));
+            if has_anthropic_provider {
                 return vec![Step::ProfileProvider {
                     provider: crate::config::ProfileProvider::Anthropic,
                     model: model.model_id().into(),
@@ -666,11 +673,38 @@ mod tests {
 
     fn cfg() -> Config {
         let text = format!(
-            "{EXAMPLE}\n\
-             [[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"http://127.0.0.1:11434\"]\nmodels = [\"nemotron-3.5-lightning:latest\", \"local-secondary\"]\n\
-             [[tiers]]\nname = \"remote\"\nbackend = \"ollama\"\nhosts = [\"http://127.0.0.1:11434\"]\nmodels = [\"glm-4.7-flash:latest\"]\n"
+            r#"{EXAMPLE}
+[cloud.quota_fallback]
+backend = "anthropic"
+base_url = "https://api.anthropic.com/v1"
+models = ["claude-haiku-5-5"]
+[[tiers]]
+name = "cloud"
+backend = "openai"
+base_url = "https://api.openai.com/v1"
+models = ["gpt-6-luna"]
+[[tiers]]
+name = "local"
+backend = "ollama"
+hosts = ["http://127.0.0.1:11434"]
+models = ["nemotron-3.5-lightning:latest", "local-secondary"]
+[[tiers]]
+name = "remote"
+backend = "ollama"
+hosts = ["http://127.0.0.1:11434"]
+models = ["glm-4.7-flash:latest"]
+"#
         );
-        Config::from_toml_str(&text).unwrap()
+        let mut config = Config::from_toml_str(&text).unwrap();
+        config
+            .provider
+            .definition
+            .iter_mut()
+            .find(|provider| provider.name == "openrouter")
+            .unwrap()
+            .enabled = false;
+        config.router.timeout_estimator.model = TimeoutEstimatorModel::Gpt6Luna;
+        config
     }
 
     fn conv(text: &str) -> Conversation {
@@ -713,7 +747,7 @@ mod tests {
             code.stages[0].provider,
             Some(crate::config::ProfileProvider::Openai)
         );
-        assert_eq!(code.stages[1].tier, Tier::Cloud);
+        assert_eq!(code.stages[1].tier, None);
         assert_eq!(
             code.stages[1].provider,
             Some(crate::config::ProfileProvider::Anthropic)
@@ -950,7 +984,7 @@ mod tests {
         let c = cfg();
         let mut stage = c.profiles[0].stages[0].clone();
         stage.provider = None;
-        stage.tier = Tier::Local;
+        stage.tier = Some(Tier::Local);
         stage.model = "nemotron-3.5-lightning:latest".into();
         assert_eq!(stage_steps(&stage, &c).len(), 1);
         stage.on_error = OnError::Fallback;
@@ -963,7 +997,7 @@ mod tests {
                     && models.contains(&"local-secondary".to_owned())
         ));
 
-        stage.tier = Tier::Remote;
+        stage.tier = Some(Tier::Remote);
         stage.model = "glm-4.7-flash:latest".into();
         stage.provider = None;
         let remote_steps = stage_steps(&stage, &c);
@@ -1003,7 +1037,7 @@ mod tests {
     fn provider_stage_fallback_tries_the_configured_quota_fallback() {
         let c = cfg();
         let mut stage = c.profiles[0].stages[0].clone();
-        stage.tier = Tier::Cloud;
+        stage.tier = Some(Tier::Cloud);
         stage.provider = Some(crate::config::ProfileProvider::Openai);
         stage.model = "gpt-6-luna".into();
         stage.on_error = OnError::Fallback;
@@ -1033,7 +1067,7 @@ mod tests {
     fn mistral_provider_stage_falls_back_to_the_openrouter_models() {
         let c = cfg();
         let mut stage = c.profiles[0].stages[0].clone();
-        stage.tier = Tier::Cloud;
+        stage.tier = Some(Tier::Cloud);
         stage.provider = Some(crate::config::ProfileProvider::Mistral);
         stage.model = "mistral-code-latest".into();
         stage.on_error = OnError::Fallback;
@@ -1078,7 +1112,7 @@ mod tests {
         let mut c = cfg();
         c.cloud.as_mut().unwrap().quota_fallback = None;
         let mut stage = c.profiles[0].stages[0].clone();
-        stage.tier = Tier::Cloud;
+        stage.tier = Some(Tier::Cloud);
         stage.provider = Some(crate::config::ProfileProvider::Openai);
         stage.on_error = OnError::Fallback;
         assert_eq!(
@@ -1094,7 +1128,7 @@ mod tests {
     fn anthropic_provider_stage_falls_back_to_the_primary_cloud_tier() {
         let c = cfg();
         let mut stage = c.profiles[0].stages[0].clone();
-        stage.tier = Tier::Cloud;
+        stage.tier = Some(Tier::Cloud);
         stage.provider = Some(crate::config::ProfileProvider::Anthropic);
         stage.model = "claude-haiku-5-5".into();
         stage.on_error = OnError::Fallback;

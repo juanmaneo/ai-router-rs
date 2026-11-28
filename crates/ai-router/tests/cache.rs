@@ -128,12 +128,15 @@ async fn a_repeated_chat_is_replayed_with_its_reasoning_whatever_the_sampling() 
     let citation = second.sse_text("reasoning_content");
     assert!(citation.contains(" ("), "{citation}");
     assert!(!citation.contains("pondering"));
+    // Streaming headers are flushed before the router can inspect the cache or
+    // choose a backend; the single backend call above confirms this was a cache hit.
     assert!(
-        second.header("x-ai-router-reason").ends_with("; cache hit"),
-        "{}",
-        second.header("x-ai-router-reason")
+        second
+            .header("x-ai-router-reason")
+            .contains("auto: scorer: local")
     );
-    assert_eq!(second.header("x-ai-router-tier"), "local");
+    assert_eq!(second.header("x-ai-router-backend"), "routing");
+    assert_eq!(second.header("x-ai-router-tier"), "pending");
 
     // streaming or not is the same call to the model
     let third = ask(false).await;

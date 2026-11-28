@@ -300,7 +300,10 @@ fn unreadable_and_invalid_configs_exit_1_with_the_reason() {
         &scratch,
     );
     assert_eq!(status.code(), Some(1), "{err}");
-    assert!(err.contains("at least one [[tiers]]"), "{err}");
+    assert!(
+        err.contains("at least one enabled provider definition or [[tiers]]"),
+        "{err}"
+    );
 }
 
 #[test]

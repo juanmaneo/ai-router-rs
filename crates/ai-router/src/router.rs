@@ -936,7 +936,7 @@ impl App {
                     let (endpoint, label) = self.profile_endpoint(provider);
                     let target = Target::Compat {
                         tier: Tier::Cloud,
-                        quota_fallback: provider == ProfileProvider::Anthropic,
+                        quota_fallback: false,
                         provider: label,
                         model: model.clone(),
                     };
@@ -1656,10 +1656,28 @@ impl App {
         }
     }
 
-    /// A profile `provider = "openai"` stage uses the `[cloud.openai_fallback]`
-    /// connection (URL and key) when it is configured, else the official API with
-    /// `OPENAI_API_KEY`.
+    /// Resolves a profile stage from its provider definition. Legacy cloud endpoint
+    /// overrides remain supported for existing configurations.
     fn profile_endpoint(&self, provider: ProfileProvider) -> (Endpoint, String) {
+        let has_legacy_override = match provider {
+            ProfileProvider::Openai => self
+                .cfg
+                .cloud
+                .as_ref()
+                .and_then(|cloud| cloud.openai_fallback.as_ref())
+                .is_some(),
+            ProfileProvider::Anthropic => self
+                .cfg
+                .cloud
+                .as_ref()
+                .and_then(|cloud| cloud.quota_fallback.as_ref())
+                .is_some(),
+            ProfileProvider::Mistral => false,
+        };
+        if !has_legacy_override && let Some(definition) = self.cfg.provider(provider.as_str()) {
+            let (target, endpoint) = self.provider_target(definition, String::new());
+            return (endpoint, target.backend_label());
+        }
         match provider {
             ProfileProvider::Openai => {
                 let fallback = self
@@ -1737,7 +1755,7 @@ impl App {
                     .cloud
                     .as_ref()
                     .and_then(|c| c.quota_fallback.as_ref())
-                    .expect("Anthropic profile provider requires a configured quota fallback");
+                    .expect("legacy Anthropic override was checked above");
                 (
                     self.endpoint(Tier::Cloud, true),
                     provider_label(fallback.backend, fallback.dialect, &fallback.base_url),
@@ -1915,7 +1933,7 @@ impl App {
                 let (_, label) = self.profile_endpoint(*provider);
                 Some(Target::Compat {
                     tier: Tier::Cloud,
-                    quota_fallback: *provider == ProfileProvider::Anthropic,
+                    quota_fallback: false,
                     provider: label,
                     model: model.clone(),
                 })
@@ -2034,15 +2052,19 @@ impl App {
         if let Some(m) = model.strip_prefix("anthropic/") {
             let is_anthropic = self
                 .cfg
-                .cloud
-                .as_ref()
-                .and_then(|cloud| cloud.quota_fallback.as_ref())
-                .is_some_and(|fallback| {
-                    fallback.backend == BackendKind::Anthropic
-                        || fallback.dialect == Dialect::Anthropic
-                });
+                .profile_provider_enabled(ProfileProvider::Anthropic)
+                && (self.cfg.provider("anthropic").is_some()
+                    || self
+                        .cfg
+                        .cloud
+                        .as_ref()
+                        .and_then(|cloud| cloud.quota_fallback.as_ref())
+                        .is_some_and(|fallback| {
+                            fallback.backend == BackendKind::Anthropic
+                                || fallback.dialect == Dialect::Anthropic
+                        }));
             if !is_anthropic {
-                return Err("anthropic is not configured ([cloud.quota_fallback])".into());
+                return Err("anthropic is not configured (define provider `anthropic`)".into());
             }
             return Ok(Decision {
                 steps: vec![Step::ProfileProvider {
@@ -2235,16 +2257,20 @@ impl App {
                     model: r.model.clone(),
                 },
                 LadderProvider::Anthropic => {
-                    let has_anthropic_fallback = self
+                    let has_anthropic_provider = self
                         .cfg
-                        .cloud
-                        .as_ref()
-                        .and_then(|cloud| cloud.quota_fallback.as_ref())
-                        .is_some_and(|fallback| {
-                            fallback.backend == BackendKind::Anthropic
-                                || fallback.dialect == Dialect::Anthropic
-                        });
-                    if has_anthropic_fallback {
+                        .profile_provider_enabled(ProfileProvider::Anthropic)
+                        && (self.cfg.provider("anthropic").is_some()
+                            || self
+                                .cfg
+                                .cloud
+                                .as_ref()
+                                .and_then(|cloud| cloud.quota_fallback.as_ref())
+                                .is_some_and(|fallback| {
+                                    fallback.backend == BackendKind::Anthropic
+                                        || fallback.dialect == Dialect::Anthropic
+                                }));
+                    if has_anthropic_provider {
                         Step::ProfileProvider {
                             provider: ProfileProvider::Anthropic,
                             model: r.model.clone(),
@@ -2415,10 +2441,32 @@ mod tests {
     /// for tests that exercise the general multi-tier routing chain.
     fn cfg() -> Config {
         let text = format!(
-            "{EXAMPLE}\n\
-             [cloud.openai_fallback]\nbase_url = \"https://openrouter.ai/api/v1\"\nmodels = [\"gpt-6-luna\"]\n\
-             [[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"http://127.0.0.1:11434\"]\nmodels = [\"nemotron-3.5-lightning:latest\"]\n\
-             [[tiers]]\nname = \"remote\"\nbackend = \"ollama\"\nhosts = [\"http://127.0.0.1:11434\"]\nmodels = [\"glm-4.7-flash:latest\"]\n"
+            r#"{EXAMPLE}
+[cloud.openai_fallback]
+base_url = "https://openrouter.ai/api/v1"
+models = ["gpt-6-luna"]
+[cloud.quota_fallback]
+backend = "anthropic"
+dialect = "anthropic"
+base_url = "https://api.anthropic.com/v1"
+models = ["claude-haiku-5-5"]
+api_key_env = "ANTHROPIC_API_KEY"
+[[tiers]]
+name = "cloud"
+backend = "openai"
+base_url = "https://api.openai.com/v1"
+models = ["gpt-6-luna"]
+[[tiers]]
+name = "local"
+backend = "ollama"
+hosts = ["http://127.0.0.1:11434"]
+models = ["nemotron-3.5-lightning:latest"]
+[[tiers]]
+name = "remote"
+backend = "ollama"
+hosts = ["http://127.0.0.1:11434"]
+models = ["glm-4.7-flash:latest"]
+"#
         );
         let mut c = Config::from_toml_str(&text).unwrap();
         c.provider = Default::default();

@@ -109,7 +109,11 @@ fn summary(cfg: &Config) {
         let chain: Vec<String> = p
             .stages
             .iter()
-            .map(|s| format!("{}@{}", s.model, s.tier))
+            .map(|s| match (s.provider, s.tier) {
+                (Some(provider), _) => format!("{}@{}", s.model, provider.as_str()),
+                (None, Some(tier)) => format!("{}@{}", s.model, tier),
+                (None, None) => s.model.clone(),
+            })
             .collect();
         info!(
             "profile {}: languages {:?} tasks {:?} stages {}",
