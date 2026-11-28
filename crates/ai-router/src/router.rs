@@ -779,7 +779,19 @@ impl App {
         conv: &Conversation,
         opts: &CallOpts,
     ) -> Result<Started, RouteFailure> {
-        self.walk_with_provider_skip(steps, conv, opts, false).await
+        self.walk_with_provider_skip(steps, conv, opts, false, false)
+            .await
+    }
+
+    /// Automatic routing also advances when a response is cut off by its output limit.
+    pub(crate) async fn walk_auto(
+        &self,
+        steps: Vec<Step>,
+        conv: &Conversation,
+        opts: &CallOpts,
+    ) -> Result<Started, RouteFailure> {
+        self.walk_with_provider_skip(steps, conv, opts, false, true)
+            .await
     }
 
     /// Cycle routing skips remaining steps from a provider after it is unavailable.
@@ -789,7 +801,8 @@ impl App {
         conv: &Conversation,
         opts: &CallOpts,
     ) -> Result<Started, RouteFailure> {
-        self.walk_with_provider_skip(steps, conv, opts, true).await
+        self.walk_with_provider_skip(steps, conv, opts, true, true)
+            .await
     }
 
     async fn walk_with_provider_skip(
@@ -798,6 +811,7 @@ impl App {
         conv: &Conversation,
         opts: &CallOpts,
         skip_unavailable_provider: bool,
+        retry_on_output_limit: bool,
     ) -> Result<Started, RouteFailure> {
         let mut attempts: Vec<String> = Vec::new();
         let mut last_error = None;
@@ -1014,7 +1028,7 @@ impl App {
                         .is_some_and(Target::is_cloud_fallback_source);
                 match outcome {
                     Try::Started(mut started) => {
-                        if skip_unavailable_provider {
+                        if skip_unavailable_provider || retry_on_output_limit {
                             let output_limited = matches!(
                                 &started.first,
                                 Event::Done(crate::openai::FinishReason::Length)

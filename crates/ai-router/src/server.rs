@@ -555,6 +555,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
             &requested
         };
         let cycle_mode = fallback_model == "cycle";
+        let retry_on_output_limit = matches!(fallback_model, "auto" | "auto:local" | "auto:cloud");
         let decision = app
             .chain_for(fallback_model, &conv)
             .map_err(|m| ApiError::new(404, "model_not_found", m))?;
@@ -606,12 +607,15 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
             let stream_reason = reason.clone();
             let stream_min_tier = min_tier;
             let stream_cycle_mode = cycle_mode;
+            let stream_retry_on_output_limit = retry_on_output_limit;
             let mut response = Sse::new(async_stream::stream! {
                 // Flush headers immediately. KeepAlive then sends comments while the
                 // router waits for model startup / the first backend token.
                 yield Ok::<_, Infallible>(SseEvent::default().comment("ai-router is selecting a model"));
                 let started = match if stream_cycle_mode {
                     stream_app.walk_cycle(steps, &stream_conv, &stream_opts).await
+                } else if stream_retry_on_output_limit {
+                    stream_app.walk_auto(steps, &stream_conv, &stream_opts).await
                 } else {
                     stream_app.walk(steps, &stream_conv, &stream_opts).await
                 } {
@@ -670,6 +674,8 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
 
         let started = if cycle_mode {
             app.walk_cycle(steps, &conv, &opts).await
+        } else if retry_on_output_limit {
+            app.walk_auto(steps, &conv, &opts).await
         } else {
             app.walk(steps, &conv, &opts).await
         }

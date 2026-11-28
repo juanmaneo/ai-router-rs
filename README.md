@@ -76,7 +76,7 @@ For edit predictions, Zed can use the router's `/v1/completions` endpoint with m
 | Model ID | Use |
 |---|---|
 | `auto` | Score the request and try configured candidates from its minimum route tier. |
-| `cycle` | Round-robin across providers; models are tried in order within each provider before moving on. Unreachable providers are skipped. |
+| `cycle` | Round-robin across providers; models are tried in order within each provider before moving on. Unreachable providers are skipped, and output-limit responses move to the next candidate. |
 | `auto:local` | Restrict routing to LAN candidates, such as Ollama. |
 | `auto:cloud` | Start with configured cloud candidates. |
 | `profile/<name>` | Run a configured profile. |
@@ -99,7 +99,7 @@ Single-stage profiles put `provider`, `model`, and stage settings directly on `[
 
 ## Routing behavior
 
-- The built-in scorer chooses a minimum route tier without an extra model call. Candidates are ordered by provider priority; OpenRouter models follow the order in that provider definition's `models` list, and failures advance to the next configured candidate.
+- The built-in scorer chooses a minimum route tier without an extra model call. Candidates are ordered by provider priority; OpenRouter models follow the order in that provider definition's `models` list, and failures or output-limit truncations advance to the next configured candidate.
 - Tool calls stay on the backend that created them for follow-up turns. If a backend fails mid-tool exchange, the router converts the pending exchange to text before switching.
 - `/v1/router/status` reports configured models, health, circuit breakers, and recent routing decisions. Non-streaming responses include final `x-ai-router-*` route headers. Streaming responses send headers immediately, so the initial backend and tier are `routing` and `pending`.
 
