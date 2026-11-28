@@ -130,6 +130,8 @@ git config core.hooksPath .githooks
 
 The `router-model` crate provides `init`, `explain`, `review`, `fit`, and `eval` commands for the routing scorer; `cargo xtask coverage` runs coverage checks.
 
+If you want to contribute, we recommend using `ai-router-rs` to work on its own codebase.
+
 ## License
 
 MIT; see [LICENSE](LICENSE).
