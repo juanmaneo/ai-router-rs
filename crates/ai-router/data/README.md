@@ -43,5 +43,6 @@ pools. The TOML `source` fields provide the compact attributions displayed to us
   classifies it as a Zen proverb but says its entry lacks citations. Quote aggregators
   list Sengcan, while [Zen Lineage](https://zenlineage.org/teachings/proverb-follow-the-path)
   names Shakyamuni Buddha; neither attribution has a verifiable primary-text source.
-  Goodreads also warns community quotes are unverified. Author and reuse license remain
-  unknown, so the displayed attribution is deliberately generic.
+  Goodreads lists the saying under a profile named “Zen,” but the page is user-generated,
+  duplicates this entry, and includes unrelated spam; this does not establish authorship
+  or grant reuse rights. The saying's author and license remain unknown.

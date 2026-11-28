@@ -11,10 +11,10 @@
 # no published English translation was copied, and a specialist translator has
 # not reviewed them.
 #
-# The Zen proverb at the end has no verified individual author or reuse license.
-# World of Proverbs lists it as traditional but notes missing citations; other
-# quote sites give conflicting attributions without a primary-text source. See
-# data/README.md for provenance details.
+# The saying at the end has no verified individual author or reuse license.
+# World of Proverbs lists it as a Zen proverb but notes missing citations;
+# Goodreads lists it under a profile named "Zen" (with a duplicate listing),
+# which does not establish authorship. See data/README.md for provenance details.
 
 [[haiku]]
 text = "At the old pond—a frog breaks the stillness; water answers."
@@ -91,4 +91,4 @@ follow the master,
 walk with the master,
 see through the master,
 become the master."""
-source = "Traditional Zen proverb (author unknown; attribution unverified)"
+source = "Zen proverb listed by World of Proverbs; Goodreads profile 'Zen' (author and reuse rights unverified)"
