@@ -451,13 +451,17 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     let finalizer_estimated_tokens = conv.estimated_tokens();
     let finalizer_has_tools = !conv.tools.is_empty();
     let target_cell = Arc::new(Mutex::new(None));
-    let mk_fin = |profile: Option<String>,
-                  reason: String,
-                  min_tier: Option<Tier>,
-                  target: Arc<Mutex<Option<Target>>>| Finalizer {
-        app: app.clone(),
-        thread_key,
-        requested: requested.clone(),
+    let finalizer_app = app.clone();
+    let finalizer_thread_key = thread_key;
+    let finalizer_requested = requested.clone();
+    let finalizer_prompt = finalizer_prompt.clone();
+    let mk_fin = move |profile: Option<String>,
+                       reason: String,
+                       min_tier: Option<Tier>,
+                       target: Arc<Mutex<Option<Target>>>| Finalizer {
+        app: finalizer_app.clone(),
+        thread_key: finalizer_thread_key,
+        requested: finalizer_requested.clone(),
         prompt: finalizer_prompt.clone(),
         estimated_tokens: finalizer_estimated_tokens,
         has_tools: finalizer_has_tools,
@@ -542,6 +546,72 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
             effort: None,
             with_tools: true,
         };
+        if req.stream {
+            // Return the SSE response before waiting for the backend's first event. In
+            // particular, a cold Ollama model may need time to load into memory; without
+            // an early response Zed sees an idle HTTP request and reports a disconnect.
+            let stream_app = app.clone();
+            let stream_conv = conv.clone();
+            let stream_opts = opts.clone();
+            let stream_reason = reason.clone();
+            let stream_min_tier = min_tier;
+            let mut response = Sse::new(async_stream::stream! {
+                // Flush headers immediately. KeepAlive then sends comments while the
+                // router waits for model startup / the first backend token.
+                yield Ok::<_, Infallible>(SseEvent::default().comment("ai-router is selecting a model"));
+                let started = match stream_app.walk(steps, &stream_conv, &stream_opts).await {
+                    Ok(started) => started,
+                    Err(error) => {
+                        let mut writer = ChunkWriter::new("ai-router", stream_app.cfg.server.reasoning_field);
+                        let text = Event::Text(format!("\n\n[ai-router error: {}]", error.message()));
+                        for event in [text, Event::Done(openai::FinishReason::Stop)] {
+                            if let Some(value) = writer.chunk(&event) {
+                                yield Ok(SseEvent::default().data(value.to_string()));
+                            }
+                        }
+                        yield Ok(SseEvent::default().data("[DONE]"));
+                        return;
+                    }
+                };
+                let target = started.target.clone();
+                *target_cell
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(target.clone());
+                let mut writer = ChunkWriter::new(target.model(), stream_app.cfg.server.reasoning_field);
+                let events: EventStream = Box::pin(
+                    futures_util::stream::once(async move { Ok(started.first) }).chain(started.rest),
+                );
+                let stream = tap(
+                    events,
+                    mk_fin(None, stream_reason, stream_min_tier, target_cell),
+                );
+                let mut stream = stream;
+                while let Some(event) = stream.next().await {
+                    match event {
+                        Ok(event) => {
+                            if let Some(value) = writer.chunk(&event) {
+                                yield Ok(SseEvent::default().data(value.to_string()));
+                            }
+                        }
+                        Err(error) => {
+                            let text = Event::Text(format!("\n\n[ai-router error: {error}]"));
+                            for event in [text, Event::Done(openai::FinishReason::Stop)] {
+                                if let Some(value) = writer.chunk(&event) {
+                                    yield Ok(SseEvent::default().data(value.to_string()));
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+                yield Ok(SseEvent::default().data("[DONE]"));
+            })
+            .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
+            .into_response();
+            add_route_headers(response.headers_mut(), "routing", "pending", &reason, None);
+            return Ok(response);
+        }
+
         let started = app
             .walk(steps, &conv, &opts)
             .await
