@@ -59,6 +59,14 @@ Choose **AI Router (auto)** from the model picker for implementation. Choose **P
 "agent": { "default_model": { "provider": "ai-router", "model": "auto" } }
 ```
 
+To keep Zed's Thinking blocks expanded, add this under `agent` in `settings.json`:
+
+```json
+"thinking_display": "always_expanded"
+```
+
+This controls how Zed displays reasoning that a model returns; it does not make a model generate reasoning. Other display modes include `"auto"`, `"preview"`, and `"always_collapsed"`.
+
 If Zed asks for a provider key, it is a credential for the router—not an upstream API key. When `[server].auth_token` is unset, a placeholder is sufficient; otherwise enter the configured token. Keep upstream keys in the router, not Zed settings.
 
 For edit predictions, Zed can use the router's `/v1/completions` endpoint with model `autocomplete`. Enable a local FIM model under `[completion]` in the config first.
