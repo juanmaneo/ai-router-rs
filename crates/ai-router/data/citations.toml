@@ -3,7 +3,7 @@
 #
 # Each entry: `text` is the quotation, `source` is the attribution shown to the user.
 #
-# Entries come from two sources, each with its own license:
+# Sources and licensing notes:
 #
 # 1. Ada Lovelace, "Notes" to "Sketch of the Analytical Engine invented by
 #    Charles Babbage" by L. F. Menabrea, translated by her (Taylor's Scientific
@@ -17,6 +17,14 @@
 #    as listed there. Attributions are the ones that compilation gives; they were
 #    not independently checked against primary sources. The repository's CC0
 #    dedication is available at https://creativecommons.org/publicdomain/zero/1.0/.
+#
+# 3. This aphorism is listed as a Zen proverb by World of Proverbs:
+#    https://www.worldofproverbs.com/2017/05/to-follow-path-look-to-master-follow.html
+#    That page says it occurs across Buddhist and Taoist-influenced cultures, but
+#    notes its entry lacks citations. Quote aggregators list Sengcan; a Zen Lineage
+#    page says Shakyamuni Buddha. Neither claim is supported there by a verifiable
+#    primary-text citation. The Goodreads community page also attributes it to
+#    "Zen" and warns quotes are unverified. Author and reuse rights remain unknown.
 
 [[quote]]
 text = "The Analytical Engine has no pretensions whatever to originate anything. It can do whatever we know how to order it to perform."
@@ -169,3 +177,12 @@ source = "Alan Turing, as listed in Awesome IT Quotes (CC0)"
 [[quote]]
 text = "The Internet is becoming the town square for the global village of tomorrow."
 source = "Bill Gates, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = """To follow the path:
+look to the master,
+follow the master,
+walk with the master,
+see through the master,
+become the master."""
+source = "Traditional Zen proverb (author unknown; attribution unverified)"

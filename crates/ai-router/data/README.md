@@ -15,6 +15,14 @@ pools. The TOML `source` fields provide the compact attributions displayed to us
   [CC0 1.0 Universal](https://creativecommons.org/publicdomain/zero/1.0/). Attribution
   and wording follow that compilation; the attributions have not been independently
   verified against primary sources.
+- [World of Proverbs](https://www.worldofproverbs.com/2017/05/to-follow-path-look-to-master-follow.html)
+  lists this as a Zen proverb, says it occurs across Buddhist and Taoist-influenced
+  cultures, and notes its entry lacks citations. Quote aggregators list Sengcan;
+  [Zen Lineage](https://zenlineage.org/teachings/proverb-follow-the-path) attributes
+  it to Shakyamuni Buddha, but neither page provides a verifiable primary-text source
+  for that attribution. Goodreads also lists it under "Zen" and warns community quotes
+  are unverified. No historical author or reuse license could be confirmed; treat the
+  author as unknown and its provenance/license as unresolved.
 
 ## `haiku.toml`
 
