@@ -8,7 +8,21 @@ use crate::config::Dialect;
 use crate::ir::{ToolCall, new_tool_call_id};
 use crate::openai::{Event, FinishReason};
 use futures_util::StreamExt;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::Value;
+
+fn openrouter_attribution_headers() -> HeaderMap {
+    HeaderMap::from_iter([
+        (
+            HeaderName::from_static("http-referer"),
+            HeaderValue::from_static("https://github.com/juanmaneo/ai-router-rs"),
+        ),
+        (
+            HeaderName::from_static("x-openrouter-title"),
+            HeaderValue::from_static("ai-router-rs"),
+        ),
+    ])
+}
 
 #[derive(Clone)]
 pub struct Compat {
@@ -16,6 +30,7 @@ pub struct Compat {
     base_url: String,
     api_key: Option<String>,
     dialect: Dialect,
+    openrouter: bool,
 }
 
 impl Compat {
@@ -25,11 +40,15 @@ impl Compat {
         api_key: Option<String>,
         dialect: Dialect,
     ) -> Self {
+        let openrouter = reqwest::Url::parse(base_url)
+            .ok()
+            .is_some_and(|url| url.host_str() == Some("openrouter.ai"));
         Compat {
             client,
             base_url: base_url.trim_end_matches('/').to_owned(),
             api_key,
             dialect,
+            openrouter,
         }
     }
 
@@ -51,6 +70,9 @@ impl Compat {
             .post(format!("{}/chat/completions", self.base_url))
             .bearer_auth(key)
             .json(&body);
+        if self.openrouter {
+            req = req.headers(openrouter_attribution_headers());
+        }
         if self.dialect == Dialect::Anthropic {
             req = req
                 .header("x-api-key", key)

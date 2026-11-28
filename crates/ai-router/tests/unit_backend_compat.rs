@@ -118,6 +118,23 @@ fn mistral_style_content_parts() {
     );
 }
 
+#[test]
+fn openrouter_attribution_headers_identify_the_app() {
+    let headers = openrouter_attribution_headers();
+    assert_eq!(
+        headers
+            .get("HTTP-Referer")
+            .and_then(|value| value.to_str().ok()),
+        Some("https://github.com/juanmaneo/ai-router-rs")
+    );
+    assert_eq!(
+        headers
+            .get("X-OpenRouter-Title")
+            .and_then(|value| value.to_str().ok()),
+        Some("ai-router-rs")
+    );
+}
+
 #[tokio::test]
 async fn a_missing_key_is_a_configuration_error_before_any_request() {
     let c = Compat::new(
