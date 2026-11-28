@@ -43,3 +43,4 @@ uuid.workspace = true
 
 [dev-dependencies]
 log.workspace = true
+tempfile.workspace = true

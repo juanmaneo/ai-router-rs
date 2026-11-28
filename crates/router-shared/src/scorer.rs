@@ -13,6 +13,24 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::OnceLock;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ScorerError {
+    #[error("invalid weights TOML: {0}")]
+    Parse(#[from] toml::de::Error),
+    #[error("cannot serialize weights: {0}")]
+    Serialize(#[from] toml::ser::Error),
+    #[error("[{0}] has a weight that is not a finite number")]
+    NonFiniteWeight(Tier),
+    #[error("keywords.{0} has an empty entry")]
+    EmptyKeyword(&'static str),
+    #[error("keywords.{what}: {source}")]
+    InvalidKeyword {
+        what: &'static str,
+        source: regex::Error,
+    },
+}
 
 pub const N_FEATURES: usize = 7;
 
@@ -243,27 +261,27 @@ impl Weights {
         }
     }
 
-    pub fn from_toml_str(text: &str) -> Result<Weights, String> {
-        let w: Weights = toml::from_str(text).map_err(|e| e.to_string())?;
+    pub fn from_toml_str(text: &str) -> Result<Weights, ScorerError> {
+        let w: Weights = toml::from_str(text)?;
         w.validate()?;
         Ok(w)
     }
 
-    pub fn to_toml_string(&self) -> String {
-        let body = toml::to_string_pretty(self).expect("weights serialize to TOML");
-        format!(
+    pub fn to_toml_string(&self) -> Result<String, ScorerError> {
+        let body = toml::to_string_pretty(self)?;
+        Ok(format!(
             "# ai-router scoring weights (see the README, \"How `auto` picks a tier\").\n\
              # score(tier) = bias + sum(weight * feature); the highest score is the minimum\n\
              # tier, and a tie goes to the cheaper tier. Keywords are case-insensitive,\n\
              # word-bounded regex fragments.\n\n{body}"
-        )
+        ))
     }
 
-    fn validate(&self) -> Result<(), String> {
+    fn validate(&self) -> Result<(), ScorerError> {
         for t in Tier::ALL {
             let w = self.tier(t);
             if !w.bias.is_finite() || w.values().iter().any(|v| !v.is_finite()) {
-                return Err(format!("[{t}] has a weight that is not a finite number"));
+                return Err(ScorerError::NonFiniteWeight(t));
             }
         }
         for (what, list) in [
@@ -271,7 +289,7 @@ impl Weights {
             ("remote", &self.keywords.remote),
         ] {
             if list.iter().any(|p| p.trim().is_empty()) {
-                return Err(format!("keywords.{what} has an empty entry"));
+                return Err(ScorerError::EmptyKeyword(what));
             }
         }
         Ok(())
@@ -302,7 +320,7 @@ pub struct Scorer {
     remote_re: Option<Regex>,
 }
 
-fn compile(patterns: &[String], what: &str) -> Result<Option<Regex>, String> {
+fn compile(patterns: &[String], what: &'static str) -> Result<Option<Regex>, ScorerError> {
     if patterns.is_empty() {
         return Ok(None);
     }
@@ -313,11 +331,11 @@ fn compile(patterns: &[String], what: &str) -> Result<Option<Regex>, String> {
         .join("|");
     Regex::new(&format!(r"(?i)\b(?:{alt})\b"))
         .map(Some)
-        .map_err(|e| format!("keywords.{what}: {e}"))
+        .map_err(|source| ScorerError::InvalidKeyword { what, source })
 }
 
 impl Scorer {
-    pub fn new(weights: Weights) -> Result<Scorer, String> {
+    pub fn new(weights: Weights) -> Result<Scorer, ScorerError> {
         weights.validate()?;
         Ok(Scorer {
             cloud_re: compile(&weights.keywords.cloud, "cloud")?,
@@ -326,7 +344,7 @@ impl Scorer {
         })
     }
 
-    pub fn from_toml_str(text: &str) -> Result<Scorer, String> {
+    pub fn from_toml_str(text: &str) -> Result<Scorer, ScorerError> {
         Scorer::new(Weights::from_toml_str(text)?)
     }
 
@@ -547,7 +565,7 @@ mod tests {
     #[test]
     fn weights_roundtrip_through_toml() {
         let w = Weights::default();
-        let text = w.to_toml_string();
+        let text = w.to_toml_string().unwrap();
         assert!(text.starts_with("# ai-router scoring weights"));
         assert_eq!(Weights::from_toml_str(&text).unwrap(), w);
         assert_eq!(Weights::from_toml_str("").unwrap(), w);
@@ -563,12 +581,12 @@ mod tests {
 
     #[test]
     fn bad_weight_files_are_rejected() {
-        let err = |t: &str| Scorer::from_toml_str(t).unwrap_err();
+        let err = |t: &str| Scorer::from_toml_str(t).unwrap_err().to_string();
         assert!(err("[local]\nbias = 3.0\n").contains("missing field"));
         assert!(err("typo = 1\n").contains("unknown field"));
         let mut w = Weights::default();
         w.cloud.bias = f64::NAN;
-        assert!(err(&w.to_toml_string()).contains("finite"));
+        assert!(err(&w.to_toml_string().unwrap()).contains("finite"));
         assert!(err("[keywords]\ncloud = [\"(\"]\n").contains("keywords.cloud"));
         assert!(err("[keywords]\nremote = [\"(\"]\n").contains("keywords.remote"));
         assert!(err("[keywords]\nremote = [\" \"]\n").contains("empty entry"));
@@ -578,7 +596,7 @@ mod tests {
     fn building_a_scorer_validates_weights_that_did_not_come_from_toml() {
         let mut w = Weights::default();
         w.local.bias = f64::INFINITY;
-        assert!(Scorer::new(w).unwrap_err().contains("finite"));
+        assert!(Scorer::new(w).unwrap_err().to_string().contains("finite"));
     }
 
     #[test]

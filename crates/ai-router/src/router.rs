@@ -2148,6 +2148,67 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_dialect_counts_as_an_anthropic_quota_fallback() {
+        let mut c = cfg();
+        let fallback = c.cloud.as_mut().unwrap().quota_fallback.as_mut().unwrap();
+        fallback.backend = BackendKind::OpenaiCompat;
+        fallback.dialect = Dialect::Anthropic;
+        let app = App::new(c.clone()).unwrap();
+        let decision = app
+            .chain_for("anthropic/claude-haiku-5-5", &Conversation::default())
+            .unwrap();
+        assert_eq!(
+            decision.steps,
+            vec![Step::ProfileProvider {
+                provider: ProfileProvider::Anthropic,
+                model: "claude-haiku-5-5".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn openrouter_steps_use_the_openrouter_endpoint() {
+        let mut c = cfg();
+        c.cloud.as_mut().unwrap().openrouter = Some(crate::config::OpenaiFallback {
+            base_url: "https://openrouter.ai/api/v1".into(),
+            api_key_env: Some("OPENROUTER_API_KEY".into()),
+            api_key: None,
+            models: vec!["openrouter/free".into()],
+            num_ctx: Some(4096),
+            effort: Some("high".into()),
+            max_tokens: Some(512),
+        });
+        let app = App::new(c).unwrap();
+        let (target, endpoint) = app.openrouter_target("openrouter/free".into());
+        assert_eq!(target.model(), "openrouter/free");
+        assert_eq!(endpoint.base_url, "https://openrouter.ai/api/v1");
+        assert_eq!(endpoint.key_env.as_deref(), Some("OPENROUTER_API_KEY"));
+        assert_eq!(endpoint.native.effort.as_deref(), Some("high"));
+        assert_eq!(endpoint.native.max_tokens, Some(512));
+        assert_eq!(endpoint.num_ctx, Some(4096));
+    }
+
+    #[test]
+    fn mistral_profile_provider_uses_the_mistral_endpoint() {
+        let app = App::new(cfg()).unwrap();
+        let (endpoint, label) = app.profile_endpoint(ProfileProvider::Mistral);
+        assert_eq!(endpoint.base_url, "https://api.mistral.ai/v1");
+        assert_eq!(endpoint.key_env.as_deref(), Some("MISTRAL_API_KEY"));
+        assert_eq!(label, "api.mistral.ai/v1");
+        assert_eq!(
+            tiers(&[Step::ProfileProvider {
+                provider: ProfileProvider::Mistral,
+                model: "mistral-code-latest".into(),
+            }]),
+            ["mistral"]
+        );
+        assert_eq!(
+            tiers(&[Step::OpenRouter { model: "m".into() }]),
+            ["openrouter"]
+        );
+    }
+
+    #[test]
     fn an_openai_fallback_alone_does_not_enable_explicit_gemini_ids() {
         let mut c = cfg();
         c.cloud.as_mut().unwrap().quota_fallback = None;

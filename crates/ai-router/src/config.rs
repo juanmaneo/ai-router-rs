@@ -1016,15 +1016,20 @@ pub fn resolve_secret(literal: Option<&str>, env_name: Option<&str>) -> Option<S
 pub fn validate_api_keys_file() -> Result<(), ConfigError> {
     match API_KEYS.get_or_init(load_api_keys_file).as_ref() {
         Ok(_) => Ok(()),
-        Err(ConfigError::ApiKeysRead(path, error)) => Err(ConfigError::Invalid(format!(
+        Err(error) => Err(api_keys_error_for_startup(error)),
+    }
+}
+
+fn api_keys_error_for_startup(error: &ConfigError) -> ConfigError {
+    match error {
+        ConfigError::ApiKeysRead(path, error) => ConfigError::Invalid(format!(
             "cannot read API keys file {}: {error}",
             path.display()
-        ))),
-        Err(ConfigError::ApiKeysParse(path, error)) => Err(ConfigError::Invalid(format!(
-            "invalid API keys file {}: {error}",
-            path.display()
-        ))),
-        Err(error) => Err(ConfigError::Invalid(error.to_string())),
+        )),
+        ConfigError::ApiKeysParse(path, error) => {
+            ConfigError::Invalid(format!("invalid API keys file {}: {error}", path.display()))
+        }
+        other => ConfigError::Invalid(other.to_string()),
     }
 }
 
@@ -1041,14 +1046,17 @@ fn load_api_keys_file() -> Result<HashMap<String, String>, ConfigError> {
     let Some(home) = std::env::var_os("HOME") else {
         return Ok(HashMap::new());
     };
-    let path = PathBuf::from(home).join(".ai-router-rs/apikeys.toml");
-    let text = match std::fs::read_to_string(&path) {
+    read_api_keys(&PathBuf::from(home).join(".ai-router-rs/apikeys.toml"))
+}
+
+fn read_api_keys(path: &Path) -> Result<HashMap<String, String>, ConfigError> {
+    let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
-        Err(error) => return Err(ConfigError::ApiKeysRead(path, error)),
+        Err(error) => return Err(ConfigError::ApiKeysRead(path.to_path_buf(), error)),
     };
-    let file: ApiKeysFile =
-        toml::from_str(&text).map_err(|error| ConfigError::ApiKeysParse(path, error))?;
+    let file: ApiKeysFile = toml::from_str(&text)
+        .map_err(|error| ConfigError::ApiKeysParse(path.to_path_buf(), error))?;
     Ok(file
         .keys
         .into_iter()

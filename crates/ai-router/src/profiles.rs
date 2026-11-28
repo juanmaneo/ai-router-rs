@@ -109,11 +109,12 @@ pub async fn tools_ok(app: &App, p: &ProfileConfig, conv: &Conversation) -> bool
     if conv.tools.is_empty() {
         return true;
     }
-    let last = p.stages.last().expect("validated: at least one stage");
-    let tc = app
-        .cfg
-        .tier(last.tier)
-        .expect("validated: every stage names a configured tier");
+    let Some(last) = p.stages.last() else {
+        return false;
+    };
+    let Some(tc) = app.cfg.tier(last.tier) else {
+        return false;
+    };
     match tc.backend {
         BackendKind::OpenaiCompat | BackendKind::Anthropic | BackendKind::Gemini => true,
         BackendKind::Ollama => {
@@ -977,6 +978,68 @@ mod tests {
                         .clone(),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn mistral_provider_stage_falls_back_to_the_openrouter_models() {
+        let c = cfg();
+        let mut stage = c.profiles[0].stages[0].clone();
+        stage.tier = Tier::Cloud;
+        stage.provider = Some(crate::config::ProfileProvider::Mistral);
+        stage.model = "mistral-code-latest".into();
+        stage.on_error = OnError::Fallback;
+
+        let mut with_or = c.clone();
+        with_or.cloud.as_mut().unwrap().openrouter = Some(crate::config::OpenaiFallback {
+            base_url: "https://openrouter.ai/api/v1".into(),
+            api_key_env: Some("OPENROUTER_API_KEY".into()),
+            api_key: None,
+            models: vec!["openrouter/free".into(), "~z-ai/glm-flash-latest".into()],
+            num_ctx: None,
+            effort: None,
+            max_tokens: None,
+        });
+        assert_eq!(
+            stage_steps(&stage, &with_or),
+            [
+                Step::ProfileProvider {
+                    provider: crate::config::ProfileProvider::Mistral,
+                    model: "mistral-code-latest".into(),
+                },
+                Step::OpenRouter {
+                    model: "openrouter/free".into(),
+                },
+                Step::OpenRouter {
+                    model: "~z-ai/glm-flash-latest".into(),
+                },
+            ]
+        );
+
+        // Without [cloud.openrouter] there is nothing to fall back to.
+        assert_eq!(
+            stage_steps(&stage, &c),
+            [Step::ProfileProvider {
+                provider: crate::config::ProfileProvider::Mistral,
+                model: "mistral-code-latest".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn openai_provider_stage_without_a_quota_fallback_has_no_fallback_steps() {
+        let mut c = cfg();
+        c.cloud.as_mut().unwrap().quota_fallback = None;
+        let mut stage = c.profiles[0].stages[0].clone();
+        stage.tier = Tier::Cloud;
+        stage.provider = Some(crate::config::ProfileProvider::Openai);
+        stage.on_error = OnError::Fallback;
+        assert_eq!(
+            stage_steps(&stage, &c),
+            [Step::ProfileProvider {
+                provider: crate::config::ProfileProvider::Openai,
+                model: stage.model.clone(),
+            }]
         );
     }
 

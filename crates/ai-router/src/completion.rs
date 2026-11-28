@@ -92,11 +92,9 @@ pub fn parse_fim(prompt: &str, suffix_field: Option<&str>) -> Fim {
         }
         marks.sort_by_key(|m| m.0);
         let segment = |start_pos: usize| -> String {
-            let (pos, len, _) = marks
-                .iter()
-                .find(|m| m.0 == start_pos)
-                .copied()
-                .expect("marker exists");
+            let Some(&(pos, len, _)) = marks.iter().find(|m| m.0 == start_pos) else {
+                return String::new();
+            };
             let begin = pos + len;
             let end = marks
                 .iter()

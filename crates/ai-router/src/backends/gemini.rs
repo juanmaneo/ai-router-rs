@@ -137,10 +137,11 @@ pub fn request_body(conv: &Conversation, params: &Params, opts: &NativeOpts) -> 
         };
         // all responses to one turn's calls, and the user text after them, form one turn
         match contents.last_mut() {
-            Some(last) if last["role"] == role => last["parts"]
-                .as_array_mut()
-                .expect("parts is always an array")
-                .extend(parts),
+            Some(last) if last["role"] == role && last["parts"].is_array() => {
+                if let Some(existing) = last["parts"].as_array_mut() {
+                    existing.extend(parts);
+                }
+            }
             _ => contents.push(json!({"role": role, "parts": parts})),
         }
     }

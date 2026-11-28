@@ -162,7 +162,7 @@ fn explain_uses_the_given_weights_and_rejects_bad_ones() {
     let d = Dir::new("explain-weights");
     let mut w = Weights::default();
     w.cloud.cloud_keyword = 0.0;
-    std::fs::write(d.file("w.toml"), w.to_toml_string()).unwrap();
+    std::fs::write(d.file("w.toml"), w.to_toml_string().unwrap()).unwrap();
     let shown = ok(&[
         "explain",
         "--weights",

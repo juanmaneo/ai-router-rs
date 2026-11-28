@@ -171,7 +171,7 @@ fn load_examples(paths: &[PathBuf]) -> Result<Vec<Example>> {
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Init { out, force } => {
-            let text = Weights::default().to_toml_string();
+            let text = Weights::default().to_toml_string()?;
             match out {
                 None => print!("{text}"),
                 Some(p) => {
@@ -281,7 +281,7 @@ fn main() -> Result<()> {
                     );
                 }
             }
-            write_new(&out, &fitted.to_toml_string(), force)?;
+            write_new(&out, &fitted.to_toml_string()?, force)?;
             eprintln!("wrote {}", out.display());
             if let Some(p) = safetensors {
                 if p.exists() && !force {

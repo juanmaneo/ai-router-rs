@@ -124,10 +124,11 @@ pub fn request_body(model: &str, conv: &Conversation, params: &Params, opts: &Na
         };
         // tool results and the user text after them form one user turn
         match messages.last_mut() {
-            Some(last) if last["role"] == role => last["content"]
-                .as_array_mut()
-                .expect("content is always an array")
-                .extend(blocks),
+            Some(last) if last["role"] == role && last["content"].is_array() => {
+                if let Some(content) = last["content"].as_array_mut() {
+                    content.extend(blocks);
+                }
+            }
             _ => messages.push(json!({"role": role, "content": blocks})),
         }
     }

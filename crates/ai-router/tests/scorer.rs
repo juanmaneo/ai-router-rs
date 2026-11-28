@@ -22,7 +22,7 @@ async fn a_weights_file_changes_the_route_and_the_log_keeps_the_sizes() {
     let dir = std::env::temp_dir().join(format!("ai-router-scorer-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("weights.toml");
-    std::fs::write(&path, w.to_toml_string()).unwrap();
+    std::fs::write(&path, w.to_toml_string().unwrap()).unwrap();
     let toml = config(&local.url, &remote.url, &cloud.url, &gemini.url, "").replace(
         "[router]\n",
         &format!("[router]\nweights = {:?}\n", path.display().to_string()),

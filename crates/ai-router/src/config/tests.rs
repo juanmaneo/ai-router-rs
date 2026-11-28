@@ -197,7 +197,7 @@ fn the_weights_file_is_loaded_and_checked_at_startup() {
     // a file with a changed weight is used
     let mut w = router_shared::scorer::Weights::default();
     w.local.bias = 7.0;
-    std::fs::write(&path, w.to_toml_string()).unwrap();
+    std::fs::write(&path, w.to_toml_string().unwrap()).unwrap();
     let c = Config::from_toml_str(&with(&path)).unwrap();
     assert_eq!(c.load_scorer().unwrap().weights().local.bias, 7.0);
 
@@ -496,6 +496,42 @@ BLANK_KEY = "  "
 }
 
 #[test]
+fn api_keys_file_is_optional_trimmed_and_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("apikeys.toml");
+    assert!(read_api_keys(&path).unwrap().is_empty());
+
+    std::fs::write(&path, "[keys]\nK = \"  value  \"\nBLANK = \"  \"\n").unwrap();
+    let keys = read_api_keys(&path).unwrap();
+    assert_eq!(keys.get("K").map(String::as_str), Some("value"));
+    assert!(!keys.contains_key("BLANK"));
+
+    std::fs::write(&path, "[keys\nK = 1").unwrap();
+    let e = read_api_keys(&path).unwrap_err();
+    assert!(matches!(e, ConfigError::ApiKeysParse(..)), "{e}");
+
+    let dir_path = dir.path().to_path_buf();
+    let e = read_api_keys(&dir_path).unwrap_err();
+    assert!(matches!(e, ConfigError::ApiKeysRead(..)), "{e}");
+    assert!(e.to_string().contains("cannot read API keys file"), "{e}");
+
+    let read = api_keys_error_for_startup(&e).to_string();
+    assert!(
+        read.starts_with("config: cannot read API keys file"),
+        "{read}"
+    );
+    let parse = ConfigError::ApiKeysParse(
+        path.clone(),
+        toml::from_str::<toml::Value>("[").unwrap_err(),
+    );
+    let parse = api_keys_error_for_startup(&parse).to_string();
+    assert!(
+        parse.starts_with("config: invalid API keys file"),
+        "{parse}"
+    );
+}
+
+#[test]
 fn environment_keys_are_trimmed_and_blank_means_missing() {
     let env = |value: &'static str| move |_: &str| Some(value.to_owned());
     assert_eq!(
@@ -531,6 +567,28 @@ fn host_local_key_file_falls_back_to_environment_when_key_is_absent() {
 fn a_blank_weights_path_means_the_built_in_weights() {
     let c = Config::from_toml_str(&format!("[router]\nweights = \"  \"\n{MIN}")).unwrap();
     assert_eq!(c.load_scorer().unwrap().weights(), &Default::default());
+}
+
+#[test]
+fn openrouter_needs_an_http_endpoint_and_models() {
+    let openrouter = |extra: &str| {
+        format!(
+            "{MIN}\n[cloud.openrouter]\nbase_url = \"https://openrouter.ai/api/v1\"\nmodels = [\"openrouter/free\"]\n{extra}"
+        )
+    };
+    let ok = Config::from_toml_str(&openrouter("")).unwrap();
+    assert_eq!(
+        ok.cloud.unwrap().openrouter.unwrap().models,
+        ["openrouter/free"]
+    );
+
+    let e = err(&openrouter("").replace("https://openrouter.ai/api/v1", "openrouter.ai"));
+    assert!(e.contains("cloud.openrouter.base_url"), "{e}");
+    let e = err(&openrouter("").replace(r#"["openrouter/free"]"#, "[]"));
+    assert!(
+        e.contains("cloud.openrouter.models must not be empty"),
+        "{e}"
+    );
 }
 
 #[test]

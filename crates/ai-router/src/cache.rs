@@ -194,10 +194,10 @@ impl Stored {
     fn decode(b: &[u8]) -> Option<Stored> {
         let (head, body) = b.split_at_checked(16)?;
         let body = std::str::from_utf8(body).ok()?;
-        let word = |at: usize| u64::from_be_bytes(head[at..at + 8].try_into().unwrap());
+        let word = |at: usize| Some(u64::from_be_bytes(head.get(at..at + 8)?.try_into().ok()?));
         Some(Stored {
-            expires: word(0),
-            stamp: word(8),
+            expires: word(0)?,
+            stamp: word(8)?,
             body: body.into(),
         })
     }

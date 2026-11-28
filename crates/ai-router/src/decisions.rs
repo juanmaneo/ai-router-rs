@@ -58,9 +58,10 @@ impl DecisionLog {
             }
             *guard = Some(open_private(path)?);
         }
-        let f = guard.as_mut().expect("opened above");
-        // A record is plain data; serializing it cannot fail.
-        let mut line = serde_json::to_vec(rec).expect("decision records always serialize");
+        let Some(f) = guard.as_mut() else {
+            return Err(std::io::Error::other("decision log is not open"));
+        };
+        let mut line = serde_json::to_vec(rec).map_err(std::io::Error::other)?;
         line.push(b'\n');
         f.write_all(&line)
     }

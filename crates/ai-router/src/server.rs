@@ -94,14 +94,18 @@ impl ApiError {
 
     fn from_failure(f: RouteFailure) -> Self {
         let (status, kind) = match &f.last_error {
-            Some(BackendError::Quota { .. }) => (429, "rate_limit_exceeded"),
-            Some(BackendError::Rejected { .. }) => (400, "invalid_request_error"),
-            Some(BackendError::Timeout(_)) => (504, "upstream_timeout"),
-            Some(_) => (502, "upstream_error"),
-            None => (503, "no_backend_available"),
+            Some(BackendError::Quota { .. }) => {
+                (StatusCode::TOO_MANY_REQUESTS, "rate_limit_exceeded")
+            }
+            Some(BackendError::Rejected { .. }) => {
+                (StatusCode::BAD_REQUEST, "invalid_request_error")
+            }
+            Some(BackendError::Timeout(_)) => (StatusCode::GATEWAY_TIMEOUT, "upstream_timeout"),
+            Some(_) => (StatusCode::BAD_GATEWAY, "upstream_error"),
+            None => (StatusCode::SERVICE_UNAVAILABLE, "no_backend_available"),
         };
         ApiError {
-            status: StatusCode::from_u16(status).unwrap(),
+            status,
             kind,
             message: f.message(),
             attempts: f.attempts,
@@ -517,7 +521,9 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         if started.cached {
             reason = format!("{reason}; cache hit");
         }
-        *target_cell.lock().unwrap() = Some(started.target.clone());
+        *target_cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(started.target.clone());
         let (backend, tier, model) = (
             started.target.backend_label(),
             started.target.tier_label().to_owned(),
