@@ -348,7 +348,7 @@ pub struct App {
     pub log: DecisionLog,
     /// Picks the minimum tier of `auto` requests.
     pub scorer: Scorer,
-    /// Prompt/response cache in front of every model call ([cache] in the config).
+    /// Prompt/response cache in front of every model call (`[cache]` in the config).
     pub cache: Option<Arc<ResponseCache>>,
     /// What Anthropic and Gemini need back from their own earlier turns.
     pub artifacts: Arc<Artifacts>,
