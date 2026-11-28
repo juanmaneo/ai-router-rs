@@ -1,0 +1,6 @@
+# RUSTSEC-2024-0436 (paste, unmaintained): compile-time proc-macro pulled in by
+# candle-core/gemm/tokenizers, used only by router-model. It is not shipped in the
+# binaries, and no newer gemm, candle-core or tokenizers release drops it yet.
+# Re-check this entry when those crates are upgraded.
+[advisories]
+ignore = ["RUSTSEC-2024-0436"]
