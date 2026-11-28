@@ -39,7 +39,7 @@ fn cycle_example_enables_ollama_and_openrouter_with_alias_order() {
     assert_eq!(
         config.global.cycling_models_order,
         [
-            "openrouter.luna",
+            "openrouter.free",
             "openrouter.luna",
             "openrouter.haiku",
             "openrouter.hydrogen",

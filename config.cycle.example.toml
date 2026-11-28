@@ -38,7 +38,7 @@ deny_models = ["claude-opus-5-5", "claude-sonnet-5-5"]
 # Provider-qualified selectors set model order within providers. Duplicate entries
 # weight which provider starts successive requests; duplicates are removed per request.
 cycling_models_order = [
-    "openrouter.luna",
+    "openrouter.free",
     "openrouter.luna",
     "openrouter.haiku",
     "openrouter.hydrogen",
