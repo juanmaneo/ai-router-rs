@@ -196,7 +196,16 @@ pub fn guard_rejects(guard: Guard, input: &str, output: &str) -> Option<String> 
 
 // -------------------------------------------------------------- execution
 
-pub(crate) const AUTO_STYLE_PROMPT: &str = "Be concise. Do not explain your reasoning or add extra explanation unless the user explicitly asks for it. Never reveal private chain-of-thought; when asked to explain, give only a brief rationale.";
+pub(crate) const AUTO_STYLE_PROMPT: &str = concat!(
+    "Be concise. Do not explain your reasoning or add extra explanation unless the user explicitly asks for it. ",
+    "Never reveal private chain-of-thought; when asked to explain, give only a brief rationale. ",
+    "STOP TELLING ME IT IS A BIG TASK. I DO NOT CARE. ",
+    "When writing code: ",
+    "(1) avoid unsafe unless low-level code truly needs it, and document each unsafe block with a SAFETY comment; ",
+    "(2) minimize unwrap() and expect(), propagate errors with ?, use thiserror for libraries and anyhow for binaries, and follow the project's own error conventions; ",
+    "(3) apply DRY: no repeated logic or constants; ",
+    "(4) apply KISS: choose the simplest solution that meets the requirements.",
+);
 
 pub struct Piped {
     pub stream: EventStream,
