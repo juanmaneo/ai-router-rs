@@ -160,9 +160,22 @@ pub fn auto_chain(cfg: &Config, min: Tier, restrict: Restrict) -> Vec<Step> {
         cfg.tier(t)
             .is_some_and(|tc| cfg.provider_enabled(tc.backend))
     };
-    let tier = |t: Tier| Step::Tier {
-        tier: t,
-        models: None,
+    let tier = |t: Tier| {
+        let tc = cfg.tier(t);
+        let models = tc.map(|tc| tc.models.clone()).unwrap_or_default();
+        let backend = tc.map(|tc| tc.backend).unwrap_or(BackendKind::Ollama);
+        let allowed: Vec<String> = models
+            .into_iter()
+            .filter(|m| cfg.model_allowed_for(backend, m))
+            .collect();
+        Step::Tier {
+            tier: t,
+            models: if allowed.is_empty() {
+                None
+            } else {
+                Some(allowed)
+            },
+        }
     };
     // Without a remote tier, "a LAN machine is enough" means this one, not the cloud.
     let min = if min == Tier::Remote && !configured(Tier::Remote) {
@@ -204,6 +217,7 @@ pub fn auto_chain(cfg: &Config, min: Tier, restrict: Restrict) -> Vec<Step> {
                     steps.extend(
                         models
                             .iter()
+                            .filter(|m| cfg.model_allowed("openrouter", m))
                             .cloned()
                             .map(|model| Step::OpenRouter { model }),
                     );
@@ -222,16 +236,19 @@ pub fn auto_chain(cfg: &Config, min: Tier, restrict: Restrict) -> Vec<Step> {
                         steps.extend(
                             models
                                 .iter()
+                                .filter(|m| cfg.model_allowed("openai_compat", m))
                                 .cloned()
                                 .map(|model| Step::QuotaOpenaiFallback { model }),
                         );
                     }
                     if let Some(qf) = cfg.cloud.as_ref().and_then(|c| c.quota_fallback.as_ref())
                         && cfg.provider_enabled(qf.backend)
+                    // placeholder
                     {
                         steps.extend(
                             qf.models
                                 .iter()
+                                .filter(|m| cfg.model_allowed(qf.backend.as_str(), m))
                                 .cloned()
                                 .map(|model| Step::QuotaFallback { model }),
                         );
@@ -679,7 +696,10 @@ impl App {
         }
         let wanted: Vec<String> = models
             .map(<[String]>::to_vec)
-            .unwrap_or_else(|| tc.models.clone());
+            .unwrap_or_else(|| tc.models.clone())
+            .into_iter()
+            .filter(|m| self.cfg.model_allowed_for(tc.backend, m))
+            .collect();
         match tc.backend {
             BackendKind::Ollama => {
                 let mut out = Vec::new();
@@ -1465,10 +1485,13 @@ impl App {
                 .tier(Tier::Local)
                 .is_some_and(|t| t.backend == BackendKind::Ollama)
         {
-            steps.push(Step::Tier {
-                tier: Tier::Local,
-                models: Some(vec!["qwen3.6:35b-a3b".into()]),
-            });
+            let model = "qwen3.6:35b-a3b";
+            if self.cfg.model_allowed("ollama", model) {
+                steps.push(Step::Tier {
+                    tier: Tier::Local,
+                    models: Some(vec![model.into()]),
+                });
+            }
         }
         if self.cfg.providers.openrouter
             && self
@@ -1479,7 +1502,9 @@ impl App {
                 .is_some()
         {
             for m in OPENROUTER_CYCLE_MODELS {
-                steps.push(Step::OpenRouter { model: m.into() });
+                if self.cfg.model_allowed("openrouter", m) {
+                    steps.push(Step::OpenRouter { model: m.into() });
+                }
             }
         }
         if steps.is_empty() {

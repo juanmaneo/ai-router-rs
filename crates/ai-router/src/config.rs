@@ -391,6 +391,9 @@ pub struct ProvidersConfig {
     pub anthropic: bool,
     #[serde(default = "d_true")]
     pub gemini: bool,
+    /// Optional whitelist of model names/patterns per provider. Empty = all models allowed.
+    #[serde(default)]
+    pub models: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for ProvidersConfig {
@@ -401,6 +404,7 @@ impl Default for ProvidersConfig {
             openrouter: true,
             anthropic: true,
             gemini: true,
+            models: BTreeMap::new(),
         }
     }
 }
@@ -697,6 +701,20 @@ impl Config {
     /// Check if OpenRouter is enabled.
     pub fn openrouter_enabled(&self) -> bool {
         self.providers.openrouter
+    }
+
+    /// Whether `model` is allowed for the provider named `provider`.
+    /// An absent or empty whitelist allows every model.
+    pub fn model_allowed(&self, provider: &str, model: &str) -> bool {
+        match self.providers.models.get(provider) {
+            Some(list) if !list.is_empty() => list.iter().any(|p| model_matches(p, model)),
+            _ => true,
+        }
+    }
+
+    /// Whether `model` is allowed for a backend kind (uses the backend's name).
+    pub fn model_allowed_for(&self, kind: BackendKind, model: &str) -> bool {
+        self.model_allowed(kind.as_str(), model)
     }
 
     /// The template for a prompt key: user override first, then the default.
@@ -1120,6 +1138,11 @@ fn api_key_from_file(name: &str) -> Option<String> {
         Ok(keys) => keys.get(name).cloned(),
         Err(_) => None,
     }
+}
+
+fn model_matches(pattern: &str, model: &str) -> bool {
+    // Simple substring match; can be extended to regex or exact match later
+    model.contains(pattern) || pattern.contains(model)
 }
 
 /// [`resolve_secret`] with the environment lookup passed in, without reading
