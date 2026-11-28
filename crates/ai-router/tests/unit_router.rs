@@ -1387,7 +1387,7 @@ fn configured_cycle_order_resolves_aliases_and_weights_provider_start() {
 }
 
 #[test]
-fn configured_cycle_order_is_provider_agnostic_and_reorders_loops_by_priority() {
+fn configured_cycle_order_is_provider_agnostic_and_preserved_after_loops() {
     let mut config = Config::from_toml_str(CYCLE_EXAMPLE).unwrap();
     provider_mut(&mut config, "ollama", BackendKind::Ollama, "").enabled = false;
     provider_mut(&mut config, "openai", BackendKind::Openai, "").enabled = true;
@@ -1427,7 +1427,7 @@ fn configured_cycle_order_is_provider_agnostic_and_reorders_loops_by_priority() 
             other => panic!("unexpected cycle step: {other:?}"),
         })
         .collect();
-    assert_eq!(loop_order, ["anthropic", "openai"]);
+    assert_eq!(loop_order, ["openai", "anthropic"]);
 }
 
 #[test]
@@ -1560,7 +1560,7 @@ async fn an_unreachable_cycle_provider_skips_its_remaining_models() {
 }
 
 #[tokio::test]
-async fn cycle_loop_fallback_uses_provider_priority_then_configured_model_order() {
+async fn cycle_loop_fallback_wraps_after_later_configured_candidates() {
     let mut config = cfg();
     provider_mut(&mut config, "ollama", BackendKind::Ollama, "").priority = 30;
     openrouter_def(&mut config, &["first", "active", "last"], 10);
@@ -1582,8 +1582,14 @@ async fn cycle_loop_fallback_uses_provider_priority_then_configured_model_order(
     conv.messages.push(Message::text(Role::Tool, "result"));
 
     let decision = app.chain_for("cycle", &conv).unwrap();
-    assert!(decision.reason.contains("provider priority"));
-    assert!(matches!(decision.steps.first(), Some(Step::OpenRouter { model }) if model == "first"));
+    assert!(decision.reason.contains("configured base order"));
+    assert!(matches!(
+        decision.steps.first(),
+        Some(Step::Tier {
+            tier: Tier::Local,
+            ..
+        })
+    ));
     let active = app
         .openrouter_target("active".into())
         .expect("the test config defines OpenRouter")

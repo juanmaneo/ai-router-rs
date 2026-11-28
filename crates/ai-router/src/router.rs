@@ -2339,13 +2339,7 @@ impl App {
             }
         }
 
-        if loop_detected {
-            groups.sort_by_key(|(_, models)| {
-                models
-                    .first()
-                    .map_or(u32::MAX, |step| step_provider_priority(&self.cfg, step))
-            });
-        } else if !weighted_provider_order.is_empty() {
+        if !loop_detected && !weighted_provider_order.is_empty() {
             let start = self
                 .cycle_cursor
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -2360,7 +2354,7 @@ impl App {
     }
 
     /// A cycle rotates provider groups while preserving each provider's model order.
-    /// Repeated tool-call loops restore provider-priority ordering.
+    /// Repeated tool-call loops retain the configured base order for chain advancement.
     fn cycle_decision(&self, loop_detected: bool) -> Result<Decision, String> {
         let configured = !self.cfg.global.cycling_models_order.is_empty();
         let preferred = if configured {
@@ -2441,7 +2435,7 @@ impl App {
         Ok(Decision {
             steps,
             reason: if loop_detected {
-                "cycle: provider priority after repeated tool-call loop".into()
+                "cycle: configured base order after repeated tool-call loop".into()
             } else if configured {
                 "cycle: configured provider order".into()
             } else {
