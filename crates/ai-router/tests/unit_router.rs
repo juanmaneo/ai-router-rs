@@ -1560,6 +1560,72 @@ async fn an_unreachable_cycle_provider_skips_its_remaining_models() {
 }
 
 #[tokio::test]
+async fn cycle_length_response_is_discarded_and_falls_through_to_next_model() {
+    let first_response = concat!(
+        "data: ",
+        r#"{"choices":[{"delta":{"content":"truncated"},"finish_reason":null}]}"#,
+        "\n\ndata: ",
+        r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#,
+        "\n\ndata: [DONE]\n\n"
+    );
+    let next_response = concat!(
+        "data: ",
+        r#"{"choices":[{"delta":{"content":"complete"},"finish_reason":null}]}"#,
+        "\n\ndata: ",
+        r#"{"choices":[{"delta":{},"finish_reason":"stop"}]}"#,
+        "\n\ndata: [DONE]\n\n"
+    );
+    let (base, server) = mock_http(vec![
+        (200, "text/event-stream", first_response.into()),
+        (200, "text/event-stream", next_response.into()),
+    ]);
+    let mut config = cfg();
+    let provider = openrouter_def(&mut config, &["first", "second"], 10);
+    provider.base_url = Some(format!("{base}/v1"));
+    provider.api_key = Some("test-key".into());
+    provider.api_key_env = None;
+    let app = App::new(config).unwrap();
+
+    let started = app
+        .walk_cycle(
+            vec![
+                Step::OpenRouter {
+                    model: "first".into(),
+                },
+                Step::OpenRouter {
+                    model: "second".into(),
+                },
+            ],
+            &Conversation::default(),
+            &CallOpts::default(),
+        )
+        .await
+        .expect("the next model should serve a complete response");
+
+    assert_eq!(started.target.model(), "second");
+    let mut events = vec![started.first];
+    events.extend(
+        started
+            .rest
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .filter_map(Result::ok),
+    );
+    assert_eq!(
+        events,
+        [
+            Event::Text("complete".into()),
+            Event::Done(ai_router::openai::FinishReason::Stop),
+        ]
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].1["model"], "first");
+    assert_eq!(requests[1].1["model"], "second");
+}
+
+#[tokio::test]
 async fn cycle_loop_fallback_wraps_after_later_configured_candidates() {
     let mut config = cfg();
     provider_mut(&mut config, "ollama", BackendKind::Ollama, "").priority = 30;

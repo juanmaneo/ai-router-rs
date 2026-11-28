@@ -1013,9 +1013,31 @@ impl App {
                         .as_ref()
                         .is_some_and(Target::is_cloud_fallback_source);
                 match outcome {
-                    Try::Started(mut s) => {
-                        s.skipped = attempts;
-                        return Ok(s);
+                    Try::Started(mut started) => {
+                        if skip_unavailable_provider {
+                            let output_limited = matches!(
+                                &started.first,
+                                Event::Done(crate::openai::FinishReason::Length)
+                            );
+                            let first = started.first;
+                            let rest = started.rest.collect::<Vec<_>>().await;
+                            let output_limited = output_limited
+                                || rest.iter().any(|event| {
+                                    matches!(
+                                        event,
+                                        Ok(Event::Done(crate::openai::FinishReason::Length))
+                                    )
+                                });
+                            if output_limited {
+                                attempts
+                                    .push(format!("{label}: response reached its output limit"));
+                                continue;
+                            }
+                            started.first = first;
+                            started.rest = Box::pin(futures_util::stream::iter(rest));
+                        }
+                        started.skipped = attempts;
+                        return Ok(started);
                     }
                     Try::Skip { why, unavailable } => {
                         debug!("candidate skipped (unavailable={unavailable}): {why}");
@@ -2573,10 +2595,11 @@ fn tee(cache: Arc<ResponseCache>, key: Key, first: &Event, mut rest: EventStream
         }
         events.retain(|e| !matches!(e, Event::Usage { .. }));
         let done = matches!(events.last(), Some(Event::Done(_)));
+        let output_limited = matches!(events.last(), Some(Event::Done(crate::openai::FinishReason::Length)));
         let answered = events
             .iter()
             .any(|e| matches!(e, Event::Text(t) if !t.is_empty()) || matches!(e, Event::ToolCall(_)));
-        if done && answered && !failed {
+        if done && !output_limited && answered && !failed {
             cache.put(key, &events);
         }
     })
