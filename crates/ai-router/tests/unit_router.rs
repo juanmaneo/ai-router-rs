@@ -1349,12 +1349,14 @@ fn configured_cycle_order_resolves_aliases_and_weights_provider_start() {
 
     let expected_ollama_first = [
         ("ollama", "all-installed"),
+        ("openrouter", "openrouter/free"),
         ("openrouter", "openai/gpt-6-luna"),
         ("openrouter", "anthropic/claude-haiku-5.5"),
         ("openrouter", "google/gemini-4-hydrogen"),
         ("openrouter", "mistralai/mistral-large-4-0"),
     ];
     let expected_openrouter_first = [
+        ("openrouter", "openrouter/free"),
         ("openrouter", "openai/gpt-6-luna"),
         ("openrouter", "anthropic/claude-haiku-5.5"),
         ("openrouter", "google/gemini-4-hydrogen"),
@@ -1364,8 +1366,8 @@ fn configured_cycle_order_resolves_aliases_and_weights_provider_start() {
 
     for expected_order in [
         expected_openrouter_first,
-        expected_openrouter_first,
         expected_ollama_first,
+        expected_openrouter_first,
     ] {
         let decision = app.chain_for("cycle", &conv).unwrap();
         let models: Vec<(&str, &str)> = decision

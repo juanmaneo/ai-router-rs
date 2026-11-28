@@ -1,16 +1,20 @@
 # Haiku pool for the `citation` reasoning field, used when the served model is a
-# Claude Haiku (crates/ai-router/src/prompts.rs). One entry is shown per UTC day.
+# Claude Haiku (crates/ai-router/src/prompts.rs). One entry is chosen uniformly
+# at random from the pool for each response.
 #
 # Each entry: `text` is an English translation, `source` gives the poet, the
 # Japanese original and the translation's status.
 #
-# The poems are by Matsuo Bashō (d. 1694), whose works are in the public domain.
-# The Japanese text of each poem was checked against the Wikiquote page
-# "Matsuo Bashō" (https://en.wikiquote.org/wiki/Matsuo_Bash%C5%8D), fetched
-# 2026-11-28 (page content CC BY-SA 4.0). The English lines are new translations
-# written for this project, released under CC0 1.0 Universal. They are not
-# copied from published translations; a specialist translator has not reviewed
-# them. Attribution to the page is included here for transparency.
+# The poems are by Matsuo Bashō (d. 1694), whose original works are public
+# domain. Original Japanese texts were checked against the Wikiquote page
+# "Matsuo Bashō" (https://en.wikiquote.org/wiki/Matsuo_Bash%C5%8D) and the
+# Japanese Wikisource texts "Oku no Hosomichi" (https://ja.wikisource.org/wiki/おくのほそ道)
+# and "Nozarashi Kiko" (https://ja.wikisource.org/wiki/野ざらし紀行), fetched
+# 2026-11-28. Wikiquote and Wikisource page content is CC BY-SA 4.0; the poems
+# themselves are public domain. Every English line below is a new project
+# translation, released under CC0 1.0 Universal. No published English
+# translations were copied; a specialist translator has not reviewed them.
+# Attribution to the reference pages is included for transparency.
 
 [[haiku]]
 text = "At the old pond—a frog breaks the stillness; water answers."
@@ -35,3 +39,47 @@ source = "Matsuo Bashō, 旅に病で夢は枯野をかけ廻る; new translatio
 [[haiku]]
 text = "No hint of dying—only the cicada, still singing."
 source = "Matsuo Bashō, やがて死ぬけしきは見えず蝉の声; new translation by ai-router project, CC0"
+
+[[haiku]]
+text = "In Kyoto too, I miss Kyoto—the cuckoo calls."
+source = "Matsuo Bashō, 京にても京なつかしや時鳥; new translation by ai-router project, CC0"
+
+[[haiku]]
+text = "Morning glories bloom; I sit down to eat my rice."
+source = "Matsuo Bashō, 朝顔に我は飯食ふ男かな; new translation by ai-router project, CC0"
+
+[[haiku]]
+text = "With death in mind, the wind sinks deep into me."
+source = "Matsuo Bashō, 野ざらしを心に風のしむ身かな; new translation by ai-router project, CC0"
+
+[[haiku]]
+text = "Ten autumns gone; I turn again toward Edo, my home."
+source = "Matsuo Bashō, 秋十年却て江戸を指す古郷; new translation by ai-router project, CC0"
+
+[[haiku]]
+text = "By the roadside, the horse has eaten the rose of Sharon."
+source = "Matsuo Bashō, 道の辺の木槿は馬に喰れけり; new translation by ai-router project, CC0"
+
+[[haiku]]
+text = "Sleeping on horseback: a fading dream, a distant moon, tea smoke."
+source = "Matsuo Bashō, 馬に寝て残夢月遠し茶の煙; new translation by ai-router project, CC0"
+
+[[haiku]]
+text = "Along the mountain path, something draws me: violets."
+source = "Matsuo Bashō, 山路来て何やらゆかしすみれ草; new translation by ai-router project, CC0"
+
+[[haiku]]
+text = "It must be spring: morning haze over a nameless mountain."
+source = "Matsuo Bashō, 春なれや名もなき山の朝霞; new translation by ai-router project, CC0"
+
+[[haiku]]
+text = "Above the lark, I pause at the mountain pass."
+source = "Matsuo Bashō, 雲雀より上に休らふ峠かな; new translation by ai-router project, CC0"
+
+[[haiku]]
+text = "Rough sea; across to Sado, the Milky Way lies."
+source = "Matsuo Bashō, 荒海や佐渡に横たふ天河; new translation by ai-router project, CC0"
+
+[[haiku]]
+text = "A storm shakes the banana leaves; rain sounds in the basin all night."
+source = "Matsuo Bashō, 芭蕉野分して盥に雨を聞く夜哉; new translation by ai-router project, CC0"

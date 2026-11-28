@@ -6,8 +6,8 @@
 /// Reserved key: no template, the conversation is forwarded as it is.
 pub const PASSTHROUGH: &str = "passthrough";
 
-/// Reserved key: the conversation is forwarded as it is, plus a citation of
-/// the day as a system message. This is the default stage prompt.
+/// Reserved key: the conversation is forwarded as it is, plus a randomly
+/// selected citation as a system message. This is the default stage prompt.
 pub const CITATION: &str = "citation";
 
 const CITATIONS_TOML: &str = include_str!("../data/citations.toml");
@@ -81,16 +81,6 @@ pub fn citations() -> &'static [Citation] {
     cached_pool::<CitationFile>(&POOL, CITATIONS_TOML, "citation", |file| file.quote)
 }
 
-/// The citation for the UTC day containing `unix_secs`.
-pub fn citation_at(unix_secs: u64) -> &'static Citation {
-    let pool = citations();
-    let index = (unix_secs / 86_400) as usize % pool.len();
-    match pool.get(index) {
-        Some(citation) => citation,
-        None => fallback_citation(),
-    }
-}
-
 /// The bundled haiku pool, used when the served model is a Claude Haiku.
 /// Sources and licenses are documented at the top of `data/haiku.toml`.
 pub fn haiku() -> &'static [Citation] {
@@ -104,22 +94,25 @@ pub fn is_haiku_model(model: &str) -> bool {
     model.to_ascii_lowercase().contains("haiku")
 }
 
-/// The citation shown to the user right now. Haiku models get a haiku; other
-/// models get the general pool.
-pub fn citation_of_the_day_for(model: &str) -> String {
-    let unix_secs = crate::health::now_unix();
-    let c = if is_haiku_model(model) {
-        let pool = haiku();
-        &pool[(unix_secs / 86_400) as usize % pool.len()]
+/// Uniformly chooses a citation for this response. Claude Haiku models get a
+/// haiku; other models get an entry from the general citation pool.
+pub fn random_citation_for(model: &str) -> String {
+    use rand::seq::IndexedRandom;
+
+    let pool = if is_haiku_model(model) {
+        haiku()
     } else {
-        citation_at(unix_secs)
+        citations()
     };
-    format!("{} ({})", c.text, c.source)
+    let citation = pool
+        .choose(&mut rand::rng())
+        .unwrap_or_else(|| fallback_citation());
+    format!("{} ({})", citation.text, citation.source)
 }
 
-/// The citation shown to the user right now.
-pub fn citation_of_the_day() -> String {
-    citation_of_the_day_for("")
+/// Uniformly chooses a citation from the general pool for this response.
+pub fn random_citation() -> String {
+    random_citation_for("")
 }
 
 pub fn default_template(key: &str) -> Option<&'static str> {

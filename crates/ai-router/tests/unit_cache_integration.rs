@@ -192,11 +192,28 @@ async fn cloud_answers_are_cached_too() {
     let first = w.h.chat("cloud/claude-haiku-5-5", user("hi"), false).await;
     let second = w.h.chat("cloud/claude-haiku-5-5", user("hi"), false).await;
     assert_eq!(first.status, 200, "{}", first.body);
+    assert_eq!(second.status, 200, "{}", second.body);
     assert_eq!(w.cloud.count("/v1/chat/completions"), 1);
-    assert_eq!(
-        second.json()["choices"][0]["message"],
-        first.json()["choices"][0]["message"]
-    );
+
+    let first_json = first.json();
+    let second_json = second.json();
+    let first_message = &first_json["choices"][0]["message"];
+    let second_message = &second_json["choices"][0]["message"];
+    assert_eq!(second_message["content"], first_message["content"]);
+
+    let has_haiku_citation = |message: &Value| {
+        let reasoning = message["reasoning_content"].as_str().unwrap_or_default();
+        ai_router::prompts::haiku()
+            .iter()
+            .any(|haiku| reasoning.ends_with(&format!("{} ({})", haiku.text, haiku.source)))
+    };
+    assert!(has_haiku_citation(first_message), "{first_message}");
+    assert!(has_haiku_citation(second_message), "{second_message}");
+    let second_reasoning = second_message["reasoning_content"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(second_reasoning.contains("Provider:"), "{second_reasoning}");
+    assert!(second_reasoning.contains("Model:"), "{second_reasoning}");
     assert_eq!(
         second.json()["usage"]["total_tokens"],
         0,

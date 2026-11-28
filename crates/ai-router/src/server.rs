@@ -629,6 +629,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(target.clone());
                 let mut writer = ChunkWriter::new(target.model(), stream_app.cfg.server.reasoning_field);
+                writer.set_provider(&target.backend_label());
                 let events: EventStream = Box::pin(
                     futures_util::stream::once(async move { Ok(started.first) }).chain(started.rest),
                 );
@@ -697,6 +698,9 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     };
 
     let mut writer = ChunkWriter::new(&model_name, app.cfg.server.reasoning_field);
+    if profile_name.is_none() {
+        writer.set_provider(&backend);
+    }
     let mut response = if req.stream {
         let sse = async_stream::stream! {
             let mut s = stream;

@@ -265,7 +265,10 @@ async fn claude_thinks_streams_reasoning_and_caches_the_prompt() {
         )
         .await;
     assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(r.sse_text("reasoning_content"), "Pondering");
+    let reasoning = r.sse_text("reasoning_content");
+    assert!(reasoning.contains("Provider: anthropic"), "{reasoning}");
+    assert!(reasoning.contains("Model: claude-haiku-5-5"), "{reasoning}");
+    assert!(reasoning.ends_with("Pondering"), "{reasoning}");
     assert_eq!(r.sse_text("content"), "Hello");
     let usage: Vec<Value> = r
         .sse()
@@ -361,7 +364,10 @@ async fn gemini_streams_thoughts_and_gets_its_signatures_back() {
             json!({"model": "gemini/gemini-x", "messages": user("list the files"), "tools": tools, "stream": true}),
         )
         .await;
-    assert_eq!(first.sse_text("reasoning_content"), "Hmm");
+    let reasoning = first.sse_text("reasoning_content");
+    assert!(reasoning.contains("Provider: gemini"), "{reasoning}");
+    assert!(reasoning.contains("Model: gemini-x"), "{reasoning}");
+    assert!(reasoning.ends_with("Hmm"), "{reasoning}");
     let call = first
         .sse()
         .iter()

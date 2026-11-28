@@ -5,7 +5,7 @@
 
 [server]
 listen = "127.0.0.1:8787"
-# "citation" shows a daily quote; "reasoning" exposes backend reasoning;
+# "citation" shows a random quote per response; "reasoning" exposes backend reasoning;
 # "none" hides it. The wire field is selected internally.
 reasoning_field = "citation"
 

@@ -58,7 +58,7 @@ pub struct Config {
     pub global: GlobalConfig,
 }
 
-/// Whether to show a daily citation, backend reasoning, or neither. The
+/// Whether to show a random citation, backend reasoning, or neither. The
 /// protocol field used for reasoning is handled internally by the router.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]

@@ -396,6 +396,14 @@ fn fmt_secs(d: Duration) -> String {
     format!("{:.1}s", d.as_secs_f32())
 }
 
+fn target_attribution(target: &Target) -> String {
+    format!(
+        "Provider: {}\nModel: {}\n\n",
+        target.backend_label(),
+        target.model()
+    )
+}
+
 /// Resolve the estimator to a configured provider or legacy tier. If its walk still
 /// fails, the timeout estimator falls back to the fixed hard cap.
 fn timeout_estimator_steps(cfg: &Config) -> Vec<Step> {
@@ -579,6 +587,7 @@ pub fn run(
                     Ok(s) => {
                         lock(&sm).push(format!("{label}: {}", s.who()));
                         *lock(&ft) = Some(s.target.clone());
+                        yield Ok(Event::Progress(target_attribution(&s.target)));
                         yield Ok(s.first);
                         let mut rest = s.rest;
                         loop {
@@ -602,6 +611,9 @@ pub fn run(
                     Err(f) if stage.on_error == OnError::Skip && !previous.trim().is_empty() => {
                         lock(&sm).push(format!("{label}: unavailable; returning previous stage output ({f})"));
                         *lock(&ft) = previous_target.clone();
+                        if let Some(target) = previous_target.as_ref() {
+                            yield Ok(Event::Progress(target_attribution(target)));
+                        }
                         yield Ok(Event::Progress("  unavailable; returning previous stage output\n".into()));
                         yield Ok(Event::Text(previous.clone()));
                         yield Ok(Event::Done(FinishReason::Stop));

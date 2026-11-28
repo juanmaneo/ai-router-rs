@@ -23,6 +23,7 @@ dependencies = [
  "futures-util",
  "log",
  "lumen-flashkv",
+ "rand",
  "regex",
  "reqwest",
  "router-shared",

@@ -26,22 +26,22 @@ fn all_default_keys_exist() {
 }
 
 #[test]
-fn citation_rotates_by_day_and_stays_in_bounds() {
+fn citations_are_randomly_selected_from_the_correct_pool() {
     assert!(citations().len() > 1);
-    for c in citations() {
-        assert!(!c.text.is_empty() && !c.source.is_empty());
+    for citation in citations() {
+        assert!(!citation.text.is_empty() && !citation.source.is_empty());
     }
-    for day in [0u64, 1, 7, 8, 365, 20_000] {
-        let c = citation_at(day * 86_400);
-        assert!(citations().iter().any(|q| std::ptr::eq(q, c)));
+    let belongs_to = |shown: &str, pool: &[Citation]| {
+        pool.iter()
+            .any(|citation| shown == format!("{} ({})", citation.text, citation.source))
+    };
+    for _ in 0..100 {
+        assert!(belongs_to(&random_citation(), citations()));
+        assert!(belongs_to(
+            &random_citation_for("claude-haiku-5-5"),
+            haiku()
+        ));
     }
-    assert!(std::ptr::eq(citation_at(0), citation_at(86_399)));
-    assert!(!std::ptr::eq(citation_at(0), citation_at(86_400)));
-    assert!(
-        citations()
-            .iter()
-            .any(|c| { citation_of_the_day() == format!("{} ({})", c.text, c.source) })
-    );
 }
 
 #[test]
@@ -53,13 +53,13 @@ fn haiku_models_get_haiku_citations() {
     assert!(is_haiku_model("claude-haiku-5-5"));
     assert!(is_haiku_model("anthropic/claude-haiku-5.5"));
     assert!(!is_haiku_model("openai/gpt-6-luna"));
-    let shown = citation_of_the_day_for("claude-haiku-5-5");
+    let shown = random_citation_for("claude-haiku-5-5");
     assert!(
         haiku()
             .iter()
             .any(|h| shown == format!("{} ({})", h.text, h.source))
     );
-    let general = citation_of_the_day_for("openai/gpt-6-luna");
+    let general = random_citation_for("openai/gpt-6-luna");
     assert!(
         citations()
             .iter()

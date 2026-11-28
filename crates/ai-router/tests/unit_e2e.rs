@@ -45,8 +45,11 @@ async fn auto_prefers_local_and_streams_openai_chunks() {
     let r = w.h.chat("auto", user("rename this variable"), true).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.sse_text("content"), format!("reply from {QWEN}"));
-    assert!(r.sse_text("reasoning_content").contains(" ("));
-    assert!(!r.sse_text("reasoning_content").contains("pondering"));
+    let thinking = r.sse_text("reasoning_content");
+    assert!(thinking.contains(" ("));
+    assert!(thinking.contains("Provider: ollama@"), "{thinking}");
+    assert!(thinking.contains(&format!("Model: {QWEN}")), "{thinking}");
+    assert!(!thinking.contains("pondering"));
     assert!(
         r.sse()
             .iter()
@@ -696,6 +699,8 @@ async fn rust_pipeline_chains_stages_and_streams_only_the_last() {
             && progress.contains("stage 3/3 optimize (opt-m)"),
         "{progress}"
     );
+    assert!(progress.contains("Provider: ollama@"), "{progress}");
+    assert!(progress.contains("Model: opt-m:latest"), "{progress}");
     assert_eq!(r.header("x-ai-router-profile"), "rust");
     assert_eq!(r.header("x-ai-router-backend"), "pipeline:rust");
 

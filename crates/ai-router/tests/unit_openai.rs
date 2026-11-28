@@ -165,27 +165,37 @@ fn complete_response_aggregates_events() {
 
 #[test]
 fn citation_replaces_backend_reasoning_in_stream_and_response() {
+    let is_pool_citation = |text: &str| {
+        ai_router::prompts::citations()
+            .iter()
+            .any(|citation| text.ends_with(&format!("{} ({})", citation.text, citation.source)))
+    };
     let events = [
         Event::Reasoning("private thought".into()),
         Event::Text("answer".into()),
         Event::Done(FinishReason::Stop),
     ];
-    let response = ChunkWriter::new("auto", ReasoningField::Citation).complete(&events);
+    let mut response_writer = ChunkWriter::new("openai/gpt-6-luna", ReasoningField::Citation);
+    response_writer.set_provider("openrouter");
+    let response = response_writer.complete(&events);
     let reasoning = response["choices"][0]["message"]["reasoning_content"]
         .as_str()
         .unwrap_or_default();
-    assert!(reasoning.contains(ai_router::prompts::citation_of_the_day().as_str()));
+    assert!(reasoning.contains("Provider: openrouter"));
+    assert!(reasoning.contains("Model: openai/gpt-6-luna"));
+    assert!(is_pool_citation(reasoning));
     assert!(!reasoning.contains("private thought"));
     assert_eq!(response["choices"][0]["message"]["content"], "answer");
 
-    let mut writer = ChunkWriter::new("auto", ReasoningField::Citation);
+    let mut writer = ChunkWriter::new("openai/gpt-6-luna", ReasoningField::Citation);
+    writer.set_provider("openrouter");
     let first = writer.chunk(&events[0]).unwrap();
-    assert!(
-        first["choices"][0]["delta"]["reasoning_content"]
-            .as_str()
-            .unwrap_or_default()
-            .contains(ai_router::prompts::citation_of_the_day().as_str())
-    );
+    let streamed_reasoning = first["choices"][0]["delta"]["reasoning_content"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(streamed_reasoning.contains("Provider: openrouter"));
+    assert!(streamed_reasoning.contains("Model: openai/gpt-6-luna"));
+    assert!(is_pool_citation(streamed_reasoning));
     assert!(
         writer.chunk(&events[1]).unwrap()["choices"][0]["delta"]
             .get("reasoning_content")
@@ -220,7 +230,9 @@ fn reasoning_reaches_the_client_only_in_the_configured_fields() {
         (ReasoningField::None, vec![]),
     ];
     for (field, keys) in cases {
-        let whole = ChunkWriter::new("m", field).complete(&events);
+        let mut whole_writer = ChunkWriter::new("m", field);
+        whole_writer.set_provider("openai");
+        let whole = whole_writer.complete(&events);
         let message = &whole["choices"][0]["message"];
         assert_eq!(message["content"], "ok", "{field:?}");
         for key in ["reasoning", "reasoning_content"] {
@@ -230,8 +242,23 @@ fn reasoning_reaches_the_client_only_in_the_configured_fields() {
                 "{field:?} {key}"
             );
         }
+        if field == ReasoningField::Reasoning {
+            assert!(
+                message["reasoning_content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Provider: openai")
+            );
+            assert!(
+                message["reasoning_content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Model: m")
+            );
+        }
 
         let mut streamer = ChunkWriter::new("m", field);
+        streamer.set_provider("openai");
         let reasoning_delta = events
             .iter()
             .filter_map(|e| streamer.chunk(e))

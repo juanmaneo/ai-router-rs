@@ -376,6 +376,8 @@ pub struct ChunkWriter {
     model: String,
     created: u64,
     reasoning_field: crate::config::ReasoningField,
+    provider: Option<String>,
+    attribution_emitted: bool,
     citation_emitted: bool,
     tool_index: usize,
 }
@@ -396,8 +398,41 @@ impl ChunkWriter {
             model: model.to_owned(),
             created,
             reasoning_field,
+            provider: None,
+            attribution_emitted: false,
             citation_emitted: false,
             tool_index: 0,
+        }
+    }
+
+    /// Adds the selected provider to the model identifier shown by the response.
+    pub fn set_provider(&mut self, provider: &str) {
+        self.provider = Some(provider.to_owned());
+    }
+
+    fn attribution(&self) -> Option<String> {
+        self.provider
+            .as_ref()
+            .map(|provider| format!("Provider: {provider}\nModel: {}\n\n", self.model))
+    }
+
+    fn take_attribution(&mut self) -> Option<String> {
+        if self.attribution_emitted {
+            return None;
+        }
+        let attribution = self.attribution()?;
+        self.attribution_emitted = true;
+        Some(attribution)
+    }
+
+    fn prepend_attribution(&mut self, delta: &mut Value, fields: &[&str]) {
+        let Some(attribution) = self.take_attribution() else {
+            return;
+        };
+        for field in fields {
+            if let Some(text) = delta[*field].as_str() {
+                delta[*field] = format!("{attribution}{text}").into();
+            }
         }
     }
 
@@ -432,7 +467,11 @@ impl ChunkWriter {
                         }
                         delta
                     }
-                    R::Reasoning => serde_json::json!({"reasoning": t, "reasoning_content": t}),
+                    R::Reasoning => {
+                        let mut delta = serde_json::json!({"reasoning": t, "reasoning_content": t});
+                        self.prepend_attribution(&mut delta, &["reasoning", "reasoning_content"]);
+                        delta
+                    }
                     R::None => return None,
                 };
                 self.envelope(delta, None, None)
@@ -447,6 +486,7 @@ impl ChunkWriter {
                     R::Reasoning => {
                         delta["reasoning"] = text.as_str().into();
                         delta["reasoning_content"] = text.as_str().into();
+                        self.prepend_attribution(&mut delta, &["reasoning", "reasoning_content"]);
                     }
                     R::None => return None,
                 }
@@ -480,8 +520,12 @@ impl ChunkWriter {
     fn add_citation(&mut self, delta: &mut Value) {
         if self.reasoning_field == crate::config::ReasoningField::Citation && !self.citation_emitted
         {
-            delta["reasoning_content"] =
-                crate::prompts::citation_of_the_day_for(&self.model).into();
+            let attribution = self.take_attribution().unwrap_or_default();
+            delta["reasoning_content"] = format!(
+                "{attribution}{}",
+                crate::prompts::random_citation_for(&self.model)
+            )
+            .into();
             self.citation_emitted = true;
         }
     }
@@ -525,11 +569,12 @@ impl ChunkWriter {
         }
         use crate::config::ReasoningField as R;
         if self.reasoning_field == R::Citation {
-            let citation = crate::prompts::citation_of_the_day_for(&self.model);
+            let citation = crate::prompts::random_citation_for(&self.model);
+            let attribution = self.attribution().unwrap_or_default();
             message["reasoning_content"] = if progress.is_empty() {
-                citation
+                format!("{attribution}{citation}")
             } else {
-                format!("{citation}\n{progress}")
+                format!("{attribution}{citation}\n{progress}")
             }
             .into();
         } else if !reasoning.is_empty() || !progress.is_empty() {
@@ -537,6 +582,8 @@ impl ChunkWriter {
             match self.reasoning_field {
                 R::Citation => {}
                 R::Reasoning => {
+                    let attribution = self.attribution().unwrap_or_default();
+                    let reasoning = format!("{attribution}{reasoning}");
                     message["reasoning"] = reasoning.clone().into();
                     message["reasoning_content"] = reasoning.into();
                 }

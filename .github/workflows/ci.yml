@@ -24,6 +24,7 @@ jobs:
         env:
           RUSTFLAGS: -D warnings
           RUSTDOCFLAGS: -D warnings
+          XDG_DATA_HOME: ${{ runner.temp }}/ai-router-data
 
   security:
     name: cargo audit and cargo deny

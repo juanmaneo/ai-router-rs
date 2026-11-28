@@ -1,5 +1,5 @@
 # Citation pool for the `citation` reasoning field (crates/ai-router/src/prompts.rs).
-# One entry is shown per UTC day, cycling through the pool.
+# One entry is chosen uniformly at random from the pool for each response.
 #
 # Each entry: `text` is the quotation, `source` is the attribution shown to the user.
 #
@@ -15,7 +15,8 @@
 #    https://github.com/victorlaerte/awesome-it-quotes, fetched 2026-11-28.
 #    License: CC0 1.0 Universal (public domain dedication). Quote text is kept
 #    as listed there. Attributions are the ones that compilation gives; they were
-#    not independently checked against primary sources.
+#    not independently checked against primary sources. The repository's CC0
+#    dedication is available at https://creativecommons.org/publicdomain/zero/1.0/.
 
 [[quote]]
 text = "The Analytical Engine has no pretensions whatever to originate anything. It can do whatever we know how to order it to perform."
@@ -80,3 +81,91 @@ source = "Edward V. Berard, as listed in Awesome IT Quotes (CC0)"
 [[quote]]
 text = "It is easier to port a shell than a shell script."
 source = "Larry Wall, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "Technology is anything that wasn’t around when you were born."
+source = "Alan Kay, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "Machines take me by surprise with great frequency."
+source = "Alan Turing, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "We can only see a short distance ahead, but we can see plenty there that needs to be done."
+source = "Alan Turing, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "Those who can imagine anything, can create the impossible."
+source = "Alan Turing, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "Logic will get you from A to Z; imagination will get you everywhere."
+source = "Albert Einstein, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "Anyone who has never made a mistake has never tried anything new."
+source = "Albert Einstein, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "Measuring programming progress by lines of code is like measuring aircraft building progress by weight."
+source = "Bill Gates, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "Your most unhappy customers are your greatest source of learning."
+source = "Bill Gates, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "A program that has not been tested does not work."
+source = "Bjarne Stroustrup, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "A brilliant solution to the wrong problem can be worse than no solution at all: solve the correct problem."
+source = "Don Norman, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "A common mistake that people make when trying to design something completely foolproof is to underestimate the ingenuity of complete fools."
+source = "Douglas Adams, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "If it's a good idea, go ahead and do it. It's much easier to apologize than to get permission."
+source = "Grace Hopper, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "Hardware: the parts of a computer that can be kicked."
+source = "Jeff Pesis, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "Perl – The only language that looks the same before and after RSA encryption."
+source = "Keith Bostic, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "Always code as if the guy who ends up maintaining your code will be a violent psychopath who knows where you live."
+source = "Martin Fowler, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "It doesn't matter what you know, what matters is when you know."
+source = "Kathy Sierra, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "Innovation distinguishes between a leader and a follower."
+source = "Steve Jobs, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "It is impossible to fully specify or test an interactive system designed to respond to external inputs."
+source = "Peter Wegner, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "I don't care if it works on your machine! We are not shipping your machine!"
+source = "Vidiu Platon, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "A computer would deserve to be called intelligent if it could deceive a human into believing that it was human."
+source = "Alan Turing, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "If a machine is expected to be infallible, it cannot also be intelligent."
+source = "Alan Turing, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "The Internet is becoming the town square for the global village of tomorrow."
+source = "Bill Gates, as listed in Awesome IT Quotes (CC0)"

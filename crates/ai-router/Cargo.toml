@@ -82,6 +82,7 @@ bytes.workspace = true
 clap.workspace = true
 futures-util.workspace = true
 lumen-flashkv.workspace = true
+rand.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 router-shared.workspace = true

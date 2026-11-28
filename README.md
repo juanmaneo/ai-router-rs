@@ -42,7 +42,7 @@ Start the router, then merge this into your existing `~/.config/zed/settings.jso
             "capabilities": { "tools": true, "images": true, "parallel_tool_calls": true, "prompt_cache_key": false } },
           { "name": "profile/code", "display_name": "Code pipeline", "max_tokens": 32768,
             "capabilities": { "tools": true, "images": true, "parallel_tool_calls": true, "prompt_cache_key": false } },
-          { "name": "profile/plan", "display_name": "Plan (Opus 5.5 high, text only)", "max_tokens": 32768,
+          { "name": "profile/plan", "display_name": "Plan (Opus 5.5 high, no tools)", "max_tokens": 32768,
             "capabilities": { "tools": false, "images": true, "parallel_tool_calls": false, "prompt_cache_key": false } },
           { "name": "profile/sonnet-xhigh", "display_name": "Sonnet 5.5 xhigh (escalation)", "max_tokens": 32768,
             "capabilities": { "tools": true, "images": true, "parallel_tool_calls": true, "prompt_cache_key": false } }
@@ -77,13 +77,13 @@ For edit predictions, Zed can use the router's `/v1/completions` endpoint with m
 |---|---|
 | `auto` | Score the request and try configured candidates from its minimum route tier. |
 | `cycle` | Round-robin across providers; models are tried in order within each provider before moving on. Unreachable providers are skipped. |
-| `auto:local` | Restrict routing to LAN candidates (Ollama providers and legacy LAN tiers). |
+| `auto:local` | Restrict routing to LAN candidates, such as Ollama. |
 | `auto:cloud` | Start with configured cloud candidates. |
 | `profile/<name>` | Run a configured profile. |
-| `local/<model>`, `remote/<model>` | Pin an Ollama model through a legacy tier. |
+| `local/<model>`, `remote/<model>` | Force routing through the local or remote route. |
 | `<provider>.<model-or-alias>` | Pin a configured provider explicitly, e.g. `openai.luna`, `openrouter.luna`, or `anthropic.haiku`. |
 
-Declare aliases and optional model allowlists inside each `[[provider.definition]]`; the provider prefix disambiguates identical aliases. Enabled providers' qualified aliases and configured models are listed by `/v1/models`. `[global].cycling_models_order` accepts `<provider>.<model-or-alias>` selectors; bare model IDs remain OpenRouter shorthand. The selector order determines provider and model fallback order, while duplicate selectors weight which provider starts successive requests. All configured models for a provider stay together in the fallback chain; a provider outage skips its remaining models. For image requests, cloud providers use their `image_models` allowlist, while Ollama vision support is discovered per model.
+Declare aliases and optional model allowlists inside each `[[provider.definition]]`; the provider prefix disambiguates identical aliases. Enabled providers' qualified aliases and configured models are listed by `/v1/models`. `[global].cycling_models_order` accepts `<provider>.<model-or-alias>` selectors; bare model IDs select OpenRouter models. Selector order controls provider/model fallback order, and duplicate selectors weight which provider starts successive requests. A provider outage skips its remaining models. For image requests, cloud providers use their `image_models` allowlist, while Ollama vision support is discovered per model.
 
 Profiles in `config.example.toml`:
 
@@ -95,29 +95,40 @@ Profiles in `config.example.toml`:
 
 `config.example.toml` enables OpenRouter, which needs `OPENROUTER_API_KEY`, and disables Ollama by default; `config.cycle.example.toml` enables Ollama as a cycle provider. Enable Ollama in the main example for LAN routing. When its `models` list is omitted, installed models are ranked by local size; the persistent catalog refreshes at `router.ollama_catalog_refresh_seconds` (daily by default), and the first eligible model is preloaded using `router.ollama_startup_keep_alive` (`30m` by default). A slow Ollama model times out after its provider's `first_event_timeout_seconds` (30s by default, capped by `router.first_event_timeout_seconds`); in cycle mode, the remaining Ollama models are skipped after a timeout.
 
-Single-stage profiles put `provider`, `model`, and other stage settings directly on `[[profiles]]`; multi-stage pipelines use `[[profiles.stages]]` and run in order, passing successful output forward. Only the final stage streams to the client. Anthropic stages can set `effort`; use `tools = false` for stages that must not call tools. `tier` remains accepted for legacy profile configs.
+Single-stage profiles put `provider`, `model`, and stage settings directly on `[[profiles]]`; multi-stage pipelines use `[[profiles.stages]]` and run in order, passing successful output forward. Only the final stage streams to the client. Anthropic stages can set `effort`; use `tools = false` when a stage must not call tools.
 
 ## Routing behavior
 
-- The built-in scorer chooses a minimum route tier without an extra model call. Candidates are ordered by provider priority; OpenRouter models follow the order in that provider definition's `models` list, and failures advance to the next configured candidate. Legacy tier configs still try their listed models in order.
+- The built-in scorer chooses a minimum route tier without an extra model call. Candidates are ordered by provider priority; OpenRouter models follow the order in that provider definition's `models` list, and failures advance to the next configured candidate.
 - Tool calls stay on the backend that created them for follow-up turns. If a backend fails mid-tool exchange, the router converts the pending exchange to text before switching.
 - `/v1/router/status` reports configured models, health, circuit breakers, and recent routing decisions. Non-streaming responses include final `x-ai-router-*` route headers. Streaming responses send headers immediately, so the initial backend and tier are `routing` and `pending`.
 
 ## Configuration and privacy
 
-`config.example.toml` shows provider definitions before profiles; profile stages select a provider and model directly, without legacy routing tiers or `[cloud]` fallback sections. Each `[[provider.definition]]` owns its enablement, priority, backend, endpoint, credentials, and optional model/image allowlists. First-party OpenAI (`backend = "openai"`) and OpenAI-compatible endpoints (`backend = "openai_compat"`) use separate adapters. Legacy `[[tiers]]` and `[cloud]` settings remain supported; `[completion]` still selects a tier. `[global]` holds the global `deny_models` list. The router listens on `127.0.0.1:8787` by default; set `[server].auth_token` before exposing it on another interface.
+Start with `config.example.toml`; `config.cycle.example.toml` demonstrates cycling between Ollama and cloud providers. Provider definitions configure backends, credentials, model allowlists, and aliases. Profiles select a provider and model; `[global].deny_models` and `[global].cycling_models_order` control model eligibility and cycle order.
 
-The decision log stores the last user message in clear text; set `log_decisions = ""` to disable it. The optional disk response cache stores answers in clear text; set its `path = ""` to keep the cache in memory only.
+- The router listens on `127.0.0.1:8787` by default. Set `[server].auth_token` before binding to a non-local interface; without it, requests are unauthenticated.
+- Keep upstream keys out of shared config. Keys resolve in this order: `api_key` in config, `keys.<ENV_NAME>` in `~/.ai-router-rs/apikeys.toml`, then the environment variable.
+- `[router].log_decisions` writes the last user message in clear text. Set it to `""` to disable logging.
+- The optional disk cache stores responses in clear text. Set `[cache].path = ""` to use memory only.
+- `[server].reasoning_field` is `"citation"` (a random citation per response), `"reasoning"` (backend reasoning), or `"none"` (hide both). Citation and reasoning output includes provider/model attribution when available.
 
 ## Development
 
+Run the same checks used by CI:
+
 ```bash
-cargo fmt --check
-cargo test -p ai-router --test e2e
-cargo clippy --workspace --all-targets
+cargo xtask ci
+cargo xtask security
 ```
 
-The `router-model` crate provides `init`, `explain`, `review`, `fit`, and `eval` commands for the routing scorer. The `xtask` crate provides workspace CI and coverage commands.
+To run these checks automatically before pushing, enable the repository hook once per clone:
+
+```bash
+git config core.hooksPath .githooks
+```
+
+The `router-model` crate provides `init`, `explain`, `review`, `fit`, and `eval` commands for the routing scorer; `cargo xtask coverage` runs coverage checks.
 
 ## License
 
