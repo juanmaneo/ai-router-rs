@@ -37,11 +37,17 @@ max_stage_timeout_seconds = 120
 deny_models = ["claude-opus-5-5", "claude-sonnet-5-5"]
 # Provider-qualified selectors choose the preferred fallback order. Duplicate
 # entries weight which model leads successive requests; duplicates are removed per request.
-cycling_models_order = ["openrouter.luna", "openrouter.luna", "openrouter.haiku"]
+cycling_models_order = [
+  "openrouter.luna",
+  "openrouter.luna",
+  "openrouter.haiku",
+  "openrouter.hydrogen",
+  "openrouter.mistral-large-4",
+]
 
 [[provider.definition]]
 name = "ollama"
-enabled = false
+enabled = true
 priority = 10
 backend = "ollama"
 hosts = ["http://127.0.0.1:11434"]
@@ -52,13 +58,15 @@ enabled = true
 priority = 20
 backend = "openai_compat"
 api_key_env = "OPENROUTER_API_KEY"
-aliases = { luna = "openai/gpt-6-luna", haiku = "anthropic/claude-haiku-5.5", free = "openrouter/free", glm = "~z-ai/glm-flash-latest" }
+aliases = { luna = "openai/gpt-6-luna", haiku = "anthropic/claude-haiku-5.5", free = "openrouter/free", glm = "~z-ai/glm-flash-latest", hydrogen = "google/gemini-4-hydrogen", mistral-large-4 = "mistralai/mistral-large-4-0" }
 image_models = ["openai/gpt-6-luna", "anthropic/claude-haiku-5.5"]
 models = [
   "openrouter/free",
   "~z-ai/glm-flash-latest",
   "openai/gpt-6-luna",
   "anthropic/claude-haiku-5.5",
+  "google/gemini-4-hydrogen",
+  "mistralai/mistral-large-4-0",
 ]
 
 [[provider.definition]]
