@@ -161,6 +161,12 @@ pub struct RouterConfig {
     /// models can need tens of seconds to load, hence the generous default.
     #[serde(default = "d_first_event_timeout")]
     pub first_event_timeout_seconds: u64,
+    /// Refresh the persistent Ollama model catalog in the background. Zero means startup only.
+    #[serde(default = "d_ollama_catalog_refresh")]
+    pub ollama_catalog_refresh_seconds: u64,
+    /// Keep the startup-preloaded Ollama model resident for this long (`-1` means indefinitely).
+    #[serde(default = "d_ollama_startup_keep_alive")]
+    pub ollama_startup_keep_alive: String,
     #[serde(default)]
     pub timeout_estimator: TimeoutEstimatorConfig,
 }
@@ -177,6 +183,8 @@ impl Default for RouterConfig {
             sticky_ttl_seconds: d_sticky_ttl(),
             connect_timeout_seconds: d_connect_timeout(),
             first_event_timeout_seconds: d_first_event_timeout(),
+            ollama_catalog_refresh_seconds: d_ollama_catalog_refresh(),
+            ollama_startup_keep_alive: d_ollama_startup_keep_alive(),
             timeout_estimator: TimeoutEstimatorConfig::default(),
         }
     }
@@ -717,6 +725,12 @@ fn d_log() -> String {
 fn d_health_ttl() -> u64 {
     10
 }
+fn d_ollama_catalog_refresh() -> u64 {
+    86_400
+}
+fn d_ollama_startup_keep_alive() -> String {
+    "30m".into()
+}
 fn d_breaker_failures() -> u32 {
     3
 }
@@ -974,6 +988,9 @@ impl Config {
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.router.ollama_startup_keep_alive.trim().is_empty() {
+            return invalid("router.ollama_startup_keep_alive must not be empty");
+        }
         if self.server.listen.parse::<SocketAddr>().is_err() {
             return invalid(format!(
                 "server.listen `{}` is not a socket address like 127.0.0.1:8787",

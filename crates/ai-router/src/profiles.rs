@@ -649,7 +649,7 @@ impl App {
             c.keep_alive.clone(),
             c.num_gpu,
         );
-        tokio::spawn(async move { ollama.warm(&model, &keep, gpu).await });
+        tokio::spawn(async move { ollama.warm(&model, &keep, Some(gpu)).await });
     }
 }
 

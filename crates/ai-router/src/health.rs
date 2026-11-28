@@ -149,6 +149,12 @@ impl Health {
             .insert((host.to_owned(), model.to_owned()), caps);
     }
 
+    pub fn clear_caps_for_host(&self, host: &str) {
+        self.lock()
+            .caps
+            .retain(|(cached_host, _), _| cached_host != host);
+    }
+
     // ------------------------------------------------------------ network probe
 
     pub fn cached_net(&self, host: &str) -> Option<bool> {

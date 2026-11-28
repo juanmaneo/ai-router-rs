@@ -304,7 +304,8 @@ async fn the_autocomplete_model_is_reloaded_on_the_cpu_after_a_pipeline() {
     assert_eq!(warm["model"], "mellum:latest");
     assert_eq!(warm["keep_alive"], -1);
     assert_eq!(warm["options"]["num_gpu"], 0);
-    assert!(warm.get("prompt").is_none(), "a warm-up generates nothing");
+    assert_eq!(warm["prompt"], "", "a warm-up uses an empty prompt");
+    assert_eq!(warm["stream"], false);
 }
 
 #[tokio::test]

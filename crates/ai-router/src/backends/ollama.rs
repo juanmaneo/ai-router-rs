@@ -4,6 +4,7 @@
 
 use super::{BackendError, EventStream, ThinkSplitter, classify_http_error, from_reqwest, lines};
 use crate::ir::{Conversation, Role, ToolCall, new_tool_call_id};
+use crate::ollama_catalog::OllamaModelInfo;
 use crate::openai::{Event, FinishReason, Params, render_tools};
 use crate::{debug, warn};
 use futures_util::StreamExt;
@@ -77,6 +78,11 @@ impl Ollama {
     /// Models present on the host (health check).
     pub async fn tags(&self) -> Result<Vec<String>, BackendError> {
         Ok(model_names(&self.get_json("/api/tags").await?))
+    }
+
+    /// Installed model identity and size for persistent ranking.
+    pub async fn model_catalog(&self) -> Result<Vec<OllamaModelInfo>, BackendError> {
+        model_catalog(&self.get_json("/api/tags").await?)
     }
 
     /// Models currently loaded in memory (warm).
@@ -201,14 +207,17 @@ impl Ollama {
         ))
     }
 
-    /// Loads a model without generating (used to re-warm the autocomplete
-    /// model after a pipeline evicted it). Errors are only logged.
-    pub async fn warm(&self, model: &str, keep_alive: &str, num_gpu: u32) {
-        let body = json!({
+    /// Loads a model without generating. Errors are only logged.
+    pub async fn warm(&self, model: &str, keep_alive: &str, num_gpu: Option<u32>) {
+        let mut body = json!({
             "model": model,
+            "prompt": "",
+            "stream": false,
             "keep_alive": keep_alive_value(keep_alive),
-            "options": {"num_gpu": num_gpu},
         });
+        if let Some(num_gpu) = num_gpu {
+            body["options"] = json!({"num_gpu": num_gpu});
+        }
         match self
             .client
             .post(format!("{}/api/generate", self.base))
@@ -216,13 +225,45 @@ impl Ollama {
             .send()
             .await
         {
-            Ok(r) if r.status().is_success() => {
-                debug!("re-warmed {model} on {}", self.base)
-            }
+            Ok(r) if r.status().is_success() => match r.bytes().await {
+                Ok(_) => debug!("re-warmed {model} on {}", self.base),
+                Err(e) => warn!(
+                    "re-warm of {model} on {} failed while reading response: {e}",
+                    self.base
+                ),
+            },
             Ok(r) => warn!("re-warm of {model} failed: HTTP {}", r.status()),
             Err(e) => warn!("re-warm of {model} failed: {e}"),
         }
     }
+}
+
+fn model_catalog(v: &Value) -> Result<Vec<OllamaModelInfo>, BackendError> {
+    let models = v.get("models").and_then(Value::as_array).ok_or_else(|| {
+        BackendError::Stream("Ollama /api/tags response has no models array".into())
+    })?;
+    Ok(models
+        .iter()
+        .filter_map(|model| {
+            let name = model
+                .get("name")
+                .or_else(|| model.get("model"))?
+                .as_str()?
+                .to_owned();
+            Some(OllamaModelInfo {
+                name,
+                digest: model
+                    .get("digest")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                size: model
+                    .get("size")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default(),
+            })
+        })
+        .collect())
 }
 
 fn model_names(v: &Value) -> Vec<String> {
@@ -623,6 +664,19 @@ mod tests {
         Ollama::new(client, &one_shot(raw))
     }
 
+    #[test]
+    fn model_catalog_reads_identity_and_rejects_missing_models_array() {
+        let catalog = model_catalog(&json!({
+            "models": [{"name": "small:latest", "digest": "abc", "size": 123}]
+        }))
+        .unwrap();
+        assert_eq!(catalog.len(), 1);
+        assert_eq!(catalog[0].name, "small:latest");
+        assert_eq!(catalog[0].digest, "abc");
+        assert_eq!(catalog[0].size, 123);
+        assert!(model_catalog(&json!({})).is_err());
+    }
+
     #[tokio::test]
     async fn listing_models_reports_errors_by_kind() {
         let failed = host(&response(
@@ -722,11 +776,11 @@ mod tests {
     #[tokio::test]
     async fn a_failed_warm_up_is_logged_and_never_raised() {
         host(&response("500 Internal Server Error", "{}"))
-            .warm("m", "-1", 0)
+            .warm("m", "-1", None)
             .await;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         Ollama::new(client, "http://127.0.0.1:1")
-            .warm("m", "-1", 0)
+            .warm("m", "-1", None)
             .await;
     }
 

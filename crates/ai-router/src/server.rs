@@ -61,6 +61,7 @@ pub async fn run(
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("cannot bind {addr}"))?;
+    tokio::spawn(app.clone().run_ollama_background());
     info!("ai-router listening on http://{addr}  (OpenAI base URL: http://{addr}/v1)");
     // axum documents that this future never fails; the error type is only kept for its API.
     axum::serve(listener, build_router(app))

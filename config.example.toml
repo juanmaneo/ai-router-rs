@@ -33,6 +33,11 @@ sticky_ttl_seconds = 1800
 connect_timeout_seconds = 3
 # Allow enough time for slow cloud API first responses.
 first_event_timeout_seconds = 120
+# Refresh the persistent Ollama model snapshot in the background; 3600 = hourly,
+# 86400 = daily, and 0 = only at startup.
+ollama_catalog_refresh_seconds = 86400
+# Keep the fastest-starting installed model loaded for 30 minutes; use "-1" for forever.
+ollama_startup_keep_alive = "30m"
 
 [router.timeout_estimator]
 enabled = true

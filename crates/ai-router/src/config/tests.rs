@@ -266,6 +266,8 @@ fn minimal_config_gets_defaults() {
     let c = Config::from_toml_str(MIN).unwrap();
     assert_eq!(c.server.listen, "127.0.0.1:8787");
     assert_eq!(c.router.breaker_failures, 3);
+    assert_eq!(c.router.ollama_catalog_refresh_seconds, 86_400);
+    assert_eq!(c.router.ollama_startup_keep_alive, "30m");
     assert_eq!(c.server.reasoning_field, ReasoningField::Citation);
     assert!(c.profiles.is_empty() && c.completion.is_none());
 }

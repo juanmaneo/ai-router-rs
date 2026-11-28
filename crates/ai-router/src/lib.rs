@@ -12,6 +12,7 @@ pub mod health;
 pub mod ir;
 pub mod lang;
 pub mod log;
+pub mod ollama_catalog;
 pub mod openai;
 pub mod profiles;
 pub mod prompts;

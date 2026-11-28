@@ -18,6 +18,7 @@ use crate::config::{
 use crate::decisions::DecisionLog;
 use crate::health::{Health, month_index, now_unix};
 use crate::ir::{Conversation, ToolCall, ToolDef, new_tool_call_id};
+use crate::ollama_catalog::OllamaCatalog;
 use crate::openai::{Event, Params};
 use crate::profiles;
 use crate::render;
@@ -455,6 +456,7 @@ pub struct App {
     pub lan: reqwest::Client,
     pub cloud: reqwest::Client,
     pub health: Health,
+    pub ollama_catalog: OllamaCatalog,
     pub sticky: Sticky,
     pub log: DecisionLog,
     /// Picks the minimum tier of `auto` requests.
@@ -532,6 +534,7 @@ impl App {
                 Duration::from_secs(r.health_ttl_seconds),
                 Duration::from_secs(r.network_probe_ttl_seconds),
             ),
+            ollama_catalog: OllamaCatalog::open_default(),
             sticky: Sticky::new(Duration::from_secs(r.sticky_ttl_seconds)),
             log: DecisionLog::new(log_path),
             scorer: cfg.load_scorer()?,
@@ -552,14 +555,161 @@ impl App {
         crate::backends::llama_cpp::LlamaCpp::new(self.lan.clone(), url)
     }
 
-    /// Ollama `/api/tags` through the health cache.
+    /// Ollama model names from the short-lived health cache or persistent catalog.
     pub async fn ollama_tags(&self, host: &str) -> Result<Vec<String>, String> {
         if let Some(r) = self.health.cached_tags(host) {
             return r;
         }
-        let r = self.ollama(host).tags().await.map_err(|e| e.to_string());
-        self.health.store_tags(host, r.clone());
-        r
+        if let Some(names) = self.ollama_catalog.cached_names(host) {
+            self.health.store_tags(host, Ok(names.clone()));
+            return Ok(names);
+        }
+        self.refresh_ollama_catalog(host)
+            .await
+            .map(|(names, _)| names)
+    }
+
+    async fn refresh_ollama_catalog(&self, host: &str) -> Result<(Vec<String>, bool), String> {
+        let models = self
+            .ollama(host)
+            .model_catalog()
+            .await
+            .map_err(|error| error.to_string())?;
+        let (names, changed) = self.ollama_catalog.update(host, models);
+        if changed {
+            self.health.clear_caps_for_host(host);
+        }
+        self.health.store_tags(host, Ok(names.clone()));
+        Ok((names, changed))
+    }
+
+    /// Refreshes Ollama catalogs on startup and then at the configured cadence.
+    /// The cache is durable; unchanged snapshots keep the existing model order.
+    pub async fn run_ollama_background(self: Arc<Self>) {
+        let hosts = self.ollama_startup_hosts();
+        if hosts.is_empty() {
+            return;
+        }
+        self.refresh_ollama_hosts(&hosts, true).await;
+
+        let period = self.cfg.router.ollama_catalog_refresh_seconds;
+        if period == 0 {
+            return;
+        }
+        let period = Duration::from_secs(period);
+        let first_refresh = tokio::time::Instant::now() + period;
+        let mut interval = tokio::time::interval_at(first_refresh, period);
+        loop {
+            interval.tick().await;
+            self.refresh_ollama_hosts(&hosts, false).await;
+        }
+    }
+
+    fn ollama_startup_hosts(&self) -> Vec<(String, Vec<String>)> {
+        if !self.cfg.provider_enabled("ollama") {
+            return Vec::new();
+        }
+        let provider = self.cfg.provider("ollama");
+        let provider_hosts = provider.map(|p| p.hosts.as_slice()).unwrap_or_default();
+        let provider_models = provider.map(|p| p.models.as_slice()).unwrap_or_default();
+        let mut hosts: Vec<(String, Vec<String>)> = provider_hosts
+            .iter()
+            .map(|host| ((*host).clone(), provider_models.to_vec()))
+            .collect();
+
+        for tier in self
+            .cfg
+            .tiers
+            .iter()
+            .filter(|tier| tier.backend == BackendKind::Ollama)
+        {
+            let tier_hosts = if tier.hosts.is_empty() {
+                provider_hosts
+            } else {
+                tier.hosts.as_slice()
+            };
+            for host in tier_hosts {
+                let models = if tier.models.is_empty() {
+                    provider_models.to_vec()
+                } else {
+                    tier.models.clone()
+                };
+                if let Some((_, existing)) = hosts.iter_mut().find(|(known, _)| known == host) {
+                    if !models.is_empty() {
+                        *existing = models;
+                    }
+                } else {
+                    hosts.push((host.clone(), models));
+                }
+            }
+        }
+        hosts
+    }
+
+    async fn refresh_ollama_hosts(&self, hosts: &[(String, Vec<String>)], startup: bool) {
+        for (host, configured_models) in hosts {
+            match self.refresh_ollama_catalog(host).await {
+                Ok((installed, changed)) => {
+                    if !startup && !changed {
+                        continue;
+                    }
+                    info!(
+                        "Ollama model catalog {} on {host}: {} models{}",
+                        if changed { "updated" } else { "unchanged" },
+                        installed.len(),
+                        if startup { " (startup check)" } else { "" }
+                    );
+                    self.warm_first_ollama_model(host, configured_models, &installed)
+                        .await;
+                    for model in &installed {
+                        let _ = self.ollama_has_capability(host, model, "tools").await;
+                    }
+                }
+                Err(error) => debug!("Ollama startup catalog refresh failed for {host}: {error}"),
+            }
+        }
+    }
+
+    async fn warm_first_ollama_model(
+        &self,
+        host: &str,
+        configured_models: &[String],
+        installed: &[String],
+    ) {
+        let installed_set: HashSet<String> = installed
+            .iter()
+            .map(|model| ollama::normalize_model(model))
+            .collect();
+        let candidates: Vec<String> = if configured_models.is_empty() {
+            installed.to_vec()
+        } else {
+            configured_models
+                .iter()
+                .map(|model| ollama::normalize_model(model))
+                .filter(|model| installed_set.contains(model))
+                .collect()
+        };
+        let Some(model) = candidates
+            .into_iter()
+            .find(|model| self.cfg.model_allowed_for(BackendKind::Ollama, model))
+        else {
+            debug!("no allowed installed Ollama model to preload on {host}");
+            return;
+        };
+
+        if self.ollama(host).loaded().await.is_ok_and(|loaded| {
+            loaded
+                .iter()
+                .any(|name| ollama::normalize_model(name) == model)
+        }) {
+            info!("Ollama startup model already warm: {model} on {host}");
+            return;
+        }
+
+        info!("preloading Ollama model {model} on {host} in the background");
+        self.ollama(host)
+            .warm(&model, &self.cfg.router.ollama_startup_keep_alive, None)
+            .await;
     }
 
     /// Whether `model` on `host` can take tools: config override first, then
@@ -1120,17 +1270,27 @@ impl App {
                 )];
             }
         };
-        let installed: Vec<String> = if discover_all {
+        let installed_set: HashSet<String> = tags
+            .iter()
+            .map(|model| ollama::normalize_model(model))
+            .collect();
+        let candidates: Vec<String> = if discover_all {
             tags.into_iter()
-                .filter(|model| self.cfg.model_allowed_for(BackendKind::Ollama, model))
+                .map(|model| ollama::normalize_model(&model))
                 .collect()
         } else {
             wanted
                 .iter()
-                .map(|m| ollama::normalize_model(m))
-                .filter(|m| tags.contains(m))
+                .map(|model| ollama::normalize_model(model))
                 .collect()
         };
+        let installed: Vec<String> = candidates
+            .into_iter()
+            .filter(|model| {
+                installed_set.contains(model)
+                    && self.cfg.model_allowed_for(BackendKind::Ollama, model)
+            })
+            .collect();
         if installed.is_empty() {
             let t = Target::Ollama {
                 tier,
