@@ -1,6 +1,7 @@
 use super::*;
 
 const EXAMPLE: &str = include_str!("../../../../config.example.toml");
+const CYCLE_EXAMPLE: &str = include_str!("../../../../config.cycle.example.toml");
 
 fn err(text: &str) -> String {
     match Config::from_toml_str(text) {
@@ -16,6 +17,39 @@ backend = "ollama"
 hosts = ["http://127.0.0.1:11434"]
 models = ["m"]
 "#;
+
+#[test]
+fn cycle_example_enables_only_ollama_and_openrouter() {
+    let config =
+        Config::from_toml_str(CYCLE_EXAMPLE).expect("config.cycle.example.toml must stay valid");
+    assert!(config.providers.ollama && config.providers.openrouter);
+    assert!(!config.providers.openai);
+    assert!(!config.providers.openai_compat);
+    assert!(!config.providers.anthropic);
+    assert!(!config.providers.gemini);
+    assert!(!config.providers.mistral);
+    assert!(!config.providers.cortecs && !config.providers.zenmux && !config.providers.tensorx);
+    assert_eq!(
+        config.tier(Tier::Local).unwrap().models,
+        ["qwen3.6:35b-a3b"]
+    );
+    assert_eq!(
+        config
+            .cloud
+            .as_ref()
+            .unwrap()
+            .openrouter
+            .as_ref()
+            .unwrap()
+            .models,
+        [
+            "openrouter/free",
+            "~z-ai/glm-flash-latest",
+            "openai/gpt-6-luna",
+            "anthropic/claude-haiku-5.5"
+        ]
+    );
+}
 
 #[test]
 fn example_config_parses_and_matches_the_decisions() {

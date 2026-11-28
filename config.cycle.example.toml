@@ -1,0 +1,279 @@
+# ai-router example configuration. Copy to ~/.ai-router-rs/config.toml
+# (or pass --config). See the README for how routing works.
+#
+# Cycle-mode example: only Ollama and OpenRouter are enabled below.
+# `cycle` round-robins across local Ollama
+# (`qwen3.6:35b-a3b`) and OpenRouter (`openrouter/free`, `~z-ai/glm-flash-latest`,
+# `openai/gpt-6-luna`, `anthropic/claude-haiku-5.5`), falling back to the next on error.
+# Opus and Sonnet are available only through their explicit profiles below.
+
+[server]
+listen = "127.0.0.1:8787"
+# Optional bearer token. Unset = any bearer is accepted (Zed still wants a dummy key).
+# auth_token = "change-me"
+# Which JSON field carries backend reasoning to the client:
+# "reasoning_content" (default) | "reasoning" | "both" | "none" (hide it)
+reasoning_field = "reasoning_content"
+
+[router]
+# Scoring weights that pick the minimum tier for an `auto` request, in-process
+# (no model call). Unset = the built-in weights. `router-model init` writes them
+# out to edit, and `router-model fit` learns them from labelled requests.
+# weights = "~/.config/ai-router/weights.toml"
+# Decision log: JSONL, file mode 0600, stores the last user message in clear.
+# Doubles as training data. Set to "" to disable.
+log_decisions = "~/.local/share/ai-router/decisions.jsonl"
+health_ttl_seconds = 10
+breaker_failures = 3
+breaker_cooldown_seconds = 30
+network_probe_ttl_seconds = 30
+sticky_ttl_seconds = 1800
+connect_timeout_seconds = 3
+# Allow enough time for slow cloud API first responses.
+first_event_timeout_seconds = 120
+
+[router.timeout_estimator]
+enabled = true
+model = "gpt-6-luna"                  # or claude-haiku-5-5
+# This is a fixed hard deadline for the estimator itself, not a value it predicts.
+timeout_seconds = 10
+min_stage_timeout_seconds = 15
+max_stage_timeout_seconds = 120        # absolute per-stage cap; stage timeout_seconds can lower it
+
+# Coverage-goal requests alternate between the only configured models.
+# After this many below-100 coverage reports in tool output, advance one rung.
+[coverage]
+attempts_per_rung = 2
+[[coverage.ladder]]
+provider = "openai"
+model = "gpt-6-luna"
+[[coverage.ladder]]
+provider = "anthropic"
+model = "claude-haiku-5-5"
+# ---------------------------------------------------------------- tiers
+
+# This OpenAI tier is retained for the shared profile definitions, but the
+# provider is disabled below and will not be used in this example.
+[[tiers]]
+name = "cloud"
+backend = "openai"
+dialect = "openai"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+models = ["gpt-6-luna"]
+
+# OpenAI-compatible hosts, each disabled with [providers] <name> = false.
+# Uncomment the ones you use; every tier needs its own name.
+# [[tiers]]
+# name = "cortecs"
+# backend = "openai_compat"
+# base_url = "https://api.cortecs.ai/v1"
+# api_key_env = "CORTECS_API_KEY"
+# models = ["gpt-6-luna"]
+
+# [[tiers]]
+# name = "zenmux"
+# backend = "openai_compat"
+# base_url = "https://zenmux.ai/api/v1"
+# api_key_env = "ZENMUX_API_KEY"
+# models = ["gpt-6-luna"]
+
+# [[tiers]]
+# name = "tensorx"
+# backend = "openai_compat"
+# base_url = "https://api.tensorx.ai/v1"
+# api_key_env = "TENSORX_API_KEY"
+# models = ["gpt-6-luna"]
+
+# fallback: GPT-6 Luna -> Claude Haiku 5.5.
+[cloud.quota_fallback]
+backend = "anthropic"
+base_url = "https://api.anthropic.com/v1"
+api_key_env = "ANTHROPIC_API_KEY"
+dialect = "anthropic"
+models = ["claude-haiku-5-5"]
+effort = "medium"
+prompt_cache = "5m"
+
+# anthropic_tokens_per_month = 20000000   # optional router-side budget (in memory)
+
+# Provider switches and model allowlists for this example. Lower positive
+# priorities are preferred; ties keep existing order. Only Ollama and OpenRouter
+# are enabled; the other provider settings are explicit opt-outs.
+[providers]
+ollama = true
+ollama_priority = 100
+openai = false
+openai_priority = 100
+openai_compat = false
+openai_compat_priority = 100
+openrouter = true
+openrouter_priority = 100
+anthropic = false
+anthropic_priority = 100
+gemini = false
+gemini_priority = 100
+mistral = false
+mistral_priority = 100
+cortecs = false
+cortecs_priority = 100
+zenmux = false
+zenmux_priority = 100
+tensorx = false
+tensorx_priority = 100
+
+[providers.models]
+ollama = ["qwen3.6:35b-a3b"]
+openrouter = [
+  "openrouter/free",
+  "~z-ai/glm-flash-latest",
+  "openai/gpt-6-luna",
+  "anthropic/claude-haiku-5.5",
+]
+
+# `cycle` tries these OpenRouter models in order and advances on error.
+[cloud.openrouter]
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"
+models = [
+  "openrouter/free",
+  "~z-ai/glm-flash-latest",
+  "openai/gpt-6-luna",
+  "anthropic/claude-haiku-5.5",
+]
+
+# Local Ollama model used by `cycle` (Ollama itself must be running).
+[[tiers]]
+name = "local"
+backend = "ollama"
+hosts = ["http://127.0.0.1:11434"]
+models = ["qwen3.6:35b-a3b"]
+
+# ------------------------------------------------------- profiles / pipelines
+# A profile maps a kind of request (language and/or task) to an ordered list of
+# stages. Every stage runs in order and passes its output to the next. Profiles
+# can also be selected explicitly with the model id `profile/<name>`. OpenAI
+# stages use the official API unless [cloud.openai_fallback] overrides it.
+#
+# Selection: explicit id > task "docs" > language + task > normal routing.
+# Earlier stages are internal text steps; if the final stage is skipped, the last
+# successful stage's output is returned instead.
+# With tools in the request the last stage must be tool-capable (Ollama support
+# is checked via /api/show; supported cloud APIs are treated as tool-capable).
+#
+# input:    "request" | "previous" | "request+previous"
+# on_error: "fail" | "skip" (pass previous output on) | "fallback" (other Ollama models/tiers, then cloud)
+# guard:    "code_preserving" rejects output that loses code fences, changes size
+#           by more than 2x or unbalances brackets (use it on small cleanup models)
+# prompt:   "passthrough" (forward the conversation as is; first stage only), a
+#           key under [prompts], or one of draft/refine/cleanup/optimize/plan/docs.
+
+[[profiles]]
+name = "code"
+tasks = ["codegen"]
+
+  [[profiles.stages]]
+  name = "gpt6-luna-openai"
+  tier = "cloud"
+  provider = "openai"
+  model = "gpt-6-luna"
+  prompt = "refine"
+  input = "request"
+  timeout_seconds = 120
+  on_error = "skip"
+
+  [[profiles.stages]]
+  name = "haiku-final-review"
+  tier = "cloud"
+  provider = "anthropic"
+  model = "claude-haiku-5-5"
+  prompt = "refine"
+  input = "request+previous"
+  timeout_seconds = 120
+  on_error = "skip"
+
+
+[[profiles]]
+name = "chat"
+tasks = ["chat"]
+
+  [[profiles.stages]]
+  name = "main"
+  tier = "cloud"
+  provider = "anthropic"
+  model = "claude-haiku-5-5"
+  prompt = "passthrough"
+
+[[profiles]]
+name = "docs"
+tasks = ["docs"]
+
+  [[profiles.stages]]
+  name = "main"
+  tier = "cloud"
+  provider = "anthropic"
+  model = "claude-haiku-5-5"
+  prompt = "passthrough"
+
+# Explicit-only planning model.
+# ------------------------------------------------------------------ cache
+# Prompt/response cache in front of every model call (chat, pipeline stages,
+# autocomplete, local and cloud): a call identical to an earlier one (same model,
+# messages and sampling) is answered from here. Like any caching proxy it also
+# answers a client's "regenerate" with the same text. Memory: 8-way sets with the
+# LRU bit matrix of Hacker's Delight (2nd ed., 7-9). Disk: a lumen-flashkv copy
+# read back at startup. Remove the section to turn caching off.
+[cache]
+entries = 1024                     # rounded up to a power of two of 8-way sets
+ttl_seconds = 86400
+max_value_bytes = 65536            # larger answers are not cached
+path = "~/.local/share/ai-router/cache"   # "" = memory only
+
+# ----------------------------------------------------------------- prompts
+# Override or add stage prompts. Placeholders: {request} {previous} {language}
+# [prompts]
+# cleanup = "Only fix formatting and naming. Do not change behavior.\n\n{previous}"
+
+# Explicit-only planning model. It returns a plan and receives no tools.
+[[profiles]]
+name = "plan"
+
+  [[profiles.stages]]
+  name = "plan"
+  tier = "cloud"
+  provider = "anthropic"
+  model = "claude-opus-5-5"
+  effort = "high"
+  tools = false
+  prompt = "plan"
+  timeout_seconds = 120
+  on_error = "fail"
+
+# Explicit-only tests and security audit with Mistral. Needs MISTRAL_API_KEY.
+# On failure it moves to the [cloud.openrouter] list when that is configured.
+[[profiles]]
+name = "audit"
+
+  [[profiles.stages]]
+  name = "mistral-audit"
+  tier = "cloud"
+  provider = "mistral"
+  model = "mistral-code-latest"
+  prompt = "passthrough"
+  timeout_seconds = 120
+  on_error = "fallback"
+
+# Explicit-only escalation for a narrowly scoped unfinished implementation.
+# After this stage, return to `auto` for further work and review.
+[[profiles]]
+name = "sonnet-xhigh"
+
+  [[profiles.stages]]
+  name = "sonnet-assist"
+  tier = "cloud"
+  provider = "anthropic"
+  model = "claude-sonnet-5-5"
+  effort = "xhigh"
+  prompt = "passthrough"
+  timeout_seconds = 120
+  on_error = "fail"
