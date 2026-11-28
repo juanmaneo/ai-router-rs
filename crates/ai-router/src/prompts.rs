@@ -10,31 +10,41 @@ pub const PASSTHROUGH: &str = "passthrough";
 /// the day as a system message. This is the default stage prompt.
 pub const CITATION: &str = "citation";
 
-/// Where the citation pool comes from.
-pub const CITATION_SOURCE: &str = "https://www.brainyquote.com/topics/computers-quotes";
+const CITATIONS_TOML: &str = include_str!("../data/citations.toml");
 
-const QUOTES: &[&str] = &[
-    "\"Computers are useless. They can only give answers.\" — Pablo Picasso",
-    "\"Talk is cheap. Show me the code.\" — Linus Torvalds",
-    "\"Programs must be written for people to read, and only incidentally for machines to execute.\" — Harold Abelson",
-    "\"Simplicity is the soul of efficiency.\" — Austin Freeman",
-    "\"Before software should be reusable it should be usable.\" — Ralph Johnson",
-    "\"The best way to predict the future is to invent it.\" — Alan Kay",
-    "\"Most software today is very much like an Egyptian pyramid with millions of bricks piled on top of each other, no structural integrity, but just done by brute force and thousands of slaves.\" — Alan Kay",
-    "\"The most amazing achievement of the computer software industry is its continuing cancellation of the steady and staggering gains made by the computer hardware industry.\" — Henry Petroski",
-];
+#[derive(serde::Deserialize)]
+struct CitationFile {
+    quote: Vec<Citation>,
+}
+
+/// One quotation from `data/citations.toml`, with its attribution.
+#[derive(Debug, serde::Deserialize)]
+pub struct Citation {
+    pub text: String,
+    pub source: String,
+}
+
+/// The bundled citation pool. The source and license of each entry are
+/// documented at the top of `data/citations.toml`.
+pub fn citations() -> &'static [Citation] {
+    static POOL: std::sync::OnceLock<Vec<Citation>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        toml::from_str::<CitationFile>(CITATIONS_TOML)
+            .expect("data/citations.toml is valid")
+            .quote
+    })
+}
 
 /// The citation for the UTC day containing `unix_secs`.
-pub fn citation_at(unix_secs: u64) -> &'static str {
-    QUOTES[(unix_secs / 86_400) as usize % QUOTES.len()]
+pub fn citation_at(unix_secs: u64) -> &'static Citation {
+    let pool = citations();
+    &pool[(unix_secs / 86_400) as usize % pool.len()]
 }
 
 /// The citation shown to the user right now.
 pub fn citation_of_the_day() -> String {
-    format!(
-        "{} (Source: {CITATION_SOURCE})",
-        citation_at(crate::health::now_unix())
-    )
+    let c = citation_at(crate::health::now_unix());
+    format!("{} ({})", c.text, c.source)
 }
 
 pub fn default_template(key: &str) -> Option<&'static str> {
@@ -144,13 +154,21 @@ mod tests {
 
     #[test]
     fn citation_rotates_by_day_and_stays_in_bounds() {
-        for day in [0u64, 1, 7, 8, 365, 20_000] {
-            let q = citation_at(day * 86_400);
-            assert!(QUOTES.contains(&q));
+        assert!(citations().len() > 1);
+        for c in citations() {
+            assert!(!c.text.is_empty() && !c.source.is_empty());
         }
-        assert_eq!(citation_at(0), citation_at(86_399));
-        assert_ne!(citation_at(0), citation_at(86_400));
-        assert!(citation_of_the_day().contains(CITATION_SOURCE));
+        for day in [0u64, 1, 7, 8, 365, 20_000] {
+            let c = citation_at(day * 86_400);
+            assert!(citations().iter().any(|q| std::ptr::eq(q, c)));
+        }
+        assert!(std::ptr::eq(citation_at(0), citation_at(86_399)));
+        assert!(!std::ptr::eq(citation_at(0), citation_at(86_400)));
+        assert!(
+            citations()
+                .iter()
+                .any(|c| { citation_of_the_day() == format!("{} ({})", c.text, c.source) })
+        );
     }
 
     #[test]

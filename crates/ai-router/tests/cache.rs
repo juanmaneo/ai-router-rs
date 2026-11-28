@@ -126,7 +126,7 @@ async fn a_repeated_chat_is_replayed_with_its_reasoning_whatever_the_sampling() 
     assert_eq!(w.local.count("/api/chat"), 1);
     assert_eq!(second.sse_text("content"), first.sse_text("content"));
     let citation = second.sse_text("reasoning_content");
-    assert!(citation.contains("brainyquote.com/topics/computers-quotes"));
+    assert!(citation.contains(" ("), "{citation}");
     assert!(!citation.contains("pondering"));
     assert!(
         second.header("x-ai-router-reason").ends_with("; cache hit"),

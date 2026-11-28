@@ -1,0 +1,82 @@
+# Citation pool for the `citation` reasoning field (crates/ai-router/src/prompts.rs).
+# One entry is shown per UTC day, cycling through the pool.
+#
+# Each entry: `text` is the quotation, `source` is the attribution shown to the user.
+#
+# Entries come from two sources, each with its own license:
+#
+# 1. Ada Lovelace, "Notes" to "Sketch of the Analytical Engine invented by
+#    Charles Babbage" by L. F. Menabrea, translated by her (Taylor's Scientific
+#    Memoirs, vol. 3, 1843). Public domain (1843; the author died in 1852).
+#    Fetched 2026-11-28 from https://www.fourmilab.ch/babbage/sketch.html, a
+#    transcription of the 1843 text. Quotes are verbatim from that transcription.
+#
+# 2. Computing quotes from "Awesome IT Quotes" by Victor Laerte de Oliveira,
+#    https://github.com/victorlaerte/awesome-it-quotes, fetched 2026-11-28.
+#    License: CC0 1.0 Universal (public domain dedication). Quote text is kept
+#    as listed there. Attributions are the ones that compilation gives; they were
+#    not independently checked against primary sources.
+
+[[quote]]
+text = "The Analytical Engine has no pretensions whatever to originate anything. It can do whatever we know how to order it to perform."
+source = "Ada Lovelace, Note G, Sketch of the Analytical Engine (1843)"
+
+[[quote]]
+text = "the Analytical Engine weaves algebraical patterns just as the Jacquard-loom weaves flowers and leaves."
+source = "Ada Lovelace, Notes, Sketch of the Analytical Engine (1843)"
+
+[[quote]]
+text = "The Difference Engine is in its character exclusively synthetical, while the Analytical Engine is equally capable of analysis or of synthesis."
+source = "Ada Lovelace, Notes, Sketch of the Analytical Engine (1843)"
+
+[[quote]]
+text = "In fact the engine may be described as being the material expression of any indefinite function of any degree of generality and complexity."
+source = "Ada Lovelace, Note A, Sketch of the Analytical Engine (1843)"
+
+[[quote]]
+text = "It should be remembered also that the cards, when once made out for any formula, have all the generality of algebra, and include an infinite number of particular cases."
+source = "Ada Lovelace, Note D, Sketch of the Analytical Engine (1843)"
+
+[[quote]]
+text = "Any sufficiently advanced technology is equivalent to magic."
+source = "Arthur C. Clarke, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "Talk is cheap. Show me the code."
+source = "Linus Torvalds, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "Programs must be written for people to read, and only incidentally for machines to execute."
+source = "Harold Abelson, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "To iterate is human, to recurse divine."
+source = "Peter Deutsch, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "There are two ways of constructing a software design: One way is to make it so simple that there are obviously no deficiencies, and the other way is to make it so complicated that there are no obvious deficiencies. The first method is far more difficult."
+source = "Tony Hoare, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "Good code is its own best documentation. As you're about to add a comment, ask yourself, 'How can I improve the code so that this comment isn't needed?'"
+source = "Steve McConnell, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "One of my most productive days was throwing away 1000 lines of code."
+source = "Ken Thompson, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "The real danger is not that computers will begin to think like men, but that men will begin to think like computers."
+source = "Sydney J. Harris, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "C makes it easy to shoot yourself in the foot; C++ makes it harder, but when you do it blows your whole leg off."
+source = "Bjarne Stroustrup, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "Walking on water and developing software from a specification are easy if both are frozen."
+source = "Edward V. Berard, as listed in Awesome IT Quotes (CC0)"
+
+[[quote]]
+text = "It is easier to port a shell than a shell script."
+source = "Larry Wall, as listed in Awesome IT Quotes (CC0)"

@@ -725,7 +725,7 @@ pub(crate) mod tests {
         let reasoning = response["choices"][0]["message"]["reasoning_content"]
             .as_str()
             .unwrap_or_default();
-        assert!(reasoning.contains(crate::prompts::CITATION_SOURCE));
+        assert!(reasoning.contains(crate::prompts::citation_of_the_day().as_str()));
         assert!(!reasoning.contains("private thought"));
         assert_eq!(response["choices"][0]["message"]["content"], "answer");
 
@@ -735,7 +735,7 @@ pub(crate) mod tests {
             first["choices"][0]["delta"]["reasoning_content"]
                 .as_str()
                 .unwrap_or_default()
-                .contains(crate::prompts::CITATION_SOURCE)
+                .contains(crate::prompts::citation_of_the_day().as_str())
         );
         assert!(
             writer.chunk(&events[1]).unwrap()["choices"][0]["delta"]
