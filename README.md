@@ -95,7 +95,7 @@ Profile stages run in order, passing each successful result to the next. Only th
 
 ## Configuration and privacy
 
-`config.example.toml` documents tiers, fallbacks, profiles, timeouts, caching, and decision logging. The router listens on `127.0.0.1:8787` by default; set `[server].auth_token` before exposing it on another interface.
+`config.example.toml` documents tiers, fallbacks, profiles, timeouts, caching, and decision logging. First-party OpenAI (`backend = "openai"`) and generic OpenAI-compatible endpoints (`backend = "openai_compat"`) are separate adapters. The Cortecs, ZenMux, and TensorX examples use the compatible adapter; `[providers]` can disable each provider independently and `[providers.models]` can restrict allowed models per provider. The router listens on `127.0.0.1:8787` by default; set `[server].auth_token` before exposing it on another interface.
 
 The decision log stores the last user message in clear text; set `log_decisions = ""` to disable it. The optional disk response cache stores answers in clear text; set its `path = ""` to keep the cache in memory only.
 

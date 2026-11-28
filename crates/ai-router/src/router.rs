@@ -8,6 +8,7 @@ use crate::backends::compat::Compat;
 use crate::backends::gemini::{self, Gemini};
 use crate::backends::mistral::{self, Mistral};
 use crate::backends::ollama::{self, ChatOptions, Ollama};
+use crate::backends::openai::Openai;
 use crate::backends::{BackendError, EventStream, NativeOpts};
 use crate::cache::{Key, ResponseCache};
 use crate::classify;
@@ -388,6 +389,7 @@ struct Endpoint {
 /// A cloud call ready to be sent (and sent again for the one retry).
 enum Cloud {
     Compat(Compat, Value),
+    Openai(Openai, Value),
     Anthropic(Anthropic, Conversation),
     Gemini(Gemini, Conversation),
     Mistral(Mistral, Value),
@@ -397,6 +399,7 @@ impl Cloud {
     async fn open(&self, model: &str, params: &Params) -> Result<EventStream, BackendError> {
         match self {
             Cloud::Compat(c, body) => c.chat(body.clone()).await,
+            Cloud::Openai(o, body) => o.chat(body.clone()).await,
             Cloud::Anthropic(a, conv) => a.chat(model, conv, params).await,
             Cloud::Gemini(g, conv) => g.chat(model, conv, params).await,
             Cloud::Mistral(m, body) => m.chat(body.clone()).await,
@@ -590,20 +593,40 @@ impl App {
                         );
                         continue;
                     }
-                    let (target, endpoint) = self.openai_fallback_target(model);
-                    vec![(
-                        Some(target.clone()),
+                    let (target, endpoint) = self.openai_fallback_target(model.clone());
+                    let host = reqwest::Url::parse(&endpoint.base_url)
+                        .ok()
+                        .and_then(|url| url.host_str().map(str::to_owned));
+                    let allowed = self.cfg.provider_enabled(BackendKind::OpenaiCompat)
+                        && host.as_deref().is_none_or(|host| {
+                            self.cfg.compat_host_enabled(host)
+                                && self.cfg.compat_model_allowed(host, &model)
+                        });
+                    let result = if allowed {
                         self.try_target_with_endpoint(&target, use_conv, opts, &endpoint)
-                            .await,
-                    )]
+                            .await
+                    } else {
+                        Try::Skip {
+                            why: format!("provider/model `{model}` is disabled or not allowed"),
+                            unavailable: true,
+                        }
+                    };
+                    vec![(Some(target), result)]
                 }
                 Step::OpenRouter { model } => {
-                    let (target, endpoint) = self.openrouter_target(model);
-                    vec![(
-                        Some(target.clone()),
+                    let (target, endpoint) = self.openrouter_target(model.clone());
+                    let allowed = self.cfg.openrouter_enabled()
+                        && self.cfg.model_allowed("openrouter", &model);
+                    let result = if allowed {
                         self.try_target_with_endpoint(&target, use_conv, opts, &endpoint)
-                            .await,
-                    )]
+                            .await
+                    } else {
+                        Try::Skip {
+                            why: format!("OpenRouter model `{model}` is disabled or not allowed"),
+                            unavailable: true,
+                        }
+                    };
+                    vec![(Some(target), result)]
                 }
                 Step::QuotaFallback { model } => {
                     if !fallback_allowed {
@@ -613,8 +636,35 @@ impl App {
                         );
                         continue;
                     }
-                    let t = self.fallback_target(model);
-                    vec![(Some(t.clone()), self.try_target(&t, use_conv, opts).await)]
+                    let allowed = self
+                        .cfg
+                        .cloud
+                        .as_ref()
+                        .and_then(|cloud| cloud.quota_fallback.as_ref())
+                        .is_some_and(|fallback| {
+                            let host = reqwest::Url::parse(&fallback.base_url)
+                                .ok()
+                                .and_then(|url| url.host_str().map(str::to_owned));
+                            self.cfg.provider_enabled(fallback.backend)
+                                && self.cfg.model_allowed_for(fallback.backend, &model)
+                                && (fallback.backend != BackendKind::OpenaiCompat
+                                    || host.as_deref().is_none_or(|host| {
+                                        self.cfg.compat_host_enabled(host)
+                                            && self.cfg.compat_model_allowed(host, &model)
+                                    }))
+                        });
+                    let t = self.fallback_target(model.clone());
+                    let result = if allowed {
+                        self.try_target(&t, use_conv, opts).await
+                    } else {
+                        Try::Skip {
+                            why: format!(
+                                "quota-fallback model `{model}` is disabled or not allowed"
+                            ),
+                            unavailable: true,
+                        }
+                    };
+                    vec![(Some(t), result)]
                 }
                 Step::ProfileProvider { provider, model } => {
                     let (endpoint, label) = self.profile_endpoint(provider);
@@ -622,13 +672,28 @@ impl App {
                         tier: Tier::Cloud,
                         quota_fallback: provider == ProfileProvider::Anthropic,
                         provider: label,
-                        model,
+                        model: model.clone(),
                     };
-                    vec![(
-                        Some(target.clone()),
+                    let host = reqwest::Url::parse(&endpoint.base_url)
+                        .ok()
+                        .and_then(|url| url.host_str().map(str::to_owned));
+                    let allowed = self.cfg.profile_provider_enabled(provider)
+                        && self.cfg.profile_model_allowed(provider, &model)
+                        && (endpoint.kind != BackendKind::OpenaiCompat
+                            || host.as_deref().is_none_or(|host| {
+                                self.cfg.compat_host_enabled(host)
+                                    && self.cfg.compat_model_allowed(host, &model)
+                            }));
+                    let result = if allowed {
                         self.try_target_with_endpoint(&target, use_conv, opts, &endpoint)
-                            .await,
-                    )]
+                            .await
+                    } else {
+                        Try::Skip {
+                            why: format!("provider/model `{}` is disabled or not allowed", model),
+                            unavailable: true,
+                        }
+                    };
+                    vec![(Some(target), result)]
                 }
             };
             for (target, outcome) in tries {
@@ -697,11 +762,26 @@ impl App {
         if !self.cfg.provider_enabled(tc.backend) {
             return vec![];
         }
+        let compat_host = (tc.backend == BackendKind::OpenaiCompat)
+            .then_some(tc.base_url.as_deref())
+            .flatten()
+            .and_then(|url| reqwest::Url::parse(url).ok())
+            .and_then(|url| url.host_str().map(str::to_owned));
+        if let Some(host) = compat_host.as_deref()
+            && !self.cfg.compat_host_enabled(host)
+        {
+            return vec![];
+        }
         let wanted: Vec<String> = models
             .map(<[String]>::to_vec)
             .unwrap_or_else(|| tc.models.clone())
             .into_iter()
-            .filter(|m| self.cfg.model_allowed_for(tc.backend, m))
+            .filter(|m| {
+                self.cfg.model_allowed_for(tc.backend, m)
+                    && compat_host
+                        .as_deref()
+                        .is_none_or(|host| self.cfg.compat_model_allowed(host, m))
+            })
             .collect();
         match tc.backend {
             BackendKind::Ollama => {
@@ -1164,6 +1244,10 @@ impl App {
                     native.effort = Some(effort.clone());
                 }
                 let cloud = match ep.kind {
+                    BackendKind::Openai => Cloud::Openai(
+                        Openai::new(client, &ep.base_url, api_key),
+                        render::openai_body(ep.dialect, model, &c2, &opts.params, true),
+                    ),
                     BackendKind::Anthropic => Cloud::Anthropic(
                         Anthropic::new(client, &ep.base_url, api_key, native.clone(), artifacts),
                         self.artifacts.attach(anthropic::PROVIDER, &c2),
@@ -1247,19 +1331,25 @@ impl App {
                     .cloud
                     .as_ref()
                     .and_then(|c| c.openai_fallback.as_ref());
-                let (base_url, key_lit, key_env) = match fallback {
-                    Some(f) => (f.base_url.clone(), f.api_key.clone(), f.api_key_env.clone()),
+                let (base_url, key_lit, key_env, kind) = match fallback {
+                    Some(f) => (
+                        f.base_url.clone(),
+                        f.api_key.clone(),
+                        f.api_key_env.clone(),
+                        BackendKind::OpenaiCompat,
+                    ),
                     None => (
                         "https://api.openai.com/v1".to_owned(),
                         None,
                         Some("OPENAI_API_KEY".to_owned()),
+                        BackendKind::Openai,
                     ),
                 };
                 let label = strip_scheme(&base_url).to_owned();
                 let dialect = Dialect::for_openai_base_url(&base_url);
                 (
                     Endpoint {
-                        kind: BackendKind::Openai,
+                        kind,
                         base_url,
                         key_lit,
                         key_env,
@@ -1621,7 +1711,7 @@ fn provider_label(kind: BackendKind, dialect: Dialect, base_url: &str) -> String
         (BackendKind::Anthropic, _) | (_, Dialect::Anthropic) => anthropic::PROVIDER.into(),
         (BackendKind::Gemini, _) | (_, Dialect::Gemini) => gemini::PROVIDER.into(),
         (BackendKind::Mistral, _) => mistral::PROVIDER.into(),
-        (BackendKind::Openai, _) => "openai".into(),
+        (BackendKind::Openai, _) => crate::backends::openai::PROVIDER.into(),
         _ => strip_scheme(base_url).to_owned(),
     }
 }
@@ -2036,6 +2126,7 @@ mod tests {
         c.cloud.as_mut().unwrap().openai_fallback = None;
         let app = App::new(c).unwrap();
         let (endpoint, label) = app.profile_endpoint(ProfileProvider::Openai);
+        assert_eq!(endpoint.kind, BackendKind::Openai);
         assert_eq!(endpoint.base_url, "https://api.openai.com/v1");
         assert_eq!(endpoint.key_env.as_deref(), Some("OPENAI_API_KEY"));
         assert_eq!(label, "api.openai.com/v1");
@@ -2298,6 +2389,7 @@ mod tests {
     fn mistral_profile_provider_uses_the_mistral_endpoint() {
         let app = App::new(cfg()).unwrap();
         let (endpoint, label) = app.profile_endpoint(ProfileProvider::Mistral);
+        assert_eq!(endpoint.kind, BackendKind::Mistral);
         assert_eq!(endpoint.base_url, "https://api.mistral.ai/v1");
         assert_eq!(endpoint.key_env.as_deref(), Some("MISTRAL_API_KEY"));
         assert_eq!(label, "api.mistral.ai/v1");

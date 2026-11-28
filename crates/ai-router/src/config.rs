@@ -194,7 +194,7 @@ pub enum BackendKind {
     Anthropic,
     /// Gemini's own `streamGenerateContent`: thoughts and thought signatures.
     Gemini,
-    /// Mistral's OpenAI-compatible API, with `MISTRAL_API_KEY`.
+    /// Mistral's native streaming API, with `MISTRAL_API_KEY`.
     Mistral,
 }
 
@@ -379,7 +379,7 @@ pub enum OnError {
 pub enum ProfileProvider {
     Openai,
     Anthropic,
-    /// Mistral's OpenAI-compatible API, with `MISTRAL_API_KEY`.
+    /// Mistral's native API, with `MISTRAL_API_KEY`.
     Mistral,
 }
 
@@ -406,7 +406,7 @@ pub struct ProvidersConfig {
     pub zenmux: bool,
     #[serde(default = "d_true")]
     pub tensorx: bool,
-    /// Optional whitelist of model names/patterns per provider. Empty = all models allowed.
+    /// Optional whitelist of exact model IDs per provider. Empty = all models allowed.
     #[serde(default)]
     pub models: BTreeMap<String, Vec<String>>,
 }
@@ -723,15 +723,48 @@ impl Config {
     /// Check if an OpenAI-compatible host (Cortecs, ZenMux, TensorX) is enabled.
     pub fn compat_host_enabled(&self, host: &str) -> bool {
         let host = host.to_ascii_lowercase();
-        if host.contains("cortecs") {
-            self.providers.cortecs
-        } else if host.contains("zenmux") {
-            self.providers.zenmux
-        } else if host.contains("tensorx") {
-            self.providers.tensorx
-        } else {
-            self.providers.openai_compat
+        self.providers.openai_compat
+            && if host.contains("cortecs") {
+                self.providers.cortecs
+            } else if host.contains("zenmux") {
+                self.providers.zenmux
+            } else if host.contains("tensorx") {
+                self.providers.tensorx
+            } else {
+                true
+            }
+    }
+
+    /// Model whitelist check for an OpenAI-compatible host.
+    pub fn compat_model_allowed(&self, host: &str, model: &str) -> bool {
+        let host = host.to_ascii_lowercase();
+        self.model_allowed("openai_compat", model)
+            && if host.contains("cortecs") {
+                self.model_allowed("cortecs", model)
+            } else if host.contains("zenmux") {
+                self.model_allowed("zenmux", model)
+            } else if host.contains("tensorx") {
+                self.model_allowed("tensorx", model)
+            } else {
+                true
+            }
+    }
+
+    pub fn profile_provider_enabled(&self, provider: ProfileProvider) -> bool {
+        match provider {
+            ProfileProvider::Openai => self.providers.openai,
+            ProfileProvider::Anthropic => self.providers.anthropic,
+            ProfileProvider::Mistral => self.providers.mistral,
         }
+    }
+
+    pub fn profile_model_allowed(&self, provider: ProfileProvider, model: &str) -> bool {
+        let provider = match provider {
+            ProfileProvider::Openai => "openai",
+            ProfileProvider::Anthropic => "anthropic",
+            ProfileProvider::Mistral => "mistral",
+        };
+        self.model_allowed(provider, model)
     }
 
     /// Check if OpenRouter is enabled.
@@ -854,7 +887,7 @@ impl Config {
         if let Some(qf) = self.cloud.as_ref().and_then(|c| c.quota_fallback.as_ref()) {
             if qf.backend == BackendKind::Ollama {
                 return invalid(
-                    "cloud.quota_fallback.backend must be `gemini`, `anthropic` or `openai_compat`",
+                    "cloud.quota_fallback.backend must be a cloud backend (`openai`, `openai_compat`, `mistral`, `gemini` or `anthropic`)",
                 );
             }
             if !is_http_url(&qf.base_url) {
@@ -1176,9 +1209,8 @@ fn api_key_from_file(name: &str) -> Option<String> {
     }
 }
 
-fn model_matches(pattern: &str, model: &str) -> bool {
-    // Simple substring match; can be extended to regex or exact match later
-    model.contains(pattern) || pattern.contains(model)
+fn model_matches(allowed: &str, model: &str) -> bool {
+    allowed == model
 }
 
 /// [`resolve_secret`] with the environment lookup passed in, without reading

@@ -7,6 +7,7 @@ pub mod gemini;
 pub mod llama_cpp;
 pub mod mistral;
 pub mod ollama;
+pub mod openai;
 mod think;
 
 pub use think::ThinkSplitter;

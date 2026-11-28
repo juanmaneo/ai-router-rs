@@ -646,10 +646,7 @@ fn quota_fallback_is_an_https_cloud_endpoint_with_models() {
         )
     };
     let e = err(&q("").replace("openai_compat", "ollama"));
-    assert!(
-        e.contains("must be `gemini`, `anthropic` or `openai_compat`"),
-        "{e}"
-    );
+    assert!(e.contains("must be a cloud backend"), "{e}");
     let e = err(&q("").replace("https://g.example", "g.example"));
     assert!(e.contains("must start with http"), "{e}");
     let empty = format!(
@@ -743,6 +740,23 @@ fn completion_needs_a_model_and_configured_fallbacks() {
         "{MIN}\n[completion]\ntier=\"local\"\nmodel=\"m\"\nfallback_tiers=[\"remote\"]\n"
     ));
     assert!(e.contains("`remote` is not a configured tier"), "{e}");
+}
+
+#[test]
+fn provider_switches_and_host_specific_model_whitelists_work() {
+    let config = Config::from_toml_str(&format!(
+        "{MIN}\n[providers]\nopenai = false\nopenai_compat = true\ncortecs = false\nzenmux = true\ntensorx = true\n[providers.models]\nopenai = [\"gpt-6-luna\"]\nopenai_compat = [\"shared-model\", \"zen-model\", \"tensor-model\"]\nzenmux = [\"zen-model\"]\ntensorx = [\"tensor-model\"]\n"
+    ))
+    .unwrap();
+    assert!(!config.providers.openai);
+    assert!(!config.compat_host_enabled("api.cortecs.ai"));
+    assert!(config.compat_host_enabled("zenmux.ai"));
+    assert!(config.compat_host_enabled("api.tensorx.ai"));
+    assert!(config.compat_model_allowed("zenmux.ai", "zen-model"));
+    assert!(!config.compat_model_allowed("zenmux.ai", "zen-model-v2"));
+    assert!(!config.compat_model_allowed("zenmux.ai", "other-model"));
+    assert!(config.compat_model_allowed("api.tensorx.ai", "tensor-model"));
+    assert!(!config.compat_model_allowed("api.tensorx.ai", "shared-model"));
 }
 
 #[test]
