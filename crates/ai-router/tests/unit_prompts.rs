@@ -110,7 +110,7 @@ fn french_proverbs_are_kept_in_french() {
 }
 
 #[test]
-fn buddhist_and_taoist_passages_have_precise_attributions() {
+fn buddhist_and_taoist_passages_are_in_the_general_citation_pool() {
     let cited_passages = [
         (
             "follow that wise man; it will be better, not worse, for those who follow him.",
@@ -136,10 +136,16 @@ fn buddhist_and_taoist_passages_have_precise_attributions() {
 
     for (text_fragment, source_fragment) in cited_passages {
         assert!(
-            haiku().iter().any(|entry| {
+            citations().iter().any(|entry| {
                 entry.text.contains(text_fragment) && entry.source.contains(source_fragment)
             }),
             "missing sourced passage: {text_fragment}"
+        );
+        assert!(
+            !haiku()
+                .iter()
+                .any(|entry| entry.text.contains(text_fragment)),
+            "non-haiku passage incorrectly placed in haiku pool: {text_fragment}"
         );
     }
 }

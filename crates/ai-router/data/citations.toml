@@ -29,6 +29,14 @@
 #    customary French forms only; the site's English renderings were not copied.
 #    The page reserves rights to its compilation, and these entries are not
 #    represented as licensed site content.
+#
+# 5. Buddhist passages are from verses 65, 76, and 103 of the Dhammapada,
+#    translated by Friedrich Max Müller and published in 1881:
+#    https://en.wikisource.org/wiki/Dhammapada_(Muller). Taoist passages are from
+#    chapters 27 and 33 of the Tâo Teh King, translated by James Legge and published
+#    in 1891: https://en.wikisource.org/wiki/T%C3%A2o_Teh_King. The latter text is
+#    traditionally attributed to Laozi, though authorship is uncertain. Wikisource
+#    identifies both historical translations as public domain worldwide.
 
 [[quote]]
 text = "The Analytical Engine has no pretensions whatever to originate anything. It can do whatever we know how to order it to perform."
@@ -217,3 +225,23 @@ source = "Traditional French proverb, listed by World of Proverbs"
 [[quote]]
 text = "Qui trop embrasse mal étreint."
 source = "Traditional French proverb, listed by World of Proverbs"
+
+[[quote]]
+text = "If you see an intelligent man who tells you where true treasures are to be found, who shows what is to be avoided, and administers reproofs, follow that wise man; it will be better, not worse, for those who follow him."
+source = "Dhammapada 76, translated by F. Max Müller (1881); public domain"
+
+[[quote]]
+text = "If one man conquer in battle a thousand times thousand men, and if another conquer himself, he is the greatest of conquerors."
+source = "Dhammapada 103, translated by F. Max Müller (1881); public domain"
+
+[[quote]]
+text = "If an intelligent man be associated for one minute only with a wise man, he will soon perceive the truth, as the tongue perceives the taste of soup."
+source = "Dhammapada 65, translated by F. Max Müller (1881); public domain"
+
+[[quote]]
+text = "He who knows other men is discerning; he who knows himself is intelligent. He who overcomes others is strong; he who overcomes himself is mighty."
+source = "Tâo Teh King 33, traditionally attributed to Laozi; translated by James Legge (1891), public domain"
+
+[[quote]]
+text = "The man of skill is a master (to be looked up to) by him who has not the skill; and he who has not the skill is the helper of the reputation of him who has the skill."
+source = "Tâo Teh King 27, traditionally attributed to Laozi; translated by James Legge (1891), public domain"
