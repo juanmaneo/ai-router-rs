@@ -99,6 +99,10 @@ pub enum TimeoutEstimatorModel {
     Haiku55,
     #[serde(rename = "nemotron-3.5-lightning:latest")]
     Nemotron35Lightning,
+    #[serde(rename = "openrouter.luna")]
+    OpenRouterLuna,
+    #[serde(rename = "openrouter.haiku")]
+    OpenRouterHaiku,
 }
 
 impl TimeoutEstimatorModel {
@@ -107,6 +111,8 @@ impl TimeoutEstimatorModel {
             Self::Gpt6Luna => "gpt-6-luna",
             Self::Haiku55 => "claude-haiku-5-5",
             Self::Nemotron35Lightning => "nemotron-3.5-lightning:latest",
+            Self::OpenRouterLuna => "openai/gpt-6-luna",
+            Self::OpenRouterHaiku => "anthropic/claude-haiku-5.5",
         }
     }
 }
@@ -488,6 +494,9 @@ impl ProviderDefinition {
 pub struct GlobalConfig {
     #[serde(default)]
     pub deny_models: Vec<String>,
+    /// Ordered OpenRouter models for cycle mode. Repeated entries weight which model leads requests.
+    #[serde(default, alias = "cyling_models_order")]
+    pub cycling_models_order: Vec<String>,
 }
 
 /// The `[[provider.definition]]` list: every provider, built-in or not, is
@@ -1071,6 +1080,29 @@ impl Config {
                 }
             }
         }
+        if !self.global.cycling_models_order.is_empty() {
+            let Some(openrouter) = self
+                .provider("openrouter")
+                .filter(|provider| provider.enabled)
+            else {
+                return invalid(
+                    "global.cycling_models_order requires an enabled OpenRouter provider",
+                );
+            };
+            for selector in &self.global.cycling_models_order {
+                let alias = selector.strip_prefix("openrouter.").unwrap_or(selector);
+                let Some(model) = openrouter.resolve_model(alias) else {
+                    return invalid(format!(
+                        "global.cycling_models_order entry `{selector}` is not an allowed OpenRouter model or alias"
+                    ));
+                };
+                if !self.model_allowed("openrouter", &model) {
+                    return invalid(format!(
+                        "global.cycling_models_order entry `{selector}` is denied by configuration"
+                    ));
+                }
+            }
+        }
         if self.coverage.attempts_per_rung == 0 {
             return invalid("coverage.attempts_per_rung must be positive");
         }
@@ -1123,6 +1155,23 @@ impl Config {
                 return invalid(
                     "router.timeout_estimator.model = `nemotron-3.5-lightning:latest` requires an Ollama local tier",
                 );
+            }
+            TimeoutEstimatorModel::OpenRouterLuna | TimeoutEstimatorModel::OpenRouterHaiku => {
+                let model = estimator.model.model_id();
+                if self
+                    .provider("openrouter")
+                    .filter(|provider| provider.enabled)
+                    .and_then(|provider| provider.resolve_model(model))
+                    .is_none_or(|resolved| !self.model_allowed("openrouter", &resolved))
+                {
+                    return invalid(format!(
+                        "router.timeout_estimator.model = `{}` requires an enabled OpenRouter model",
+                        match estimator.model {
+                            TimeoutEstimatorModel::OpenRouterLuna => "openrouter.luna",
+                            _ => "openrouter.haiku",
+                        }
+                    ));
+                }
             }
             _ => {}
         }

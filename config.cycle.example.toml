@@ -1,7 +1,7 @@
-# Minimal cycle-mode configuration. Only installed Ollama models and the
-# configured OpenRouter list are candidates; failures advance to the next model.
-# `[[provider.definition]]` is the common provider format for every backend.
-# Select a provider-local alias as `<provider>.<alias>` to avoid ambiguous IDs.
+# OpenRouter-only cycle-mode configuration.
+# Failures advance through the configured OpenRouter models. `[[provider.definition]]`
+# is the common provider format for every backend; aliases are selected as
+# `<provider>.<alias>`.
 
 [server]
 listen = "127.0.0.1:8787"
@@ -28,18 +28,20 @@ first_event_timeout_seconds = 120
 
 [router.timeout_estimator]
 enabled = true
-model = "gpt-6-luna"                  # or claude-haiku-5-5
-# This is a fixed hard deadline for the estimator itself, not a value it predicts.
+model = "openrouter.luna" # or openrouter.haiku
 timeout_seconds = 10
 min_stage_timeout_seconds = 15
-max_stage_timeout_seconds = 120        # absolute per-stage cap; stage timeout_seconds can lower it
+max_stage_timeout_seconds = 120
 
 [global]
 deny_models = ["claude-opus-5-5", "claude-sonnet-5-5"]
+# Duplicate entries weight which model leads successive requests; duplicate
+# fallbacks are removed within a single request.
+cycling_models_order = ["openrouter.luna", "openrouter.luna", "openrouter.haiku"]
 
 [[provider.definition]]
 name = "ollama"
-enabled = true
+enabled = false
 priority = 10
 backend = "ollama"
 hosts = ["http://127.0.0.1:11434"]
@@ -50,8 +52,8 @@ enabled = true
 priority = 20
 backend = "openai_compat"
 api_key_env = "OPENROUTER_API_KEY"
+aliases = { luna = "openai/gpt-6-luna", haiku = "anthropic/claude-haiku-5.5", free = "openrouter/free", glm = "~z-ai/glm-flash-latest" }
 image_models = ["openai/gpt-6-luna", "anthropic/claude-haiku-5.5"]
-aliases = { luna = "openai/gpt-6-luna", haiku = "anthropic/claude-haiku-5.5" }
 models = [
   "openrouter/free",
   "~z-ai/glm-flash-latest",
@@ -95,9 +97,9 @@ base_url = "https://api.studio.nebius.com/v1/"
 api_key_env = "NEBIUS_API_KEY"
 models = ["<model-id-from-Nebius-catalog>"]
 
-
 [cache]
-entries = 1024                     # rounded up to a power of two of 8-way sets
+entries = 1024
+# rounded up to a power of two of 8-way sets
 ttl_seconds = 86400
-max_value_bytes = 65536            # larger answers are not cached
-path = "~/.local/share/ai-router/cache"   # "" = memory only
+max_value_bytes = 65536
+path = "~/.local/share/ai-router/cache" # "" = memory only

@@ -376,6 +376,11 @@ fn fmt_secs(d: Duration) -> String {
 fn timeout_estimator_steps(cfg: &Config) -> Vec<Step> {
     let model = cfg.router.timeout_estimator.model;
     let tier = match model {
+        TimeoutEstimatorModel::OpenRouterLuna | TimeoutEstimatorModel::OpenRouterHaiku => {
+            return vec![Step::OpenRouter {
+                model: model.model_id().into(),
+            }];
+        }
         TimeoutEstimatorModel::Gpt6Luna => {
             return vec![Step::ProfileProvider {
                 provider: crate::config::ProfileProvider::Openai,
@@ -1179,6 +1184,13 @@ mod tests {
             timeout_estimator_steps(&c).as_slice(),
             [Step::ProfileProvider { model, .. }] if model == "gpt-6-luna"
         ));
+        c.router.timeout_estimator.model = TimeoutEstimatorModel::OpenRouterLuna;
+        assert_eq!(
+            timeout_estimator_steps(&c),
+            [Step::OpenRouter {
+                model: "openai/gpt-6-luna".into(),
+            }]
+        );
         c.router.timeout_estimator.model = TimeoutEstimatorModel::Haiku55;
         assert_eq!(
             timeout_estimator_steps(&c),

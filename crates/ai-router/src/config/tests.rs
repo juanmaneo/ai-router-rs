@@ -19,10 +19,10 @@ models = ["m"]
 "#;
 
 #[test]
-fn cycle_example_enables_only_ollama_and_openrouter() {
+fn cycle_example_enables_only_openrouter_and_uses_alias_order() {
     let config =
         Config::from_toml_str(CYCLE_EXAMPLE).expect("config.cycle.example.toml must stay valid");
-    assert!(config.provider_enabled("ollama") && config.openrouter_enabled());
+    assert!(!config.provider_enabled("ollama") && config.openrouter_enabled());
     for provider in ["openai", "anthropic", "gemini", "mistral", "nebius"] {
         assert!(!config.provider_enabled(provider));
     }
@@ -36,10 +36,20 @@ fn cycle_example_enables_only_ollama_and_openrouter() {
         ["http://127.0.0.1:11434"]
     );
     assert!(config.provider("ollama").unwrap().models.is_empty());
+    assert_eq!(
+        config.global.cycling_models_order,
+        ["openrouter.luna", "openrouter.luna", "openrouter.haiku"]
+    );
+    assert_eq!(
+        config.router.timeout_estimator.model,
+        TimeoutEstimatorModel::OpenRouterLuna
+    );
     let with_local_tier =
         format!("{CYCLE_EXAMPLE}\n[[tiers]]\nname = \"local\"\nbackend = \"ollama\"\n");
     Config::from_toml_str(&with_local_tier)
         .expect("the local tier inherits its hosts from provider.definition");
+    let typo_key = CYCLE_EXAMPLE.replace("cycling_models_order", "cyling_models_order");
+    Config::from_toml_str(&typo_key).expect("the earlier misspelled key remains accepted");
     assert_eq!(
         config.provider("openrouter").unwrap().models,
         [
