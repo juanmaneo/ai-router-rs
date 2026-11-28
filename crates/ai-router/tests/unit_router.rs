@@ -1606,6 +1606,52 @@ async fn cycle_loop_fallback_uses_provider_priority_then_configured_model_order(
 }
 
 #[tokio::test]
+async fn cycle_wrap_skips_the_active_model_among_individual_ollama_steps() {
+    let app = App::new(cfg()).unwrap();
+    let active = Target::Ollama {
+        tier: Tier::Local,
+        host: "http://127.0.0.1:11434".into(),
+        model: "active".into(),
+    };
+    let steps = vec![
+        Step::Tier {
+            tier: Tier::Local,
+            models: Some(vec!["first".into()]),
+        },
+        Step::Tier {
+            tier: Tier::Local,
+            models: Some(vec!["active".into()]),
+        },
+        Step::OpenRouter {
+            model: "later-provider-model".into(),
+        },
+        Step::Tier {
+            tier: Tier::Local,
+            models: Some(vec!["later-ollama-model".into()]),
+        },
+    ];
+
+    let wrapped = app.advance_cycle_chain_after_target(steps, &active).await;
+
+    assert_eq!(
+        wrapped,
+        [
+            Step::OpenRouter {
+                model: "later-provider-model".into()
+            },
+            Step::Tier {
+                tier: Tier::Local,
+                models: Some(vec!["later-ollama-model".into()]),
+            },
+            Step::Tier {
+                tier: Tier::Local,
+                models: Some(vec!["first".into()]),
+            },
+        ]
+    );
+}
+
+#[tokio::test]
 async fn a_cloud_target_without_an_endpoint_is_skipped_without_panicking() {
     let mut config = cfg();
     config.tiers.retain(|tier| tier.name != Tier::Cloud);

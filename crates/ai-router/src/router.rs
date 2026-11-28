@@ -2071,21 +2071,23 @@ impl App {
                     }
                     Target::Compat { .. } => model == active_model,
                 });
-                if let Some(position) = model_position {
-                    let earlier: Vec<_> = candidates.iter().take(position).cloned().collect();
-                    if !earlier.is_empty() {
-                        prefix.push(Step::Tier {
-                            tier: *tier,
-                            models: Some(earlier),
-                        });
-                    }
-                    let remaining: Vec<_> = candidates.into_iter().skip(position + 1).collect();
-                    if !remaining.is_empty() {
-                        advanced.push(Step::Tier {
-                            tier: *tier,
-                            models: Some(remaining),
-                        });
-                    }
+                let Some(position) = model_position else {
+                    prefix.push(step);
+                    continue;
+                };
+                let earlier: Vec<_> = candidates.iter().take(position).cloned().collect();
+                if !earlier.is_empty() {
+                    prefix.push(Step::Tier {
+                        tier: *tier,
+                        models: Some(earlier),
+                    });
+                }
+                let remaining: Vec<_> = candidates.into_iter().skip(position + 1).collect();
+                if !remaining.is_empty() {
+                    advanced.push(Step::Tier {
+                        tier: *tier,
+                        models: Some(remaining),
+                    });
                 }
                 found = true;
             } else if self.step_matches_target(&step, active) {
