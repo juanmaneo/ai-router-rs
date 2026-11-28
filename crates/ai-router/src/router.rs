@@ -1034,7 +1034,12 @@ impl App {
                     with_tools: needs_tools,
                 };
                 let ollama = self.ollama(host);
-                let r = start(self.first_event_timeout(), ollama.chat(conv, &chat)).await;
+                let timeout = if t.model().starts_with("qwen") {
+                    self.first_event_timeout().min(Duration::from_secs(30))
+                } else {
+                    self.first_event_timeout()
+                };
+                let r = start(timeout, ollama.chat(conv, &chat)).await;
                 self.finish_try(t, r, self.cfg.router.breaker_failures, record)
             }
             Target::Compat {
