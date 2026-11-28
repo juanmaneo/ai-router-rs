@@ -1,11 +1,11 @@
 [package]
 name = "router-model"
-description = "Fits, evaluates and exports the ai-router scoring weights (linear model, Candle on CPU)"
+description = "Fits, evaluates and exports the ai-router scoring weights (linear model, CPU)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-# Candle pulls in `zip`, which needs 1.88. The server (1.85) does not depend on it.
+
 rust-version = "1.88"
 
 [lints]
@@ -20,8 +20,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-candle-core = "0.11.1"
-candle-nn = "0.11.1"
+safetensors = "0.8"
 clap.workspace = true
 router-shared.workspace = true
 serde.workspace = true

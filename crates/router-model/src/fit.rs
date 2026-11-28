@@ -1,25 +1,17 @@
-//! Fits the per-tier weights with Candle (CPU): multinomial logistic
+//! Fits the per-tier weights on CPU: multinomial logistic
 //! regression over the scorer's 0/1 features, pulled towards the starting
 //! weights so that a few examples nudge the scorer instead of replacing it
 //! Thresholds and keywords are not fitted; edit them by hand.
 
 use crate::data::Example;
 use anyhow::Result;
-use candle_core::{Device, Tensor, Var};
-use candle_nn::{AdamW, Optimizer, ParamsAdamW};
 use router_shared::Tier;
 use router_shared::scorer::{N_FEATURES, Scorer, TierWeights, Weights};
-use std::collections::HashMap;
+use safetensors::tensor::{Dtype, TensorView, serialize_to_file};
 use std::path::Path;
 
 /// Bias plus the features.
 const COLS: usize = N_FEATURES + 1;
-
-/// Every tensor in this module is built on the CPU with a shape fixed by construction (the
-/// examples are non-empty, labels are tier indices below 3). Candle can only reject one of
-/// them through a bug in this file, not through any input, so such failures panic instead of
-/// travelling up as errors that no input can produce.
-const SHAPES: &str = "candle rejected a tensor whose shape is fixed by construction";
 
 #[derive(Debug, Clone)]
 pub struct FitOptions {
@@ -84,52 +76,78 @@ fn from_matrix(start: &Weights, m: &[f32]) -> Weights {
     w
 }
 
+fn loss_and_gradient(
+    x: &[f32],
+    labels: &[u32],
+    weights: &[f32],
+    initial: &[f32],
+    prior: f64,
+) -> (f32, Vec<f32>) {
+    let mut loss = 0.0f64;
+    let mut gradient = vec![0.0f64; COLS * 3];
+    for (row, label) in x.as_chunks::<COLS>().0.iter().zip(labels) {
+        let mut logits = [0.0f64; 3];
+        for (col, feature) in row.iter().enumerate() {
+            for (tier, logit) in logits.iter_mut().enumerate() {
+                *logit += f64::from(*feature) * f64::from(weights[col * 3 + tier]);
+            }
+        }
+        let max_logit = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let mut probabilities = logits.map(|value| (value - max_logit).exp());
+        let normalizer: f64 = probabilities.iter().sum();
+        for probability in &mut probabilities {
+            *probability /= normalizer;
+        }
+        loss += (max_logit + normalizer.ln()) - logits[*label as usize];
+        for (col, feature) in row.iter().enumerate() {
+            for (tier, probability) in probabilities.iter().enumerate() {
+                let error = probability - f64::from(*label as usize == tier);
+                gradient[col * 3 + tier] += f64::from(*feature) * error / labels.len() as f64;
+            }
+        }
+    }
+    loss /= labels.len() as f64;
+    for (index, (weight, start)) in weights.iter().zip(initial).enumerate() {
+        let drift = f64::from(*weight - *start);
+        loss += prior * drift * drift;
+        gradient[index] += 2.0 * prior * drift;
+    }
+    (
+        loss as f32,
+        gradient.into_iter().map(|g| g as f32).collect(),
+    )
+}
+
 pub fn fit(
     start: &Scorer,
     examples: &[&Example],
     opts: &FitOptions,
 ) -> Result<(Weights, FitReport)> {
     anyhow::ensure!(!examples.is_empty(), "no examples to fit");
-    let dev = Device::Cpu;
-    let n = examples.len();
-    let x = Tensor::from_vec(design(start, examples), (n, COLS), &dev).expect(SHAPES);
+    let x = design(start, examples);
     let labels: Vec<u32> = examples.iter().map(|e| e.label as u32).collect();
-    let y = Tensor::from_vec(labels, n, &dev).expect(SHAPES);
-    let w0 = Tensor::from_vec(to_matrix(start.weights()), (COLS, 3), &dev).expect(SHAPES);
-    let w = Var::from_tensor(&w0).expect(SHAPES);
+    let initial = to_matrix(start.weights());
+    let mut weights = initial.clone();
+    let mut first_moment = vec![0.0f32; weights.len()];
+    let mut second_moment = vec![0.0f32; weights.len()];
+    let (loss_before, _) = loss_and_gradient(&x, &labels, &weights, &initial, opts.prior);
 
-    let loss_of = |w: &Tensor| -> Tensor {
-        let ce = candle_nn::loss::cross_entropy(&x.matmul(w).expect(SHAPES), &y).expect(SHAPES);
-        let prior = (w - &w0)
-            .and_then(|drift| drift.sqr())
-            .and_then(|squares| squares.sum_all())
-            .and_then(|sum| sum.affine(opts.prior, 0.0))
-            .expect(SHAPES);
-        (ce + prior).expect(SHAPES)
-    };
-    let scalar = |loss: Tensor| loss.to_scalar::<f32>().expect(SHAPES);
-
-    let loss_before = scalar(loss_of(w.as_tensor()));
-    let mut opt = AdamW::new(
-        vec![w.clone()],
-        ParamsAdamW {
-            lr: opts.learning_rate,
-            weight_decay: 0.0,
-            ..Default::default()
-        },
-    )
-    .expect(SHAPES);
-    for _ in 0..opts.steps {
-        opt.backward_step(&loss_of(w.as_tensor())).expect(SHAPES);
+    for step in 1..=opts.steps {
+        let (_, gradient) = loss_and_gradient(&x, &labels, &weights, &initial, opts.prior);
+        let correction1 = 1.0 - 0.9f64.powf(step as f64);
+        let correction2 = 1.0 - 0.999f64.powf(step as f64);
+        for index in 0..weights.len() {
+            first_moment[index] = 0.9 * first_moment[index] + 0.1 * gradient[index];
+            second_moment[index] =
+                0.999 * second_moment[index] + 0.001 * gradient[index] * gradient[index];
+            let mean = f64::from(first_moment[index]) / correction1;
+            let variance = f64::from(second_moment[index]) / correction2;
+            weights[index] -= (opts.learning_rate * mean / (variance.sqrt() + 1e-8)) as f32;
+        }
     }
-    let loss_after = scalar(loss_of(w.as_tensor()));
-    let fitted = w
-        .as_tensor()
-        .flatten_all()
-        .and_then(|flat| flat.to_vec1::<f32>())
-        .expect(SHAPES);
+    let (loss_after, _) = loss_and_gradient(&x, &labels, &weights, &initial, opts.prior);
     Ok((
-        from_matrix(start.weights(), &fitted),
+        from_matrix(start.weights(), &weights),
         FitReport {
             loss_before,
             loss_after,
@@ -141,26 +159,23 @@ pub fn fit(
 /// `[3, 7]` (tiers by features, in `scorer::FEATURES` order) and `bias` is
 /// `[3]`, both f32. Thresholds and keywords stay in the TOML file.
 pub fn save_safetensors(w: &Weights, path: &Path) -> Result<()> {
-    let dev = Device::Cpu;
-    let mut weight = Vec::with_capacity(3 * N_FEATURES);
+    let mut weights = Vec::with_capacity(3 * N_FEATURES);
     let mut bias = Vec::with_capacity(3);
-    for t in Tier::ALL {
-        let tw = w.tier(t);
-        weight.extend(tw.values().iter().map(|v| *v as f32));
-        bias.push(tw.bias as f32);
+    for tier in Tier::ALL {
+        let tier_weights = w.tier(tier);
+        weights.extend(tier_weights.values().iter().map(|v| *v as f32));
+        bias.push(tier_weights.bias as f32);
     }
-    let tensors = HashMap::from([
+    let weight_bytes: Vec<u8> = weights.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let bias_bytes: Vec<u8> = bias.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let tensors = [
         (
-            "weight".to_owned(),
-            Tensor::from_vec(weight, (3, N_FEATURES), &dev).expect(SHAPES),
+            "weight",
+            TensorView::new(Dtype::F32, vec![3, N_FEATURES], &weight_bytes)?,
         ),
-        (
-            "bias".to_owned(),
-            Tensor::from_vec(bias, 3, &dev).expect(SHAPES),
-        ),
-    ]);
-    // The one operation here that can fail for a reason outside this module: the path.
-    candle_core::safetensors::save(&tensors, path)?;
+        ("bias", TensorView::new(Dtype::F32, vec![3], &bias_bytes)?),
+    ];
+    serialize_to_file(tensors, None, path)?;
     Ok(())
 }
 
@@ -168,7 +183,6 @@ pub fn save_safetensors(w: &Weights, path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::eval::Metrics;
-    use candle_core::DType;
 
     fn ex(text: String, label: Tier, files: usize) -> Example {
         Example {
@@ -268,13 +282,28 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("weights.safetensors");
         save_safetensors(&Weights::default(), &path).unwrap();
-        let t = candle_core::safetensors::load(&path, &Device::Cpu).unwrap();
-        let weight = &t["weight"];
-        assert_eq!(weight.dims(), [3, N_FEATURES]);
-        assert_eq!(weight.dtype(), DType::F32);
-        let rows = weight.to_vec2::<f32>().unwrap();
-        assert_eq!(rows[2][0], 10.0); // cloud row, cloud_keyword column
-        assert_eq!(t["bias"].to_vec1::<f32>().unwrap(), [1.5, 0.0, 0.0]);
+        let bytes = std::fs::read(&path).unwrap();
+        let tensors = safetensors::SafeTensors::deserialize(&bytes).unwrap();
+        let weight = tensors.tensor("weight").unwrap();
+        assert_eq!(weight.shape(), [3, N_FEATURES]);
+        assert_eq!(weight.dtype(), Dtype::F32);
+        let values: Vec<f32> = weight
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
+            .collect();
+        assert_eq!(values[2 * N_FEATURES], 10.0); // cloud row, cloud_keyword column
+        let bias = tensors.tensor("bias").unwrap();
+        let values: Vec<f32> = bias
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| f32::from_le_bytes(*chunk))
+            .collect();
+        assert_eq!(values, [1.5, 0.0, 0.0]);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

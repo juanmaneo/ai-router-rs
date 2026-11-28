@@ -109,6 +109,11 @@ impl Conversation {
             .unwrap_or("")
     }
 
+    /// Whether any message carries an image, which only vision-capable targets can take.
+    pub fn has_images(&self) -> bool {
+        self.messages.iter().any(|m| !m.images.is_empty())
+    }
+
     /// True while the client is in a tool loop: the newest message answers a
     /// tool call rather than starting a new user turn.
     pub fn in_tool_loop(&self) -> bool {

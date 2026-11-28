@@ -272,6 +272,9 @@ pub struct TierConfig {
     pub keep_alive: Option<String>,
     /// Overrides runtime tool-capability detection (`/api/show`).
     pub supports_tools: Option<bool>,
+    /// Model IDs from this endpoint that accept images.
+    #[serde(default)]
+    pub image_models: Vec<String>,
     /// Ollama: send `think` to models that report the `thinking` capability.
     /// Unset or `true` = on where the model can think; `false` = off.
     pub think: Option<bool>,
@@ -305,6 +308,9 @@ pub struct OpenaiFallback {
     pub api_key_env: Option<String>,
     pub api_key: Option<String>,
     pub models: Vec<String>,
+    /// Model IDs from this fallback that accept images.
+    #[serde(default)]
+    pub image_models: Vec<String>,
     pub num_ctx: Option<u32>,
     pub effort: Option<String>,
     pub max_tokens: Option<u32>,
@@ -321,6 +327,9 @@ pub struct QuotaFallback {
     #[serde(default = "d_gemini_dialect")]
     pub dialect: Dialect,
     pub models: Vec<String>,
+    /// Model IDs from this fallback that accept images.
+    #[serde(default)]
+    pub image_models: Vec<String>,
     pub num_ctx: Option<u32>,
     #[serde(default = "d_quota_cooldown")]
     pub quota_cooldown_seconds: u64,
@@ -416,6 +425,9 @@ pub struct ProviderDefinition {
     /// Provider-local model aliases, selected as `<provider>.<alias>`.
     #[serde(default)]
     pub aliases: BTreeMap<String, String>,
+    /// Provider model IDs that accept images.
+    #[serde(default)]
+    pub image_models: Vec<String>,
     pub num_ctx: Option<u32>,
     pub effort: Option<String>,
     pub max_tokens: Option<u32>,

@@ -481,6 +481,7 @@ struct Endpoint {
     key_env: Option<String>,
     dialect: Dialect,
     num_ctx: Option<u32>,
+    image_models: Vec<String>,
     native: NativeOpts,
 }
 
@@ -997,6 +998,7 @@ impl App {
                 _ => Dialect::for_openai_base_url(base_url),
             },
             num_ctx: definition.num_ctx,
+            image_models: definition.image_models.clone(),
             native: NativeOpts {
                 effort: definition.effort.clone(),
                 thinking_level: None,
@@ -1029,6 +1031,7 @@ impl App {
             key_env: fallback.api_key_env.clone(),
             dialect: Dialect::for_openai_base_url(&fallback.base_url),
             num_ctx: fallback.num_ctx,
+            image_models: fallback.image_models.clone(),
             native: NativeOpts {
                 effort: fallback.effort.clone(),
                 thinking_level: None,
@@ -1266,6 +1269,7 @@ impl App {
         }
         let est = conv.estimated_tokens();
         let needs_tools = opts.with_tools && !conv.tools.is_empty();
+        let needs_images = conv.has_images();
         match t {
             Target::Ollama { tier, host, model } => {
                 let tc = self.cfg.tier(*tier);
@@ -1285,6 +1289,12 @@ impl App {
                 if needs_tools && !self.ollama_supports_tools(tc, host, model).await {
                     return Try::Skip {
                         why: "model does not support tools".into(),
+                        unavailable: false,
+                    };
+                }
+                if needs_images && !self.ollama_has_capability(host, model, "vision").await {
+                    return Try::Skip {
+                        why: "model does not support images".into(),
                         unavailable: false,
                     };
                 }
@@ -1321,6 +1331,12 @@ impl App {
                 let ep = endpoint_override
                     .or(configured_endpoint.as_ref())
                     .expect("an endpoint override or configured cloud endpoint exists");
+                if needs_images && !ep.image_models.iter().any(|m| m == model) {
+                    return Try::Skip {
+                        why: "model does not support images".into(),
+                        unavailable: false,
+                    };
+                }
                 if t.is_primary_cloud() {
                     if let Some((left, why)) = self.health.quota_exhausted_for() {
                         return Try::Skip {
@@ -1515,6 +1531,14 @@ impl App {
                         key_env,
                         dialect,
                         num_ctx: None,
+                        image_models: fallback
+                            .map(|f| f.image_models.clone())
+                            .or_else(|| {
+                                self.cfg
+                                    .provider(ProfileProvider::Openai.as_str())
+                                    .map(|p| p.image_models.clone())
+                            })
+                            .unwrap_or_default(),
                         native: NativeOpts {
                             effort: None,
                             thinking_level: None,
@@ -1536,6 +1560,7 @@ impl App {
                         key_lit: None,
                         key_env: Some("MISTRAL_API_KEY".to_owned()),
                         num_ctx: None,
+                        image_models: Vec::new(),
                         native: NativeOpts {
                             effort: None,
                             thinking_level: None,
@@ -1578,6 +1603,7 @@ impl App {
                 key_env: qf.api_key_env.clone(),
                 dialect: qf.dialect,
                 num_ctx: qf.num_ctx,
+                image_models: qf.image_models.clone(),
                 native: NativeOpts {
                     effort: qf.effort.clone(),
                     thinking_level: qf.thinking_level.clone(),
@@ -1600,6 +1626,7 @@ impl App {
                 key_env: tc.api_key_env.clone(),
                 dialect: tc.dialect,
                 num_ctx: tc.num_ctx,
+                image_models: tc.image_models.clone(),
                 native: NativeOpts {
                     effort: tc.effort.clone(),
                     thinking_level: tc.thinking_level.clone(),
@@ -2211,6 +2238,7 @@ mod tests {
                 hosts: Vec::new(),
                 models: Vec::new(),
                 aliases: Default::default(),
+                image_models: Vec::new(),
                 num_ctx: None,
                 effort: None,
                 max_tokens: None,

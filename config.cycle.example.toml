@@ -50,6 +50,7 @@ enabled = true
 priority = 20
 backend = "openai_compat"
 api_key_env = "OPENROUTER_API_KEY"
+image_models = ["openai/gpt-6-luna", "anthropic/claude-haiku-5.5"]
 aliases = { luna = "openai/gpt-6-luna", haiku = "anthropic/claude-haiku-5.5" }
 models = [
   "openrouter/free",

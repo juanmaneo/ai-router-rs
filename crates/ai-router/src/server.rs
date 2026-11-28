@@ -583,9 +583,16 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
                             yield Ok::<_, Infallible>(SseEvent::default().data(v.to_string()));
                         }
                     }
-                    Err(e) => {
-                        let err = json!({"error": {"message": e.to_string(), "type": "router_error"}});
-                        yield Ok(SseEvent::default().data(err.to_string()));
+                    Err(_) => {
+                        // Close the stream like a normal answer so clients do not report a dropped connection.
+                        let text = Event::Text(
+                            "\n\n[ai-router error: backend stream failed; please retry]".into(),
+                        );
+                        for ev in [text, Event::Done(openai::FinishReason::Stop)] {
+                            if let Some(v) = writer.chunk(&ev) {
+                                yield Ok::<_, Infallible>(SseEvent::default().data(v.to_string()));
+                            }
+                        }
                         break;
                     }
                 }

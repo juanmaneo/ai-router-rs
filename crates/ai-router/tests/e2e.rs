@@ -68,6 +68,39 @@ async fn auto_prefers_local_and_streams_openai_chunks() {
 }
 
 #[tokio::test]
+async fn a_mid_stream_backend_error_closes_with_a_completion_chunk() {
+    let w = world("").await;
+    w.cloud.set(|b| {
+        b.raw = Some(
+            concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+                "data: {malformed}\n\n"
+            )
+            .into(),
+        );
+    });
+    let r = w.h.chat("cloud/claude-haiku-5-5", user("hi"), true).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let chunks = r.sse();
+    assert!(
+        chunks
+            .iter()
+            .any(|c| c["choices"][0]["delta"]["content"] == "partial")
+    );
+    assert!(chunks.iter().any(|c| {
+        c["choices"][0]["delta"]["content"]
+            .as_str()
+            .is_some_and(|text| text.contains("ai-router error"))
+    }));
+    assert!(
+        chunks
+            .iter()
+            .any(|c| c["choices"][0]["finish_reason"] == "stop")
+    );
+    assert!(r.body.trim_end().ends_with("data: [DONE]"), "{}", r.body);
+}
+
+#[tokio::test]
 async fn non_streaming_response_is_a_normal_completion() {
     let w = world("").await;
     let r = w.h.chat("auto", user("hi"), false).await;
@@ -99,6 +132,31 @@ async fn local_down_falls_back_to_remote() {
         r.header("x-ai-router-reason").contains("unreachable"),
         "{}",
         r.header("x-ai-router-reason")
+    );
+}
+
+#[tokio::test]
+async fn image_requests_skip_ollama_without_vision_and_use_an_allowed_cloud_model() {
+    let local = spawn_ollama_with_vision(&[QWEN], &[QWEN], &[QWEN], &[]).await;
+    let remote = spawn_ollama_with_vision(&[QWEN], &[QWEN], &[QWEN], &[]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    let h = start(&config(&local.url, &remote.url, &cloud.url, &gem.url, "")).await;
+    let request = json!([{
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "What is in this picture?"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+        ]
+    }]);
+    let r = h.chat("auto", request, false).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.header("x-ai-router-tier"), "cloud");
+    assert_eq!(local.count("/api/chat") + remote.count("/api/chat"), 0);
+    assert_eq!(cloud.count("/v1/chat/completions"), 1);
+    assert!(
+        cloud.seen("/v1/chat/completions")[0]
+            .to_string()
+            .contains("AAAA")
     );
 }
 

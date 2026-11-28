@@ -37,15 +37,15 @@ Start the router, then merge this into your existing `~/.config/zed/settings.jso
         "api_url": "http://127.0.0.1:8787/v1",
         "available_models": [
           { "name": "auto", "display_name": "AI Router (auto)", "max_tokens": 200000,
-            "capabilities": { "tools": true, "images": false, "parallel_tool_calls": true, "prompt_cache_key": false } },
+            "capabilities": { "tools": true, "images": true, "parallel_tool_calls": true, "prompt_cache_key": false } },
           { "name": "auto:local", "display_name": "AI Router (LAN only)", "max_tokens": 32768,
-            "capabilities": { "tools": true, "images": false, "parallel_tool_calls": true, "prompt_cache_key": false } },
+            "capabilities": { "tools": true, "images": true, "parallel_tool_calls": true, "prompt_cache_key": false } },
           { "name": "profile/code", "display_name": "Code pipeline", "max_tokens": 32768,
-            "capabilities": { "tools": true, "images": false, "parallel_tool_calls": true, "prompt_cache_key": false } },
+            "capabilities": { "tools": true, "images": true, "parallel_tool_calls": true, "prompt_cache_key": false } },
           { "name": "profile/plan", "display_name": "Plan (Opus 5.5 high, text only)", "max_tokens": 32768,
-            "capabilities": { "tools": false, "images": false, "parallel_tool_calls": false, "prompt_cache_key": false } },
+            "capabilities": { "tools": false, "images": true, "parallel_tool_calls": false, "prompt_cache_key": false } },
           { "name": "profile/sonnet-xhigh", "display_name": "Sonnet 5.5 xhigh (escalation)", "max_tokens": 32768,
-            "capabilities": { "tools": true, "images": false, "parallel_tool_calls": true, "prompt_cache_key": false } }
+            "capabilities": { "tools": true, "images": true, "parallel_tool_calls": true, "prompt_cache_key": false } }
         ]
       }
     }
@@ -74,7 +74,7 @@ For edit predictions, Zed can use the router's `/v1/completions` endpoint with m
 | `local/<model>`, `remote/<model>` | Pin an Ollama model. |
 | `<provider>.<model-or-alias>` | Pin a configured provider explicitly, e.g. `openai.luna`, `openrouter.luna`, or `anthropic.haiku`. |
 
-Provider aliases are declared inside their `[[provider.definition]]` entry. The provider prefix is required, so the same alias can safely resolve to different model IDs on different providers. A provider's `models` list restricts its models; aliases must point to an allowed model. For example, `openai.luna` and `openrouter.luna` can both be selected explicitly without confusing the provider.
+Provider aliases are declared inside their `[[provider.definition]]` entry. The provider prefix is required, so the same alias can safely resolve to different model IDs on different providers. A provider's `models` list restricts its models; aliases must point to an allowed model. For example, `openai.luna` and `openrouter.luna` can both be selected explicitly without confusing the provider. For cloud providers, list exact capable model IDs under `image_models`; other models are skipped for image requests. Ollama image support is discovered per model from its `vision` capability.
 
 Profiles in `config.example.toml`:
 
@@ -96,7 +96,7 @@ A single-stage profile puts `tier`, `model`, and other stage settings directly o
 
 ## Configuration and privacy
 
-`config.example.toml` documents tiers, fallbacks, profiles, timeouts, caching, and decision logging. Every provider uses the same `[[provider.definition]]` format for its `name`, `enabled` flag, positive `priority`, backend, endpoint, credentials and optional model allowlist. First-party OpenAI (`backend = "openai"`) and generic OpenAI-compatible endpoints (`backend = "openai_compat"`) are separate adapters. `[global]` holds the global `deny_models` list. The router listens on `127.0.0.1:8787` by default; set `[server].auth_token` before exposing it on another interface.
+`config.example.toml` documents tiers, fallbacks, profiles, timeouts, caching, and decision logging. Every provider uses the same `[[provider.definition]]` format for its `name`, `enabled` flag, positive `priority`, backend, endpoint, credentials and optional model allowlist. `image_models` is an optional per-provider allowlist of models that accept images. Cloud endpoints default to text-only when the requested model is not listed. First-party OpenAI (`backend = "openai"`) and generic OpenAI-compatible endpoints (`backend = "openai_compat"`) are separate adapters. `[global]` holds the global `deny_models` list. The router listens on `127.0.0.1:8787` by default; set `[server].auth_token` before exposing it on another interface.
 
 The decision log stores the last user message in clear text; set `log_decisions = ""` to disable it. The optional disk response cache stores answers in clear text; set its `path = ""` to keep the cache in memory only.
 

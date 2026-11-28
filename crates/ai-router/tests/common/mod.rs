@@ -69,6 +69,7 @@ pub struct MockState {
     pub models: Vec<String>,
     pub tool_models: Vec<String>,
     pub thinking_models: Vec<String>,
+    pub vision_models: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -132,6 +133,9 @@ async fn show(State(s): State<Arc<MockState>>, Json(body): Json<Value>) -> Respo
     }
     if s.thinking_models.contains(&m) {
         caps.push("thinking");
+    }
+    if s.vision_models.contains(&m) {
+        caps.push("vision");
     }
     Json(json!({"capabilities": caps})).into_response()
 }
@@ -228,12 +232,22 @@ pub async fn spawn_ollama_with(
     tool_models: &[&str],
     thinking_models: &[&str],
 ) -> Mock {
+    spawn_ollama_with_vision(models, tool_models, thinking_models, models).await
+}
+
+pub async fn spawn_ollama_with_vision(
+    models: &[&str],
+    tool_models: &[&str],
+    thinking_models: &[&str],
+    vision_models: &[&str],
+) -> Mock {
     let state = Arc::new(MockState {
         behavior: Mutex::new(Behavior::default()),
         seen: Mutex::new(vec![]),
         models: models.iter().map(|s| s.to_string()).collect(),
         tool_models: tool_models.iter().map(|s| s.to_string()).collect(),
         thinking_models: thinking_models.iter().map(|s| s.to_string()).collect(),
+        vision_models: vision_models.iter().map(|s| s.to_string()).collect(),
     });
     let app = Router::new()
         .route("/api/tags", get(tags))
@@ -308,6 +322,7 @@ pub async fn spawn_compat() -> Mock {
         models: vec![],
         tool_models: vec![],
         thinking_models: vec![],
+        vision_models: vec![],
     });
     let app = Router::new()
         .route("/v1/chat/completions", post(compat_chat))
@@ -336,6 +351,7 @@ pub async fn spawn_llama_cpp() -> Mock {
         models: vec![],
         tool_models: vec![],
         thinking_models: vec![],
+        vision_models: vec![],
     });
     let app = Router::new()
         .route("/completion", post(llama_completion))
@@ -520,6 +536,7 @@ dialect = "anthropic"
 base_url = "{cloud}"
 api_key = "anthropic-key"
 models = ["claude-haiku-5-5"]
+image_models = ["claude-haiku-5-5"]
 
 [cloud.quota_fallback]
 backend = "openai_compat"
@@ -527,6 +544,7 @@ dialect = "gemini"
 base_url = "{gemini}"
 api_key = "gemini-key"
 models = ["gemini-flash-latest"]
+image_models = ["gemini-flash-latest"]
 
 {extra}
 "#

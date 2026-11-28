@@ -63,6 +63,7 @@ dialect = "openai"
 base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"
 models = ["gpt-6-luna"]
+image_models = ["gpt-6-luna"]
 
 [cloud.quota_fallback]
 backend = "anthropic"
@@ -70,6 +71,7 @@ base_url = "https://api.anthropic.com/v1"
 api_key_env = "ANTHROPIC_API_KEY"
 dialect = "anthropic"
 models = ["claude-haiku-5-5"]
+image_models = ["claude-haiku-5-5"]
 effort = "medium"
 prompt_cache = "5m"
 
@@ -86,12 +88,15 @@ name = "gemini"
 enabled = true
 priority = 200
 backend = "gemini"
+# Add exact model IDs here once configured, known image-capable models are selected.
+image_models = []
 
 [[provider.definition]]
 name = "openai"
 enabled = true
 priority = 300
 backend = "openai"
+image_models = ["gpt-6-luna"]
 aliases = { luna = "gpt-6-luna" }
 
 [[provider.definition]]
@@ -100,6 +105,7 @@ enabled = true
 priority = 400
 backend = "anthropic"
 models = ["claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5"]
+image_models = ["claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5"]
 aliases = { luna = "claude-haiku-5-5", haiku = "claude-haiku-5-5" }
 
 [[provider.definition]]
@@ -151,6 +157,7 @@ enabled = false
 priority = 4000
 backend = "openai_compat"
 api_key_env = "OPENROUTER_API_KEY"
+image_models = ["openai/gpt-6-luna", "anthropic/claude-haiku-5.5"]
 aliases = { luna = "openai/gpt-6-luna", haiku = "anthropic/claude-haiku-5.5" }
 models = [
   "openrouter/free",
