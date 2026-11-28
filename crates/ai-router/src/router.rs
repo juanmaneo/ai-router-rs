@@ -2007,14 +2007,34 @@ impl App {
         candidate.is_some_and(|candidate| Self::same_provider_model(&candidate, target))
     }
 
-    /// Advances after a backend produced a repeated tool-call loop. The existing
-    /// chain is already priority-sorted; model order within each provider is kept.
+    /// Advances after a backend produced a repeated tool-call loop.
     pub(crate) async fn advance_chain_after_target(
         &self,
         steps: Vec<Step>,
         active: &Target,
     ) -> Vec<Step> {
+        self.advance_chain_after_target_inner(steps, active, false)
+            .await
+    }
+
+    /// Cycle mode wraps to the start of the ordered chain after exhausting later candidates.
+    pub(crate) async fn advance_cycle_chain_after_target(
+        &self,
+        steps: Vec<Step>,
+        active: &Target,
+    ) -> Vec<Step> {
+        self.advance_chain_after_target_inner(steps, active, true)
+            .await
+    }
+
+    async fn advance_chain_after_target_inner(
+        &self,
+        steps: Vec<Step>,
+        active: &Target,
+        wrap: bool,
+    ) -> Vec<Step> {
         let mut advanced = Vec::new();
+        let mut prefix = Vec::new();
         let mut found = false;
         for step in steps.iter().cloned() {
             if found {
@@ -2023,6 +2043,7 @@ impl App {
             }
             if let Step::Tier { tier, models } = &step {
                 if !self.tier_matches_target(*tier, active) {
+                    prefix.push(step);
                     continue;
                 }
                 let config = self.cfg.tier(*tier);
@@ -2051,6 +2072,13 @@ impl App {
                     Target::Compat { .. } => model == active_model,
                 });
                 if let Some(position) = model_position {
+                    let earlier: Vec<_> = candidates.iter().take(position).cloned().collect();
+                    if !earlier.is_empty() {
+                        prefix.push(Step::Tier {
+                            tier: *tier,
+                            models: Some(earlier),
+                        });
+                    }
                     let remaining: Vec<_> = candidates.into_iter().skip(position + 1).collect();
                     if !remaining.is_empty() {
                         advanced.push(Step::Tier {
@@ -2062,7 +2090,12 @@ impl App {
                 found = true;
             } else if self.step_matches_target(&step, active) {
                 found = true;
+            } else {
+                prefix.push(step);
             }
+        }
+        if found && wrap {
+            advanced.extend(prefix);
         }
         if found { advanced } else { Vec::new() }
     }

@@ -1589,7 +1589,7 @@ async fn cycle_loop_fallback_uses_provider_priority_then_configured_model_order(
         .expect("the test config defines OpenRouter")
         .0;
     let advanced = app
-        .advance_chain_after_target(decision.steps, &active)
+        .advance_cycle_chain_after_target(decision.steps, &active)
         .await;
     assert!(matches!(advanced.first(), Some(Step::OpenRouter { model }) if model == "last"));
     assert!(matches!(
@@ -1598,6 +1598,10 @@ async fn cycle_loop_fallback_uses_provider_priority_then_configured_model_order(
             tier: Tier::Local,
             ..
         })
+    ));
+    assert!(matches!(
+        advanced.get(2),
+        Some(Step::OpenRouter { model }) if model == "first"
     ));
 }
 
