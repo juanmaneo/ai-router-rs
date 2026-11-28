@@ -1635,6 +1635,168 @@ impl App {
         }
     }
 
+    fn same_provider_model(left: &Target, right: &Target) -> bool {
+        match (left, right) {
+            (
+                Target::Ollama {
+                    tier: lt,
+                    model: lm,
+                    ..
+                },
+                Target::Ollama {
+                    tier: rt,
+                    model: rm,
+                    ..
+                },
+            ) => *lt == *rt && ollama::normalize_model(lm) == ollama::normalize_model(rm),
+            (
+                Target::Compat {
+                    tier: lt,
+                    provider: lp,
+                    model: lm,
+                    ..
+                },
+                Target::Compat {
+                    tier: rt,
+                    provider: rp,
+                    model: rm,
+                    ..
+                },
+            ) => lt == rt && lp == rp && lm == rm,
+            _ => false,
+        }
+    }
+
+    fn tier_matches_target(&self, tier: Tier, target: &Target) -> bool {
+        let Some(config) = self.cfg.tier(tier) else {
+            let Some(provider) = (tier == Tier::Local)
+                .then(|| self.cfg.provider("ollama"))
+                .flatten()
+            else {
+                return false;
+            };
+            return provider.backend == BackendKind::Ollama
+                && matches!(target, Target::Ollama { tier: target_tier, .. } if *target_tier == tier);
+        };
+        match target {
+            Target::Ollama {
+                tier: target_tier, ..
+            } => *target_tier == tier && config.backend == BackendKind::Ollama,
+            Target::Compat {
+                tier: target_tier,
+                quota_fallback: false,
+                provider,
+                ..
+            } => {
+                *target_tier == tier
+                    && provider
+                        == &provider_label(
+                            config.backend,
+                            config.dialect,
+                            config.base_url.as_deref().unwrap_or(""),
+                        )
+            }
+            Target::Compat { .. } => false,
+        }
+    }
+
+    fn step_matches_target(&self, step: &Step, target: &Target) -> bool {
+        let candidate = match step {
+            Step::Pinned(candidate) => return Self::same_provider_model(candidate, target),
+            Step::Tier { .. } => return false,
+            Step::OpenRouter { model } => self
+                .cfg
+                .openrouter_definition()
+                .map(|definition| self.provider_target(definition, model.clone()).0),
+            Step::Provider { name, model } => self
+                .cfg
+                .provider(name)
+                .map(|definition| self.provider_target(definition, model.clone()).0),
+            Step::QuotaOpenaiFallback { model } => self
+                .cfg
+                .cloud
+                .as_ref()
+                .and_then(|cloud| cloud.openai_fallback.as_ref())
+                .map(|_| self.openai_fallback_target(model.clone()).0),
+            Step::QuotaFallback { model } => self
+                .cfg
+                .cloud
+                .as_ref()
+                .and_then(|cloud| cloud.quota_fallback.as_ref())
+                .map(|_| self.fallback_target(model.clone())),
+            Step::ProfileProvider { provider, model } => {
+                let (_, label) = self.profile_endpoint(*provider);
+                Some(Target::Compat {
+                    tier: Tier::Cloud,
+                    quota_fallback: *provider == ProfileProvider::Anthropic,
+                    provider: label,
+                    model: model.clone(),
+                })
+            }
+        };
+        candidate.is_some_and(|candidate| Self::same_provider_model(&candidate, target))
+    }
+
+    /// Advances after a backend produced a repeated tool-call loop. The existing
+    /// chain is already priority-sorted; model order within each provider is kept.
+    pub(crate) async fn advance_chain_after_target(
+        &self,
+        steps: Vec<Step>,
+        active: &Target,
+    ) -> Vec<Step> {
+        let mut advanced = Vec::new();
+        let mut found = false;
+        for step in steps.iter().cloned() {
+            if found {
+                advanced.push(step);
+                continue;
+            }
+            if let Step::Tier { tier, models } = &step {
+                if !self.tier_matches_target(*tier, active) {
+                    continue;
+                }
+                let config = self.cfg.tier(*tier);
+                let provider = (*tier == Tier::Local)
+                    .then(|| self.cfg.provider("ollama"))
+                    .flatten();
+                let mut candidates = models
+                    .clone()
+                    .or_else(|| config.map(|config| config.models.clone()))
+                    .or_else(|| provider.map(|provider| provider.models.clone()))
+                    .unwrap_or_default();
+                if candidates.is_empty()
+                    && let Target::Ollama { host, .. } = active
+                    && let Ok(installed) = self.ollama_tags(host).await
+                {
+                    candidates = installed
+                        .into_iter()
+                        .filter(|model| self.cfg.model_allowed_for(BackendKind::Ollama, model))
+                        .collect();
+                }
+                let active_model = active.model();
+                let model_position = candidates.iter().position(|model| match active {
+                    Target::Ollama { .. } => {
+                        ollama::normalize_model(model) == ollama::normalize_model(active_model)
+                    }
+                    Target::Compat { .. } => model == active_model,
+                });
+                if let Some(position) = model_position {
+                    let remaining: Vec<_> = candidates.into_iter().skip(position + 1).collect();
+                    if !remaining.is_empty() {
+                        advanced.push(Step::Tier {
+                            tier: *tier,
+                            models: Some(remaining),
+                        });
+                    }
+                }
+                found = true;
+            } else if self.step_matches_target(&step, active) {
+                found = true;
+            }
+        }
+        if found { advanced } else { Vec::new() }
+    }
+
     /// Decides the chain for a chat request.
     pub fn chain_for(&self, model: &str, conv: &Conversation) -> Result<Decision, String> {
         let explicit = |tier: Tier, m: &str| {
@@ -1725,7 +1887,7 @@ impl App {
             });
         }
         if model == "cycle" {
-            return self.cycle_decision();
+            return self.cycle_decision(conv.has_repeated_tool_call_loop());
         }
         let restrict = match model {
             "auto" => Restrict::None,
@@ -1770,7 +1932,7 @@ impl App {
 impl App {
     /// Chain for a coverage goal: the ladder from the current rung on, then the LAN
     /// tiers that are configured. A failing rung falls through to the next one.
-    fn cycle_decision(&self) -> Result<Decision, String> {
+    fn cycle_decision(&self, loop_detected: bool) -> Result<Decision, String> {
         let mut steps = Vec::new();
         if self.cfg.provider_enabled("ollama")
             && (self.cfg.provider("ollama").is_some_and(|provider| {
@@ -1799,14 +1961,22 @@ impl App {
                 "cycle mode requires an enabled Ollama provider or OpenRouter provider".into(),
             );
         }
-        let start = self
-            .cycle_cursor
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            % steps.len();
-        steps.rotate_left(start);
+        if loop_detected {
+            sort_by_provider_priority(&self.cfg, &mut steps);
+        } else {
+            let start = self
+                .cycle_cursor
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                % steps.len();
+            steps.rotate_left(start);
+        }
         Ok(Decision {
             steps,
-            reason: "cycle: round-robin".into(),
+            reason: if loop_detected {
+                "cycle: provider priority after repeated tool-call loop".into()
+            } else {
+                "cycle: round-robin".into()
+            },
             min_tier: None,
         })
     }
@@ -2884,6 +3054,53 @@ mod tests {
         assert!(or_pos < cloud_pos);
     }
 
+    #[tokio::test]
+    async fn loop_fallback_advances_after_current_model_in_configured_order() {
+        let mut config = cfg();
+        openrouter_def(&mut config, &["first", "active", "last"], 10);
+        let secondary = provider_mut(
+            &mut config,
+            "cortecs",
+            BackendKind::OpenaiCompat,
+            "https://api.cortecs.invalid/v1",
+        );
+        secondary.priority = 20;
+        secondary.models = vec!["secondary-model".into()];
+        let app = App::new(config).unwrap();
+        let steps = auto_chain(&app.cfg, Tier::Cloud, Restrict::None);
+        let active = app.openrouter_target("active".into()).0;
+
+        let advanced = app.advance_chain_after_target(steps, &active).await;
+        let remaining_openrouter: Vec<_> = advanced
+            .iter()
+            .filter_map(|step| match step {
+                Step::OpenRouter { model } => Some(model.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(remaining_openrouter, ["last"]);
+        assert!(advanced.iter().any(|step| matches!(
+            step,
+            Step::Provider { name, model }
+                if name == "cortecs" && model == "secondary-model"
+        )));
+    }
+
+    #[tokio::test]
+    async fn loop_fallback_never_restarts_chain_when_active_target_is_missing() {
+        let mut config = cfg();
+        openrouter_def(&mut config, &["first", "last"], 10);
+        let app = App::new(config).unwrap();
+        let steps = auto_chain(&app.cfg, Tier::Cloud, Restrict::None);
+        let unknown = app.openrouter_target("not-in-chain".into()).0;
+
+        assert!(
+            app.advance_chain_after_target(steps, &unknown)
+                .await
+                .is_empty()
+        );
+    }
+
     #[test]
     fn auto_chain_starts_at_the_scorer_minimum_then_degrades() {
         let c = cfg();
@@ -3253,6 +3470,47 @@ mod tests {
             rotated.rotate_left(start);
             assert_eq!(got, rotated);
         }
+    }
+
+    #[tokio::test]
+    async fn cycle_loop_fallback_uses_provider_priority_then_configured_model_order() {
+        let mut config = cfg();
+        provider_mut(&mut config, "ollama", BackendKind::Ollama, "").priority = 30;
+        openrouter_def(&mut config, &["first", "active", "last"], 10);
+        let app = App::new(config).unwrap();
+        let mut conv = Conversation::default();
+        conv.messages.push(Message::text(Role::User, "inspect"));
+        let call = |id: &str| crate::ir::ToolCall {
+            id: id.into(),
+            name: "read_file".into(),
+            arguments: r#"{"path":"a"}"#.into(),
+        };
+        let mut first = Message::text(Role::Assistant, "");
+        first.tool_calls.push(call("call-1"));
+        conv.messages.push(first);
+        conv.messages.push(Message::text(Role::Tool, "result"));
+        let mut repeated = Message::text(Role::Assistant, "");
+        repeated.tool_calls.push(call("call-2"));
+        conv.messages.push(repeated);
+        conv.messages.push(Message::text(Role::Tool, "result"));
+
+        let decision = app.chain_for("cycle", &conv).unwrap();
+        assert!(decision.reason.contains("provider priority"));
+        assert!(
+            matches!(decision.steps.first(), Some(Step::OpenRouter { model }) if model == "first")
+        );
+        let active = app.openrouter_target("active".into()).0;
+        let advanced = app
+            .advance_chain_after_target(decision.steps, &active)
+            .await;
+        assert!(matches!(advanced.first(), Some(Step::OpenRouter { model }) if model == "last"));
+        assert!(matches!(
+            advanced.get(1),
+            Some(Step::Tier {
+                tier: Tier::Local,
+                ..
+            })
+        ));
     }
 
     #[test]

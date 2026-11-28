@@ -115,6 +115,54 @@ impl Conversation {
         matches!(self.messages.last(), Some(m) if m.role == Role::Tool)
     }
 
+    /// Detects a repeated assistant tool-call batch in the current user turn.
+    /// Call IDs are ignored and valid JSON arguments are compared canonically.
+    pub fn has_repeated_tool_call_loop(&self) -> bool {
+        if !self.in_tool_loop() {
+            return false;
+        }
+        let Some(start) = self
+            .messages
+            .iter()
+            .rposition(|message| message.role == Role::User)
+        else {
+            return false;
+        };
+        let mut previous: Option<Vec<(String, String)>> = None;
+        let mut consecutive = 0;
+        for message in &self.messages[start + 1..] {
+            if message.role != Role::Assistant {
+                continue;
+            }
+            if message.tool_calls.is_empty() {
+                previous = None;
+                consecutive = 0;
+                continue;
+            }
+            let signature: Vec<_> = message
+                .tool_calls
+                .iter()
+                .map(|call| {
+                    let arguments = serde_json::from_str::<Value>(&call.arguments).map_or_else(
+                        |_| call.arguments.trim().to_owned(),
+                        |value| value.to_string(),
+                    );
+                    (call.name.clone(), arguments)
+                })
+                .collect();
+            if previous.as_ref() == Some(&signature) {
+                consecutive += 1;
+            } else {
+                previous = Some(signature);
+                consecutive = 1;
+            }
+            if consecutive >= 2 {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Rough token estimate (chars / 4, plus a per-message overhead), enough
     /// for the "does it fit in `num_ctx`" hard rule. Tool schemas count too.
     pub fn estimated_tokens(&self) -> usize {
@@ -238,6 +286,46 @@ mod tests {
         c.messages.push(t);
         assert!(c.in_tool_loop());
         assert_eq!(c.last_user_text(), "hello");
+    }
+
+    #[test]
+    fn repeated_tool_call_loop_ignores_ids_and_json_spacing() {
+        let mut c = Conversation::default();
+        c.messages.push(Message::text(Role::User, "inspect this"));
+        let mut first = Message::text(Role::Assistant, "");
+        first.tool_calls.push(call("rt_1"));
+        c.messages.push(first);
+        c.messages.push(Message::text(Role::Tool, "result one"));
+        let mut second = Message::text(Role::Assistant, "");
+        let mut repeated = call("rt_2");
+        repeated.arguments = r#"{ "path" : "a" }"#.into();
+        second.tool_calls.push(repeated);
+        c.messages.push(second);
+        c.messages.push(Message::text(Role::Tool, "result two"));
+        assert!(c.has_repeated_tool_call_loop());
+
+        c.messages.push(Message::text(Role::User, "new request"));
+        c.messages.push(Message::text(Role::Tool, "not a loop"));
+        assert!(!c.has_repeated_tool_call_loop());
+    }
+
+    #[test]
+    fn repeated_tool_call_loop_requires_identical_consecutive_batches_and_tool_result() {
+        let mut c = Conversation::default();
+        c.messages.push(Message::text(Role::User, "inspect this"));
+        let mut first = Message::text(Role::Assistant, "");
+        first.tool_calls.push(call("rt_1"));
+        c.messages.push(first);
+        c.messages.push(Message::text(Role::Tool, "result one"));
+        let mut second = Message::text(Role::Assistant, "");
+        let mut different = call("rt_2");
+        different.arguments = r#"{"path":"b"}"#.into();
+        second.tool_calls.push(different);
+        c.messages.push(second);
+        c.messages.push(Message::text(Role::Tool, "result two"));
+        assert!(!c.has_repeated_tool_call_loop());
+        c.messages.push(Message::text(Role::Assistant, "done"));
+        assert!(!c.has_repeated_tool_call_loop());
     }
 
     #[test]

@@ -376,7 +376,7 @@ fn tap(mut s: EventStream, mut fin: Finalizer) -> EventStream {
 }
 
 fn is_auto_or_profile(model: &str) -> bool {
-    model == "auto" || model == "auto:local" || model.starts_with("profile/")
+    matches!(model, "auto" | "auto:local" | "auto:cloud" | "cycle") || model.starts_with("profile/")
 }
 
 fn apply_auto_style(conv: &mut crate::ir::Conversation, model: &str) {
@@ -414,6 +414,9 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     apply_auto_style(&mut conv, &requested);
 
     // A coverage goal moves up its ladder, so it is never held to the sticky backend.
+    let repeated_tool_loop = conv.has_repeated_tool_call_loop()
+        && is_auto_or_profile(&requested)
+        && !classify::coverage_goal(&requested, &conv);
     let pinned = if conv.in_tool_loop()
         && is_auto_or_profile(&requested)
         && !classify::coverage_goal(&requested, &conv)
@@ -426,7 +429,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     // 1. profile (never inside a tool loop that is already pinned to a model)
     let mut profile_note = None;
     let mut selection = None;
-    if pinned.is_none() {
+    if pinned.is_none() && !repeated_tool_loop {
         match profiles::select(&app.cfg, &requested, &conv) {
             Err(msg) => return Err(ApiError::new(404, "model_not_found", msg)),
             Ok(Some(sel)) => {
@@ -443,6 +446,9 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         }
     }
 
+    let finalizer_prompt = conv.last_user_text().to_owned();
+    let finalizer_estimated_tokens = conv.estimated_tokens();
+    let finalizer_has_tools = !conv.tools.is_empty();
     let target_cell = Arc::new(Mutex::new(None));
     let mk_fin = |profile: Option<String>,
                   reason: String,
@@ -451,9 +457,9 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         app: app.clone(),
         thread_key,
         requested: requested.clone(),
-        prompt: conv.last_user_text().to_owned(),
-        estimated_tokens: conv.estimated_tokens(),
-        has_tools: !conv.tools.is_empty(),
+        prompt: finalizer_prompt.clone(),
+        estimated_tokens: finalizer_estimated_tokens,
+        has_tools: finalizer_has_tools,
         profile,
         reason,
         min_tier,
@@ -493,12 +499,31 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
             format!("profile/{name}"),
         )
     } else {
+        let fallback_model = if repeated_tool_loop && requested.starts_with("profile/") {
+            "auto"
+        } else {
+            &requested
+        };
         let decision = app
-            .chain_for(&requested, &conv)
+            .chain_for(fallback_model, &conv)
             .map_err(|m| ApiError::new(404, "model_not_found", m))?;
         let min_tier = decision.min_tier;
         let (mut steps, mut reason) = (decision.steps, decision.reason);
-        if let Some(t) = pinned {
+        if repeated_tool_loop {
+            if let Some(active) = pinned.as_ref() {
+                steps = app.advance_chain_after_target(steps, active).await;
+            }
+            if steps.is_empty() {
+                return Err(ApiError::new(
+                    503,
+                    "no_backend_available",
+                    "repeated tool-call loop detected; no later configured model is available",
+                ));
+            }
+            conv.textualize_pending_tool_loop();
+            reason =
+                format!("loop-of-death detected; advancing to the next configured model; {reason}");
+        } else if let Some(t) = pinned {
             reason = format!(
                 "tool loop: sticky to {} {}; {reason}",
                 t.backend_label(),
@@ -683,8 +708,10 @@ mod tests {
         assert!(
             is_auto_or_profile("auto")
                 && is_auto_or_profile("auto:local")
+                && is_auto_or_profile("auto:cloud")
+                && is_auto_or_profile("cycle")
                 && is_auto_or_profile("profile/code")
         );
-        assert!(!is_auto_or_profile("auto:cloud") && !is_auto_or_profile("local/x"));
+        assert!(!is_auto_or_profile("local/x"));
     }
 }
