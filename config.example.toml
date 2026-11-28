@@ -97,34 +97,36 @@ prompt_cache = "5m"
 
 # anthropic_tokens_per_month = 20000000   # optional router-side budget (in memory)
 
-# Per-provider switches, routing priorities, and model whitelists. Providers default
-# to enabled with priority 100. Lower positive priorities are preferred; ties keep
-# the existing routing order. Quota fallbacks remain behind their primary failure
-# gate. Set a provider to false to disable it everywhere. Whitelist keys are
-# provider names; an empty or missing list allows every model.
-# [providers]
-# ollama = true
-# ollama_priority = 100
-# openai = true
-# openai_priority = 100
-# openai_compat = true
-# openai_compat_priority = 100
-# openrouter = true
-# openrouter_priority = 100
-# anthropic = true
-# anthropic_priority = 100
-# gemini = true
-# gemini_priority = 100
-# mistral = true
-# mistral_priority = 100
-# cortecs = true
-# cortecs_priority = 100
-# zenmux = true
-# zenmux_priority = 100
-# tensorx = true
-# tensorx_priority = 100
-# [providers.models]
-# openai = ["gpt-6-luna"]
+# Per-provider switches, routing priorities, and model whitelists. Lower positive
+# priorities are preferred; ties keep the existing routing order. Quota fallbacks
+# remain behind their primary failure gate. This example enables only the listed
+# OpenAI, Anthropic, and Gemini models; change these values to enable other providers.
+[providers]
+ollama = false
+ollama_priority = 100
+openai = true
+openai_priority = 100
+openai_compat = false
+openai_compat_priority = 100
+openrouter = false
+openrouter_priority = 100
+anthropic = true
+anthropic_priority = 100
+gemini = true
+gemini_priority = 100
+mistral = false
+mistral_priority = 100
+cortecs = false
+cortecs_priority = 100
+zenmux = false
+zenmux_priority = 100
+tensorx = false
+tensorx_priority = 100
+
+[providers.models]
+openai = ["gpt-6-luna"]
+anthropic = ["claude-haiku-5-5"]
+gemini = ["gemini-4-hydrogen"]
 
 # OpenRouter, tried in order before the cloud tier above. Any failure moves to the
 # next model. Needs OPENROUTER_API_KEY. Uncomment to enable.

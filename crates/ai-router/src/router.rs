@@ -1853,6 +1853,7 @@ mod tests {
              [[tiers]]\nname = \"remote\"\nbackend = \"ollama\"\nhosts = [\"http://127.0.0.1:11434\"]\nmodels = [\"glm-4.7-flash:latest\"]\n"
         );
         let mut c = Config::from_toml_str(&text).unwrap();
+        c.providers = Default::default();
         c.cache
             .as_mut()
             .expect("the example has a [cache]")

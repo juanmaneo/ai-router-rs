@@ -24,6 +24,16 @@ fn example_config_parses_and_matches_the_decisions() {
     assert!(c.tier(Tier::Local).is_none());
     assert!(c.tier(Tier::Remote).is_none());
     assert_eq!(c.tier(Tier::Cloud).unwrap().models, ["gpt-6-luna"]);
+    assert!(c.providers.openai && c.providers.anthropic && c.providers.gemini);
+    assert!(!c.providers.ollama);
+    assert!(!c.providers.openai_compat);
+    assert!(!c.providers.openrouter);
+    assert!(!c.providers.mistral);
+    assert!(!c.providers.cortecs && !c.providers.zenmux && !c.providers.tensorx);
+    assert!(c.model_allowed("openai", "gpt-6-luna"));
+    assert!(!c.model_allowed("openai", "other-model"));
+    assert!(c.model_allowed("anthropic", "claude-haiku-5-5"));
+    assert!(c.model_allowed("gemini", "gemini-4-hydrogen"));
     let cloud = c.cloud.as_ref().unwrap();
     assert!(cloud.openai_fallback.is_none());
     assert_eq!(
