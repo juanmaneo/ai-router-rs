@@ -127,6 +127,18 @@ tensorx_priority = 100
 openai = ["gpt-6-luna"]
 anthropic = ["claude-haiku-5-5"]
 gemini = ["gemini-4-hydrogen"]
+# To restrict Nebius, add: openai_compat = ["<model-id-from-Nebius-catalog>"]
+
+# Nebius OpenAI-compatible API (disabled by default). To enable, set
+# openai_compat = true above, provide NEBIUS_API_KEY, replace the model ID with
+# one from the Nebius catalog, and uncomment this tier. This uses the existing
+# openai_compat backend; no Rust provider implementation is needed.
+# [[tiers]]
+# name = "remote"
+# backend = "openai_compat"
+# base_url = "https://api.studio.nebius.com/v1/"
+# api_key_env = "NEBIUS_API_KEY"
+# models = ["<model-id-from-Nebius-catalog>"]
 
 # OpenRouter, tried in order before the cloud tier above. Any failure moves to the
 # next model. Needs OPENROUTER_API_KEY. Uncomment to enable.
