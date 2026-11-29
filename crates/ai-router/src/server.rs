@@ -467,7 +467,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         return Err(ApiError::bad_request("no usable messages after sanitizing"));
     }
     let params = req.params();
-    let requested = req.model.clone();
+    let requested = req.model;
     let thread_key = conv.thread_key();
     apply_request_style(&mut conv, &requested);
 
@@ -638,11 +638,11 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
                         return;
                     }
                 };
-                *target_cell
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(started.target.clone());
                 let mut writer = ChunkWriter::new(started.target.model(), stream_app.cfg.server.reasoning_field);
                 writer.set_provider(&started.target.backend_label());
+                *target_cell
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(started.target);
                 let events: EventStream = Box::pin(
                     futures_util::stream::once(async move { Ok(started.first) }).chain(started.rest),
                 );
@@ -691,14 +691,14 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         if started.cached {
             reason = format!("{reason}; cache hit");
         }
-        *target_cell
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(started.target.clone());
         let (backend, tier, model) = (
             started.target.backend_label(),
             started.target.tier_label().to_owned(),
             started.target.model().to_owned(),
         );
+        *target_cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(started.target);
         let events: EventStream = Box::pin(
             futures_util::stream::once(async move { Ok(started.first) }).chain(started.rest),
         );
