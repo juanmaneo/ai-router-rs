@@ -170,6 +170,68 @@ name = "chat"
     assert_eq!(openai.count("/v1/chat/completions"), 0);
 }
 
+/// Only provider definitions, no tiers or `[cloud]`: the sticky tool-loop follow-up must
+/// reach the same provider endpoint as the profile stage that made the call.
+#[tokio::test]
+async fn a_tool_loop_follow_up_reaches_a_profile_provider_without_a_cloud_tier() {
+    let anthropic = spawn_native().await;
+    anthropic.reply(200, claude_tool_call());
+    anthropic.reply(200, claude_text("two files"));
+    let config = format!(
+        r#"
+[router]
+log_decisions = ""
+
+[router.timeout_estimator]
+enabled = false
+
+[cache]
+path = ""
+
+[[provider.definition]]
+name = "anthropic"
+enabled = true
+backend = "anthropic"
+base_url = "{}/v1"
+api_key = "anthropic-key"
+models = ["claude-haiku-5-5"]
+
+[[profiles]]
+name = "code"
+tasks = ["codegen"]
+provider = "anthropic"
+model = "claude-haiku-5-5"
+prompt = "passthrough"
+"#,
+        anthropic.url
+    );
+    let h = start(&config).await;
+    let first = h
+        .post(
+            "/v1/chat/completions",
+            json!({"model": "profile/code", "stream": false, "tools": tools(), "messages": user("list the files")}),
+        )
+        .await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    let call = tool_call_of(&first);
+    assert_eq!(call["function"]["name"], "ls", "{}", first.body);
+
+    let second = h
+        .post(
+            "/v1/chat/completions",
+            json!({"model": "auto", "stream": false, "tools": tools(), "messages": after_tool(&call)}),
+        )
+        .await;
+    assert_eq!(second.status, 200, "{}", second.body);
+    assert!(second.body.contains("two files"), "{}", second.body);
+    assert!(
+        !second.body.contains("no endpoint is configured"),
+        "{}",
+        second.body
+    );
+    assert_eq!(anthropic.calls("/v1/messages").len(), 2);
+}
+
 #[tokio::test]
 async fn opus_plan_uses_high_effort_and_never_receives_tools() {
     let openai = spawn_compat().await;

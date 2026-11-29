@@ -968,7 +968,13 @@ impl App {
             let is_openrouter_step = matches!(step, Step::OpenRouter { .. });
             let tries: Vec<(Target, Try)> = match step {
                 Step::Pinned(t) => {
-                    let result = self.try_target(&t, use_conv, opts).await;
+                    let result = match self.endpoint_for_target(&t) {
+                        Some(endpoint) => {
+                            self.try_target_with_endpoint(&t, use_conv, opts, &endpoint)
+                                .await
+                        }
+                        None => self.try_target(&t, use_conv, opts).await,
+                    };
                     vec![(t, result)]
                 }
                 Step::Tier { tier, models } => {
@@ -1990,6 +1996,47 @@ impl App {
                 ))
             }
         }
+    }
+
+    /// Re-resolve the connection for a sticky target. Targets retain a provider label so
+    /// tool-loop continuations can preserve routing without storing credentials in the sticky
+    /// map. Direct provider/profile endpoints may not have a legacy tier endpoint.
+    fn endpoint_for_target(&self, target: &Target) -> Option<Endpoint<'_>> {
+        let Target::Compat {
+            tier,
+            quota_fallback,
+            provider,
+            ..
+        } = target
+        else {
+            return None;
+        };
+
+        let mut definitions = self.cfg.provider.definition.iter().filter(|definition| {
+            definition.enabled && strip_scheme(definition.endpoint_url()) == provider
+        });
+        if let Some(definition) = definitions.next() {
+            if definitions.next().is_none() {
+                return Some(self.provider_target(definition, String::new()).1);
+            }
+            return None;
+        }
+
+        for profile_provider in [
+            ProfileProvider::Openai,
+            ProfileProvider::Anthropic,
+            ProfileProvider::Mistral,
+        ] {
+            if let Some((endpoint, label)) = self.profile_endpoint(profile_provider)
+                && &label == provider
+            {
+                return Some(endpoint);
+            }
+        }
+
+        let endpoint = self.endpoint(*tier, *quota_fallback)?;
+        let label = provider_label(endpoint.kind, endpoint.dialect, endpoint.base_url.as_ref());
+        (label == *provider).then_some(endpoint)
     }
 
     /// Connection settings of a cloud target. These targets are only built for configured
