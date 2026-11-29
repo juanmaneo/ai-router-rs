@@ -2693,6 +2693,51 @@ fn cycle_order_and_fallback_keys_cover_missing_configuration() {
     assert!(matches!(ordered.first(), Some(Step::Provider { model, .. }) if model == "a"));
 }
 
+#[test]
+fn cycle_provider_keys_follow_configured_fallbacks_and_pinned_targets() {
+    let app = App::new(cfg()).expect("test setup failed");
+    assert_eq!(
+        app.cycle_provider_key(&Step::Tier {
+            tier: Tier::Cloud,
+            models: None
+        }),
+        "openai"
+    );
+    let mut compat = cfg();
+    compat.tiers[0].backend = BackendKind::OpenaiCompat;
+    compat.tiers[0].base_url = Some("https://gateway.example/v1/".into());
+    let compat_app = App::new(compat).expect("test setup failed");
+    assert_eq!(
+        compat_app.cycle_provider_key(&Step::Tier {
+            tier: Tier::Cloud,
+            models: None
+        }),
+        "gateway.example/v1"
+    );
+    assert_eq!(
+        app.cycle_provider_key(&Step::QuotaOpenaiFallback { model: "m".into() }),
+        "openrouter.ai/api/v1"
+    );
+    assert_eq!(
+        app.cycle_provider_key(&Step::QuotaFallback { model: "m".into() }),
+        "anthropic"
+    );
+    assert_eq!(
+        app.cycle_provider_key(&Step::ProfileProvider {
+            provider: ProfileProvider::Mistral,
+            model: "m".into(),
+        }),
+        "mistral"
+    );
+    let pinned = Step::Pinned(Target::Compat {
+        tier: Tier::Cloud,
+        quota_fallback: false,
+        provider: "pinned-provider".into(),
+        model: "m".into(),
+    });
+    assert_eq!(app.cycle_provider_key(&pinned), "pinned-provider");
+}
+
 #[tokio::test]
 async fn advance_chain_handles_missing_targets_and_local_model_chunks() {
     let app = App::new(cfg()).expect("test setup failed");

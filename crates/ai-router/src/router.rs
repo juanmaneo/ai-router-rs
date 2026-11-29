@@ -938,13 +938,14 @@ impl App {
 
         let mut unavailable_provider: Option<String> = None;
         for (i, step) in steps.into_iter().enumerate() {
-            let provider_key = self.cycle_provider_key(&step);
-            if skip_unavailable_provider
-                && unavailable_provider.as_deref() == Some(provider_key.as_str())
+            // Only cycle mode tracks provider availability; the key must be owned
+            // because `step` is consumed below. Auto walks never allocate it.
+            let provider_key =
+                skip_unavailable_provider.then(|| self.cycle_provider_key(&step).into_owned());
+            if let Some(key) = provider_key.as_deref()
+                && unavailable_provider.as_deref() == Some(key)
             {
-                attempts.push(format!(
-                    "provider {provider_key}: skipped after it was unavailable"
-                ));
+                attempts.push(format!("provider {key}: skipped after it was unavailable"));
                 continue;
             }
             unavailable_provider = None;
@@ -1176,7 +1177,7 @@ impl App {
                 }
             }
             if mark_provider_unavailable {
-                unavailable_provider = Some(provider_key);
+                unavailable_provider = provider_key;
             }
         }
         Err(RouteFailure {
@@ -2402,50 +2403,54 @@ impl App {
                 .is_some_and(|tier| tier.backend == BackendKind::Ollama))
     }
 
-    fn cycle_provider_key(&self, step: &Step) -> String {
+    fn cycle_provider_key<'a>(&'a self, step: &'a Step) -> Cow<'a, str> {
         match step {
             Step::Tier { tier, .. } => self
                 .cfg
                 .tier(*tier)
-                .map(|config| {
+                .map(|config| -> Cow<'a, str> {
                     if config.backend == BackendKind::OpenaiCompat {
                         config
                             .base_url
                             .as_deref()
                             .map(strip_scheme)
                             .unwrap_or(config.backend.as_str())
-                            .to_owned()
+                            .into()
                     } else {
-                        config.backend.as_str().to_owned()
+                        config.backend.as_str().into()
                     }
                 })
                 .or_else(|| {
                     (tier == &Tier::Local)
                         .then(|| self.cfg.provider("ollama"))
                         .flatten()
-                        .map(|provider| provider.name.clone())
+                        .map(|provider| Cow::Borrowed(provider.name.as_str()))
                 })
-                .unwrap_or_else(|| tier.as_str().to_owned()),
-            Step::OpenRouter { .. } => "openrouter".to_owned(),
-            Step::Provider { name, .. } => name.clone(),
+                .unwrap_or_else(|| tier.as_str().into()),
+            Step::OpenRouter { .. } => "openrouter".into(),
+            Step::Provider { name, .. } => Cow::Borrowed(name.as_str()),
             Step::QuotaOpenaiFallback { .. } => self
                 .cfg
                 .cloud
                 .as_ref()
                 .and_then(|cloud| cloud.openai_fallback.as_ref())
-                .map(|fallback| strip_scheme(&fallback.base_url).to_owned())
-                .unwrap_or_else(|| "openai_fallback".to_owned()),
+                .map(|fallback| Cow::Borrowed(strip_scheme(&fallback.base_url)))
+                .unwrap_or_else(|| "openai_fallback".into()),
             Step::QuotaFallback { .. } => self
                 .cfg
                 .cloud
                 .as_ref()
                 .and_then(|cloud| cloud.quota_fallback.as_ref())
                 .map(|fallback| {
-                    provider_label(fallback.backend, fallback.dialect, &fallback.base_url)
+                    Cow::Owned(provider_label(
+                        fallback.backend,
+                        fallback.dialect,
+                        &fallback.base_url,
+                    ))
                 })
-                .unwrap_or_else(|| "quota_fallback".to_owned()),
-            Step::ProfileProvider { provider, .. } => provider.as_str().to_owned(),
-            Step::Pinned(target) => target.breaker_key().into_owned(),
+                .unwrap_or_else(|| "quota_fallback".into()),
+            Step::ProfileProvider { provider, .. } => Cow::Borrowed(provider.as_str()),
+            Step::Pinned(target) => target.breaker_key(),
         }
     }
 
@@ -2460,7 +2465,9 @@ impl App {
 
         for step in preferred {
             let provider = self.cycle_provider_key(&step);
-            let group = groups.iter().position(|(key, _)| key == &provider);
+            let group = groups
+                .iter()
+                .position(|(key, _)| key.as_str() == provider.as_ref());
             if let Some(index) = group
                 && groups[index].1.contains(&step)
             {
@@ -2473,7 +2480,7 @@ impl App {
                     index
                 }
                 None => {
-                    groups.push((provider, vec![step]));
+                    groups.push((provider.into_owned(), vec![step]));
                     groups.len() - 1
                 }
             };
@@ -2487,11 +2494,13 @@ impl App {
                 continue;
             }
             let provider = self.cycle_provider_key(&step);
-            let group = groups.iter().position(|(key, _)| key == &provider);
+            let group = groups
+                .iter()
+                .position(|(key, _)| key.as_str() == provider.as_ref());
             match group {
                 Some(index) => groups[index].1.push(step),
                 None => {
-                    groups.push((provider, vec![step]));
+                    groups.push((provider.into_owned(), vec![step]));
                     weighted_provider_order.push(groups.len() - 1);
                 }
             }
