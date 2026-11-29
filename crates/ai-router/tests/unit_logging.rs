@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 //! The debug log lines, with a subscriber installed. Most other test binaries run without
 //! one, so between them every log call is exercised both with logging on and with it off.
 
@@ -16,13 +17,16 @@ struct Captured(Arc<Mutex<Vec<u8>>>);
 
 impl Captured {
     fn text(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        String::from_utf8_lossy(&self.0.lock().expect("test setup failed")).into_owned()
     }
 }
 
 impl Write for Captured {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
+        self.0
+            .lock()
+            .expect("test setup failed")
+            .extend_from_slice(buf);
         Ok(buf.len())
     }
 

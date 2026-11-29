@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 //! `POST /v1/completions`: the fill-in-the-middle endpoint, and how it moves between hosts.
 
 #[path = "unit_support.rs"]
@@ -130,7 +131,7 @@ async fn prompts_as_lists_and_stops_as_one_string_are_understood() {
     assert_eq!(g["prompt"], "fn a() {");
     assert_eq!(g["suffix"], "}");
     assert_eq!(g["options"]["stop"], json!(["END"]));
-    let top_p = g["options"]["top_p"].as_f64().unwrap();
+    let top_p = g["options"]["top_p"].as_f64().expect("test setup failed");
     assert!((top_p - 0.9).abs() < 1e-6, "{top_p}");
 
     // a prompt that is neither text nor a list is an empty prompt

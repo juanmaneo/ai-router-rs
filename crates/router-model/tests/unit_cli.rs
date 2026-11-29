@@ -1,5 +1,7 @@
+#![allow(clippy::expect_used)]
 //! The `router-model` commands, run as the real binary.
 
+use router_model::command::{init_cmd_with, write_fitted};
 use router_model::data::{Example, is_holdout};
 use router_shared::scorer::Weights;
 use router_shared::{DecisionRecord, Tier};
@@ -14,7 +16,7 @@ impl Dir {
         let dir =
             std::env::temp_dir().join(format!("router-model-cli-{}-{name}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir).expect("test setup failed");
         Dir(dir)
     }
 
@@ -38,7 +40,7 @@ fn cmd() -> Command {
 }
 
 fn run(args: &[&str]) -> Output {
-    cmd().args(args).output().unwrap()
+    cmd().args(args).output().expect("test setup failed")
 }
 
 fn out(o: &Output) -> String {
@@ -70,9 +72,9 @@ fn fails(args: &[&str]) -> String {
 fn write_examples(path: &PathBuf, examples: &[Example]) {
     let lines: Vec<String> = examples
         .iter()
-        .map(|e| serde_json::to_string(e).unwrap())
+        .map(|e| serde_json::to_string(e).expect("test setup failed"))
         .collect();
-    std::fs::write(path, lines.join("\n") + "\n").unwrap();
+    std::fs::write(path, lines.join("\n") + "\n").expect("test setup failed");
 }
 
 fn example(text: String, label: Tier) -> Example {
@@ -106,28 +108,28 @@ fn record(requested: &str, ok: bool, min: Option<Tier>, prompt: &str) -> Decisio
 fn init_prints_or_writes_the_built_in_weights_and_protects_existing_files() {
     let d = Dir::new("init");
     assert_eq!(
-        Weights::from_toml_str(&ok(&["init"])).unwrap(),
+        Weights::from_toml_str(&ok(&["init"])).expect("test setup failed"),
         Weights::default()
     );
 
     let path = d.arg("weights.toml");
     ok(&["init", "--out", &path]);
-    let written = std::fs::read_to_string(d.file("weights.toml")).unwrap();
+    let written = std::fs::read_to_string(d.file("weights.toml")).expect("test setup failed");
     assert_eq!(
-        Weights::from_toml_str(&written).unwrap(),
+        Weights::from_toml_str(&written).expect("test setup failed"),
         Weights::default()
     );
 
-    std::fs::write(d.file("weights.toml"), "# mine\n").unwrap();
+    std::fs::write(d.file("weights.toml"), "# mine\n").expect("test setup failed");
     assert!(fails(&["init", "--out", &path]).contains("exists"));
     assert_eq!(
-        std::fs::read_to_string(d.file("weights.toml")).unwrap(),
+        std::fs::read_to_string(d.file("weights.toml")).expect("test setup failed"),
         "# mine\n"
     );
     ok(&["init", "--out", &path, "--force"]);
     assert!(
         std::fs::read_to_string(d.file("weights.toml"))
-            .unwrap()
+            .expect("test setup failed")
             .contains("[thresholds]")
     );
 }
@@ -146,14 +148,14 @@ fn explain_shows_the_decision_from_an_argument_or_stdin() {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .unwrap();
+        .expect("test setup failed");
     child
         .stdin
         .take()
-        .unwrap()
+        .expect("test setup failed")
         .write_all(b"rename this variable")
-        .unwrap();
-    let o = child.wait_with_output().unwrap();
+        .expect("test setup failed");
+    let o = child.wait_with_output().expect("test setup failed");
     assert!(out(&o).contains("scorer: local (bias +1.5)"), "{}", out(&o));
 }
 
@@ -162,7 +164,11 @@ fn explain_uses_the_given_weights_and_rejects_bad_ones() {
     let d = Dir::new("explain-weights");
     let mut w = Weights::default();
     w.cloud.cloud_keyword = 0.0;
-    std::fs::write(d.file("w.toml"), w.to_toml_string().unwrap()).unwrap();
+    std::fs::write(
+        d.file("w.toml"),
+        w.to_toml_string().expect("test setup failed"),
+    )
+    .expect("test setup failed");
     let shown = ok(&[
         "explain",
         "--weights",
@@ -171,7 +177,7 @@ fn explain_uses_the_given_weights_and_rejects_bad_ones() {
     ]);
     assert!(shown.contains("scorer: local"), "{shown}");
 
-    std::fs::write(d.file("bad.toml"), "[local]\nbias = 1.0\n").unwrap();
+    std::fs::write(d.file("bad.toml"), "[local]\nbias = 1.0\n").expect("test setup failed");
     let e = fails(&["explain", "--weights", &d.arg("bad.toml"), "x"]);
     assert!(e.contains("bad.toml") && e.contains("missing field"), "{e}");
     assert!(fails(&["explain", "--weights", &d.arg("nope.toml"), "x"]).contains("nope.toml"));
@@ -192,16 +198,17 @@ fn review_labels_the_log_with_the_scorers_choice_and_the_result_can_be_evaluated
     ];
     let lines: Vec<String> = records
         .iter()
-        .map(|r| serde_json::to_string(r).unwrap())
+        .map(|r| serde_json::to_string(r).expect("test setup failed"))
         .collect();
-    std::fs::write(d.file("decisions.jsonl"), lines.join("\n")).unwrap();
+    std::fs::write(d.file("decisions.jsonl"), lines.join("\n")).expect("test setup failed");
 
     let log = d.arg("decisions.jsonl");
     let labels = d.arg("labels.jsonl");
     ok(&["review", "--log", &log, "--out", &labels]);
-    let text = std::fs::read_to_string(d.file("labels.jsonl")).unwrap();
+    let text = std::fs::read_to_string(d.file("labels.jsonl")).expect("test setup failed");
     assert_eq!(text.lines().count(), 1, "{text}");
-    let e: Example = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    let e: Example = serde_json::from_str(text.lines().next().expect("test setup failed"))
+        .expect("test setup failed");
     assert_eq!(
         (e.text.as_str(), e.label),
         ("implement a parser", Tier::Remote)
@@ -249,13 +256,15 @@ fn fit_then_eval_improves_on_the_built_in_weights() {
         &st,
     ]);
     assert!(shown.contains("held out, after:"), "{shown}");
-    let fitted =
-        Weights::from_toml_str(&std::fs::read_to_string(d.file("w.toml")).unwrap()).unwrap();
+    let fitted = Weights::from_toml_str(
+        &std::fs::read_to_string(d.file("w.toml")).expect("test setup failed"),
+    )
+    .expect("test setup failed");
     assert!(
         fitted.remote.many_files > fitted.local.many_files,
         "{fitted:?}"
     );
-    let header = std::fs::read(d.file("w.safetensors")).unwrap();
+    let header = std::fs::read(d.file("w.safetensors")).expect("test setup failed");
     assert!(header.len() > 96, "safetensors file is too small");
 
     let shown = ok(&["eval", "--data", &d.arg("labels.jsonl"), "--weights", &w]);
@@ -326,9 +335,9 @@ fn a_tilde_in_the_log_path_means_home() {
     let record = record("auto", true, Some(Tier::Local), "rename x");
     std::fs::write(
         d.file("decisions.jsonl"),
-        serde_json::to_string(&record).unwrap(),
+        serde_json::to_string(&record).expect("test setup failed"),
     )
-    .unwrap();
+    .expect("test setup failed");
 
     let o = cmd()
         .env("HOME", &d.0)
@@ -340,11 +349,11 @@ fn a_tilde_in_the_log_path_means_home() {
             &d.arg("out.jsonl"),
         ])
         .output()
-        .unwrap();
+        .expect("test setup failed");
     assert!(o.status.success(), "{}", err(&o));
     assert_eq!(
         std::fs::read_to_string(d.file("out.jsonl"))
-            .unwrap()
+            .expect("test setup failed")
             .lines()
             .count(),
         1
@@ -359,14 +368,14 @@ fn explain_reports_a_stdin_that_is_not_text() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .unwrap();
+        .expect("test setup failed");
     child
         .stdin
         .take()
-        .unwrap()
+        .expect("test setup failed")
         .write_all(&[0xff, 0xfe, 0xfd])
-        .unwrap();
-    let o = child.wait_with_output().unwrap();
+        .expect("test setup failed");
+    let o = child.wait_with_output().expect("test setup failed");
     assert!(!o.status.success());
     assert!(err(&o).contains("UTF-8"), "{}", err(&o));
 }
@@ -374,8 +383,8 @@ fn explain_reports_a_stdin_that_is_not_text() {
 #[test]
 fn outputs_that_cannot_be_written_are_reported() {
     let d = Dir::new("unwritable");
-    std::fs::write(d.file("plain"), "x").unwrap();
-    std::fs::create_dir(d.file("dir")).unwrap();
+    std::fs::write(d.file("plain"), "x").expect("test setup failed");
+    std::fs::create_dir(d.file("dir")).expect("test setup failed");
 
     // Below a regular file, so even the directory cannot be created.
     assert!(!fails(&["init", "--out", &d.arg("plain/weights.toml")]).is_empty());
@@ -407,7 +416,7 @@ fn unusable_inputs_are_reported_by_name() {
 #[test]
 fn fit_without_examples_is_an_error_even_when_the_minimum_allows_it() {
     let d = Dir::new("empty");
-    std::fs::write(d.file("empty.jsonl"), "").unwrap();
+    std::fs::write(d.file("empty.jsonl"), "").expect("test setup failed");
     let e = fails(&[
         "fit",
         "--data",
@@ -471,7 +480,28 @@ fn a_bare_file_name_is_written_to_the_working_directory() {
         .current_dir(&d.0)
         .args(["init", "--out", "weights.toml"])
         .output()
-        .unwrap();
+        .expect("test setup failed");
     assert!(o.status.success(), "{}", err(&o));
     assert!(d.file("weights.toml").exists());
+}
+
+#[test]
+fn a_serializer_failure_is_reported_and_writes_nothing() -> anyhow::Result<()> {
+    let d = Dir::new("serializer-failure");
+    let failing =
+        |_: &Weights| -> anyhow::Result<String> { Err(anyhow::anyhow!("serializer on fire")) };
+
+    let path = d.file("init.toml");
+    let Err(e) = init_cmd_with(Some(path.clone()), false, &failing) else {
+        anyhow::bail!("init should have failed");
+    };
+    assert!(e.to_string().contains("serializer on fire"), "{e}");
+    assert!(!path.exists());
+
+    let Err(e) = write_fitted(&path, &Weights::default(), false, &failing) else {
+        anyhow::bail!("write_fitted should have failed");
+    };
+    assert!(e.to_string().contains("serializer on fire"), "{e}");
+    assert!(!path.exists());
+    Ok(())
 }

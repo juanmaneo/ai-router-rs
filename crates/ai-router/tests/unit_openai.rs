@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::openai`, exercising the public API.
 
 use super::*;
@@ -72,7 +73,7 @@ fn ingest_sanitizes_everything_model_bound() {
     }
 
     // nothing model-bound survives a round trip to the wire
-    let wire = serde_json::to_string(&render_messages(&conv)).unwrap();
+    let wire = serde_json::to_string(&render_messages(&conv)).expect("test setup failed");
     for forbidden in [
         "reasoning",
         "signature",
@@ -113,7 +114,7 @@ fn params_merge_max_tokens_variants_and_stop() {
         "model": "auto", "messages": [], "max_tokens": 10, "max_completion_tokens": 20,
         "stop": ["a", "b"], "prompt_cache_key": "zed-thread"
     }))
-    .unwrap();
+    .expect("test setup failed");
     let p = r.params();
     assert_eq!(p.max_tokens, Some(20));
     assert_eq!(p.stop, ["a", "b"]);
@@ -123,10 +124,14 @@ fn params_merge_max_tokens_variants_and_stop() {
 #[test]
 fn chunks_follow_openai_shape_and_hide_reasoning_when_asked() {
     let mut w = ChunkWriter::new("auto", ReasoningField::Reasoning);
-    let c = w.chunk(&Event::Text("hi".into())).unwrap();
+    let c = w
+        .chunk(&Event::Text("hi".into()))
+        .expect("test setup failed");
     assert_eq!(c["object"], "chat.completion.chunk");
     assert_eq!(c["choices"][0]["delta"]["content"], "hi");
-    let c = w.chunk(&Event::Reasoning("hmm".into())).unwrap();
+    let c = w
+        .chunk(&Event::Reasoning("hmm".into()))
+        .expect("test setup failed");
     assert_eq!(c["choices"][0]["delta"]["reasoning"], "hmm");
     assert_eq!(c["choices"][0]["delta"]["reasoning_content"], "hmm");
     let c = w
@@ -135,9 +140,11 @@ fn chunks_follow_openai_shape_and_hide_reasoning_when_asked() {
             name: "f".into(),
             arguments: "{}".into(),
         }))
-        .unwrap();
+        .expect("test setup failed");
     assert_eq!(c["choices"][0]["delta"]["tool_calls"][0]["index"], 0);
-    let c = w.chunk(&Event::Done(FinishReason::ToolCalls)).unwrap();
+    let c = w
+        .chunk(&Event::Done(FinishReason::ToolCalls))
+        .expect("test setup failed");
     assert_eq!(c["choices"][0]["finish_reason"], "tool_calls");
 
     let mut hidden = ChunkWriter::new("auto", ReasoningField::None);
@@ -189,7 +196,7 @@ fn citation_replaces_backend_reasoning_in_stream_and_response() {
 
     let mut writer = ChunkWriter::new("openai/gpt-6-luna", ReasoningField::Citation);
     writer.set_provider("openrouter");
-    let first = writer.chunk(&events[0]).unwrap();
+    let first = writer.chunk(&events[0]).expect("test setup failed");
     let streamed_reasoning = first["choices"][0]["delta"]["reasoning_content"]
         .as_str()
         .unwrap_or_default();
@@ -197,7 +204,7 @@ fn citation_replaces_backend_reasoning_in_stream_and_response() {
     assert!(streamed_reasoning.contains("Model: openai/gpt-6-luna"));
     assert!(is_pool_citation(streamed_reasoning));
     assert!(
-        writer.chunk(&events[1]).unwrap()["choices"][0]["delta"]
+        writer.chunk(&events[1]).expect("test setup failed")["choices"][0]["delta"]
             .get("reasoning_content")
             .is_none()
     );
@@ -246,13 +253,13 @@ fn reasoning_reaches_the_client_only_in_the_configured_fields() {
             assert!(
                 message["reasoning_content"]
                     .as_str()
-                    .unwrap()
+                    .expect("test setup failed")
                     .contains("Provider: openai")
             );
             assert!(
                 message["reasoning_content"]
                     .as_str()
-                    .unwrap()
+                    .expect("test setup failed")
                     .contains("Model: m")
             );
         }
@@ -292,10 +299,11 @@ fn a_non_streamed_tool_call_has_null_content_and_no_text() {
 
 #[test]
 fn the_stop_sequence_may_be_one_string_or_a_list() {
-    let one: ChatRequest = serde_json::from_value(json!({"model": "m", "stop": "END"})).unwrap();
+    let one: ChatRequest =
+        serde_json::from_value(json!({"model": "m", "stop": "END"})).expect("test setup failed");
     assert_eq!(one.params().stop, ["END"]);
-    let many: ChatRequest =
-        serde_json::from_value(json!({"model": "m", "stop": ["A", 3, "B"]})).unwrap();
+    let many: ChatRequest = serde_json::from_value(json!({"model": "m", "stop": ["A", 3, "B"]}))
+        .expect("test setup failed");
     assert_eq!(many.params().stop, ["A", "B"]);
 }
 
@@ -367,7 +375,13 @@ fn edge_shapes_of_tool_calls_and_images_render_as_expected() {
     images.messages.push(picture);
     let rendered = render_messages(&images);
     assert_eq!(rendered[0]["content"][0]["type"], "image_url");
-    assert_eq!(rendered[0]["content"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        rendered[0]["content"]
+            .as_array()
+            .expect("test setup failed")
+            .len(),
+        1
+    );
 
     // a text answer that also made calls keeps its text
     let mut with_text = ChunkWriter::new("m", ReasoningField::None).complete(&[

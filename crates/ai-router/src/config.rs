@@ -173,6 +173,10 @@ pub struct RouterConfig {
     /// Keep the startup-preloaded Ollama model resident for this long (`-1` means indefinitely).
     #[serde(default = "d_ollama_startup_keep_alive")]
     pub ollama_startup_keep_alive: String,
+    /// Where the persistent Ollama model catalog lives. Empty means the default
+    /// `~/.local/share/ai-router/ollama-models.json`.
+    #[serde(default)]
+    pub ollama_catalog_path: String,
     #[serde(default)]
     pub timeout_estimator: TimeoutEstimatorConfig,
 }
@@ -191,6 +195,7 @@ impl Default for RouterConfig {
             first_event_timeout_seconds: d_first_event_timeout(),
             ollama_catalog_refresh_seconds: d_ollama_catalog_refresh(),
             ollama_startup_keep_alive: d_ollama_startup_keep_alive(),
+            ollama_catalog_path: String::new(),
             timeout_estimator: TimeoutEstimatorConfig::default(),
         }
     }

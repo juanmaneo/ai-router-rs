@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 use regex::Regex;
 use router_shared::Tier;
 use router_shared::scorer::*;
@@ -8,11 +9,11 @@ fn legacy(text: &str, context_tokens: usize) -> Tier {
     let cloud = Regex::new(
             r"(?i)\b(architect(ure)?|system design|threat model|security (audit|review)|formal(ly)? (proof|verif)|prove that|race condition|deadlock|undefined behaviou?r|unsound|lifetime error|borrow checker|migrate (the )?(whole|entire)|across the (whole |entire )?(code ?base|project|repo)|deep(ly)? (analy[sz]e|review)|root cause)\b",
         )
-        .unwrap();
+        .expect("test setup failed");
     let remote = Regex::new(
             r"(?i)\b(refactor|optimi[sz]e|performance|benchmark|concurren(t|cy)|async|generic(s)?|trait bounds?|macro|implement|design)\b",
         )
-        .unwrap();
+        .expect("test setup failed");
     let chars = text.chars().count();
     if cloud.is_match(text) {
         Tier::Cloud
@@ -81,7 +82,7 @@ fn files_and_code_size_are_inert_until_weighted() {
 
     let mut w = Weights::default();
     w.remote.big_code = 2.0;
-    let s = Scorer::new(w).unwrap();
+    let s = Scorer::new(w).expect("test setup failed");
     assert_eq!(s.decide_with("hi", &big, 0).tier, Tier::Remote);
     assert_eq!(s.decide("hi", 0).tier, Tier::Local);
 }
@@ -97,22 +98,23 @@ fn measures_count_files_and_fenced_lines() {
 fn a_tie_goes_to_the_cheaper_tier() {
     let mut w = Weights::default();
     w.remote.bias = 1.5;
-    let s = Scorer::new(w).unwrap();
+    let s = Scorer::new(w).expect("test setup failed");
     assert_eq!(s.decide("hi", 0).tier, Tier::Local);
 }
 
 #[test]
 fn weights_roundtrip_through_toml() {
     let w = Weights::default();
-    let text = w.to_toml_string().unwrap();
+    let text = w.to_toml_string().expect("test setup failed");
     assert!(text.starts_with("# ai-router scoring weights"));
-    assert_eq!(Weights::from_toml_str(&text).unwrap(), w);
-    assert_eq!(Weights::from_toml_str("").unwrap(), w);
+    assert_eq!(Weights::from_toml_str(&text).expect("test setup failed"), w);
+    assert_eq!(Weights::from_toml_str("").expect("test setup failed"), w);
 }
 
 #[test]
 fn a_partial_override_keeps_the_other_defaults() {
-    let w = Weights::from_toml_str("[thresholds]\nbig_code_lines = 50\n").unwrap();
+    let w =
+        Weights::from_toml_str("[thresholds]\nbig_code_lines = 50\n").expect("test setup failed");
     assert_eq!(w.thresholds.big_code_lines, 50);
     assert_eq!(w.thresholds.context_tokens, 24_000);
     assert_eq!(w.keywords, Keywords::default());
@@ -120,12 +122,16 @@ fn a_partial_override_keeps_the_other_defaults() {
 
 #[test]
 fn bad_weight_files_are_rejected() {
-    let err = |t: &str| Scorer::from_toml_str(t).unwrap_err().to_string();
+    let err = |t: &str| {
+        Scorer::from_toml_str(t)
+            .expect_err("test setup failed")
+            .to_string()
+    };
     assert!(err("[local]\nbias = 3.0\n").contains("missing field"));
     assert!(err("typo = 1\n").contains("unknown field"));
     let mut w = Weights::default();
     w.cloud.bias = f64::NAN;
-    assert!(err(&w.to_toml_string().unwrap()).contains("finite"));
+    assert!(err(&w.to_toml_string().expect("test setup failed")).contains("finite"));
     assert!(err("[keywords]\ncloud = [\"(\"]\n").contains("keywords.cloud"));
     assert!(err("[keywords]\nremote = [\"(\"]\n").contains("keywords.remote"));
     assert!(err("[keywords]\nremote = [\" \"]\n").contains("empty entry"));
@@ -135,7 +141,12 @@ fn bad_weight_files_are_rejected() {
 fn building_a_scorer_validates_weights_that_did_not_come_from_toml() {
     let mut w = Weights::default();
     w.local.bias = f64::INFINITY;
-    assert!(Scorer::new(w).unwrap_err().to_string().contains("finite"));
+    assert!(
+        Scorer::new(w)
+            .expect_err("test setup failed")
+            .to_string()
+            .contains("finite")
+    );
 }
 
 #[test]
@@ -143,7 +154,7 @@ fn empty_keyword_lists_switch_the_keyword_features_off() {
     let mut w = Weights::default();
     w.keywords.cloud = Vec::new();
     w.keywords.remote = Vec::new();
-    let s = Scorer::new(w).unwrap();
+    let s = Scorer::new(w).expect("test setup failed");
     assert_eq!(s.decide("why is there a deadlock", 0).tier, Tier::Local);
 }
 
@@ -151,7 +162,7 @@ fn empty_keyword_lists_switch_the_keyword_features_off() {
 fn custom_keywords_and_weights_change_the_decision() {
     let mut w = Weights::default();
     w.keywords.cloud = vec!["kubernetes".into()];
-    let s = Scorer::new(w).unwrap();
+    let s = Scorer::new(w).expect("test setup failed");
     assert_eq!(s.decide("fix my Kubernetes setup", 0).tier, Tier::Cloud);
     assert_eq!(s.decide("why does this deadlock", 0).tier, Tier::Local);
 }
@@ -160,12 +171,16 @@ fn custom_keywords_and_weights_change_the_decision() {
 fn a_failing_toml_serializer_is_reported() {
     use serde::ser::Error as _;
     let failing = |_: &Weights| Err(toml::ser::Error::custom("serializer on fire"));
-    let e = Weights::to_toml_with(&Weights::default(), &failing).unwrap_err();
+    let e = Weights::to_toml_with(&Weights::default(), &failing).expect_err("test setup failed");
     assert!(matches!(e, ScorerError::Serialize(_)), "{e:?}");
     assert!(e.to_string().contains("serializer on fire"), "{e}");
 
     // the real serializer still works through the same helper
-    let text = Weights::to_toml_with(&Weights::default(), &|w| toml::to_string_pretty(w)).unwrap();
+    let text = Weights::to_toml_with(&Weights::default(), &|w| toml::to_string_pretty(w))
+        .expect("test setup failed");
     assert!(text.starts_with("# ai-router scoring weights"));
-    assert_eq!(Weights::from_toml_str(&text).unwrap(), Weights::default());
+    assert_eq!(
+        Weights::from_toml_str(&text).expect("test setup failed"),
+        Weights::default()
+    );
 }

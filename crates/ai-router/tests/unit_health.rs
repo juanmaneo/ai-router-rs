@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::health`, exercising the public API.
 
 use super::*;
@@ -17,7 +18,7 @@ fn breaker_opens_after_threshold_and_resets_on_success() {
     h.failure("k", &e, 2);
     assert!(h.open_for("k").is_none());
     h.failure("k", &e, 2);
-    let open = h.open_for("k").unwrap();
+    let open = h.open_for("k").expect("test setup failed");
     assert!(open <= Duration::from_secs(30) && open > Duration::from_secs(25));
     h.success("k");
     assert!(h.open_for("k").is_none());
@@ -29,7 +30,7 @@ fn cooldown_grows() {
     let e = BackendError::Timeout("x".into());
     h.failure("k", &e, 1);
     h.failure("k", &e, 1);
-    assert!(h.open_for("k").unwrap() > Duration::from_secs(55));
+    assert!(h.open_for("k").expect("test setup failed") > Duration::from_secs(55));
 }
 
 #[test]
@@ -80,7 +81,7 @@ fn quota_window() {
     let h = h();
     assert!(h.quota_exhausted_for().is_none());
     h.mark_quota(Duration::from_secs(60), "429");
-    assert_eq!(h.quota_exhausted_for().unwrap().1, "429");
+    assert_eq!(h.quota_exhausted_for().expect("test setup failed").1, "429");
 }
 
 #[test]
@@ -160,7 +161,7 @@ fn an_exhausted_quota_reports_how_long_is_left() {
     );
     assert!(h.quota_exhausted_for().is_none());
     h.mark_quota(Duration::from_secs(60), "usage limit");
-    let (left, why) = h.quota_exhausted_for().unwrap();
+    let (left, why) = h.quota_exhausted_for().expect("test setup failed");
     assert!(left.as_secs() > 0);
     assert_eq!(why, "usage limit");
     h.mark_quota(Duration::ZERO, "over");

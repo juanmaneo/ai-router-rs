@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -44,7 +45,7 @@ struct Workspace {
 impl Workspace {
     fn new(files: &[&str]) -> Self {
         let workspace = Self {
-            dir: tempfile::tempdir().unwrap(),
+            dir: tempfile::tempdir().expect("test setup failed"),
         };
         for file in files {
             workspace.write(file, "fn main() {}\n");
@@ -58,8 +59,8 @@ impl Workspace {
 
     fn write(&self, relative: &str, content: &str) {
         let path = self.root().join(relative);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, content).unwrap();
+        fs::create_dir_all(path.parent().expect("test setup failed")).expect("test setup failed");
+        fs::write(path, content).expect("test setup failed");
     }
 
     fn write_export(&self, json: &str) {
@@ -83,7 +84,7 @@ fn run_in(
 ) -> (Result<(), Error>, String) {
     let mut out = Vec::new();
     let result = run(options, workspace.root(), fake, &mut out);
-    (result, String::from_utf8(out).unwrap())
+    (result, String::from_utf8(out).expect("test setup failed"))
 }
 
 fn failure(message: &str) -> Error {
@@ -252,7 +253,7 @@ fn merge_keeps_the_highest_count_of_each_copy_of_a_region() {
         function(root, "crates/a/src/lib.rs", 0, &[(3, 0), (4, 2)]),
         function(root, "crates/a/src/lib.rs", 5, &[(3, 5)]),
     ]))
-    .unwrap();
+    .expect("test setup failed");
     let merged = merge(&export, root);
     let file = &merged["crates/a/src/lib.rs"];
     assert_eq!(file.spans[&(3, 1, 3, 9)], 5, "the second copy ran it");
@@ -272,7 +273,8 @@ fn merge_ignores_regions_that_are_not_code_and_files_it_cannot_place() {
         "regions": [[9, 1, 9, 5, 1, 4, 0, 0]],
     });
     let no_code = json!({"name": "g", "count": 1, "filenames": [], "regions": []});
-    let export = parse_export(&export(vec![expansion, dangling, no_code])).unwrap();
+    let export =
+        parse_export(&export(vec![expansion, dangling, no_code])).expect("test setup failed");
     assert!(merge(&export, root).is_empty());
 }
 
@@ -288,7 +290,7 @@ fn merge_keys_files_relative_to_the_root_and_keeps_outsiders_by_their_path() {
         function(root, "crates/b/src/z.rs", 1, &[(1, 1)]),
         outside,
     ]))
-    .unwrap();
+    .expect("test setup failed");
     let merged = merge(&export, root);
     let keys: Vec<&str> = merged.keys().map(String::as_str).collect();
     assert_eq!(keys, ["/elsewhere/outside.rs", "crates/b/src/z.rs"]);
@@ -309,7 +311,7 @@ fn coverage_of_counts_lines_regions_and_functions() {
         function(root, "src/a.rs", 2, &[(1, 2), (2, 0)]),
         function(root, "src/a.rs", 0, &[(2, 0)]),
     ]))
-    .unwrap();
+    .expect("test setup failed");
     let merged = merge(&export, root);
     let source = "let a = 1;\n    let b = 2;\n";
     let file = coverage_of("src/a.rs", &merged["src/a.rs"], source);
@@ -350,7 +352,7 @@ fn a_line_is_covered_when_any_region_starting_on_it_ran() {
         1,
         &[(1, 0), (1, 0), (1, 4)],
     )]))
-    .unwrap();
+    .expect("test setup failed");
     let merged = merge(&export, root);
     let file = coverage_of("src/a.rs", &merged["src/a.rs"], "x");
     assert_eq!(
@@ -428,7 +430,7 @@ fn find_sources_walks_the_tree_and_skips_build_output() {
     ]);
     workspace.write("crates/a/src/lib.rs", "pub mod deep;\n");
     assert_eq!(
-        find_sources(workspace.root()).unwrap(),
+        find_sources(workspace.root()).expect("test setup failed"),
         [
             "crates/a/src/deep/er/y.rs",
             "crates/a/src/main.rs",
@@ -453,6 +455,9 @@ mod tests;
 ";
     assert!(only_declarations(declarations));
     assert!(only_declarations(""));
+    assert!(only_declarations(
+        "#[cfg(test)]\nextern crate self as ai_router;\n"
+    ));
 
     for code in [
         "fn main() {}",

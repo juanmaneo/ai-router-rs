@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::artifacts`, exercising the public API.
 
 use super::*;
@@ -39,7 +40,7 @@ fn tags(c: &Conversation) -> Vec<Option<String>> {
         .map(|m| {
             m.artifact
                 .as_ref()
-                .map(|a| a.blocks[0].as_str().unwrap().to_owned())
+                .map(|a| a.blocks[0].as_str().expect("test setup failed").to_owned())
         })
         .collect()
 }

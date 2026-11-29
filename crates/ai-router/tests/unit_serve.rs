@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 //! `server::run`: the startup checks, bind, serving and shutdown, in process.
 
 #[path = "unit_support.rs"]
@@ -25,15 +26,18 @@ fn cfg(listen: &str, extra: &str) -> Config {
 
 fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
+        .expect("test setup failed")
         .local_addr()
-        .unwrap()
+        .expect("test setup failed")
         .port()
 }
 
 /// Polls `/health` until the server answers, or gives up after ten seconds.
 async fn wait_healthy(port: u16) {
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("test setup failed");
     let url = format!("http://127.0.0.1:{port}/health");
     for _ in 0..200 {
         if let Ok(r) = client.get(&url).send().await
@@ -50,7 +54,9 @@ async fn wait_healthy(port: u16) {
 async fn refuses_a_listen_address_it_cannot_parse() {
     let mut c = cfg("127.0.0.1:0", "");
     c.server.listen = "nope".into();
-    let e = server::run(c, pending()).await.unwrap_err();
+    let e = server::run(c, pending())
+        .await
+        .expect_err("test setup failed");
     assert!(format!("{e:#}").contains("server.listen `nope`"), "{e:#}");
 }
 
@@ -58,17 +64,21 @@ async fn refuses_a_listen_address_it_cannot_parse() {
 async fn refuses_weights_that_do_not_load() {
     let mut c = cfg("127.0.0.1:0", "");
     c.router.weights = Some("/nonexistent/ai-router/weights.toml".into());
-    let e = server::run(c, pending()).await.unwrap_err();
+    let e = server::run(c, pending())
+        .await
+        .expect_err("test setup failed");
     assert!(format!("{e:#}").contains("weights.toml"), "{e:#}");
 }
 
 #[tokio::test]
 async fn reports_a_listen_address_that_is_taken() {
-    let busy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = busy.local_addr().unwrap();
+    let busy = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("test setup failed");
+    let addr = busy.local_addr().expect("test setup failed");
     let e = server::run(cfg(&addr.to_string(), ""), pending())
         .await
-        .unwrap_err();
+        .expect_err("test setup failed");
     assert!(
         format!("{e:#}").contains(&format!("cannot bind {addr}")),
         "{e:#}"
@@ -87,8 +97,11 @@ async fn serves_until_shutdown_then_returns_ok() {
         },
     ));
     wait_healthy(port).await;
-    stop.send(()).unwrap();
-    server.await.unwrap().unwrap();
+    stop.send(()).expect("test setup failed");
+    server
+        .await
+        .expect("test setup failed")
+        .expect("test setup failed");
 }
 
 #[tokio::test]
@@ -104,7 +117,10 @@ async fn exposed_without_a_token_is_still_served() {
             },
         ));
         wait_healthy(port).await;
-        stop.send(()).unwrap();
-        server.await.unwrap().unwrap();
+        stop.send(()).expect("test setup failed");
+        server
+            .await
+            .expect("test setup failed")
+            .expect("test setup failed");
     }
 }

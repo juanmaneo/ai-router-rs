@@ -2,7 +2,7 @@
 //! `router-model` tool. Both call the same scorer, so what is fitted and
 //! evaluated is exactly what serves requests.
 
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 
 pub mod scorer;
 

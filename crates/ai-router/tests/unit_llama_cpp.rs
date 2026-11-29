@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 //! Autocomplete through llama.cpp's `llama-server` (`[completion] llama_cpp_url`), and how it
 //! hands over to the Ollama tiers when it cannot answer.
 
@@ -54,7 +55,7 @@ async fn llama_cpp_answers_and_ollama_is_not_asked() {
         "<fim_suffix>\n<fim_prefix>def add(a, b):\n    return <fim_middle>"
     );
     assert_eq!(sent["n_predict"], 32);
-    let top_p = sent["top_p"].as_f64().unwrap();
+    let top_p = sent["top_p"].as_f64().expect("test setup failed");
     assert!((top_p - 0.9).abs() < 1e-6, "{top_p}");
     assert_eq!(sent["stop"][0], "\n");
     assert_eq!(sent["stream"], false);

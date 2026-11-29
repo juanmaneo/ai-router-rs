@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::completion`, exercising the public API.
 
 use super::*;
@@ -72,9 +73,47 @@ fn request_prompt_can_be_an_array_and_stops_parse() {
     let r: CompletionRequest = serde_json::from_value(
         json!({"model": "autocomplete", "prompt": ["a", "b"], "stop": ["x"], "max_tokens": 5}),
     )
-    .unwrap();
+    .expect("test setup failed");
     assert_eq!(r.prompt_text(), "ab");
     assert_eq!(r.stops(), ["x"]);
+}
+
+#[tokio::test]
+async fn a_completion_tier_missing_from_the_config_is_a_503()
+-> Result<(), Box<dyn std::error::Error>> {
+    let toml = r#"
+[router]
+log_decisions = ""
+
+[[tiers]]
+name = "local"
+backend = "ollama"
+hosts = ["http://127.0.0.1:1"]
+models = ["qwen3.6:35b-a3b"]
+
+[completion]
+tier = "local"
+model = "autocomplete"
+"#;
+    let mut cfg = ai_router::config::Config::from_toml_str(toml)?;
+    cfg.tiers.clear();
+    cfg.router.ollama_catalog_path = std::env::temp_dir()
+        .join(format!(
+            "ai-router-completion-{}.json",
+            uuid::Uuid::new_v4()
+        ))
+        .display()
+        .to_string();
+    let app = App::new(cfg)?;
+    let req: CompletionRequest = serde_json::from_value(json!({"prompt": "fn a() {"}))?;
+    match complete(&app, &req).await {
+        Ok(_) => Err("a completion without its tier must not succeed".into()),
+        Err((status, message)) => {
+            assert_eq!(status, 503);
+            assert!(message.contains("`local` is not configured"), "{message}");
+            Ok(())
+        }
+    }
 }
 
 #[test]

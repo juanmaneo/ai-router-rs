@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::profiles`, exercising the public API.
 
 use super::*;
@@ -28,13 +29,13 @@ hosts = ["http://127.0.0.1:11434"]
 models = ["glm-4.7-flash:latest"]
 "#
     );
-    let mut config = Config::from_toml_str(&text).unwrap();
+    let mut config = Config::from_toml_str(&text).expect("test setup failed");
     config
         .provider
         .definition
         .iter_mut()
         .find(|provider| provider.name == "openrouter")
-        .unwrap()
+        .expect("test setup failed")
         .enabled = false;
     config.router.timeout_estimator.model = TimeoutEstimatorModel::Gpt6Luna;
     config
@@ -49,7 +50,7 @@ fn conv(text: &str) -> Conversation {
 fn pick(model: &str, text: &str) -> Option<String> {
     let c = cfg();
     select(&c, model, &conv(text))
-        .unwrap()
+        .expect("test setup failed")
         .map(|s| s.profile.name.clone())
 }
 
@@ -63,7 +64,7 @@ fn codegen_goes_to_the_code_pipeline() {
         .profiles
         .into_iter()
         .find(|p| p.name == "code")
-        .unwrap();
+        .expect("test setup failed");
     assert_eq!(
         code.stages
             .iter()
@@ -101,14 +102,14 @@ fn profiles_without_a_language_or_task_are_explicit_only() {
     let c = conv("write a small function");
     assert_eq!(
         select(&config, "auto", &c)
-            .unwrap()
+            .expect("test setup failed")
             .map(|s| s.profile.name.as_str())
             .filter(|n| *n == "plan"),
         None
     );
     assert_eq!(
         select(&config, "profile/plan", &c)
-            .unwrap()
+            .expect("test setup failed")
             .map(|s| s.profile.name.as_str()),
         Some("plan")
     );
@@ -118,7 +119,11 @@ fn profiles_without_a_language_or_task_are_explicit_only() {
 fn coverage_requests_only_match_explicit_coverage_profiles() {
     let c = conv("Get this Rust code to 100% test coverage");
     let mut config = cfg();
-    assert!(select(&config, "auto", &c).unwrap().is_none());
+    assert!(
+        select(&config, "auto", &c)
+            .expect("test setup failed")
+            .is_none()
+    );
     config.profiles.push(ProfileConfig {
         name: "coverage".into(),
         languages: vec![],
@@ -128,7 +133,7 @@ fn coverage_requests_only_match_explicit_coverage_profiles() {
     });
     assert_eq!(
         select(&config, "auto", &c)
-            .unwrap()
+            .expect("test setup failed")
             .map(|s| s.profile.name.as_str()),
         Some("coverage")
     );
@@ -191,7 +196,7 @@ fn explicit_and_restricted_ids() {
     assert_eq!(pick("profile/docs", "anything").as_deref(), Some("docs"));
     assert!(
         select(&cfg(), "profile/nope", &conv("x"))
-            .unwrap_err()
+            .expect_err("test setup failed")
             .contains("docs")
     );
     assert_eq!(pick("auto:cloud", "write a rust function"), None);
@@ -210,18 +215,18 @@ fn guard_accepts_cosmetic_changes_and_rejects_mangling() {
 
     assert!(
         guard_rejects(Guard::CodePreserving, code, "fn main() {}")
-            .unwrap()
+            .expect("test setup failed")
             .contains("fences")
     );
     assert!(
         guard_rejects(Guard::CodePreserving, code, "```rust\nfn\n```")
-            .unwrap()
+            .expect("test setup failed")
             .contains("size")
     );
     let huge = format!("```rust\n{}\n```", "x".repeat(400));
     assert!(
         guard_rejects(Guard::CodePreserving, code, &huge)
-            .unwrap()
+            .expect("test setup failed")
             .contains("size")
     );
 }
@@ -233,7 +238,7 @@ fn guard_flags_unbalanced_output_when_input_was_balanced() {
     // ( and ) counts differ: balanced input vs unbalanced output
     assert!(
         guard_rejects(Guard::CodePreserving, input, out)
-            .unwrap()
+            .expect("test setup failed")
             .contains("unbalanced")
     );
 }
@@ -241,7 +246,11 @@ fn guard_flags_unbalanced_output_when_input_was_balanced() {
 #[test]
 fn stage_prompt_rendering_respects_input_mode() {
     let c = cfg();
-    let code = c.profiles.iter().find(|p| p.name == "code").unwrap();
+    let code = c
+        .profiles
+        .iter()
+        .find(|p| p.name == "code")
+        .expect("test setup failed");
     let conversation = conv("make a parser");
     let draft = stage_conversation(&c, &code.stages[0], &conversation, "", "rust", false);
     assert!(draft.messages[0].text.contains("make a parser"));
@@ -264,7 +273,11 @@ fn stage_prompt_rendering_respects_input_mode() {
 #[test]
 fn router_style_instructions_survive_profile_prompt_rendering() {
     let c = cfg();
-    let code = c.profiles.iter().find(|p| p.name == "code").unwrap();
+    let code = c
+        .profiles
+        .iter()
+        .find(|p| p.name == "code")
+        .expect("test setup failed");
     let mut conversation = conv("make a parser");
     conversation
         .messages
@@ -298,7 +311,11 @@ fn glm_style_prompt_is_added_only_for_glm_flash() {
 #[test]
 fn only_the_last_stage_gets_tools_and_passthrough_keeps_the_conversation() {
     let c = cfg();
-    let chat = c.profiles.iter().find(|p| p.name == "chat").unwrap();
+    let chat = c
+        .profiles
+        .iter()
+        .find(|p| p.name == "chat")
+        .expect("test setup failed");
     let mut conversation = conv("hi");
     conversation.tools.push(ai_router::ir::ToolDef {
         name: "t".into(),
@@ -307,12 +324,16 @@ fn only_the_last_stage_gets_tools_and_passthrough_keeps_the_conversation() {
     });
     let s = stage_conversation(&c, &chat.stages[0], &conversation, "", "unknown", true);
     assert_eq!(s, conversation);
-    let code = c.profiles.iter().find(|p| p.name == "code").unwrap();
+    let code = c
+        .profiles
+        .iter()
+        .find(|p| p.name == "code")
+        .expect("test setup failed");
     let mid = stage_conversation(&c, &code.stages[0], &conversation, "p", "rust", false);
     assert!(mid.tools.is_empty());
     let end = stage_conversation(
         &c,
-        code.stages.last().unwrap(),
+        code.stages.last().expect("test setup failed"),
         &conversation,
         "p",
         "rust",
@@ -365,7 +386,11 @@ fn fallback_tries_other_models_before_higher_tiers() {
 #[test]
 fn a_provider_stage_goes_straight_to_that_provider() {
     let c = cfg();
-    let code = c.profiles.iter().find(|p| p.name == "code").unwrap();
+    let code = c
+        .profiles
+        .iter()
+        .find(|p| p.name == "code")
+        .expect("test setup failed");
     assert_eq!(
         stage_steps(&code.stages[0], &c),
         [Step::ProfileProvider {
@@ -394,10 +419,10 @@ fn provider_stage_fallback_tries_the_configured_quota_fallback() {
                 model: c
                     .cloud
                     .as_ref()
-                    .unwrap()
+                    .expect("test setup failed")
                     .quota_fallback
                     .as_ref()
-                    .unwrap()
+                    .expect("test setup failed")
                     .models[0]
                     .clone(),
             },
@@ -452,7 +477,7 @@ fn mistral_provider_stage_falls_back_to_the_openrouter_models() {
 #[test]
 fn openai_provider_stage_without_a_quota_fallback_has_no_fallback_steps() {
     let mut c = cfg();
-    c.cloud.as_mut().unwrap().quota_fallback = None;
+    c.cloud.as_mut().expect("test setup failed").quota_fallback = None;
     let mut stage = c.profiles[0].stages[0].clone();
     stage.tier = Some(Tier::Cloud);
     stage.provider = Some(ai_router::config::ProfileProvider::Openai);
@@ -483,7 +508,12 @@ fn anthropic_provider_stage_falls_back_to_the_primary_cloud_tier() {
             },
             Step::Tier {
                 tier: Tier::Cloud,
-                models: Some(c.tier(Tier::Cloud).unwrap().models.clone()),
+                models: Some(
+                    c.tier(Tier::Cloud)
+                        .expect("test setup failed")
+                        .models
+                        .clone()
+                ),
             },
         ]
     );
@@ -515,10 +545,14 @@ fn the_most_specific_matching_profile_wins_whatever_the_order() {
             "{base}{}",
             order.iter().map(|p| p.as_str()).collect::<String>()
         );
-        let cfg = Config::from_toml_str(&text).unwrap();
-        let chosen = select(&cfg, "auto", &rust_codegen).unwrap().unwrap();
+        let cfg = Config::from_toml_str(&text).expect("test setup failed");
+        let chosen = select(&cfg, "auto", &rust_codegen)
+            .expect("test setup failed")
+            .expect("test setup failed");
         assert_eq!(chosen.profile.name, "codegen");
-        let docs_chosen = select(&cfg, "auto", &rust_docs).unwrap().unwrap();
+        let docs_chosen = select(&cfg, "auto", &rust_docs)
+            .expect("test setup failed")
+            .expect("test setup failed");
         assert_eq!(docs_chosen.profile.name, "docs");
     }
 }
@@ -589,7 +623,10 @@ fn timeout_classifier_prompt_only_includes_a_bounded_input_excerpt() {
     let stage = &c.profiles[0].stages[0];
     let conv = conv(&"é".repeat(2000));
     let prompt = estimator_prompt(stage, &conv, Duration::from_secs(60));
-    let excerpt = prompt.split("Input excerpt:\n").nth(1).unwrap();
+    let excerpt = prompt
+        .split("Input excerpt:\n")
+        .nth(1)
+        .expect("test setup failed");
     assert_eq!(excerpt.chars().count(), 1200);
     assert!(prompt.contains("Hard maximum: 60 seconds"));
 }

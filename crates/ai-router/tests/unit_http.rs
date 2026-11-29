@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 //! HTTP details that the chat flows do not reach: the model list, the status page, and the
 //! error answers a client sees when nothing can serve a request.
 
@@ -5,7 +6,7 @@
 mod common;
 
 use common::*;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::time::Duration;
 
 fn router_section() -> &'static str {
@@ -26,9 +27,9 @@ async fn the_model_list_offers_gemini_only_when_it_is_configured() {
     let h = start(&without).await;
     let ids: Vec<String> = h.get("/v1/models").await.json()["data"]
         .as_array()
-        .unwrap()
+        .expect("test setup failed")
         .iter()
-        .map(|m| m["id"].as_str().unwrap().to_owned())
+        .map(|m| m["id"].as_str().expect("test setup failed").to_owned())
         .collect();
     assert!(ids.contains(&"auto".to_owned()));
     assert!(ids.iter().all(|id| !id.starts_with("gemini/")), "{ids:?}");
@@ -103,7 +104,7 @@ async fn an_unreadable_completion_body_is_a_bad_request() {
         .body("{not json")
         .send()
         .await
-        .unwrap();
+        .expect("test setup failed");
     assert_eq!(r.status(), 400);
 }
 
@@ -160,6 +161,135 @@ async fn when_every_backend_is_out_of_quota_the_answer_is_429() {
         .await;
     assert_eq!(r.status, 429, "{}", r.body);
     assert!(r.body.contains("rate_limit_exceeded"), "{}", r.body);
+}
+
+/// A conversation whose current turn repeats the same assistant tool call twice in a row,
+/// so the last message is a tool result and the loop-of-death rule applies.
+fn tool_loop_messages(user_text: &str) -> Value {
+    let call = json!([{"id": "call_1", "type": "function",
+                      "function": {"name": "ls", "arguments": "{\"path\":\".\"}"}}]);
+    json!([
+        {"role": "user", "content": user_text},
+        {"role": "assistant", "content": null, "tool_calls": call},
+        {"role": "tool", "tool_call_id": "call_1", "content": "a"},
+        {"role": "assistant", "content": null, "tool_calls": call},
+        {"role": "tool", "tool_call_id": "call_1", "content": "a"},
+    ])
+}
+
+#[tokio::test]
+async fn a_repeated_tool_loop_advances_auto_to_a_later_configured_model() -> std::io::Result<()> {
+    let local = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let cloud = spawn_compat().await;
+    let toml = format!(
+        "{}\n[[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"{}\"]\nmodels = [\"{QWEN}\"]\n{}",
+        router_section(),
+        local.url,
+        cloud_tier(&cloud.url)
+    );
+    let h = start(&toml).await;
+    let r = h
+        .chat("auto", tool_loop_messages("list the files"), false)
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let reason = r.header("x-ai-router-reason");
+    assert!(reason.contains("loop-of-death detected"), "{reason}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_repeated_tool_loop_with_no_later_model_is_a_503() -> std::io::Result<()> {
+    let local = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let toml = format!(
+        "{}\n[[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"{}\"]\nmodels = [\"{QWEN}\"]\n",
+        router_section(),
+        local.url
+    );
+    let h = start(&toml).await;
+    let first = h
+        .chat(
+            "auto",
+            json!([{"role": "user", "content": "list the files"}]),
+            false,
+        )
+        .await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    let r = h
+        .chat("auto", tool_loop_messages("list the files"), false)
+        .await;
+    assert_eq!(r.status, 503, "{}", r.body);
+    assert!(
+        r.body.contains("repeated tool-call loop detected"),
+        "{}",
+        r.body
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_repeated_tool_loop_on_a_profile_falls_back_to_auto() -> std::io::Result<()> {
+    let local = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let cloud = spawn_compat().await;
+    let toml = format!(
+        "{}\n[[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"{}\"]\nmodels = [\"{QWEN}\"]\n{}",
+        router_section(),
+        local.url,
+        cloud_tier(&cloud.url)
+    );
+    let h = start(&toml).await;
+    let r = h
+        .chat(
+            "profile/default",
+            tool_loop_messages("list the files"),
+            false,
+        )
+        .await;
+    assert_ne!(r.status, 404, "{}", r.body);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_coverage_goal_is_not_held_to_loop_advancement() -> std::io::Result<()> {
+    let local = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let toml = format!(
+        "{}\n[[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"{}\"]\nmodels = [\"{QWEN}\"]\n",
+        router_section(),
+        local.url
+    );
+    let h = start(&toml).await;
+    let r = h
+        .chat(
+            "auto",
+            tool_loop_messages("Get the coverage to 100% for router.rs"),
+            false,
+        )
+        .await;
+    assert!(
+        !r.header("x-ai-router-reason").contains("loop-of-death"),
+        "{}",
+        r.body
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_upstream_that_rejects_the_request_is_passed_back_as_a_400() {
+    let cloud = spawn_compat().await;
+    cloud.set(|b| {
+        b.status = Some(400);
+        b.error_body = r#"{"error":{"message":"bad field"}}"#.into();
+    });
+    let toml = format!("{}{}", router_section(), cloud_tier(&cloud.url));
+    let h = start(&toml).await;
+    let r = h
+        .chat(
+            "cloud/claude-haiku-5-5",
+            json!([{"role": "user", "content": "hi"}]),
+            false,
+        )
+        .await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(r.body.contains("invalid_request_error"), "{}", r.body);
 }
 
 #[tokio::test]

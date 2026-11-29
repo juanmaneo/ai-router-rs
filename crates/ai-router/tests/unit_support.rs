@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 //! Test harness: mock Ollama and mock OpenAI-compatible servers on loopback,
 //! plus the real router served on an ephemeral port.
 #![allow(dead_code)]
@@ -14,6 +15,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
@@ -81,7 +83,7 @@ pub struct Mock {
 
 impl Mock {
     pub fn set(&self, f: impl FnOnce(&mut Behavior)) {
-        f(&mut self.state.behavior.lock().unwrap());
+        f(&mut self.state.behavior.lock().expect("test setup failed"));
     }
 
     /// Bodies received on `path`, oldest first.
@@ -89,7 +91,7 @@ impl Mock {
         self.state
             .seen
             .lock()
-            .unwrap()
+            .expect("test setup failed")
             .iter()
             .filter(|(p, _)| p == path)
             .map(|(_, b)| b.clone())
@@ -124,8 +126,8 @@ async fn ps() -> Json<Value> {
 }
 
 async fn show(State(s): State<Arc<MockState>>, Json(body): Json<Value>) -> Response {
-    if let Some(code) = s.behavior.lock().unwrap().show_status {
-        return (StatusCode::from_u16(code).unwrap(), "{}").into_response();
+    if let Some(code) = s.behavior.lock().expect("test setup failed").show_status {
+        return (StatusCode::from_u16(code).expect("test setup failed"), "{}").into_response();
     }
     let m = body["model"].as_str().unwrap_or("").to_owned();
     let mut caps = vec!["completion"];
@@ -166,14 +168,18 @@ pub fn messy_history() -> Value {
 async fn ollama_chat(State(s): State<Arc<MockState>>, Json(body): Json<Value>) -> Response {
     s.seen
         .lock()
-        .unwrap()
+        .expect("test setup failed")
         .push(("/api/chat".into(), body.clone()));
-    let b = s.behavior.lock().unwrap().clone();
+    let b = s.behavior.lock().expect("test setup failed").clone();
     if let Some(d) = b.delay {
         tokio::time::sleep(d).await;
     }
     if let Some(code) = b.status {
-        return (StatusCode::from_u16(code).unwrap(), b.error_body).into_response();
+        return (
+            StatusCode::from_u16(code).expect("test setup failed"),
+            b.error_body,
+        )
+            .into_response();
     }
     if let Some(raw) = &b.raw {
         return (
@@ -214,10 +220,17 @@ async fn ollama_chat(State(s): State<Arc<MockState>>, Json(body): Json<Value>) -
 }
 
 async fn ollama_generate(State(s): State<Arc<MockState>>, Json(body): Json<Value>) -> Response {
-    s.seen.lock().unwrap().push(("/api/generate".into(), body));
-    let b = s.behavior.lock().unwrap().clone();
+    s.seen
+        .lock()
+        .expect("test setup failed")
+        .push(("/api/generate".into(), body));
+    let b = s.behavior.lock().expect("test setup failed").clone();
     if let Some(code) = b.status {
-        return (StatusCode::from_u16(code).unwrap(), b.error_body).into_response();
+        return (
+            StatusCode::from_u16(code).expect("test setup failed"),
+            b.error_body,
+        )
+            .into_response();
     }
     Json(json!({"response": b.generate, "done": true, "done_reason": "stop"})).into_response()
 }
@@ -268,15 +281,15 @@ pub async fn spawn_ollama_with_vision(
 async fn compat_chat(State(s): State<Arc<MockState>>, Json(body): Json<Value>) -> Response {
     s.seen
         .lock()
-        .unwrap()
+        .expect("test setup failed")
         .push(("/v1/chat/completions".into(), body.clone()));
-    let b = s.behavior.lock().unwrap().clone();
+    let b = s.behavior.lock().expect("test setup failed").clone();
     if let Some(d) = b.delay {
         tokio::time::sleep(d).await;
     }
     if let Some(code) = b.status {
         return (
-            StatusCode::from_u16(code).unwrap(),
+            StatusCode::from_u16(code).expect("test setup failed"),
             [(header::CONTENT_TYPE, "application/json")],
             b.error_body,
         )
@@ -284,7 +297,7 @@ async fn compat_chat(State(s): State<Arc<MockState>>, Json(body): Json<Value>) -
     }
     if let Some((code, text)) = body["model"].as_str().and_then(|m| b.model_errors.get(m)) {
         return (
-            StatusCode::from_u16(*code).unwrap(),
+            StatusCode::from_u16(*code).expect("test setup failed"),
             [(header::CONTENT_TYPE, "application/json")],
             text.clone(),
         )
@@ -337,10 +350,17 @@ pub async fn spawn_compat() -> Mock {
 /// Mock llama.cpp `llama-server`: `/completion` answers with `generate` as the text and
 /// `llama_stop` as the stop reason, or with `status` and `error_body` when `status` is set.
 async fn llama_completion(State(s): State<Arc<MockState>>, Json(body): Json<Value>) -> Response {
-    s.seen.lock().unwrap().push(("/completion".into(), body));
-    let b = s.behavior.lock().unwrap().clone();
+    s.seen
+        .lock()
+        .expect("test setup failed")
+        .push(("/completion".into(), body));
+    let b = s.behavior.lock().expect("test setup failed").clone();
     if let Some(code) = b.status {
-        return (StatusCode::from_u16(code).unwrap(), b.error_body).into_response();
+        return (
+            StatusCode::from_u16(code).expect("test setup failed"),
+            b.error_body,
+        )
+            .into_response();
     }
     Json(json!({"content": b.generate, "stop": true, "stop_type": b.llama_stop})).into_response()
 }
@@ -388,14 +408,14 @@ impl NativeMock {
     pub fn reply(&self, status: u16, body: impl Into<String>) {
         self.replies
             .lock()
-            .unwrap()
+            .expect("test setup failed")
             .push_back((status, body.into()));
     }
 
     pub fn calls(&self, prefix: &str) -> Vec<NativeCall> {
         self.seen
             .lock()
-            .unwrap()
+            .expect("test setup failed")
             .iter()
             .filter(|c| c.uri.starts_with(prefix))
             .cloned()
@@ -412,12 +432,15 @@ async fn native_call(
     let kept = ["x-api-key", "anthropic-version", "x-goog-api-key"]
         .iter()
         .filter_map(|k| {
-            headers
-                .get(*k)
-                .map(|v| (k.to_string(), v.to_str().unwrap().to_owned()))
+            headers.get(*k).map(|v| {
+                (
+                    k.to_string(),
+                    v.to_str().expect("test setup failed").to_owned(),
+                )
+            })
         })
         .collect();
-    m.seen.lock().unwrap().push(NativeCall {
+    m.seen.lock().expect("test setup failed").push(NativeCall {
         uri: uri.to_string(),
         headers: kept,
         body,
@@ -425,11 +448,11 @@ async fn native_call(
     let (status, body) = m
         .replies
         .lock()
-        .unwrap()
+        .expect("test setup failed")
         .pop_front()
         .unwrap_or((500, "{\"error\":{\"message\":\"nothing scripted\"}}".into()));
     (
-        StatusCode::from_u16(status).unwrap(),
+        StatusCode::from_u16(status).expect("test setup failed"),
         [(header::CONTENT_TYPE, "text/event-stream")],
         body,
     )
@@ -467,8 +490,12 @@ async fn bind_loopback() -> tokio::net::TcpListener {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("loopback must be available");
-        let port = listener.local_addr().unwrap().port();
-        if !DEAD_PORTS.lock().unwrap().contains(&port) {
+        let port = listener.local_addr().expect("test setup failed").port();
+        if !DEAD_PORTS
+            .lock()
+            .expect("test setup failed")
+            .contains(&port)
+        {
             return listener;
         }
     }
@@ -476,7 +503,7 @@ async fn bind_loopback() -> tokio::net::TcpListener {
 
 async fn serve(app: Router) -> String {
     let listener = bind_loopback().await;
-    let addr = listener.local_addr().unwrap();
+    let addr = listener.local_addr().expect("test setup failed");
     tokio::spawn(async move {
         axum::serve(listener, app).await.ok();
     });
@@ -486,9 +513,12 @@ async fn serve(app: Router) -> String {
 /// A URL nothing listens on (connection refused).
 pub async fn dead_url() -> String {
     let l = bind_loopback().await;
-    let addr = l.local_addr().unwrap();
+    let addr = l.local_addr().expect("test setup failed");
     // Registered while still bound, so nobody can have taken the port yet.
-    DEAD_PORTS.lock().unwrap().push(addr.port());
+    DEAD_PORTS
+        .lock()
+        .expect("test setup failed")
+        .push(addr.port());
     drop(l);
     format!("http://{addr}")
 }
@@ -553,16 +583,33 @@ image_models = ["gemini-flash-latest"]
 }
 
 pub async fn start(toml: &str) -> Harness {
-    let cfg =
-        Config::from_toml_str(toml).unwrap_or_else(|e| panic!("test config invalid: {e}\n{toml}"));
-    let app = Arc::new(App::new(cfg).unwrap());
+    static NEXT_CATALOG_ID: AtomicU64 = AtomicU64::new(0);
+
+    let mut cfg = match Config::from_toml_str(toml) {
+        Ok(config) => config,
+        Err(error) => panic!("test config invalid: {error}\n{toml}"),
+    };
+    // Each app gets its own Ollama catalog file: the default path is shared with
+    // the user's live service, and parallel tests would read each other's hosts.
+    let catalog_id = NEXT_CATALOG_ID.fetch_add(1, Ordering::Relaxed);
+    cfg.router.ollama_catalog_path = std::env::temp_dir()
+        .join(format!(
+            "ai-router-test-{}-{catalog_id}-ollama-models.json",
+            std::process::id()
+        ))
+        .to_string_lossy()
+        .into_owned();
+    let app = match App::new(cfg) {
+        Ok(app) => Arc::new(app),
+        Err(error) => panic!("could not construct test app: {error}"),
+    };
     let router = ai_router::server::build_router(app.clone());
     let base = serve(router).await;
-    Harness {
-        base,
-        app,
-        client: reqwest::Client::builder().no_proxy().build().unwrap(),
-    }
+    let client = match reqwest::Client::builder().no_proxy().build() {
+        Ok(client) => client,
+        Err(error) => panic!("could not construct test client: {error}"),
+    };
+    Harness { base, app, client }
 }
 
 pub struct Resp {
@@ -613,7 +660,7 @@ impl Harness {
         for (k, v) in headers {
             req = req.header(*k, *v);
         }
-        into_resp(req.send().await.unwrap()).await
+        into_resp(req.send().await.expect("test setup failed")).await
     }
 
     pub async fn get(&self, path: &str) -> Resp {
@@ -622,7 +669,7 @@ impl Harness {
                 .get(format!("{}{path}", self.base))
                 .send()
                 .await
-                .unwrap(),
+                .expect("test setup failed"),
         )
         .await
     }
@@ -642,6 +689,6 @@ async fn into_resp(r: reqwest::Response) -> Resp {
     Resp {
         status,
         headers,
-        body: r.text().await.unwrap(),
+        body: r.text().await.expect("test setup failed"),
     }
 }

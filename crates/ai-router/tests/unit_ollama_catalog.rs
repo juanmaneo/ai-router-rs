@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::ollama_catalog`, exercising the public API.
 
 use super::*;
@@ -57,6 +58,63 @@ fn persists_smallest_first_ranking_until_model_snapshot_changes() {
     assert_eq!(updated, ["small:latest", "medium:latest", "large:latest"]);
     assert!(changed);
     let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn the_default_catalog_lives_under_the_data_directory() -> std::io::Result<()> {
+    let path = OllamaCatalog::default_path();
+    assert!(
+        path.ends_with("ai-router/ollama-models.json"),
+        "{}",
+        path.display()
+    );
+    let _catalog = OllamaCatalog::open_default();
+    Ok(())
+}
+
+#[test]
+fn a_catalog_that_cannot_be_written_still_ranks_in_memory() -> std::io::Result<()> {
+    let dir = std::env::temp_dir().join(format!(
+        "ai-router-catalog-blocked-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir)?;
+    let blocker = dir.join("not-a-directory");
+    std::fs::write(&blocker, b"file")?;
+    let cache = OllamaCatalog::open(blocker.join("models.json"));
+    let (ranked, changed) = cache.update("host", vec![model("a:latest", "d", 1)]);
+    assert_eq!(ranked, ["a:latest"]);
+    assert!(changed);
+    assert_eq!(
+        cache.cached_names("host"),
+        Some(vec!["a:latest".to_owned()])
+    );
+    std::fs::remove_dir_all(&dir)
+}
+
+#[test]
+fn a_catalog_whose_temporary_file_cannot_be_written_still_ranks_in_memory() -> std::io::Result<()> {
+    let dir = std::env::temp_dir().join(format!(
+        "ai-router-catalog-tmp-blocked-{}",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("models.json");
+    std::fs::create_dir_all(path.with_extension("json.tmp"))?;
+    let cache = OllamaCatalog::open(path.clone());
+    let (ranked, changed) = cache.update("host", vec![model("a:latest", "d", 1)]);
+    assert_eq!(ranked, ["a:latest"]);
+    assert!(changed);
+    assert!(!path.exists());
+    std::fs::remove_dir_all(&dir)
+}
+
+#[test]
+fn a_catalog_path_without_a_parent_is_kept_in_memory() {
+    let cache = OllamaCatalog::open(PathBuf::new());
+    let (ranked, changed) = cache.update("host", vec![model("a:latest", "d", 1)]);
+    assert_eq!(ranked, ["a:latest"]);
+    assert!(changed);
 }
 
 #[test]

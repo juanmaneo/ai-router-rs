@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 //! The routing scorer end to end: a weights file changes where `auto` goes,
 //! and the decision log records what the fit needs.
 
@@ -21,9 +22,10 @@ async fn a_weights_file_changes_the_route_and_the_log_keeps_the_sizes() {
     w.thresholds.many_files = 1;
     w.remote.many_files = 2.0;
     let dir = std::env::temp_dir().join(format!("ai-router-scorer-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&dir).expect("test setup failed");
     let path = dir.join("weights.toml");
-    std::fs::write(&path, w.to_toml_string().unwrap()).unwrap();
+    std::fs::write(&path, w.to_toml_string().expect("test setup failed"))
+        .expect("test setup failed");
     let toml = config(&local.url, &remote.url, &cloud.url, &gemini.url, "").replace(
         "[router]\n",
         &format!("[router]\nweights = {:?}\n", path.display().to_string()),

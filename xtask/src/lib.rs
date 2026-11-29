@@ -3,7 +3,7 @@
 //! All logic lives here, behind the [`Runner`] trait, so it can be tested without spawning
 //! real processes. `main.rs` only wires in the real one.
 
-#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 
 #[doc(hidden)]
 pub mod cli;

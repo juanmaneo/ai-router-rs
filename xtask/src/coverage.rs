@@ -432,7 +432,14 @@ pub fn has_no_code(path: &Path) -> bool {
 }
 
 pub fn only_declarations(source: &str) -> bool {
-    const DECLARATIONS: [&str; 5] = ["mod ", "pub mod ", "pub(crate) mod ", "use ", "pub use "];
+    const DECLARATIONS: [&str; 6] = [
+        "mod ",
+        "pub mod ",
+        "pub(crate) mod ",
+        "use ",
+        "pub use ",
+        "extern crate self as ",
+    ];
     source
         .lines()
         .map(str::trim)

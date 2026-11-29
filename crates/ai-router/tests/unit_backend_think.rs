@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 use ai_router::backends::ThinkSplitter;
 use ai_router::openai::Event;
 

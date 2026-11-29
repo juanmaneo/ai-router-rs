@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::prompts`, exercising the public API.
 
 use super::*;
@@ -10,7 +11,7 @@ fn renders_placeholders() {
 
 #[test]
 fn plan_prompt_forbids_implementation_and_execution() {
-    let plan = default_template("plan").unwrap();
+    let plan = default_template("plan").expect("test setup failed");
     assert!(plan.contains("implementation plan only"));
     assert!(plan.contains("Do not implement the plan, edit files, or run commands"));
 }

@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 #![allow(dead_code)]
 
 use std::collections::VecDeque;
@@ -7,7 +8,7 @@ use std::io;
 use xtask::{Captured, Cmd, Error, Runner};
 
 pub fn error_message<T: Debug>(result: Result<T, Error>) -> String {
-    result.unwrap_err().to_string()
+    result.expect_err("test setup failed").to_string()
 }
 
 #[derive(Default)]

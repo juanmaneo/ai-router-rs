@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 use router_model::data::Example;
 use router_model::eval::Metrics;
 use router_model::fit::*;
@@ -49,9 +50,9 @@ fn the_fit_learns_a_missing_signal() {
     let start = Scorer::default();
     assert!((Metrics::of(&start, &refs).accuracy() - 0.5).abs() < 1e-9);
 
-    let (w, report) = fit(&start, &refs, &FitOptions::default()).unwrap();
+    let (w, report) = fit(&start, &refs, &FitOptions::default()).expect("test setup failed");
     assert!(report.loss_after < report.loss_before, "{report:?}");
-    let fitted = Scorer::new(w.clone()).unwrap();
+    let fitted = Scorer::new(w.clone()).expect("test setup failed");
     assert_eq!(Metrics::of(&fitted, &refs).accuracy(), 1.0);
     assert!(w.remote.many_files > w.local.many_files, "{w:?}");
     // the untouched hard-problem rule survives
@@ -71,7 +72,7 @@ fn the_prior_bounds_the_drift() {
             prior,
             ..Default::default()
         };
-        let (w, _) = fit(&start, &refs, &opts).unwrap();
+        let (w, _) = fit(&start, &refs, &opts).expect("test setup failed");
         to_matrix(&w)
             .iter()
             .zip(to_matrix(start.weights()))
@@ -85,7 +86,7 @@ fn the_prior_bounds_the_drift() {
 
 #[test]
 fn fitting_nothing_is_an_error() {
-    let err = fit(&Scorer::default(), &[], &FitOptions::default()).unwrap_err();
+    let err = fit(&Scorer::default(), &[], &FitOptions::default()).expect_err("test setup failed");
     assert!(err.to_string().contains("no examples"), "{err}");
 }
 
@@ -100,12 +101,12 @@ fn an_unwritable_export_path_is_an_error() {
 #[test]
 fn safetensors_export_has_linear_layer_shapes() {
     let dir = std::env::temp_dir().join(format!("router-model-st-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&dir).expect("test setup failed");
     let path = dir.join("weights.safetensors");
-    save_safetensors(&Weights::default(), &path).unwrap();
-    let bytes = std::fs::read(&path).unwrap();
-    let tensors = safetensors::SafeTensors::deserialize(&bytes).unwrap();
-    let weight = tensors.tensor("weight").unwrap();
+    save_safetensors(&Weights::default(), &path).expect("test setup failed");
+    let bytes = std::fs::read(&path).expect("test setup failed");
+    let tensors = safetensors::SafeTensors::deserialize(&bytes).expect("test setup failed");
+    let weight = tensors.tensor("weight").expect("test setup failed");
     assert_eq!(weight.shape(), [3, N_FEATURES]);
     assert_eq!(weight.dtype(), Dtype::F32);
     let values: Vec<f32> = weight
@@ -116,7 +117,7 @@ fn safetensors_export_has_linear_layer_shapes() {
         .map(|chunk| f32::from_le_bytes(*chunk))
         .collect();
     assert_eq!(values[2 * N_FEATURES], 10.0); // cloud row, cloud_keyword column
-    let bias = tensors.tensor("bias").unwrap();
+    let bias = tensors.tensor("bias").expect("test setup failed");
     let values: Vec<f32> = bias
         .data()
         .as_chunks::<4>()

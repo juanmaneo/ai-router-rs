@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 //! Running the `ai-router` binary as a child process, for tests that need its real startup,
 //! its environment handling or its signal handling.
 
@@ -14,7 +15,7 @@ impl Scratch {
     pub fn new(name: &str) -> Scratch {
         let dir = std::env::temp_dir().join(format!("ai-router-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir).expect("test setup failed");
         Scratch(dir)
     }
 
@@ -24,8 +25,9 @@ impl Scratch {
 
     pub fn write(&self, name: &str, text: &str) -> PathBuf {
         let path = self.path(name);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, text).unwrap();
+        std::fs::create_dir_all(path.parent().expect("test setup failed"))
+            .expect("test setup failed");
+        std::fs::write(&path, text).expect("test setup failed");
         path
     }
 }
@@ -52,11 +54,11 @@ pub fn ai_router(scratch: &Scratch) -> Command {
 /// Runs to completion; returns (status, stdout, stderr).
 pub fn run(cmd: &mut Command, scratch: &Scratch) -> (ExitStatus, String, String) {
     let status = cmd
-        .stdout(File::create(scratch.path("stdout.log")).unwrap())
-        .stderr(File::create(scratch.path("stderr.log")).unwrap())
+        .stdout(File::create(scratch.path("stdout.log")).expect("test setup failed"))
+        .stderr(File::create(scratch.path("stderr.log")).expect("test setup failed"))
         .status()
-        .unwrap();
-    let read = |name: &str| std::fs::read_to_string(scratch.path(name)).unwrap();
+        .expect("test setup failed");
+    let read = |name: &str| std::fs::read_to_string(scratch.path(name)).expect("test setup failed");
     (status, read("stdout.log"), read("stderr.log"))
 }
 
@@ -71,10 +73,10 @@ impl Server {
     pub fn start(cmd: &mut Command, scratch: &Scratch) -> Server {
         let stderr = scratch.path("stderr.log");
         let child = cmd
-            .stdout(File::create(scratch.path("stdout.log")).unwrap())
-            .stderr(File::create(&stderr).unwrap())
+            .stdout(File::create(scratch.path("stdout.log")).expect("test setup failed"))
+            .stderr(File::create(&stderr).expect("test setup failed"))
             .spawn()
-            .unwrap();
+            .expect("test setup failed");
         Server { child, stderr }
     }
 
@@ -84,11 +86,11 @@ impl Server {
             .arg("-INT")
             .arg(self.child.id().to_string())
             .status()
-            .unwrap();
+            .expect("test setup failed");
         assert!(sent.success(), "could not send SIGINT");
         let deadline = Instant::now() + Duration::from_secs(20);
         let status = loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
+            if let Some(status) = self.child.try_wait().expect("test setup failed") {
                 break status;
             }
             assert!(
@@ -97,7 +99,10 @@ impl Server {
             );
             std::thread::sleep(Duration::from_millis(50));
         };
-        (status, std::fs::read_to_string(&self.stderr).unwrap())
+        (
+            status,
+            std::fs::read_to_string(&self.stderr).expect("test setup failed"),
+        )
     }
 }
 
@@ -110,9 +115,9 @@ impl Drop for Server {
 
 pub fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
-        .unwrap()
+        .expect("test setup failed")
         .local_addr()
-        .unwrap()
+        .expect("test setup failed")
         .port()
 }
 

@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 use router_model::data::*;
 use router_shared::{DecisionRecord, Tier};
 
@@ -44,17 +45,18 @@ fn failed_and_pipeline_records_are_not_examples() {
 #[test]
 fn loads_both_line_kinds_and_the_later_label_wins() {
     let dir = std::env::temp_dir().join(format!("router-model-data-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&dir).expect("test setup failed");
     let path = dir.join("mix.jsonl");
     let lines = [
-        serde_json::to_string(&rec("anthropic/c", true, "why deadlock")).unwrap(),
-        serde_json::to_string(&rec("auto", true, "ignored")).unwrap(),
+        serde_json::to_string(&rec("anthropic/c", true, "why deadlock"))
+            .expect("test setup failed"),
+        serde_json::to_string(&rec("auto", true, "ignored")).expect("test setup failed"),
         r#"{"text": "rename x", "label": "local"}"#.to_owned(),
         String::new(),
         r#"{"text": "rename x", "label": "remote"}"#.to_owned(),
     ];
-    std::fs::write(&path, lines.join("\n")).unwrap();
-    let (ex, stats) = load(&[&path]).unwrap();
+    std::fs::write(&path, lines.join("\n")).expect("test setup failed");
+    let (ex, stats) = load(&[&path]).expect("test setup failed");
     assert_eq!(
         stats,
         LoadStats {
@@ -71,15 +73,15 @@ fn loads_both_line_kinds_and_the_later_label_wins() {
         ("rename x", Tier::Remote)
     );
 
-    std::fs::write(&path, "{\"text\": \"x\", \"label\": \"gemini\"}\n").unwrap();
-    let e = format!("{:#}", load(&[&path]).unwrap_err());
+    std::fs::write(&path, "{\"text\": \"x\", \"label\": \"gemini\"}\n").expect("test setup failed");
+    let e = format!("{:#}", load(&[&path]).expect_err("test setup failed"));
     assert!(e.contains("mix.jsonl:1"), "{e}");
     std::fs::remove_dir_all(&dir).ok();
 }
 
 fn scratch(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("router-model-data-{}-{name}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&dir).expect("test setup failed");
     dir
 }
 
@@ -88,8 +90,8 @@ fn malformed_lines_are_reported_with_file_and_line() {
     let dir = scratch("malformed");
     let path = dir.join("bad.jsonl");
     let error = |content: &str| {
-        std::fs::write(&path, content).unwrap();
-        format!("{:#}", load(&[&path]).unwrap_err())
+        std::fs::write(&path, content).expect("test setup failed");
+        format!("{:#}", load(&[&path]).expect_err("test setup failed"))
     };
 
     let not_json = error("{\"text\": \"ok\", \"label\": \"local\"}\nnot json\n");
@@ -105,15 +107,15 @@ fn read_records_reports_unreadable_files_and_bad_lines() {
     let dir = scratch("records");
     let path = dir.join("log.jsonl");
 
-    let missing = format!("{:#}", read_records(&path).unwrap_err());
+    let missing = format!("{:#}", read_records(&path).expect_err("test setup failed"));
     assert!(missing.contains("cannot read"), "{missing}");
 
-    let good = serde_json::to_string(&rec("local/m", true, "hi")).unwrap();
-    std::fs::write(&path, format!("{good}\n\n{good}\n")).unwrap();
-    assert_eq!(read_records(&path).unwrap().len(), 2);
+    let good = serde_json::to_string(&rec("local/m", true, "hi")).expect("test setup failed");
+    std::fs::write(&path, format!("{good}\n\n{good}\n")).expect("test setup failed");
+    assert_eq!(read_records(&path).expect("test setup failed").len(), 2);
 
-    std::fs::write(&path, format!("{good}\n{{\"ts\": \"later\"}}\n")).unwrap();
-    let bad = format!("{:#}", read_records(&path).unwrap_err());
+    std::fs::write(&path, format!("{good}\n{{\"ts\": \"later\"}}\n")).expect("test setup failed");
+    let bad = format!("{:#}", read_records(&path).expect_err("test setup failed"));
     assert!(bad.contains("log.jsonl:2"), "{bad}");
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -121,7 +123,7 @@ fn read_records_reports_unreadable_files_and_bad_lines() {
 #[test]
 fn loading_a_file_that_is_not_there_names_it() {
     let missing = scratch("missing").join("nope.jsonl");
-    let error = format!("{:#}", load(&[&missing]).unwrap_err());
+    let error = format!("{:#}", load(&[&missing]).expect_err("test setup failed"));
     assert!(
         error.contains("cannot read") && error.contains("nope.jsonl"),
         "{error}"

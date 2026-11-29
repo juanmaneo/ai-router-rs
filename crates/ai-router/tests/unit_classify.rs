@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::classify`, exercising the public API.
 
 use super::*;

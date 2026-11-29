@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 use super::*;
 
 use ai_router::config::Dialect;
@@ -18,7 +19,7 @@ fn run(lines: &[&str]) -> Vec<Event> {
     let mut st = SseState::default();
     let mut out = Vec::new();
     for l in lines {
-        out.extend(parse_sse_line(l, &mut st).unwrap());
+        out.extend(parse_sse_line(l, &mut st).expect("test setup failed"));
     }
     out.extend(st.finish());
     out
@@ -97,9 +98,10 @@ fn in_stream_quota_error_stays_a_quota_error() {
         r#"data: {"error":{"code":429,"message":"quota exceeded","status":"RESOURCE_EXHAUSTED"}}"#,
         &mut st,
     )
-    .unwrap_err();
+    .expect_err("test setup failed");
     assert!(e.is_quota(), "{e:?}");
-    let e = parse_sse_line(r#"data: {"error":{"message":"boom"}}"#, &mut st).unwrap_err();
+    let e = parse_sse_line(r#"data: {"error":{"message":"boom"}}"#, &mut st)
+        .expect_err("test setup failed");
     assert_eq!(e.kind(), "stream");
 }
 
@@ -133,6 +135,62 @@ fn openrouter_attribution_headers_identify_the_app() {
             .and_then(|value| value.to_str().ok()),
         Some("ai-router-rs")
     );
+}
+
+#[tokio::test]
+async fn openrouter_requests_include_attribution_headers() -> Result<(), Box<dyn std::error::Error>>
+{
+    use futures_util::TryStreamExt;
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let server = std::thread::spawn(move || -> std::io::Result<String> {
+        let (mut socket, _) = listener.accept()?;
+        socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut request = Vec::new();
+        let mut byte = [0u8; 1];
+        while !request.ends_with(b"\r\n\r\n") {
+            socket.read_exact(&mut byte)?;
+            request.push(byte[0]);
+        }
+        let headers = String::from_utf8_lossy(&request).to_ascii_lowercase();
+        let content_length = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .and_then(|length| length.trim().parse::<usize>().ok())
+            .ok_or_else(|| std::io::Error::other("request omitted Content-Length"))?;
+        let mut body = vec![0u8; content_length];
+        socket.read_exact(&mut body)?;
+        socket.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 56\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n",
+        )?;
+        Ok(headers)
+    });
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .resolve("openrouter.ai", address)
+        .build()?;
+    let backend = Compat::new(
+        client,
+        &format!("http://openrouter.ai:{}/v1", address.port()),
+        Some("test-key".into()),
+        Dialect::Generic,
+    );
+    let stream = backend
+        .chat(json!({"model": "test", "stream": true}))
+        .await?;
+    let events = stream.try_collect::<Vec<_>>().await?;
+    assert_eq!(events, [Event::Done(FinishReason::Stop)]);
+
+    let headers = server
+        .join()
+        .map_err(|_| std::io::Error::other("OpenRouter test server panicked"))??;
+    assert!(headers.contains("http-referer: https://github.com/juanmaneo/ai-router-rs\r\n"));
+    assert!(headers.contains("x-openrouter-title: ai-router-rs\r\n"));
+    Ok(())
 }
 
 #[tokio::test]
@@ -182,7 +240,7 @@ fn a_fragment_with_neither_index_nor_id_starts_a_call_and_empty_arguments_become
 fn errors_inside_the_stream_keep_their_meaning_and_bad_json_is_a_stream_error() {
     let kind = |line: &str| {
         parse_sse_line(line, &mut SseState::default())
-            .unwrap_err()
+            .expect_err("test setup failed")
             .kind()
     };
     assert_eq!(kind("data: {not json"), "stream");

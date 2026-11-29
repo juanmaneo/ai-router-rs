@@ -13,6 +13,9 @@ rust-version = "1.89"
 unsafe_code = "forbid"
 warnings = "deny"
 
+[workspace.lints.clippy]
+unwrap_used = "deny"
+
 [workspace.dependencies]
 anyhow = "1"
 async-stream = "0.3"

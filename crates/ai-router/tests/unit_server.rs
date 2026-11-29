@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::server`, exercising the public API.
 
 use super::*;
@@ -153,6 +154,20 @@ fn auto_style_is_auto_only_and_codegen_workflow_is_task_based() {
 }
 
 #[test]
+fn router_instructions_are_not_inserted_twice() {
+    let mut conv = ai_router::ir::Conversation::default();
+    conv.messages.push(ai_router::ir::Message::text(
+        ai_router::ir::Role::User,
+        "hello",
+    ));
+    apply_request_style(&mut conv, "auto");
+    let once = conv.messages.len();
+    apply_request_style(&mut conv, "auto");
+    assert_eq!(conv.messages.len(), once);
+    assert_eq!(conv.messages[0].text, profiles::AUTO_STYLE_PROMPT);
+}
+
+#[test]
 fn constant_time_compare() {
     assert!(ct_eq("abc", "abc"));
     assert!(!ct_eq("abc", "abd"));
@@ -163,7 +178,7 @@ fn constant_time_compare() {
 #[test]
 fn header_values_are_sanitized() {
     let v = header_value("héllo\nworld");
-    assert_eq!(v.to_str().unwrap(), "h?llo?world");
+    assert_eq!(v.to_str().expect("test setup failed"), "h?llo?world");
     assert!(header_value(&"x".repeat(1000)).len() <= 400);
 }
 

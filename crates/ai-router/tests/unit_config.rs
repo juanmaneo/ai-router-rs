@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 use super::*;
 
 const EXAMPLE: &str = include_str!("../../../config.example.toml");
@@ -32,10 +33,16 @@ fn cycle_example_enables_ollama_and_openrouter_with_alias_order() {
     }
     assert!(config.tier(Tier::Local).is_none());
     assert_eq!(
-        config.provider("ollama").unwrap().hosts,
+        config.provider("ollama").expect("test setup failed").hosts,
         ["http://127.0.0.1:11434"]
     );
-    assert!(config.provider("ollama").unwrap().models.is_empty());
+    assert!(
+        config
+            .provider("ollama")
+            .expect("test setup failed")
+            .models
+            .is_empty()
+    );
     assert_eq!(
         config.global.cycling_models_order,
         [
@@ -57,7 +64,10 @@ fn cycle_example_enables_ollama_and_openrouter_with_alias_order() {
     let typo_key = CYCLE_EXAMPLE.replace("cycling_models_order", "cyling_models_order");
     Config::from_toml_str(&typo_key).expect("the earlier misspelled key remains accepted");
     assert_eq!(
-        config.provider("openrouter").unwrap().models,
+        config
+            .provider("openrouter")
+            .expect("test setup failed")
+            .models,
         [
             "openrouter/free",
             "~z-ai/glm-flash-latest",
@@ -83,14 +93,14 @@ fn cycle_order_accepts_provider_scoped_models_and_aliases() {
         .definition
         .iter_mut()
         .find(|provider| provider.name == "openai")
-        .unwrap()
+        .expect("test setup failed")
         .enabled = true;
     config
         .provider
         .definition
         .iter_mut()
         .find(|provider| provider.name == "anthropic")
-        .unwrap()
+        .expect("test setup failed")
         .enabled = true;
     config.global.cycling_models_order = ["openai.gpt-6-luna", "anthropic.haiku"]
         .into_iter()
@@ -142,7 +152,11 @@ fn example_config_parses_and_matches_the_decisions() {
     assert_eq!(c.router.timeout_estimator.min_stage_timeout_seconds, 15);
     assert_eq!(c.router.timeout_estimator.max_stage_timeout_seconds, 120);
 
-    let code = c.profiles.iter().find(|p| p.name == "code").unwrap();
+    let code = c
+        .profiles
+        .iter()
+        .find(|p| p.name == "code")
+        .expect("test setup failed");
     assert!(code.stages.iter().all(|stage| stage.tier.is_none()));
     let models: Vec<_> = code.stages.iter().map(|s| s.model.as_str()).collect();
     assert_eq!(models, ["gpt-6-luna", "claude-haiku-5-5"]);
@@ -150,13 +164,25 @@ fn example_config_parses_and_matches_the_decisions() {
     assert_eq!(code.stages[1].model, "claude-haiku-5-5");
     assert_eq!(code.stages[1].provider, Some(ProfileProvider::Anthropic));
     assert!(!c.profiles.iter().any(|p| p.name == "javascript"));
-    let chat = c.profiles.iter().find(|p| p.name == "chat").unwrap();
+    let chat = c
+        .profiles
+        .iter()
+        .find(|p| p.name == "chat")
+        .expect("test setup failed");
     assert_eq!(chat.stages[0].model, "claude-haiku-5-5");
     assert_eq!(chat.stages[0].provider, Some(ProfileProvider::Anthropic));
-    let docs = c.profiles.iter().find(|p| p.name == "docs").unwrap();
+    let docs = c
+        .profiles
+        .iter()
+        .find(|p| p.name == "docs")
+        .expect("test setup failed");
     assert_eq!(docs.stages[0].model, "claude-haiku-5-5");
     assert_eq!(docs.stages[0].provider, Some(ProfileProvider::Anthropic));
-    let plan = c.profiles.iter().find(|p| p.name == "plan").unwrap();
+    let plan = c
+        .profiles
+        .iter()
+        .find(|p| p.name == "plan")
+        .expect("test setup failed");
     assert_eq!(plan.stages[0].model, "claude-opus-5-5");
     assert_eq!(plan.stages[0].effort.as_deref(), Some("high"));
     assert!(!plan.stages[0].tools);
@@ -164,11 +190,11 @@ fn example_config_parses_and_matches_the_decisions() {
         .profiles
         .iter()
         .find(|p| p.name == "sonnet-xhigh")
-        .unwrap();
+        .expect("test setup failed");
     assert_eq!(sonnet.stages[0].model, "claude-sonnet-5-5");
     assert_eq!(sonnet.stages[0].effort.as_deref(), Some("xhigh"));
     assert!(c.completion.is_none());
-    let cache = c.cache.unwrap();
+    let cache = c.cache.expect("test setup failed");
     assert_eq!(
         (cache.entries, cache.ttl_seconds, cache.max_value_bytes),
         (1024, 86_400, 65_536)
@@ -178,7 +204,7 @@ fn example_config_parses_and_matches_the_decisions() {
 
 #[test]
 fn coverage_ladder_defaults_and_validation() {
-    let c = Config::from_toml_str(MIN).unwrap();
+    let c = Config::from_toml_str(MIN).expect("test setup failed");
     assert_eq!(c.coverage.attempts_per_rung, 2);
     assert_eq!(
         c.coverage
@@ -246,7 +272,7 @@ fn timeout_estimator_limits_and_models_are_validated() {
 
 #[test]
 fn timeout_estimator_defaults_are_enabled_and_bounded() {
-    let c = Config::from_toml_str(MIN).unwrap();
+    let c = Config::from_toml_str(MIN).expect("test setup failed");
     let estimator = c.router.timeout_estimator;
     assert!(estimator.enabled);
     assert_eq!(estimator.model, TimeoutEstimatorModel::Gpt6Luna);
@@ -257,8 +283,8 @@ fn timeout_estimator_defaults_are_enabled_and_bounded() {
 
 #[test]
 fn an_empty_cache_section_takes_the_defaults_and_bad_sizes_are_refused() {
-    let c = Config::from_toml_str(&format!("{MIN}\n[cache]\n")).unwrap();
-    let cache = c.cache.unwrap();
+    let c = Config::from_toml_str(&format!("{MIN}\n[cache]\n")).expect("test setup failed");
+    let cache = c.cache.expect("test setup failed");
     let d = CacheConfig::default();
     assert_eq!(
         (
@@ -289,25 +315,36 @@ fn an_empty_cache_section_takes_the_defaults_and_bad_sizes_are_refused() {
 #[test]
 fn the_weights_file_is_loaded_and_checked_at_startup() {
     let dir = std::env::temp_dir().join(format!("ai-router-cfg-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&dir).expect("test setup failed");
     let path = dir.join("weights.toml");
     let with =
         |p: &std::path::Path| format!("[router]\nweights = {:?}\n{MIN}", p.display().to_string());
 
     // unset: the built-in weights
-    let c = Config::from_toml_str(MIN).unwrap();
-    assert_eq!(c.load_scorer().unwrap().weights(), &Default::default());
+    let c = Config::from_toml_str(MIN).expect("test setup failed");
+    assert_eq!(
+        c.load_scorer().expect("test setup failed").weights(),
+        &Default::default()
+    );
 
     // a file with a changed weight is used
     let mut w = router_shared::scorer::Weights::default();
     w.local.bias = 7.0;
-    std::fs::write(&path, w.to_toml_string().unwrap()).unwrap();
-    let c = Config::from_toml_str(&with(&path)).unwrap();
-    assert_eq!(c.load_scorer().unwrap().weights().local.bias, 7.0);
+    std::fs::write(&path, w.to_toml_string().expect("test setup failed"))
+        .expect("test setup failed");
+    let c = Config::from_toml_str(&with(&path)).expect("test setup failed");
+    assert_eq!(
+        c.load_scorer()
+            .expect("test setup failed")
+            .weights()
+            .local
+            .bias,
+        7.0
+    );
 
     // a missing or invalid file is a config error that names the file
     assert!(err(&with(&dir.join("nope.toml"))).contains("nope.toml"));
-    std::fs::write(&path, "[local]\nbias = 1.0\n").unwrap();
+    std::fs::write(&path, "[local]\nbias = 1.0\n").expect("test setup failed");
     let e = err(&with(&path));
     assert!(
         e.contains("weights.toml") && e.contains("missing field"),
@@ -318,7 +355,7 @@ fn the_weights_file_is_loaded_and_checked_at_startup() {
 
 #[test]
 fn minimal_config_gets_defaults() {
-    let c = Config::from_toml_str(MIN).unwrap();
+    let c = Config::from_toml_str(MIN).expect("test setup failed");
     assert_eq!(c.server.listen, "127.0.0.1:8787");
     assert_eq!(c.router.breaker_failures, 3);
     assert_eq!(c.router.ollama_catalog_refresh_seconds, 86_400);
@@ -353,11 +390,11 @@ fn provider_aliases_are_provider_scoped_and_restricted_to_allowed_models() {
          [[provider.definition]]\nname = \"openrouter\"\nbackend = \"openai_compat\"\n\
          models = [\"openai/gpt-6-luna\"]\naliases = {{ luna = \"openai/gpt-6-luna\" }}\n"
     );
-    let config = Config::from_toml_str(&text).unwrap();
+    let config = Config::from_toml_str(&text).expect("test setup failed");
     assert_eq!(
         config
             .provider("openai")
-            .unwrap()
+            .expect("test setup failed")
             .resolve_model("luna")
             .as_deref(),
         Some("gpt-6-luna")
@@ -365,17 +402,23 @@ fn provider_aliases_are_provider_scoped_and_restricted_to_allowed_models() {
     assert_eq!(
         config
             .provider("openrouter")
-            .unwrap()
+            .expect("test setup failed")
             .resolve_model("luna")
             .as_deref(),
         Some("openai/gpt-6-luna")
     );
     assert_eq!(
-        config.provider("openrouter").unwrap().endpoint_url(),
+        config
+            .provider("openrouter")
+            .expect("test setup failed")
+            .endpoint_url(),
         "https://openrouter.ai/api/v1"
     );
     assert_eq!(
-        config.provider("openai").unwrap().api_key_env(),
+        config
+            .provider("openai")
+            .expect("test setup failed")
+            .api_key_env(),
         Some("OPENAI_API_KEY")
     );
 
@@ -402,7 +445,7 @@ fn inline_single_stage_profiles_are_normalized_and_cannot_mix_with_stages() {
     let text = format!(
         "{MIN}\n[[profiles]]\nname = \"one\"\ntier = \"local\"\nmodel = \"m\"\nprompt = \"passthrough\"\n"
     );
-    let config = Config::from_toml_str(&text).unwrap();
+    let config = Config::from_toml_str(&text).expect("test setup failed");
     let stage = &config.profiles[0].stages[0];
     assert_eq!(stage.name, "one");
     assert_eq!(stage.model, "m");
@@ -553,8 +596,11 @@ fn user_prompts_can_be_added_and_used() {
         )
     );
     // `[prompts]` comes after the profile tables, which TOML allows
-    let c = Config::from_toml_str(&t).unwrap();
-    assert_eq!(c.prompt_template("mine").unwrap(), "do {previous}");
+    let c = Config::from_toml_str(&t).expect("test setup failed");
+    assert_eq!(
+        c.prompt_template("mine").expect("test setup failed"),
+        "do {previous}"
+    );
     assert!(c.prompt_template("draft").is_some());
 }
 
@@ -591,10 +637,13 @@ fn profile_names_are_url_safe() {
 fn completion_llama_cpp_url_must_be_http() {
     let base = format!("{MIN}\n[completion]\ntier=\"local\"\nmodel=\"m\"\n");
     assert!(err(&format!("{base}llama_cpp_url=\"127.0.0.1:8081\"\n")).contains("llama_cpp_url"));
-    let ok =
-        Config::from_toml_str(&format!("{base}llama_cpp_url=\"http://127.0.0.1:8081\"\n")).unwrap();
+    let ok = Config::from_toml_str(&format!("{base}llama_cpp_url=\"http://127.0.0.1:8081\"\n"))
+        .expect("test setup failed");
     assert_eq!(
-        ok.completion.unwrap().llama_cpp_url.as_deref(),
+        ok.completion
+            .expect("test setup failed")
+            .llama_cpp_url
+            .as_deref(),
         Some("http://127.0.0.1:8081")
     );
 }
@@ -660,7 +709,7 @@ OPENAI_API_KEY = "  open-key  "
 BLANK_KEY = "  "
 "#,
     )
-    .unwrap();
+    .expect("test setup failed");
     assert_eq!(
         file.keys.get("ANTHROPIC_API_KEY").map(String::as_str),
         Some("ant-key")
@@ -674,21 +723,22 @@ BLANK_KEY = "  "
 
 #[test]
 fn api_keys_file_is_optional_trimmed_and_checked() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().expect("test setup failed");
     let path = dir.path().join("apikeys.toml");
-    assert!(read_api_keys(&path).unwrap().is_empty());
+    assert!(read_api_keys(&path).expect("test setup failed").is_empty());
 
-    std::fs::write(&path, "[keys]\nK = \"  value  \"\nBLANK = \"  \"\n").unwrap();
-    let keys = read_api_keys(&path).unwrap();
+    std::fs::write(&path, "[keys]\nK = \"  value  \"\nBLANK = \"  \"\n")
+        .expect("test setup failed");
+    let keys = read_api_keys(&path).expect("test setup failed");
     assert_eq!(keys.get("K").map(String::as_str), Some("value"));
     assert!(!keys.contains_key("BLANK"));
 
-    std::fs::write(&path, "[keys\nK = 1").unwrap();
-    let e = read_api_keys(&path).unwrap_err();
+    std::fs::write(&path, "[keys\nK = 1").expect("test setup failed");
+    let e = read_api_keys(&path).expect_err("test setup failed");
     assert!(matches!(e, ConfigError::ApiKeysParse(..)), "{e}");
 
     let dir_path = dir.path().to_path_buf();
-    let e = read_api_keys(&dir_path).unwrap_err();
+    let e = read_api_keys(&dir_path).expect_err("test setup failed");
     assert!(matches!(e, ConfigError::ApiKeysRead(..)), "{e}");
     assert!(e.to_string().contains("cannot read API keys file"), "{e}");
 
@@ -699,7 +749,7 @@ fn api_keys_file_is_optional_trimmed_and_checked() {
     );
     let parse = ConfigError::ApiKeysParse(
         path.clone(),
-        toml::from_str::<toml::Value>("[").unwrap_err(),
+        toml::from_str::<toml::Value>("[").expect_err("test setup failed"),
     );
     let parse = api_keys_error_for_startup(&parse).to_string();
     assert!(
@@ -742,8 +792,12 @@ fn host_local_key_file_falls_back_to_environment_when_key_is_absent() {
 
 #[test]
 fn a_blank_weights_path_means_the_built_in_weights() {
-    let c = Config::from_toml_str(&format!("[router]\nweights = \"  \"\n{MIN}")).unwrap();
-    assert_eq!(c.load_scorer().unwrap().weights(), &Default::default());
+    let c = Config::from_toml_str(&format!("[router]\nweights = \"  \"\n{MIN}"))
+        .expect("test setup failed");
+    assert_eq!(
+        c.load_scorer().expect("test setup failed").weights(),
+        &Default::default()
+    );
 }
 
 #[test]
@@ -753,8 +807,8 @@ fn openrouter_needs_an_http_endpoint_and_models() {
             "{MIN}\n[[provider.definition]]\nname = \"openrouter\"\nbackend = \"openai_compat\"\nmodels = [\"openrouter/free\"]\n{extra}"
         )
     };
-    let ok = Config::from_toml_str(&openrouter("")).unwrap();
-    let definition = ok.provider("openrouter").unwrap();
+    let ok = Config::from_toml_str(&openrouter("")).expect("test setup failed");
+    let definition = ok.provider("openrouter").expect("test setup failed");
     assert_eq!(definition.models, ["openrouter/free"]);
     assert_eq!(definition.endpoint_url(), "https://openrouter.ai/api/v1");
 
@@ -773,7 +827,7 @@ fn openrouter_needs_an_http_endpoint_and_models() {
 #[test]
 fn an_unreadable_config_file_is_reported_with_its_path() {
     let missing = std::env::temp_dir().join(format!("ai-router-no-{}.toml", std::process::id()));
-    let e = Config::load(&missing).unwrap_err();
+    let e = Config::load(&missing).expect_err("test setup failed");
     assert!(matches!(e, ConfigError::Read(..)), "{e}");
     assert!(e.to_string().contains("ai-router-no-"), "{e}");
 }
@@ -783,7 +837,7 @@ fn a_profile_stage_can_select_a_provider_without_a_tier() {
     let config = Config::from_toml_str(&profile(
         "[[profiles.stages]]\nname=\"a\"\nprovider=\"openai\"\nmodel=\"gpt-6-luna\"\n",
     ))
-    .unwrap();
+    .expect("test setup failed");
     assert_eq!(
         config.profiles[0].stages[0].provider,
         Some(ProfileProvider::Openai)
@@ -802,8 +856,13 @@ models = ["gpt-6-luna"]
 {extra}"#
         )
     };
-    let config = Config::from_toml_str(&fallback(r#"api_key_env = "OPENAI_API_KEY""#)).unwrap();
-    let f = config.cloud.unwrap().openai_fallback.unwrap();
+    let config = Config::from_toml_str(&fallback(r#"api_key_env = "OPENAI_API_KEY""#))
+        .expect("test setup failed");
+    let f = config
+        .cloud
+        .expect("test setup failed")
+        .openai_fallback
+        .expect("test setup failed");
     assert_eq!(f.models, ["gpt-6-luna"]);
     assert_eq!(f.api_key_env.as_deref(), Some("OPENAI_API_KEY"));
 
@@ -837,8 +896,12 @@ fn quota_fallback_is_an_https_cloud_endpoint_with_models() {
     assert!(e.contains("cloud.quota_fallback.models"), "{e}");
 
     // no dialect given: the Gemini wire format is the default
-    let c = Config::from_toml_str(&q("")).unwrap();
-    let qf = c.cloud.unwrap().quota_fallback.unwrap();
+    let c = Config::from_toml_str(&q("")).expect("test setup failed");
+    let qf = c
+        .cloud
+        .expect("test setup failed")
+        .quota_fallback
+        .expect("test setup failed");
     assert_eq!(qf.dialect, Dialect::Gemini);
 
     // the native backends, with their settings
@@ -846,11 +909,11 @@ fn quota_fallback_is_an_https_cloud_endpoint_with_models() {
         q("thinking_level = \"low\"\nmax_tokens = 900\nprompt_cache = \"1h\"\neffort = \"low\"")
             .replace("openai_compat", "gemini");
     let qf = Config::from_toml_str(&native)
-        .unwrap()
+        .expect("test setup failed")
         .cloud
-        .unwrap()
+        .expect("test setup failed")
         .quota_fallback
-        .unwrap();
+        .expect("test setup failed");
     assert_eq!(qf.backend, BackendKind::Gemini);
     assert_eq!(qf.thinking_level.as_deref(), Some("low"));
     assert_eq!(
@@ -882,8 +945,8 @@ fn native_tiers_need_a_base_url_and_take_their_settings() {
     let c = Config::from_toml_str(&tier(
         "base_url = \"https://a.example/v1\"\neffort = \"high\"\nprompt_cache = \"off\"",
     ))
-    .unwrap();
-    let t = c.tier(Tier::Cloud).unwrap();
+    .expect("test setup failed");
+    let t = c.tier(Tier::Cloud).expect("test setup failed");
     assert_eq!(t.effort.as_deref(), Some("high"));
     assert_eq!(t.prompt_cache, PromptCache::Off);
     let e = err(&tier(
@@ -893,12 +956,15 @@ fn native_tiers_need_a_base_url_and_take_their_settings() {
     assert_eq!(BackendKind::Ollama.as_str(), "ollama");
 
     // The example uses provider definitions directly; it no longer needs tiers.
-    let c = Config::from_toml_str(EXAMPLE).unwrap();
+    let c = Config::from_toml_str(EXAMPLE).expect("test setup failed");
     assert!(c.tiers.is_empty());
     assert!(c.cloud.is_none());
-    assert_eq!(c.provider("openai").unwrap().backend, BackendKind::Openai);
     assert_eq!(
-        c.provider("anthropic").unwrap().backend,
+        c.provider("openai").expect("test setup failed").backend,
+        BackendKind::Openai
+    );
+    assert_eq!(
+        c.provider("anthropic").expect("test setup failed").backend,
         BackendKind::Anthropic
     );
 }
@@ -928,7 +994,7 @@ fn provider_switches_and_host_specific_model_whitelists_work() {
     let config = Config::from_toml_str(&format!(
         "{MIN}\n[[provider.definition]]\nname=\"openai\"\nbackend=\"openai\"\nenabled=false\n[[provider.definition]]\nname=\"cortecs\"\nbackend=\"openai_compat\"\nbase_url=\"https://api.cortecs.ai/v1\"\nenabled=false\n[[provider.definition]]\nname=\"zenmux\"\nbackend=\"openai_compat\"\nbase_url=\"https://zenmux.ai/api/v1\"\nenabled=true\nmodels=[\"zen-model\"]\n[[provider.definition]]\nname=\"tensorx\"\nbackend=\"openai_compat\"\nbase_url=\"https://api.tensorx.ai/v1\"\nenabled=true\nmodels=[\"tensor-model\"]\n"
     ))
-    .unwrap();
+    .expect("test setup failed");
     assert!(!config.provider_enabled("openai"));
     assert!(!config.compat_host_enabled("api.cortecs.ai"));
     assert!(config.compat_host_enabled("zenmux.ai"));
@@ -964,7 +1030,7 @@ fn provider_model_denylist_applies_across_providers() {
     let config = Config::from_toml_str(&format!(
         "{MIN}\n[global]\ndeny_models = [\"blocked-model\"]\n"
     ))
-    .unwrap();
+    .expect("test setup failed");
     assert!(!config.model_allowed("openai", "blocked-model"));
     assert!(!config.model_allowed("anthropic", "blocked-model"));
     assert!(!config.model_allowed("openrouter", "blocked-model"));
@@ -984,7 +1050,7 @@ fn provider_definitions_reject_duplicates_and_compatible_endpoints_without_urls(
 
 #[test]
 fn provider_priorities_default_positive_and_reject_zero() {
-    let config = Config::from_toml_str(MIN).unwrap();
+    let config = Config::from_toml_str(MIN).expect("test setup failed");
     for provider in ["ollama", "openai", "anthropic", "gemini", "mistral"] {
         assert_eq!(config.provider_priority(provider), 100);
     }
@@ -1008,7 +1074,7 @@ fn provider_priorities_default_positive_and_reject_zero() {
     }
     let nebius = Config::from_toml_str(&format!(
         "{MIN}\n[[provider.definition]]\nname=\"nebius\"\nbackend=\"openai_compat\"\nbase_url=\"https://api.studio.nebius.com/v1\"\nenabled=false\n"
-    )).unwrap();
+    )).expect("test setup failed");
     assert!(!nebius.provider_enabled("nebius"));
 }
 

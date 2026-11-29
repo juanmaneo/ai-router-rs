@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 use super::*;
 
 use lumen_flashkv::memenv::MemEnv;
@@ -25,7 +26,7 @@ fn the_matrix_tracks_recency_exactly_and_finds_the_least_recent_way() {
         // the expected victim: never used ways first (lowest index), then the oldest use
         let oldest = (0..WAYS)
             .min_by_key(|&i| (last[i].is_some(), last[i], i))
-            .unwrap();
+            .expect("test setup failed");
         assert_eq!(
             least_recent(matrix),
             oldest,
@@ -220,9 +221,9 @@ fn disk_keys(env: &MemEnv) -> Vec<Vec<u8>> {
         env: Arc::new(env.clone()),
         ..DbOptions::default()
     };
-    let db = Db::open(Path::new("/cache"), opts).unwrap();
+    let db = Db::open(Path::new("/cache"), opts).expect("test setup failed");
     db.scan(&[], None)
-        .unwrap()
+        .expect("test setup failed")
         .into_iter()
         .map(|(k, _)| k)
         .collect()
@@ -263,9 +264,10 @@ fn stale_unreadable_and_surplus_rows_are_deleted_at_startup() {
             env: Arc::new(env.clone()),
             ..DbOptions::default()
         };
-        let db = Db::open(Path::new("/cache"), opts).unwrap();
-        db.put(b"not a key", b"").unwrap();
-        db.put(&k(99 << 8).to_bytes(), b"short").unwrap();
+        let db = Db::open(Path::new("/cache"), opts).expect("test setup failed");
+        db.put(b"not a key", b"").expect("test setup failed");
+        db.put(&k(99 << 8).to_bytes(), b"short")
+            .expect("test setup failed");
     }
     // At 125 with a ttl of 100, the answers stored at 0, 10 and 20 are stale. Nine are
     // left for one set of eight, so the oldest of them, 3, goes too.
@@ -310,6 +312,23 @@ fn a_failing_disk_is_given_up_and_memory_carries_on() {
     assert_eq!(c.get_at::<String>(k(1), 0).as_deref(), Some("one"));
 }
 
+struct Unserializable;
+
+impl Serialize for Unserializable {
+    fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+        Err(serde::ser::Error::custom("no JSON for this answer"))
+    }
+}
+
+#[test]
+fn an_answer_that_cannot_be_serialized_is_not_stored() {
+    let c = memory(8, 10);
+    let key = Key::of(&json!("q"));
+    c.put_at(key, &Unserializable, 0);
+    assert_eq!(c.lru.len(), 0);
+    assert_eq!(c.stats()["stores"], 0);
+}
+
 #[test]
 fn the_real_filesystem_store_works_through_the_public_api() {
     let dir = std::env::temp_dir().join(format!("ai-router-cache-{}", std::process::id()));
@@ -325,7 +344,7 @@ fn the_real_filesystem_store_works_through_the_public_api() {
     let c = ResponseCache::open(cfg);
     assert_eq!(c.get::<String>(key).as_deref(), Some("answer"));
     drop(c);
-    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::remove_dir_all(&dir).expect("test setup failed");
 
     let c = ResponseCache::open(CacheConfig {
         path: " ".into(),

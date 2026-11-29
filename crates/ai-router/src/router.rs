@@ -514,7 +514,16 @@ impl App {
     pub fn new(cfg: Config) -> anyhow::Result<App> {
         let r = &cfg.router;
         let connect = Duration::from_secs(r.connect_timeout_seconds);
-        let read = Duration::from_secs(r.first_event_timeout_seconds.max(30));
+        // The client read timeout must not undercut a provider's own first-event override,
+        // or a slow local model is cut off by reqwest before its configured timeout applies.
+        let longest_override = cfg
+            .provider
+            .definition
+            .iter()
+            .filter_map(|provider| provider.first_event_timeout_seconds)
+            .max()
+            .unwrap_or(0);
+        let read = Duration::from_secs(r.first_event_timeout_seconds.max(longest_override).max(30));
         // LAN hosts must never go through an HTTP proxy from the environment.
         // Building a client only fails if the TLS backend cannot start, which no config can fix.
         let lan = reqwest::Client::builder()
@@ -534,7 +543,11 @@ impl App {
                 Duration::from_secs(r.health_ttl_seconds),
                 Duration::from_secs(r.network_probe_ttl_seconds),
             ),
-            ollama_catalog: OllamaCatalog::open_default(),
+            ollama_catalog: OllamaCatalog::open(if r.ollama_catalog_path.trim().is_empty() {
+                OllamaCatalog::default_path()
+            } else {
+                crate::config::expand_home(&r.ollama_catalog_path)
+            }),
             sticky: Sticky::new(Duration::from_secs(r.sticky_ttl_seconds)),
             log: DecisionLog::new(log_path),
             scorer: cfg.load_scorer()?,

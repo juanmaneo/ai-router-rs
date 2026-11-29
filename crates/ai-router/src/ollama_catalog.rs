@@ -33,13 +33,18 @@ pub struct OllamaCatalog {
 
 impl OllamaCatalog {
     pub fn open_default() -> Self {
+        Self::open(Self::default_path())
+    }
+
+    /// The catalog file under the user's data directory, honoring `XDG_DATA_HOME`.
+    pub fn default_path() -> PathBuf {
         let data_dir = std::env::var_os("XDG_DATA_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| crate::config::expand_home("~/.local/share"));
-        Self::open(data_dir.join("ai-router/ollama-models.json"))
+        data_dir.join("ai-router/ollama-models.json")
     }
 
-    fn open(path: PathBuf) -> Self {
+    pub(crate) fn open(path: PathBuf) -> Self {
         let file = std::fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())

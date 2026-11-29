@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 use router_shared::scorer::Measures;
 use router_shared::{DecisionRecord, Tier};
 
@@ -36,15 +37,18 @@ fn record_json_roundtrip() {
         prompt: "hi".into(),
         ok: true,
     };
-    let s = serde_json::to_string(&r).unwrap();
+    let s = serde_json::to_string(&r).expect("test setup failed");
     assert!(s.contains("\"tier\":\"local\""));
-    assert_eq!(serde_json::from_str::<DecisionRecord>(&s).unwrap(), r);
+    assert_eq!(
+        serde_json::from_str::<DecisionRecord>(&s).expect("test setup failed"),
+        r
+    );
 }
 
 #[test]
 fn records_written_before_the_stats_field_still_parse() {
     let old = r#"{"ts":1,"requested_model":"auto","backend":null,"model":null,"tier":"local","profile":null,"reason":"r","estimated_tokens":3,"has_tools":false,"prompt":"p","ok":true}"#;
-    let r: DecisionRecord = serde_json::from_str(old).unwrap();
+    let r: DecisionRecord = serde_json::from_str(old).expect("test setup failed");
     assert_eq!(r.tier, Some(Tier::Local));
     assert_eq!(r.min_tier, None);
     assert_eq!(r.stats, None);

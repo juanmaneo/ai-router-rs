@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 //! The reachability probe for cloud hosts. It depends on the proxy environment, so these run
 //! the binary with that environment set explicitly, instead of inheriting the developer's.
 //! The hostname is under `.invalid`, which never resolves, so the probe fails everywhere.
@@ -52,12 +53,12 @@ async fn ask_cloud(port: u16) -> reqwest::Response {
     reqwest::Client::builder()
         .no_proxy()
         .build()
-        .unwrap()
+        .expect("test setup failed")
         .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
         .json(&json!({"model": "auto:cloud", "stream": false, "messages": [{"role": "user", "content": "hi"}]}))
         .send()
         .await
-        .unwrap()
+        .expect("test setup failed")
 }
 
 const PROXY_VARS: [&str; 4] = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"];
@@ -72,7 +73,7 @@ async fn without_a_proxy_a_direct_probe_finds_the_internet_down() {
     assert_eq!(r.headers()["x-ai-router-tier"], "cloud-fallback");
     let reason = r.headers()["x-ai-router-reason"]
         .to_str()
-        .unwrap()
+        .expect("test setup failed")
         .to_owned();
     assert!(reason.contains("offline"), "{reason}");
 
@@ -101,7 +102,7 @@ async fn a_proxy_in_the_environment_replaces_the_direct_probe() {
     assert_eq!(r.headers()["x-ai-router-tier"], "cloud-fallback");
     let reason = r.headers()["x-ai-router-reason"]
         .to_str()
-        .unwrap()
+        .expect("test setup failed")
         .to_owned();
     assert!(
         !reason.contains("offline"),

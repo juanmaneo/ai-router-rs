@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 #[path = "unit_support.rs"]
 mod common;
 
@@ -475,9 +476,9 @@ async fn a_history_with_model_bound_artifacts_is_replayable_on_every_backend() {
     assert_eq!(a["max_tokens"], 8192);
     let roles: Vec<&str> = a["messages"]
         .as_array()
-        .unwrap()
+        .expect("test setup failed")
         .iter()
-        .map(|m| m["role"].as_str().unwrap())
+        .map(|m| m["role"].as_str().expect("test setup failed"))
         .collect();
     assert_eq!(roles.last(), Some(&"user"));
     for w2 in roles[1..].windows(2) {
@@ -493,7 +494,7 @@ async fn a_history_with_model_bound_artifacts_is_replayable_on_every_backend() {
     assert!(
         l["messages"]
             .as_array()
-            .unwrap()
+            .expect("test setup failed")
             .iter()
             .any(|m| m["tool_name"] == "read_file")
     );
@@ -515,7 +516,7 @@ async fn tool_loop_is_sticky_and_a_forced_switch_is_textualized() {
     assert_eq!(first.status, 200, "{}", first.body);
     assert_eq!(first.header("x-ai-router-tier"), "local");
     let call = first.json()["choices"][0]["message"]["tool_calls"][0].clone();
-    let id = call["id"].as_str().unwrap().to_owned();
+    let id = call["id"].as_str().expect("test setup failed").to_owned();
     assert!(id.starts_with("rt_"), "{id}");
 
     let history = json!([
@@ -536,11 +537,11 @@ async fn tool_loop_is_sticky_and_a_forced_switch_is_textualized() {
         second.header("x-ai-router-reason")
     );
     assert!(second.header("x-ai-router-reason").contains("sticky"));
-    let sent = w.local.seen("/api/chat").pop().unwrap();
+    let sent = w.local.seen("/api/chat").pop().expect("test setup failed");
     assert!(
         sent["messages"]
             .as_array()
-            .unwrap()
+            .expect("test setup failed")
             .iter()
             .any(|m| m["role"] == "tool")
     );
@@ -554,16 +555,16 @@ async fn tool_loop_is_sticky_and_a_forced_switch_is_textualized() {
     let third = w.h.post("/v1/chat/completions", body(&history)).await;
     assert_eq!(third.status, 200, "{}", third.body);
     assert_eq!(third.header("x-ai-router-tier"), "remote");
-    let sent = w.remote.seen("/api/chat").pop().unwrap();
-    let msgs = sent["messages"].as_array().unwrap();
+    let sent = w.remote.seen("/api/chat").pop().expect("test setup failed");
+    let msgs = sent["messages"].as_array().expect("test setup failed");
     assert!(
         msgs.iter()
             .all(|m| m["role"] != "tool" && m.get("tool_calls").is_none()),
         "{sent}"
     );
-    let last = msgs.last().unwrap();
+    let last = msgs.last().expect("test setup failed");
     assert_eq!(last["role"], "user");
-    let text = last["content"].as_str().unwrap();
+    let text = last["content"].as_str().expect("test setup failed");
     assert!(
         text.contains("was called with") && text.contains("a.txt b.txt") && text.contains("ls"),
         "{text}"
@@ -589,13 +590,16 @@ async fn gemini_gets_the_unsigned_call_marker_and_nobody_else_does() {
     }
 
     let call_of = |mock: &Mock| {
-        let sent = mock.seen("/v1/chat/completions").pop().unwrap();
+        let sent = mock
+            .seen("/v1/chat/completions")
+            .pop()
+            .expect("test setup failed");
         sent["messages"]
             .as_array()
-            .unwrap()
+            .expect("test setup failed")
             .iter()
             .find(|m| m.get("tool_calls").is_some())
-            .unwrap()["tool_calls"][0]
+            .expect("test setup failed")["tool_calls"][0]
             .clone()
     };
     let to_gemini = call_of(&w.gem);
@@ -603,7 +607,12 @@ async fn gemini_gets_the_unsigned_call_marker_and_nobody_else_does() {
         to_gemini["extra_content"]["google"]["thought_signature"],
         "skip_thought_signature_validator"
     );
-    assert!(to_gemini["id"].as_str().unwrap().starts_with("rt_"));
+    assert!(
+        to_gemini["id"]
+            .as_str()
+            .expect("test setup failed")
+            .starts_with("rt_")
+    );
     let to_anthropic = call_of(&w.cloud);
     assert!(
         to_anthropic.get("extra_content").is_none(),
@@ -705,15 +714,22 @@ async fn rust_pipeline_chains_stages_and_streams_only_the_last() {
     assert_eq!(r.header("x-ai-router-backend"), "pipeline:rust");
 
     let sent = local.seen("/api/chat");
-    let models: Vec<&str> = sent.iter().map(|b| b["model"].as_str().unwrap()).collect();
+    let models: Vec<&str> = sent
+        .iter()
+        .map(|b| b["model"].as_str().expect("test setup failed"))
+        .collect();
     assert_eq!(
         models,
         ["draft-m:latest", "refine-m:latest", "opt-m:latest"]
     );
     let prompt = |i: usize| {
-        sent[i]["messages"].as_array().unwrap().last().unwrap()["content"]
+        sent[i]["messages"]
+            .as_array()
+            .expect("test setup failed")
+            .last()
+            .expect("test setup failed")["content"]
             .as_str()
-            .unwrap()
+            .expect("test setup failed")
             .to_owned()
     };
     assert!(prompt(0).contains(ASK));
@@ -794,13 +810,13 @@ tasks = ["codegen"]
         r.sse_text("reasoning_content")
     );
     let sent = local.seen("/api/chat");
-    let last = sent.last().unwrap()["messages"]
+    let last = sent.last().expect("test setup failed")["messages"]
         .as_array()
-        .unwrap()
+        .expect("test setup failed")
         .last()
-        .unwrap()["content"]
+        .expect("test setup failed")["content"]
         .as_str()
-        .unwrap()
+        .expect("test setup failed")
         .to_owned();
     assert!(
         last.contains("fn add"),
@@ -1108,7 +1124,7 @@ async fn bearer_token_is_enforced_except_for_health() {
             .bearer_auth("secret")
             .send()
             .await
-            .unwrap();
+            .expect("test setup failed");
     assert_eq!(ok.status().as_u16(), 200);
     let bad =
         w.h.client
@@ -1116,7 +1132,7 @@ async fn bearer_token_is_enforced_except_for_health() {
             .bearer_auth("nope")
             .send()
             .await
-            .unwrap();
+            .expect("test setup failed");
     assert_eq!(bad.status().as_u16(), 401);
 }
 
@@ -1137,9 +1153,9 @@ name = "plan"
     let w = world(&format!("{JS_PROFILE}{COMPLETION}{plan_profile}")).await;
     let ids: Vec<String> = w.h.get("/v1/models").await.json()["data"]
         .as_array()
-        .unwrap()
+        .expect("test setup failed")
         .iter()
-        .map(|m| m["id"].as_str().unwrap().to_owned())
+        .map(|m| m["id"].as_str().expect("test setup failed").to_owned())
         .collect();
     for want in [
         "auto",
@@ -1155,7 +1171,7 @@ name = "plan"
         assert!(ids.iter().any(|i| i == want), "{want} missing from {ids:?}");
     }
     let st = w.h.get("/v1/router/status").await.json();
-    let hosts = st["ollama"].as_array().unwrap();
+    let hosts = st["ollama"].as_array().expect("test setup failed");
     assert_eq!(hosts.len(), 2);
     assert!(
         hosts
@@ -1215,7 +1231,12 @@ async fn nothing_reachable_is_a_503_with_the_attempts() {
         r.status,
         r.body
     );
-    assert!(!r.json()["error"]["attempts"].as_array().unwrap().is_empty());
+    assert!(
+        !r.json()["error"]["attempts"]
+            .as_array()
+            .expect("test setup failed")
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -1240,7 +1261,8 @@ async fn decisions_are_logged_with_the_prompt() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    let rec: Value = serde_json::from_str(line.lines().next().expect("a log line")).unwrap();
+    let rec: Value =
+        serde_json::from_str(line.lines().next().expect("a log line")).expect("test setup failed");
     assert_eq!(rec["prompt"], "rename foo to bar");
     assert_eq!(rec["tier"], "local");
     assert_eq!(rec["ok"], true);

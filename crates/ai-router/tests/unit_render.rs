@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::render`, exercising the public API.
 
 use super::*;
@@ -70,7 +71,10 @@ fn anthropic_alternates_and_keeps_tool_pairs() {
     // the orphan result became user text between the tool pair and the final answer
     assert!(c.messages[4].text.contains("stale result"));
     assert_eq!(c.messages[6].text, "thanks");
-    assert_ne!(c.messages.last().unwrap().role, Role::Assistant);
+    assert_ne!(
+        c.messages.last().expect("test setup failed").role,
+        Role::Assistant
+    );
 }
 
 #[test]
@@ -80,7 +84,10 @@ fn anthropic_never_ends_on_assistant_and_trims_trailing_whitespace() {
     c.messages.push(Message::text(Role::Assistant, "a  \n"));
     let out = conversation_for(Dialect::Anthropic, &c);
     assert_eq!(out.messages[1].text, "a");
-    assert_eq!(out.messages.last().unwrap().role, Role::User);
+    assert_eq!(
+        out.messages.last().expect("test setup failed").role,
+        Role::User
+    );
 }
 
 #[test]

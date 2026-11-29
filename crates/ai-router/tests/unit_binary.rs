@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 //! The `ai-router` binary as a process: config discovery, `--check`, startup errors and
 //! Ctrl-C shutdown. The serving logic itself is tested in process in `serve.rs`.
 
@@ -421,8 +422,8 @@ fn exposed_servers_warn_unless_they_require_a_token() {
 #[test]
 fn a_listen_address_that_is_taken_exits_1() {
     let scratch = Scratch::new("busy");
-    let busy = TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = busy.local_addr().unwrap();
+    let busy = TcpListener::bind("127.0.0.1:0").expect("test setup failed");
+    let addr = busy.local_addr().expect("test setup failed");
     let config = scratch.write("config.toml", &serve_toml(&addr.to_string(), ""));
     let (status, _, err) = run(ai_router(&scratch).arg("--config").arg(&config), &scratch);
     assert_eq!(status.code(), Some(1), "{err}");

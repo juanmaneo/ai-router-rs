@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::log`, exercising the public API.
 
 use super::*;
@@ -14,7 +15,10 @@ impl log::Log for Lines {
     }
 
     fn log(&self, record: &log::Record) {
-        LINES.lock().unwrap().push(record.args().to_string());
+        LINES
+            .lock()
+            .expect("test setup failed")
+            .push(record.args().to_string());
     }
 
     fn flush(&self) {}
@@ -31,7 +35,7 @@ fn without_a_subscriber_the_lines_reach_the_log_crate() {
     __warn(format_args!("warn {}", 2));
     __debug(format_args!("debug {}", 3));
     log::logger().flush();
-    let lines = LINES.lock().unwrap().clone();
+    let lines = LINES.lock().expect("test setup failed").clone();
     for want in ["info 1", "warn 2", "debug 3"] {
         assert!(lines.iter().any(|l| l == want));
     }

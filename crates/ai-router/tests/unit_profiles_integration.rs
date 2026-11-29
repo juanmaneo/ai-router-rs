@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 //! Profiles and pipelines, where the chain's shape decides what happens after the answer.
 
 #[path = "unit_support.rs"]

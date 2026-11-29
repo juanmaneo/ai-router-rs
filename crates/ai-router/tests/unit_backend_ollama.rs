@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 use super::*;
 
 use ai_router::ir::{Conversation, Role, ToolCall};
@@ -108,7 +109,7 @@ fn parse_all(lines: &[&str]) -> Vec<Event> {
     let mut st = StreamState::default();
     let mut out = Vec::new();
     for l in lines {
-        out.extend(parse_line(l, &mut st).unwrap());
+        out.extend(parse_line(l, &mut st).expect("test setup failed"));
     }
     out.extend(st.finish());
     out
@@ -174,18 +175,22 @@ fn inline_think_tags_are_split_and_truncation_is_reported() {
 #[test]
 fn error_line_is_an_error() {
     let mut st = StreamState::default();
-    let e = parse_line(r#"{"error":"model requires more system memory"}"#, &mut st).unwrap_err();
+    let e = parse_line(r#"{"error":"model requires more system memory"}"#, &mut st)
+        .expect_err("test setup failed");
     assert!(e.to_string().contains("system memory"));
 }
 
 /// Serves one request with `raw` as the whole HTTP response, then hangs up.
 fn one_shot(raw: &str) -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("test setup failed");
+    let base = format!(
+        "http://{}",
+        listener.local_addr().expect("test setup failed")
+    );
     let raw = raw.to_owned();
     std::thread::spawn(move || {
         use std::io::{Read, Write};
-        let (mut socket, _) = listener.accept().unwrap();
+        let (mut socket, _) = listener.accept().expect("test setup failed");
         let mut request = [0u8; 8192];
         let _ = socket.read(&mut request);
         let _ = socket.write_all(raw.as_bytes());
@@ -204,7 +209,10 @@ fn response(status: &str, body: &str) -> String {
 const CUT_SHORT: &str = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort";
 
 fn host(raw: &str) -> Ollama {
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("test setup failed");
     Ollama::new(client, &one_shot(raw))
 }
 
@@ -213,12 +221,30 @@ fn model_catalog_reads_identity_and_rejects_missing_models_array() {
     let catalog = model_catalog(&json!({
         "models": [{"name": "small:latest", "digest": "abc", "size": 123}]
     }))
-    .unwrap();
+    .expect("test setup failed");
     assert_eq!(catalog.len(), 1);
     assert_eq!(catalog[0].name, "small:latest");
     assert_eq!(catalog[0].digest, "abc");
     assert_eq!(catalog[0].size, 123);
     assert!(model_catalog(&json!({})).is_err());
+}
+
+#[test]
+fn model_catalog_skips_invalid_names_and_falls_back_to_model() {
+    let catalog = match model_catalog(&json!({
+        "models": [
+            {"name": "named"},
+            {"model": "fallback"},
+            {},
+            {"name": 7},
+            {"name": null, "model": false}
+        ]
+    })) {
+        Ok(catalog) => catalog,
+        Err(error) => panic!("valid models array was rejected: {error}"),
+    };
+    let names: Vec<_> = catalog.iter().map(|model| model.name.as_str()).collect();
+    assert_eq!(names, ["named", "fallback"]);
 }
 
 #[tokio::test]
@@ -250,7 +276,12 @@ async fn the_capability_probe_reports_errors_and_tolerates_missing_fields() {
     let cut = host(CUT_SHORT);
     assert!(cut.capabilities("x").await.is_err());
     let bare = host(&response("200 OK", "{}"));
-    assert!(bare.capabilities("x").await.unwrap().is_empty());
+    assert!(
+        bare.capabilities("x")
+            .await
+            .expect("test setup failed")
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -307,9 +338,12 @@ async fn fill_in_the_middle_reports_each_failure_and_knows_length() {
         r#"{"response":"fn a() {","done_reason":"length"}"#,
     ))
     .await;
-    let (text, finish) = cut_off.unwrap();
+    let (text, finish) = cut_off.expect("test setup failed");
     assert_eq!((text.as_str(), finish), ("fn a() {", FinishReason::Length));
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("test setup failed");
     let refused = Ollama::new(client, "http://127.0.0.1:1");
     let gone = refused
         .generate_fim("m", "a", "b", json!({}), None, timeout)
@@ -318,11 +352,19 @@ async fn fill_in_the_middle_reports_each_failure_and_knows_length() {
 }
 
 #[tokio::test]
+async fn warm_logs_a_successful_response_body_read_failure() {
+    host(CUT_SHORT).warm("m", "-1", None).await;
+}
+
+#[tokio::test]
 async fn a_failed_warm_up_is_logged_and_never_raised() {
     host(&response("500 Internal Server Error", "{}"))
         .warm("m", "-1", None)
         .await;
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("test setup failed");
     Ollama::new(client, "http://127.0.0.1:1")
         .warm("m", "-1", None)
         .await;
@@ -347,7 +389,10 @@ fn top_p_is_forwarded_as_an_option() {
 
 #[tokio::test]
 async fn the_capability_probe_of_a_refused_host_is_unreachable() {
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("test setup failed");
     let refused = Ollama::new(client, "http://127.0.0.1:1");
     assert_eq!(
         refused.capabilities("x").await.expect_err("refused").kind(),
@@ -361,7 +406,10 @@ async fn model_names_may_come_from_the_model_field() {
         "200 OK",
         r#"{"models":[{"model":"m1"},{"name":"m2"}]}"#,
     ));
-    assert_eq!(listed.tags().await.unwrap(), ["m1", "m2"]);
+    assert_eq!(
+        listed.tags().await.expect("test setup failed"),
+        ["m1", "m2"]
+    );
 }
 
 #[test]
@@ -393,24 +441,30 @@ fn history_with_unparseable_arguments_and_unknown_results_still_renders() {
         with_tools: false,
     };
     let body = chat_body(&conv, &opts);
-    let messages = body["messages"].as_array().unwrap();
+    let messages = body["messages"].as_array().expect("test setup failed");
     let call = messages
         .iter()
         .find_map(|m| m.get("tool_calls"))
         .expect("the call is replayed");
     assert_eq!(call[0]["function"]["arguments"], json!({}));
-    let result = messages.last().unwrap();
+    let result = messages.last().expect("test setup failed");
     assert!(result.get("tool_name").is_none(), "{result}");
 }
 
 #[test]
 fn stream_lines_are_read_leniently_and_errors_are_kept() {
     let mut st = StreamState::default();
-    assert!(parse_line("   ", &mut st).unwrap().is_empty());
-    let object_error = parse_line(r#"{"error":{"message":"boom"}}"#, &mut st).unwrap_err();
+    assert!(
+        parse_line("   ", &mut st)
+            .expect("test setup failed")
+            .is_empty()
+    );
+    let object_error =
+        parse_line(r#"{"error":{"message":"boom"}}"#, &mut st).expect_err("test setup failed");
     assert_eq!(object_error.kind(), "stream");
     assert!(object_error.to_string().contains("boom"), "{object_error}");
-    let text_error = parse_line(r#"{"error":"model crashed"}"#, &mut st).unwrap_err();
+    let text_error =
+        parse_line(r#"{"error":"model crashed"}"#, &mut st).expect_err("test setup failed");
     assert!(
         text_error.to_string().contains("model crashed"),
         "{text_error}"
@@ -420,7 +474,7 @@ fn stream_lines_are_read_leniently_and_errors_are_kept() {
             r#"{"message":{"role":"assistant","content":"","tool_calls":[{"function":{"arguments":{}}}]},"done":false}"#,
             &mut st,
         )
-        .unwrap();
+        .expect("test setup failed");
     assert!(nameless.is_empty(), "{nameless:?}");
 
     let mut st = StreamState::default();
@@ -428,7 +482,7 @@ fn stream_lines_are_read_leniently_and_errors_are_kept() {
             r#"{"message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"f","arguments":"{\"a\":1}"}},{"function":{"name":"g"}}]},"done":true,"done_reason":"stop"}"#,
             &mut st,
         )
-        .unwrap();
+        .expect("test setup failed");
     let args: Vec<String> = calls
         .iter()
         .filter_map(|e| match e {
@@ -439,6 +493,7 @@ fn stream_lines_are_read_leniently_and_errors_are_kept() {
     assert_eq!(args, [r#"{"a":1}"#, "{}"]);
 
     let mut plain = StreamState::default();
-    let cut = parse_line(r#"{"done":true,"done_reason":"length"}"#, &mut plain).unwrap();
+    let cut = parse_line(r#"{"done":true,"done_reason":"length"}"#, &mut plain)
+        .expect("test setup failed");
     assert_eq!(cut.last(), Some(&Event::Done(FinishReason::Length)));
 }

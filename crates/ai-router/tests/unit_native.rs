@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 //! The native Anthropic and Gemini backends: thinking streamed as reasoning, provider
 //! prompt caching, and each provider's own blocks sent back to it, and only to it.
 
@@ -317,7 +318,7 @@ async fn thinking_blocks_go_back_to_claude_in_a_tool_loop_and_to_no_one_else() {
     cloud.reply(200, claude_tool_call());
     let first = ask("cloud/claude-haiku-5-5", user("list the files")).await;
     let call = tool_call_of(&first);
-    let id = call["id"].as_str().unwrap().to_owned();
+    let id = call["id"].as_str().expect("test setup failed").to_owned();
     assert!(id.starts_with("rt_"), "{id}");
 
     cloud.reply(200, claude_text("There is a.rs."));
@@ -372,7 +373,7 @@ async fn gemini_streams_thoughts_and_gets_its_signatures_back() {
         .sse()
         .iter()
         .find_map(|c| c["choices"][0]["delta"]["tool_calls"].get(0).cloned())
-        .unwrap();
+        .expect("test setup failed");
     assert!(
         first
             .sse()

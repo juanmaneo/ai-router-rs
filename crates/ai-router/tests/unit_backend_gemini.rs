@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 use super::*;
 
 use ai_router::backends::{BackendError, NativeOpts};
@@ -95,7 +96,7 @@ fn a_tool_exchange_renders_as_gemini_contents() {
         b["toolConfig"],
         json!({"functionCallingConfig": {"mode": "ANY", "allowedFunctionNames": ["ls"]}})
     );
-    let contents = b["contents"].as_array().unwrap();
+    let contents = b["contents"].as_array().expect("test setup failed");
     assert_eq!(contents.len(), 3, "{contents:?}");
     assert_eq!(
         contents[0],
@@ -172,7 +173,7 @@ fn a_turn_with_its_own_parts_is_sent_back_unchanged() {
         Message::text(Role::User, "ok"),
     ]);
     let b = request_body(&c, &Params::default(), &NativeOpts::default());
-    let contents = b["contents"].as_array().unwrap();
+    let contents = b["contents"].as_array().expect("test setup failed");
     assert_eq!(contents[1]["parts"], json!(parts));
     assert_eq!(
         contents[2]["parts"][1],
@@ -236,7 +237,7 @@ fn run(lines: &[Value]) -> (Vec<Event>, State) {
     let mut st = State::default();
     let mut out = Vec::new();
     for l in lines {
-        out.extend(parse_line(&format!("data: {l}"), &mut st).unwrap());
+        out.extend(parse_line(&format!("data: {l}"), &mut st).expect("test setup failed"));
     }
     (out, st)
 }
@@ -295,7 +296,7 @@ fn a_streamed_turn_with_thoughts_text_and_a_signed_call() {
         ("Let me list.", 800, 0)
     );
     assert_eq!(
-        f.blocks.unwrap(),
+        f.blocks.expect("test setup failed"),
         [
             json!({"text": "Thinking hard.", "thought": true}),
             json!({"text": "Let me list."}),
@@ -331,9 +332,14 @@ fn an_unsigned_turn_keeps_nothing_and_finish_reasons_map() {
 #[test]
 fn other_lines_bad_data_and_errors_in_the_stream() {
     let mut st = State::default();
-    assert_eq!(parse_line(": keep-alive", &mut st).unwrap(), []);
     assert_eq!(
-        parse_line("data: [x", &mut st).unwrap_err().kind(),
+        parse_line(": keep-alive", &mut st).expect("test setup failed"),
+        []
+    );
+    assert_eq!(
+        parse_line("data: [x", &mut st)
+            .expect_err("test setup failed")
+            .kind(),
         "stream"
     );
     let error = |e: Value| {
@@ -341,7 +347,7 @@ fn other_lines_bad_data_and_errors_in_the_stream() {
             &format!("data: {}", json!({"error": e})),
             &mut State::default(),
         )
-        .unwrap_err()
+        .expect_err("test setup failed")
     };
     assert!(error(json!({"code": 429, "message": "Resource has been exhausted", "status": "RESOURCE_EXHAUSTED"})).is_quota());
     assert_eq!(

@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 use super::*;
 use ai_router::backends::BackendError;
 
@@ -9,12 +10,15 @@ const CUT_SHORT: &str = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: c
 
 /// A server that answers one request with `raw`, then closes.
 fn one_shot(raw: &str) -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("test setup failed");
+    let base = format!(
+        "http://{}",
+        listener.local_addr().expect("test setup failed")
+    );
     let raw = raw.to_owned();
     std::thread::spawn(move || {
         use std::io::{Read, Write};
-        let (mut socket, _) = listener.accept().unwrap();
+        let (mut socket, _) = listener.accept().expect("test setup failed");
         let mut request = [0u8; 8192];
         let _ = socket.read(&mut request);
         let _ = socket.write_all(raw.as_bytes());
@@ -30,7 +34,10 @@ fn response(status: &str, body: &str) -> String {
 }
 
 async fn complete(raw: &str) -> Result<(String, FinishReason), BackendError> {
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("test setup failed");
     LlamaCpp::new(client, &one_shot(raw))
         .complete("p", Map::new(), Duration::from_secs(5))
         .await
@@ -48,37 +55,43 @@ fn the_suffix_comes_first() {
 async fn the_text_and_the_reason_it_stopped_come_back() {
     let stopped = response("200 OK", r#"{"content":"a + b","stop_type":"eos"}"#);
     assert_eq!(
-        complete(&stopped).await.unwrap(),
+        complete(&stopped).await.expect("test setup failed"),
         ("a + b".to_owned(), FinishReason::Stop)
     );
     let limit = response("200 OK", r#"{"content":"a +","stop_type":"limit"}"#);
     assert_eq!(
-        complete(&limit).await.unwrap(),
+        complete(&limit).await.expect("test setup failed"),
         ("a +".to_owned(), FinishReason::Length)
     );
     let bare = response("200 OK", "{}");
     assert_eq!(
-        complete(&bare).await.unwrap(),
+        complete(&bare).await.expect("test setup failed"),
         (String::new(), FinishReason::Stop)
     );
 }
 
 #[tokio::test]
 async fn failures_are_classified_like_the_other_backends() {
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("test setup failed");
     let refused = LlamaCpp::new(client, "http://127.0.0.1:1")
         .complete("p", Map::new(), Duration::from_secs(5))
         .await;
-    assert_eq!(refused.unwrap_err().kind(), "unreachable");
+    assert_eq!(
+        refused.expect_err("test setup failed").kind(),
+        "unreachable"
+    );
     let loading = complete(&response(
         "503 Service Unavailable",
         r#"{"error":"Loading model"}"#,
     ))
     .await;
-    assert_eq!(loading.unwrap_err().kind(), "server");
+    assert_eq!(loading.expect_err("test setup failed").kind(), "server");
     let rejected = complete(&response("400 Bad Request", r#"{"error":"bad"}"#)).await;
-    assert_eq!(rejected.unwrap_err().kind(), "rejected");
+    assert_eq!(rejected.expect_err("test setup failed").kind(), "rejected");
     let not_json = complete(&response("200 OK", "<html>")).await;
-    assert_eq!(not_json.unwrap_err().kind(), "stream");
+    assert_eq!(not_json.expect_err("test setup failed").kind(), "stream");
     assert!(complete(CUT_SHORT).await.is_err());
 }

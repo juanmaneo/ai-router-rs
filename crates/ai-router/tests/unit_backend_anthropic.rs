@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 use super::*;
 
 use ai_router::backends::{BackendError, NativeOpts};
@@ -96,7 +97,7 @@ fn a_tool_exchange_renders_as_anthropic_blocks() {
             {"name": "pwd", "input_schema": {"type": "object"}}
         ])
     );
-    let m = b["messages"].as_array().unwrap();
+    let m = b["messages"].as_array().expect("test setup failed");
     assert_eq!(m.len(), 3, "{m:?}");
     assert_eq!(
         m[0]["content"],
@@ -175,7 +176,7 @@ fn a_turn_with_its_own_blocks_is_sent_back_unchanged() {
         Message::text(Role::User, "  "),
     ]);
     let b = request_body("m", &c, &Params::default(), &NativeOpts::default());
-    let m = b["messages"].as_array().unwrap();
+    let m = b["messages"].as_array().expect("test setup failed");
     assert_eq!(m[1]["content"], json!(blocks));
     assert_eq!(
         m[3]["content"],
@@ -262,7 +263,7 @@ fn run(lines: &[Value]) -> (Vec<Event>, State) {
     let mut st = State::default();
     let mut out = Vec::new();
     for l in lines {
-        out.extend(parse_line(&format!("data: {l}"), &mut st).unwrap());
+        out.extend(parse_line(&format!("data: {l}"), &mut st).expect("test setup failed"));
     }
     (out, st)
 }
@@ -322,7 +323,7 @@ fn a_streamed_turn_with_thinking_text_and_a_tool_call() {
         ("Listing.", 500, 40)
     );
     assert_eq!(
-        f.blocks.unwrap(),
+        f.blocks.expect("test setup failed"),
         [
             json!({"type": "thinking", "thinking": "Let me look.", "signature": "SIG"}),
             json!({"type": "text", "text": "Listing."}),
@@ -405,22 +406,27 @@ fn stop_reasons_map_to_the_router_vocabulary() {
 #[test]
 fn other_lines_bad_data_and_stream_errors() {
     let mut st = State::default();
-    assert_eq!(parse_line("event: ping", &mut st).unwrap(), []);
     assert_eq!(
-        parse_line("data: {nope", &mut st).unwrap_err().kind(),
+        parse_line("event: ping", &mut st).expect("test setup failed"),
+        []
+    );
+    assert_eq!(
+        parse_line("data: {nope", &mut st)
+            .expect_err("test setup failed")
+            .kind(),
         "stream"
     );
     let delta =
         json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "x"}});
     assert_eq!(
         parse_line(&format!("data: {delta}"), &mut st)
-            .unwrap_err()
+            .expect_err("test setup failed")
             .to_string(),
         "stream error: a delta before any block"
     );
     let error = |kind: &str| {
         let e = json!({"type": "error", "error": {"type": kind, "message": "m"}});
-        parse_line(&format!("data: {e}"), &mut State::default()).unwrap_err()
+        parse_line(&format!("data: {e}"), &mut State::default()).expect_err("test setup failed")
     };
     assert!(error("overloaded_error").is_unavailable());
     assert_eq!(

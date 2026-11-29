@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 use std::io::{self, Write};
 use std::path::Path;
 use xtask::cli::{CoverageOptions, HELP, Task, parse};
@@ -18,8 +19,8 @@ fn exec(list: &[&str], fake: &mut Fake) -> (u8, String, String) {
     let code = execute(&args(list), Path::new("."), fake, &mut out, &mut err);
     (
         code,
-        String::from_utf8(out).unwrap(),
-        String::from_utf8(err).unwrap(),
+        String::from_utf8(out).expect("test setup failed"),
+        String::from_utf8(err).expect("test setup failed"),
     )
 }
 
@@ -33,7 +34,8 @@ fn error_exit_codes_and_messages() {
 
 #[test]
 fn workspace_root_holds_the_workspace_manifest() {
-    let manifest = std::fs::read_to_string(workspace_root().join("Cargo.toml")).unwrap();
+    let manifest =
+        std::fs::read_to_string(workspace_root().join("Cargo.toml")).expect("test setup failed");
     assert!(manifest.contains("[workspace]"));
 }
 
@@ -244,18 +246,22 @@ fn cmd_renders_program_and_arguments() {
 
 #[test]
 fn system_runner_reports_exit_status() {
-    let mut system = System::new(std::env::current_dir().unwrap());
-    assert!(system.run(&Cmd::cargo(&["--version"])).unwrap());
+    let mut system = System::new(std::env::current_dir().expect("test setup failed"));
+    assert!(
+        system
+            .run(&Cmd::cargo(&["--version"]))
+            .expect("test setup failed")
+    );
     assert!(
         !system
             .run(&Cmd::cargo(&["xtask-no-such-subcommand"]))
-            .unwrap()
+            .expect("test setup failed")
     );
 }
 
 #[test]
 fn system_runner_reports_spawn_failure() {
-    let mut system = System::new(std::env::current_dir().unwrap());
+    let mut system = System::new(std::env::current_dir().expect("test setup failed"));
     let missing = Cmd::new("xtask-no-such-program", &[]);
     assert!(system.run(&missing).is_err());
     assert!(system.capture(&missing).is_err());
@@ -263,13 +269,15 @@ fn system_runner_reports_spawn_failure() {
 
 #[test]
 fn system_runner_captures_stdout() {
-    let mut system = System::new(std::env::current_dir().unwrap());
-    let ok = system.capture(&Cmd::cargo(&["--version"])).unwrap();
+    let mut system = System::new(std::env::current_dir().expect("test setup failed"));
+    let ok = system
+        .capture(&Cmd::cargo(&["--version"]))
+        .expect("test setup failed");
     assert!(ok.success);
     assert!(ok.stdout.starts_with("cargo "));
     let failed = system
         .capture(&Cmd::cargo(&["xtask-no-such-subcommand"]))
-        .unwrap();
+        .expect("test setup failed");
     assert!(!failed.success);
 }
 
@@ -278,12 +286,12 @@ fn system_runner_uses_its_working_directory() {
     let locate = Cmd::cargo(&["locate-project"]);
 
     let mut inside = System::new(env!("CARGO_MANIFEST_DIR").into());
-    assert!(inside.capture(&locate).unwrap().success);
+    assert!(inside.capture(&locate).expect("test setup failed").success);
 
     // An empty directory has no Cargo.toml above it, so the same command fails there.
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().expect("test setup failed");
     let mut outside = System::new(dir.path().to_path_buf());
-    assert!(!outside.capture(&locate).unwrap().success);
+    assert!(!outside.capture(&locate).expect("test setup failed").success);
 }
 
 #[test]
@@ -301,7 +309,10 @@ fn say_ignores_write_errors() {
     assert!(Closed.flush().is_ok());
     let mut buffer = Vec::new();
     say(&mut buffer, "kept");
-    assert_eq!(String::from_utf8(buffer).unwrap(), "kept\n");
+    assert_eq!(
+        String::from_utf8(buffer).expect("test setup failed"),
+        "kept\n"
+    );
 }
 
 #[test]
@@ -322,5 +333,9 @@ fn step_distinguishes_success_failure_and_spawn_errors() {
     let message = error_message(step(&mut fake, &mut out, &cmd));
     assert!(message.starts_with("could not run `cargo test`: "));
 
-    assert!(String::from_utf8(out).unwrap().contains("$ cargo test"));
+    assert!(
+        String::from_utf8(out)
+            .expect("test setup failed")
+            .contains("$ cargo test")
+    );
 }

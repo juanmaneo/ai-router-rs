@@ -1,3 +1,4 @@
+#![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::ir`, exercising the public API.
 
 use super::*;
@@ -108,7 +109,7 @@ fn textualize_rewrites_only_the_pending_turn() {
     assert_eq!(c.messages[1].tool_calls.len(), 1);
     assert_eq!(c.messages[2].role, Role::Tool);
     // pending exchange is now one user message with everything in it
-    let last = c.messages.last().unwrap();
+    let last = c.messages.last().expect("test setup failed");
     assert_eq!(last.role, Role::User);
     assert!(last.text.contains("let me look"));
     assert!(last.text.contains("read_file"));
