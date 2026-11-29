@@ -50,6 +50,38 @@ fn repeated_tool_call_loop_ignores_ids_and_json_spacing() {
 }
 
 #[test]
+fn repeated_tool_call_loop_skips_non_assistant_and_resets_on_plain_replies() {
+    let mut c = Conversation::default();
+    c.messages.push(Message::text(Role::User, "inspect this"));
+    let mut first = Message::text(Role::Assistant, "");
+    first.tool_calls.push(call("rt_1"));
+    c.messages.push(first);
+    c.messages.push(Message::text(Role::Tool, "result one"));
+    c.messages.push(Message::text(Role::System, "note"));
+    c.messages.push(Message::text(Role::Assistant, "thinking"));
+    let mut second = Message::text(Role::Assistant, "");
+    second.tool_calls.push(call("rt_2"));
+    c.messages.push(second);
+    c.messages.push(Message::text(Role::Tool, "result two"));
+    assert!(!c.has_repeated_tool_call_loop());
+}
+
+#[test]
+fn repeated_tool_call_loop_compares_malformed_arguments_verbatim() {
+    let mut c = Conversation::default();
+    c.messages.push(Message::text(Role::User, "inspect this"));
+    for id in ["rt_1", "rt_2"] {
+        let mut batch = Message::text(Role::Assistant, "");
+        let mut malformed = call(id);
+        malformed.arguments = "  not json  ".into();
+        batch.tool_calls.push(malformed);
+        c.messages.push(batch);
+        c.messages.push(Message::text(Role::Tool, "result"));
+    }
+    assert!(c.has_repeated_tool_call_loop());
+}
+
+#[test]
 fn repeated_tool_call_loop_requires_identical_consecutive_batches_and_tool_result() {
     let mut c = Conversation::default();
     c.messages.push(Message::text(Role::User, "inspect this"));

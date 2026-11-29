@@ -1007,6 +1007,91 @@ fn provider_switches_and_host_specific_model_whitelists_work() {
 }
 
 #[test]
+fn timeout_estimator_models_map_to_their_model_ids() {
+    assert_eq!(TimeoutEstimatorModel::Gpt6Luna.model_id(), "gpt-6-luna");
+    assert_eq!(
+        TimeoutEstimatorModel::Haiku55.model_id(),
+        "claude-haiku-5-5"
+    );
+    assert_eq!(
+        TimeoutEstimatorModel::Nemotron35Lightning.model_id(),
+        "nemotron-3.5-lightning:latest"
+    );
+    assert_eq!(
+        TimeoutEstimatorModel::OpenRouterLuna.model_id(),
+        "openai/gpt-6-luna"
+    );
+    assert_eq!(
+        TimeoutEstimatorModel::OpenRouterHaiku.model_id(),
+        "anthropic/claude-haiku-5.5"
+    );
+}
+
+#[test]
+fn builtin_provider_urls_and_key_env_names_follow_the_backend() {
+    let config = Config::from_toml_str(EXAMPLE).expect("test setup failed");
+    let base = |name: &str| {
+        config
+            .provider(name)
+            .expect("test setup failed")
+            .endpoint_url()
+            .to_owned()
+    };
+    let key = |name: &str| {
+        config
+            .provider(name)
+            .expect("test setup failed")
+            .api_key_env()
+            .map(str::to_owned)
+    };
+    assert_eq!(base("gemini"), GEMINI_BASE_URL);
+    assert_eq!(key("gemini").as_deref(), Some("GEMINI_API_KEY"));
+    assert_eq!(base("mistral"), MISTRAL_BASE_URL);
+    assert_eq!(key("mistral").as_deref(), Some("MISTRAL_API_KEY"));
+    assert_eq!(base("anthropic"), ANTHROPIC_BASE_URL);
+    assert_eq!(key("anthropic").as_deref(), Some("ANTHROPIC_API_KEY"));
+    assert_eq!(base("openai"), OPENAI_BASE_URL);
+    assert_eq!(key("openai").as_deref(), Some("OPENAI_API_KEY"));
+    assert_eq!(base("openrouter"), OPENROUTER_BASE_URL);
+    assert_eq!(key("openrouter").as_deref(), Some("OPENROUTER_API_KEY"));
+    assert_eq!(base("ollama"), "");
+    assert_eq!(key("ollama"), None);
+}
+
+#[test]
+fn profile_stage_inline_settings_cannot_mix_with_explicit_stages() {
+    let mixed = profile(
+        "model=\"gpt-6-luna\"\nprovider=\"openai\"\n[[profiles.stages]]\nname=\"a\"\nprovider=\"openai\"\nmodel=\"gpt-6-luna\"\n",
+    );
+    assert!(err(&mixed).contains("cannot combine inline stage settings"));
+
+    let no_model = profile("provider=\"openai\"\n");
+    assert!(err(&no_model).contains("inline stage settings require `model`"));
+}
+
+#[test]
+fn an_ollama_backend_under_another_name_is_not_routable() {
+    let config = Config::from_toml_str(CYCLE_EXAMPLE).expect("test setup failed");
+    let renamed = CYCLE_EXAMPLE.replace("name = \"ollama\"", "name = \"local-ollama\"");
+    let renamed = Config::from_toml_str(&renamed).expect("test setup failed");
+    assert!(config.resolve_cycle_selector("ollama.gemm4").is_some());
+    assert!(
+        renamed
+            .resolve_cycle_selector("local-ollama.gemma4")
+            .is_none()
+    );
+}
+
+#[test]
+fn ollama_startup_keep_alive_must_not_be_blank() {
+    let blank = EXAMPLE.replace(
+        "ollama_startup_keep_alive = \"30m\"",
+        "ollama_startup_keep_alive = \"  \"",
+    );
+    assert!(err(&blank).contains("router.ollama_startup_keep_alive must not be empty"));
+}
+
+#[test]
 fn explicit_anthropic_profile_models_must_be_whitelisted() {
     let missing_sonnet = EXAMPLE
         .replace(
