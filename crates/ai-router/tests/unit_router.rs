@@ -72,6 +72,7 @@ fn provider_mut<'a>(
             aliases: Default::default(),
             image_models: Vec::new(),
             num_ctx: None,
+            keep_alive: None,
             effort: None,
             first_event_timeout_seconds: None,
             max_tokens: None,

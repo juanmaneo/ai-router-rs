@@ -447,6 +447,8 @@ pub struct ProviderDefinition {
     #[serde(default)]
     pub image_models: Vec<String>,
     pub num_ctx: Option<u32>,
+    /// Ollama only: how long a loaded model stays in memory after a request (for example `30m`, or `-1` to keep it loaded).
+    pub keep_alive: Option<String>,
     pub effort: Option<String>,
     pub max_tokens: Option<u32>,
     /// Ollama only: how long to wait for the first answer before skipping this

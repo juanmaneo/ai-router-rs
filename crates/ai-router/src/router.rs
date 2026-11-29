@@ -1565,7 +1565,8 @@ impl App {
                     keep_alive: opts
                         .keep_alive
                         .clone()
-                        .or_else(|| tc.and_then(|c| c.keep_alive.clone())),
+                        .or_else(|| tc.and_then(|c| c.keep_alive.clone()))
+                        .or_else(|| provider.and_then(|definition| definition.keep_alive.clone())),
                     think,
                     params: opts.params.clone(),
                     with_tools: needs_tools,
