@@ -275,7 +275,7 @@ pub struct State {
 impl State {
     /// The finished turn. Its blocks are kept only when it thought: without thinking
     /// blocks the plain rendering is the same.
-    fn finished<'a>(&'a self, before: &'a [Message]) -> Finished<'a> {
+    fn finished<'a>(&'a mut self, before: &'a [Message]) -> Finished<'a> {
         let thought = self
             .blocks
             .iter()
@@ -284,7 +284,7 @@ impl State {
             before,
             call_ids: &self.call_ids,
             text: &self.text,
-            blocks: thought.then(|| self.blocks.clone()),
+            blocks: thought.then(|| std::mem::take(&mut self.blocks)),
             cache_read: self.cache_read,
             cache_written: self.cache_written,
         }

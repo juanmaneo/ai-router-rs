@@ -10,7 +10,7 @@ use crate::backends::ollama::normalize_model;
 use crate::cache::Key;
 use crate::config::CompletionConfig;
 use crate::openai::FinishReason;
-use crate::router::{App, Target, strip_scheme};
+use crate::router::{App, strip_scheme};
 use router_shared::Tier;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -324,12 +324,7 @@ async fn call(
             ));
         };
         for host in &tc.hosts {
-            let target = Target::Ollama {
-                tier,
-                host: host.clone(),
-                model: model.clone(),
-            };
-            let key = target.breaker_key();
+            let key = format!("ollama@{}", strip_scheme(host));
             if let Some(left) = app.health.open_for(&key) {
                 errors.push(format!("{key}: circuit open for {}s", left.as_secs()));
                 continue;

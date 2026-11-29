@@ -1088,24 +1088,25 @@ impl App {
                         tier: Tier::Cloud,
                         quota_fallback: false,
                         provider: label,
-                        model: model.clone(),
+                        model,
                     };
+                    let model = target.model();
                     let host = reqwest::Url::parse(&endpoint.base_url)
                         .ok()
                         .and_then(|url| url.host_str().map(str::to_owned));
                     let allowed = self.cfg.profile_provider_enabled(provider)
-                        && self.cfg.profile_model_allowed(provider, &model)
+                        && self.cfg.profile_model_allowed(provider, model)
                         && (endpoint.kind != BackendKind::OpenaiCompat
                             || host.as_deref().is_none_or(|host| {
                                 self.cfg.compat_host_enabled(host)
-                                    && self.cfg.compat_model_allowed(host, &model)
+                                    && self.cfg.compat_model_allowed(host, model)
                             }));
                     let result = if allowed {
                         self.try_target_with_endpoint(&target, use_conv, opts, &endpoint)
                             .await
                     } else {
                         Try::Skip {
-                            why: format!("provider/model `{}` is disabled or not allowed", model),
+                            why: format!("provider/model `{model}` is disabled or not allowed"),
                             unavailable: true,
                         }
                     };
@@ -1811,11 +1812,11 @@ impl App {
                     ),
                     BackendKind::Anthropic => Cloud::Anthropic(
                         Anthropic::new(client, &ep.base_url, api_key, native(), artifacts),
-                        self.artifacts.attach(anthropic::PROVIDER, &c2),
+                        self.artifacts.attach(anthropic::PROVIDER, c2),
                     ),
                     BackendKind::Gemini => Cloud::Gemini(
                         Gemini::new(client, &ep.base_url, api_key, native(), artifacts),
-                        self.artifacts.attach(gemini::PROVIDER, &c2),
+                        self.artifacts.attach(gemini::PROVIDER, c2),
                     ),
                     BackendKind::Mistral => Cloud::Mistral(
                         Mistral::new(client, &ep.base_url, api_key),
@@ -2095,40 +2096,71 @@ impl App {
     }
 
     fn step_matches_target(&self, step: &Step, target: &Target) -> bool {
-        let candidate = match step {
-            Step::Pinned(candidate) => return Self::same_provider_model(candidate, target),
-            Step::Tier { .. } => return false,
-            Step::OpenRouter { model } => self
-                .openrouter_target(model.clone())
-                .map(|(target, _)| target),
-            Step::Provider { name, model } => self
-                .cfg
-                .provider(name)
-                .map(|definition| self.provider_target(definition, model.clone()).0),
+        match step {
+            Step::Pinned(candidate) => Self::same_provider_model(candidate, target),
+            Step::Tier { .. } => false,
+            Step::OpenRouter { model } => {
+                self.cfg.openrouter_definition().is_some_and(|definition| {
+                    Self::compat_matches_target(
+                        target,
+                        Tier::Cloud,
+                        strip_scheme(definition.endpoint_url()),
+                        model,
+                    )
+                })
+            }
+            Step::Provider { name, model } => self.cfg.provider(name).is_some_and(|definition| {
+                Self::compat_matches_target(
+                    target,
+                    Tier::Cloud,
+                    strip_scheme(definition.endpoint_url()),
+                    model,
+                )
+            }),
             Step::QuotaOpenaiFallback { model } => self
                 .cfg
                 .cloud
                 .as_ref()
                 .and_then(|cloud| cloud.openai_fallback.as_ref())
-                .and_then(|_| self.openai_fallback_target(model.clone()))
-                .map(|(target, _)| target),
+                .is_some_and(|fallback| {
+                    Self::compat_matches_target(
+                        target,
+                        Tier::Cloud,
+                        strip_scheme(&fallback.base_url),
+                        model,
+                    )
+                }),
             Step::QuotaFallback { model } => self
                 .cfg
                 .cloud
                 .as_ref()
                 .and_then(|cloud| cloud.quota_fallback.as_ref())
-                .and_then(|_| self.fallback_target(model.clone())),
+                .is_some_and(|fallback| {
+                    Self::compat_matches_target(
+                        target,
+                        Tier::Cloud,
+                        &provider_label(fallback.backend, fallback.dialect, &fallback.base_url),
+                        model,
+                    )
+                }),
             Step::ProfileProvider { provider, model } => {
-                self.profile_endpoint(*provider)
-                    .map(|(_, label)| Target::Compat {
-                        tier: Tier::Cloud,
-                        quota_fallback: false,
-                        provider: label,
-                        model: model.clone(),
-                    })
+                self.profile_endpoint(*provider).is_some_and(|(_, label)| {
+                    Self::compat_matches_target(target, Tier::Cloud, &label, model)
+                })
             }
-        };
-        candidate.is_some_and(|candidate| Self::same_provider_model(&candidate, target))
+        }
+    }
+
+    fn compat_matches_target(target: &Target, tier: Tier, provider: &str, model: &str) -> bool {
+        matches!(
+            target,
+            Target::Compat {
+                tier: target_tier,
+                provider: target_provider,
+                model: target_model,
+                ..
+            } if *target_tier == tier && target_provider == provider && target_model == model
+        )
     }
 
     /// Advances after a backend produced a repeated tool-call loop. Once the later
@@ -2146,60 +2178,67 @@ impl App {
                 advanced.push(step);
                 continue;
             }
-            if let Step::Tier { tier, models } = &step {
-                if !self.tier_matches_target(*tier, active) {
-                    prefix.push(step);
-                    continue;
-                }
-                let config = self.cfg.tier(*tier);
-                let provider = (*tier == Tier::Local)
-                    .then(|| self.cfg.provider("ollama"))
-                    .flatten();
-                let mut candidates = models
-                    .clone()
-                    .or_else(|| config.map(|config| config.models.clone()))
-                    .or_else(|| provider.map(|provider| provider.models.clone()))
-                    .unwrap_or_default();
-                if candidates.is_empty()
-                    && let Target::Ollama { host, .. } = active
-                    && let Ok(installed) = self.ollama_tags(host).await
-                {
-                    candidates = installed
-                        .iter()
-                        .filter(|model| self.cfg.model_allowed_for(BackendKind::Ollama, model))
-                        .cloned()
-                        .collect();
-                }
-                let active_model = active.model();
-                let model_position = candidates.iter().position(|model| match active {
-                    Target::Ollama { .. } => {
-                        ollama::normalize_model(model) == ollama::normalize_model(active_model)
+            match step {
+                Step::Tier { tier, models } => {
+                    if !self.tier_matches_target(tier, active) {
+                        prefix.push(Step::Tier { tier, models });
+                        continue;
                     }
-                    Target::Compat { .. } => model == active_model,
-                });
-                let Some(position) = model_position else {
-                    prefix.push(step);
-                    continue;
-                };
-                let earlier: Vec<_> = candidates.iter().take(position).cloned().collect();
-                if !earlier.is_empty() {
-                    prefix.push(Step::Tier {
-                        tier: *tier,
-                        models: Some(earlier),
+                    let config = self.cfg.tier(tier);
+                    let provider = (tier == Tier::Local)
+                        .then(|| self.cfg.provider("ollama"))
+                        .flatten();
+                    let models_were_explicit = models.is_some();
+                    let models_were_explicitly_empty = models.as_ref().is_some_and(Vec::is_empty);
+                    let mut candidates = models
+                        .or_else(|| config.map(|config| config.models.clone()))
+                        .or_else(|| provider.map(|provider| provider.models.clone()))
+                        .unwrap_or_default();
+                    if candidates.is_empty()
+                        && let Target::Ollama { host, .. } = active
+                        && let Ok(installed) = self.ollama_tags(host).await
+                    {
+                        candidates = installed
+                            .iter()
+                            .filter(|model| self.cfg.model_allowed_for(BackendKind::Ollama, model))
+                            .cloned()
+                            .collect();
+                    }
+                    let active_model = active.model();
+                    let model_position = candidates.iter().position(|model| match active {
+                        Target::Ollama { .. } => {
+                            ollama::normalize_model(model) == ollama::normalize_model(active_model)
+                        }
+                        Target::Compat { .. } => model == active_model,
                     });
+                    let Some(position) = model_position else {
+                        let models = if models_were_explicitly_empty {
+                            Some(Vec::new())
+                        } else {
+                            models_were_explicit.then_some(candidates)
+                        };
+                        prefix.push(Step::Tier { tier, models });
+                        continue;
+                    };
+                    let mut candidate_models = candidates.into_iter();
+                    let earlier: Vec<_> = candidate_models.by_ref().take(position).collect();
+                    let remaining: Vec<_> = candidate_models.skip(1).collect();
+                    if !earlier.is_empty() {
+                        prefix.push(Step::Tier {
+                            tier,
+                            models: Some(earlier),
+                        });
+                    }
+                    if !remaining.is_empty() {
+                        advanced.push(Step::Tier {
+                            tier,
+                            models: Some(remaining),
+                        });
+                    }
+                    found = true;
                 }
-                let remaining: Vec<_> = candidates.into_iter().skip(position + 1).collect();
-                if !remaining.is_empty() {
-                    advanced.push(Step::Tier {
-                        tier: *tier,
-                        models: Some(remaining),
-                    });
-                }
-                found = true;
-            } else if self.step_matches_target(&step, active) {
-                found = true;
-            } else {
-                prefix.push(step);
+                step if self.step_matches_target(&step, active) => found = true,
+                step => prefix.push(step),
             }
         }
         if !found {

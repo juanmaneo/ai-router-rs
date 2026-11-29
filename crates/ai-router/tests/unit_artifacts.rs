@@ -70,13 +70,13 @@ fn turns_get_their_blocks_back_for_their_own_provider_only() {
         tools: vec![],
     };
 
-    let back = a.attach("anthropic", &conv);
+    let back = a.attach("anthropic", conv.clone());
     assert_eq!(
         tags(&back),
         [None, Some("one".into()), None, Some("two".into()), None]
     );
     assert_eq!(
-        tags(&a.attach("gemini", &conv)),
+        tags(&a.attach("gemini", conv)),
         [None, None, None, None, None]
     );
 }
@@ -97,7 +97,7 @@ fn a_turn_without_its_blocks_cuts_off_all_older_ones() {
         messages: msgs,
         tools: vec![],
     };
-    assert!(tags(&a.attach("gemini", &conv)).iter().all(Option::is_none));
+    assert!(tags(&a.attach("gemini", conv)).iter().all(Option::is_none));
 }
 
 #[test]
@@ -115,7 +115,7 @@ fn a_different_history_is_a_different_turn() {
         messages: vec![Message::text(Role::User, "b"), turn],
         tools: vec![],
     };
-    assert_eq!(tags(&a.attach("anthropic", &conv)), [None, None]);
+    assert_eq!(tags(&a.attach("anthropic", conv)), [None, None]);
 }
 
 #[test]

@@ -2945,6 +2945,32 @@ async fn advance_chain_discovers_installed_models_and_tolerates_tag_errors() {
         assert_eq!(!result.is_empty(), expect_advanced);
         assert_eq!(server.join().expect("mock server thread").len(), 1);
     }
+
+    let (host, server) = mock_http(vec![(
+        200,
+        "application/json",
+        r#"{"models":[{"name":"other:latest"}]}"#.into(),
+    )]);
+    let app = App::new(ollama_config(&host, "[]", None, false)).expect("test setup failed");
+    let active = Target::Ollama {
+        tier: Tier::Local,
+        host,
+        model: "active:latest".into(),
+    };
+    let result = app
+        .advance_chain_after_target(
+            vec![Step::Tier {
+                tier: Tier::Local,
+                models: Some(Vec::new()),
+            }],
+            &active,
+        )
+        .await;
+    assert!(
+        result.is_empty(),
+        "an unmatched active model must not restart the chain"
+    );
+    assert_eq!(server.join().expect("mock server thread").len(), 1);
 }
 
 #[test]

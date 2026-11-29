@@ -93,8 +93,7 @@ impl Artifacts {
     /// `conv` with the provider's own blocks on its assistant turns. Only a contiguous
     /// run of turns from the end gets them: the APIs accept older turns without their
     /// blocks, but not a turn without them between two turns with them.
-    pub fn attach(&self, provider: &str, conv: &Conversation) -> Conversation {
-        let mut out = conv.clone();
+    pub fn attach(&self, provider: &str, mut out: Conversation) -> Conversation {
         for i in (0..out.messages.len()).rev() {
             let m = &out.messages[i];
             if m.role != Role::Assistant {

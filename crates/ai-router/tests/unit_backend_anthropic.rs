@@ -289,7 +289,7 @@ fn run(lines: &[Value]) -> (Vec<Event>, State) {
 
 #[test]
 fn a_streamed_turn_with_thinking_text_and_a_tool_call() {
-    let (events, st) = run(&[
+    let (events, mut st) = run(&[
         json!({"type": "message_start", "message": {"usage": {"input_tokens": 10, "cache_read_input_tokens": 500, "cache_creation_input_tokens": 40, "output_tokens": 1}}}),
         json!({"type": "ping"}),
         json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
@@ -354,7 +354,7 @@ fn a_streamed_turn_with_thinking_text_and_a_tool_call() {
 
 #[test]
 fn a_turn_without_thinking_keeps_nothing_and_odd_tool_input_is_tolerated() {
-    let (events, st) = run(&[
+    let (events, mut st) = run(&[
         json!({"type": "content_block_start", "content_block": {"type": "tool_use", "id": "t", "name": "ls"}}),
         json!({"type": "content_block_stop"}),
         json!({"type": "content_block_start", "content_block": {"type": "tool_use", "id": "u", "name": "ls"}}),

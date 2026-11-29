@@ -6,6 +6,7 @@ use ai_router::{info, warn};
 use anyhow::{Context, Result};
 use clap::Parser;
 use router_shared::Tier;
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -109,13 +110,20 @@ fn summary(cfg: &Config) {
         );
     }
     for p in &cfg.profiles {
-        let chain: Vec<String> = p.stages.iter().map(profile_stage_label).collect();
+        let chain =
+            p.stages
+                .iter()
+                .map(profile_stage_label)
+                .fold(String::new(), |mut chain, label| {
+                    if !chain.is_empty() {
+                        chain.push_str(" -> ");
+                    }
+                    chain.push_str(&label);
+                    chain
+                });
         info!(
             "profile {}: languages {:?} tasks {:?} stages {}",
-            p.name,
-            p.languages,
-            p.tasks,
-            chain.join(" -> ")
+            p.name, p.languages, p.tasks, chain
         );
     }
     if let Some(c) = &cfg.completion {
@@ -138,11 +146,11 @@ async fn shutdown_signal() {
     info!("shutting down");
 }
 
-fn profile_stage_label(stage: &config::StageConfig) -> String {
+fn profile_stage_label(stage: &config::StageConfig) -> Cow<'_, str> {
     match (stage.provider, stage.tier) {
-        (Some(provider), _) => format!("{}@{}", stage.model, provider.as_str()),
-        (None, Some(tier)) => format!("{}@{}", stage.model, tier),
-        (None, None) => stage.model.clone(),
+        (Some(provider), _) => Cow::Owned(format!("{}@{}", stage.model, provider.as_str())),
+        (None, Some(tier)) => Cow::Owned(format!("{}@{}", stage.model, tier)),
+        (None, None) => Cow::Borrowed(&stage.model),
     }
 }
 
