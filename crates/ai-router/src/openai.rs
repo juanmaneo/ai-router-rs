@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! OpenAI Chat Completions wire types (what Zed and other clients send and
 //! expect) plus ingest into the IR and rendering of responses.
 //!
@@ -577,18 +578,14 @@ impl ChunkWriter {
                 format!("{attribution}{citation}\n{progress}")
             }
             .into();
-        } else if !reasoning.is_empty() || !progress.is_empty() {
+        } else if self.reasoning_field == R::Reasoning
+            && (!reasoning.is_empty() || !progress.is_empty())
+        {
             reasoning.push_str(&progress);
-            match self.reasoning_field {
-                R::Citation => {}
-                R::Reasoning => {
-                    let attribution = self.attribution().unwrap_or_default();
-                    let reasoning = format!("{attribution}{reasoning}");
-                    message["reasoning"] = reasoning.clone().into();
-                    message["reasoning_content"] = reasoning.into();
-                }
-                R::None => {}
-            }
+            let attribution = self.attribution().unwrap_or_default();
+            let reasoning = format!("{attribution}{reasoning}");
+            message["reasoning"] = reasoning.as_str().into();
+            message["reasoning_content"] = reasoning.into();
         }
         serde_json::json!({
             "id": self.id, "object": "chat.completion", "created": self.created, "model": self.model,

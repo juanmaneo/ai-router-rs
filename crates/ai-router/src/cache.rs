@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Prompt/response cache. The router puts it in front of every model call, like a caching
 //! proxy in front of its upstreams: a call identical to an earlier one (same model, same
 //! messages, same sampling) gets the stored answer instead of reaching the model.

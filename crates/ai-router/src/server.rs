@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! HTTP surface: OpenAI/OpenRouter-compatible endpoints.
 
 use crate::backends::{BackendError, EventStream};
@@ -171,7 +172,14 @@ fn header_value(s: &str) -> HeaderValue {
         .collect();
     // The filter above leaves printable ASCII only; if a future change violates that,
     // omit the value rather than panicking while constructing a response.
-    HeaderValue::from_str(&clean).unwrap_or_else(|_| HeaderValue::from_static(""))
+    header_value_or_empty(&clean, HeaderValue::from_str)
+}
+
+fn header_value_or_empty<E>(
+    clean: &str,
+    parse: impl FnOnce(&str) -> Result<HeaderValue, E>,
+) -> HeaderValue {
+    parse(clean).unwrap_or_else(|_| HeaderValue::from_static(""))
 }
 
 fn add_route_headers(

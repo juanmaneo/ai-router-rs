@@ -8,6 +8,25 @@ use ai_router::openai::{Event, FinishReason, Params};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+#[test]
+fn appends_content_blocks_to_matching_anthropic_turns() {
+    let mut messages =
+        vec![json!({"role": "user", "content": [{"type": "text", "text": "first"}]})];
+    append_content_blocks(
+        &mut messages,
+        "user",
+        vec![json!({"type": "text", "text": "second"})],
+    );
+    assert_eq!(messages[0]["content"].as_array().map(Vec::len), Some(2));
+
+    append_content_blocks(
+        &mut messages,
+        "assistant",
+        vec![json!({"type": "text", "text": "third"})],
+    );
+    assert_eq!(messages.len(), 2);
+}
+
 fn call(id: &str, args: &str) -> ToolCall {
     ToolCall {
         id: id.into(),

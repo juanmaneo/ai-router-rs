@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! TOML configuration: types, defaults and startup validation.
 //!
 //! Validation mirrors the Python agent's `load_config`: every problem is
@@ -1516,10 +1517,16 @@ pub fn resolve_secret(literal: Option<&str>, env_name: Option<&str>) -> Option<S
 /// Read and validate the host-local API key file. The result is cached for the
 /// process lifetime; missing files are allowed so environment-only setups work.
 pub fn validate_api_keys_file() -> Result<(), ConfigError> {
-    match API_KEYS.get_or_init(load_api_keys_file).as_ref() {
-        Ok(_) => Ok(()),
-        Err(error) => Err(api_keys_error_for_startup(error)),
-    }
+    validate_api_keys_result(API_KEYS.get_or_init(load_api_keys_file))
+}
+
+fn validate_api_keys_result(
+    result: &Result<HashMap<String, String>, ConfigError>,
+) -> Result<(), ConfigError> {
+    result
+        .as_ref()
+        .map(|_| ())
+        .map_err(api_keys_error_for_startup)
 }
 
 fn api_keys_error_for_startup(error: &ConfigError) -> ConfigError {
@@ -1570,10 +1577,14 @@ fn read_api_keys(path: &Path) -> Result<HashMap<String, String>, ConfigError> {
 }
 
 fn api_key_from_file(name: &str) -> Option<String> {
-    match API_KEYS.get_or_init(load_api_keys_file) {
-        Ok(keys) => keys.get(name).cloned(),
-        Err(_) => None,
-    }
+    api_key_from_result(API_KEYS.get_or_init(load_api_keys_file), name)
+}
+
+fn api_key_from_result(
+    result: &Result<HashMap<String, String>, ConfigError>,
+    name: &str,
+) -> Option<String> {
+    result.as_ref().ok()?.get(name).cloned()
 }
 
 fn model_matches(allowed: &str, model: &str) -> bool {

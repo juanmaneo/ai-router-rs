@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! The routing core: which backends to try, in which order, under which
 //! rules (see the README). The walk only commits to a backend once it produced
 //! its first event, so every failure before that is a silent fallback.
@@ -13,7 +14,8 @@ use crate::backends::{BackendError, EventStream, NativeOpts};
 use crate::cache::{Key, ResponseCache};
 use crate::classify;
 use crate::config::{
-    BackendKind, Config, Dialect, LadderProvider, ProfileProvider, PromptCache, TierConfig,
+    BackendKind, Config, Dialect, LadderProvider, ProfileProvider, PromptCache, QuotaFallback,
+    TierConfig,
 };
 use crate::decisions::DecisionLog;
 use crate::health::{Health, month_index, now_unix};
@@ -510,8 +512,61 @@ impl Cloud {
     }
 }
 
+fn build_clients(
+    lan: impl FnOnce() -> anyhow::Result<reqwest::Client>,
+    cloud: impl FnOnce() -> anyhow::Result<reqwest::Client>,
+) -> anyhow::Result<(reqwest::Client, reqwest::Client)> {
+    Ok((lan()?, cloud()?))
+}
+
+fn quota_fallback_endpoint(fallback: &QuotaFallback) -> Endpoint {
+    Endpoint {
+        kind: fallback.backend,
+        base_url: fallback.base_url.clone(),
+        key_lit: fallback.api_key.clone(),
+        key_env: fallback.api_key_env.clone(),
+        dialect: fallback.dialect,
+        num_ctx: fallback.num_ctx,
+        image_models: fallback.image_models.clone(),
+        native: NativeOpts {
+            effort: fallback.effort.clone(),
+            thinking_level: fallback.thinking_level.clone(),
+            prompt_cache: fallback.prompt_cache,
+            max_tokens: fallback.max_tokens,
+        },
+    }
+}
+
 impl App {
     pub fn new(cfg: Config) -> anyhow::Result<App> {
+        Self::with_client_builder(cfg, |connect, read| {
+            build_clients(
+                || {
+                    reqwest::Client::builder()
+                        .no_proxy()
+                        .connect_timeout(connect)
+                        .read_timeout(read)
+                        .build()
+                        .map_err(anyhow::Error::from)
+                },
+                || {
+                    reqwest::Client::builder()
+                        .connect_timeout(connect)
+                        .read_timeout(read)
+                        .build()
+                        .map_err(anyhow::Error::from)
+                },
+            )
+        })
+    }
+
+    fn with_client_builder(
+        cfg: Config,
+        client_builder: impl FnOnce(
+            Duration,
+            Duration,
+        ) -> anyhow::Result<(reqwest::Client, reqwest::Client)>,
+    ) -> anyhow::Result<App> {
         let r = &cfg.router;
         let connect = Duration::from_secs(r.connect_timeout_seconds);
         // The client read timeout must not undercut a provider's own first-event override,
@@ -524,17 +579,8 @@ impl App {
             .max()
             .unwrap_or(0);
         let read = Duration::from_secs(r.first_event_timeout_seconds.max(longest_override).max(30));
-        // LAN hosts must never go through an HTTP proxy from the environment.
-        // Building a client only fails if the TLS backend cannot start, which no config can fix.
-        let lan = reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(connect)
-            .read_timeout(read)
-            .build()?;
-        let cloud = reqwest::Client::builder()
-            .connect_timeout(connect)
-            .read_timeout(read)
-            .build()?;
+        // The LAN client bypasses environment proxies; the cloud client follows them.
+        let (lan, cloud) = client_builder(connect, read)?;
         let log_path = (!r.log_decisions.trim().is_empty())
             .then(|| crate::config::expand_home(&r.log_decisions));
         Ok(App {
@@ -1201,41 +1247,54 @@ impl App {
             | BackendKind::OpenaiCompat
             | BackendKind::Anthropic
             | BackendKind::Gemini
-            | BackendKind::Mistral => {
-                let Some(config) = tc else {
-                    return vec![];
-                };
-                let provider_name = provider_label(
-                    config.backend,
-                    config.dialect,
-                    config.base_url.as_deref().unwrap_or(""),
-                );
-                let mut out = Vec::new();
-                for model in &wanted {
-                    let target = Target::Compat {
-                        tier,
-                        quota_fallback: false,
-                        provider: provider_name.clone(),
-                        model: model.clone(),
-                    };
-                    let result = self.try_target(&target, conv, opts).await;
-                    let stop_provider = matches!(
-                        &result,
-                        Try::Started(_)
-                            | Try::Skip {
-                                unavailable: true,
-                                ..
-                            }
-                            | Try::Failed(BackendError::Unreachable(_) | BackendError::Timeout(_))
-                    );
-                    out.push((Some(target), result));
-                    if stop_provider {
-                        break;
+            | BackendKind::Mistral => futures_util::future::join_all(
+                tc.into_iter()
+                    .map(|config| self.try_cloud_tier(tier, config, &wanted, conv, opts)),
+            )
+            .await
+            .into_iter()
+            .flatten()
+            .collect(),
+        }
+    }
+
+    async fn try_cloud_tier(
+        &self,
+        tier: Tier,
+        config: &TierConfig,
+        models: &[String],
+        conv: &Conversation,
+        opts: &CallOpts,
+    ) -> Vec<(Option<Target>, Try)> {
+        let provider_name = provider_label(
+            config.backend,
+            config.dialect,
+            config.base_url.as_deref().unwrap_or(""),
+        );
+        let mut outcomes = Vec::new();
+        for model in models {
+            let target = Target::Compat {
+                tier,
+                quota_fallback: false,
+                provider: provider_name.clone(),
+                model: model.clone(),
+            };
+            let result = self.try_target(&target, conv, opts).await;
+            let stop_provider = matches!(
+                &result,
+                Try::Started(_)
+                    | Try::Skip {
+                        unavailable: true,
+                        ..
                     }
-                }
-                out
+                    | Try::Failed(BackendError::Unreachable(_) | BackendError::Timeout(_))
+            );
+            outcomes.push((Some(target), result));
+            if stop_provider {
+                break;
             }
         }
+        outcomes
     }
 
     /// Only called when an enabled `openrouter` definition exists and its steps
@@ -1852,12 +1911,7 @@ impl App {
                         dialect,
                         num_ctx: None,
                         image_models: fallback
-                            .map(|f| f.image_models.clone())
-                            .or_else(|| {
-                                self.cfg
-                                    .provider(ProfileProvider::Openai.as_str())
-                                    .map(|p| p.image_models.clone())
-                            })
+                            .map(|fallback| fallback.image_models.clone())
                             .unwrap_or_default(),
                         native: NativeOpts {
                             effort: None,
@@ -1896,9 +1950,9 @@ impl App {
                     .cfg
                     .cloud
                     .as_ref()
-                    .and_then(|c| c.quota_fallback.as_ref())?;
+                    .and_then(|cloud| cloud.quota_fallback.as_ref())?;
                 Some((
-                    self.endpoint(Tier::Cloud, true)?,
+                    quota_fallback_endpoint(fallback),
                     provider_label(fallback.backend, fallback.dialect, &fallback.base_url),
                 ))
             }
@@ -1909,26 +1963,12 @@ impl App {
     /// endpoints, and validation requires `base_url` on every non-Ollama tier.
     fn endpoint(&self, tier: Tier, fallback: bool) -> Option<Endpoint> {
         if fallback {
-            let qf = self
+            let fallback = self
                 .cfg
                 .cloud
                 .as_ref()
-                .and_then(|c| c.quota_fallback.as_ref())?;
-            Some(Endpoint {
-                kind: qf.backend,
-                base_url: qf.base_url.clone(),
-                key_lit: qf.api_key.clone(),
-                key_env: qf.api_key_env.clone(),
-                dialect: qf.dialect,
-                num_ctx: qf.num_ctx,
-                image_models: qf.image_models.clone(),
-                native: NativeOpts {
-                    effort: qf.effort.clone(),
-                    thinking_level: qf.thinking_level.clone(),
-                    prompt_cache: qf.prompt_cache,
-                    max_tokens: qf.max_tokens,
-                },
-            })
+                .and_then(|cloud| cloud.quota_fallback.as_ref())?;
+            Some(quota_fallback_endpoint(fallback))
         } else {
             let tc = self.cfg.tier(tier)?;
             Some(Endpoint {
@@ -2396,9 +2436,11 @@ impl App {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 % weighted_provider_order.len();
             let first_provider = &weighted_provider_order[start];
-            if let Some(position) = groups.iter().position(|(key, _)| key == first_provider) {
-                groups.rotate_left(position);
-            }
+            let position = groups
+                .iter()
+                .position(|(key, _)| key == first_provider)
+                .unwrap_or_default();
+            groups.rotate_left(position);
         }
 
         groups.into_iter().flat_map(|(_, models)| models).collect()

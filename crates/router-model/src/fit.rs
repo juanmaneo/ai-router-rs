@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Fits the per-tier weights on CPU: multinomial logistic
 //! regression over the scorer's 0/1 features, pulled towards the starting
 //! weights so that a few examples nudge the scorer instead of replacing it
@@ -160,6 +161,17 @@ pub fn fit(
 /// The tier weights as a PyTorch-style `nn.Linear(7, 3)`: `weight` is
 /// `[3, 7]` (tiers by features, in `scorer::FEATURES` order) and `bias` is
 /// `[3]`, both f32. Thresholds and keywords stay in the TOML file.
+fn tensor_view(shape: Vec<usize>, bytes: &[u8]) -> Result<TensorView<'_>> {
+    TensorView::new(Dtype::F32, shape, bytes).map_err(anyhow::Error::from)
+}
+
+fn tensor_views<'a>(weight_bytes: &'a [u8], bias_bytes: &'a [u8]) -> Result<[TensorView<'a>; 2]> {
+    Ok([
+        tensor_view(vec![3, N_FEATURES], weight_bytes)?,
+        tensor_view(vec![3], bias_bytes)?,
+    ])
+}
+
 pub fn save_safetensors(w: &Weights, path: &Path) -> Result<()> {
     let mut weights = Vec::with_capacity(3 * N_FEATURES);
     let mut bias = Vec::with_capacity(3);
@@ -170,13 +182,36 @@ pub fn save_safetensors(w: &Weights, path: &Path) -> Result<()> {
     }
     let weight_bytes: Vec<u8> = weights.iter().flat_map(|v| v.to_le_bytes()).collect();
     let bias_bytes: Vec<u8> = bias.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let tensors = [
-        (
-            "weight",
-            TensorView::new(Dtype::F32, vec![3, N_FEATURES], &weight_bytes)?,
-        ),
-        ("bias", TensorView::new(Dtype::F32, vec![3], &bias_bytes)?),
-    ];
+    serialize_safetensors(&weight_bytes, &bias_bytes, path)
+}
+
+fn serialize_safetensors(weight_bytes: &[u8], bias_bytes: &[u8], path: &Path) -> Result<()> {
+    let [weight, bias] = tensor_views(weight_bytes, bias_bytes)?;
+    let tensors = [("weight", weight), ("bias", bias)];
     serialize_to_file(tensors, None, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn malformed_tensor_data_returns_a_safe_error() {
+        assert!(tensor_view(vec![3], &[0; 3]).is_err());
+        assert!(tensor_views(&[0; 3], &[0; 3]).is_err());
+        assert!(tensor_views(&[0; 3 * N_FEATURES * 4], &[0; 3]).is_err());
+        assert!(serialize_safetensors(&[0; 3], &[0; 3], std::env::temp_dir().as_path()).is_err());
+    }
+
+    #[test]
+    fn safetensors_export_writes_weight_and_bias_tensors() {
+        let path =
+            std::env::temp_dir().join(format!("ai-router-fit-{}.safetensors", std::process::id()));
+        assert!(save_safetensors(&Weights::default(), &path).is_ok());
+        assert!(std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() > 0));
+        assert!(std::fs::remove_file(path).is_ok());
+
+        assert!(save_safetensors(&Weights::default(), &std::env::temp_dir()).is_err());
+    }
 }

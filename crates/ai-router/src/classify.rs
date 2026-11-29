@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Task kind of a request, used to select profiles. The
 //! minimum tier is decided by `router_shared::scorer`, not here.
 
@@ -83,7 +84,11 @@ pub fn coverage_report_is_short(text: &str) -> Option<bool> {
     if text.contains(GATE_FAILURE) {
         return Some(true);
     }
-    let percent_re = percent_re()?;
+    coverage_report_is_short_with_regex(text, percent_re())
+}
+
+fn coverage_report_is_short_with_regex(text: &str, regex: Option<&Regex>) -> Option<bool> {
+    let percent_re = regex?;
     let values: Vec<f64> = percent_re
         .captures_iter(text)
         .filter_map(|c| c.get(2))

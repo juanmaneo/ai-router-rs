@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Log lines: `info!`, `warn!` and `debug!`, with `format!`-style arguments.
 //!
 //! Each macro forwards to one function per level. A `tracing` event expands to an enabled

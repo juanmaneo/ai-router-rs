@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Canonical, provider-neutral conversation representation.
 //!
 //! Everything the router sends to a backend is rendered from this; everything

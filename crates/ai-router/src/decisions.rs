@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Decision log: an append-only JSONL file (mode 0600) plus a small in-memory
 //! ring buffer for `/v1/router/status`. The file doubles as training data for
 //! the routing weights (`router-model fit`).
@@ -58,13 +59,24 @@ impl DecisionLog {
             }
             *guard = Some(open_private(path)?);
         }
-        let Some(f) = guard.as_mut() else {
-            return Err(std::io::Error::other("decision log is not open"));
-        };
-        let mut line = serde_json::to_vec(rec).map_err(std::io::Error::other)?;
-        line.push(b'\n');
-        f.write_all(&line)
+        append_record(guard.as_mut(), rec)
     }
+}
+
+fn append_record<T: serde::Serialize>(
+    file: Option<&mut std::fs::File>,
+    rec: &T,
+) -> std::io::Result<()> {
+    let Some(file) = file else {
+        return Err(std::io::Error::other("decision log is not open"));
+    };
+    let mut line = serialize_record(rec)?;
+    line.push(b'\n');
+    file.write_all(&line)
+}
+
+fn serialize_record<T: serde::Serialize>(record: &T) -> std::io::Result<Vec<u8>> {
+    serde_json::to_vec(record).map_err(std::io::Error::other)
 }
 
 /// Opens the log for appending, readable by its owner only. A file that already exists with

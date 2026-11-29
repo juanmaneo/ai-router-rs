@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Backend adapters. Every backend turns a request into a stream of
 //! provider-neutral [`Event`]s; nothing provider-specific leaves this module.
 

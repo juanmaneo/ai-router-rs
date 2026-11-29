@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! OpenAI-compatible Chat Completions backend (Anthropic and Gemini via their
 //! compatibility endpoints, llama-server, vLLM, OpenRouter, ...).
 

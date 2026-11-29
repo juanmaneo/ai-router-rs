@@ -1196,3 +1196,171 @@ fn num_ctx_must_be_positive() {
     let t = "[[tiers]]\nname=\"local\"\nbackend=\"ollama\"\nhosts=[\"http://h\"]\nmodels=[\"m\"]\nnum_ctx=0\n";
     assert!(err(t).contains("num_ctx must be positive"));
 }
+
+#[test]
+fn provider_validation_rejects_invalid_definitions_and_aliases() {
+    for (definition, expected) in [
+        ("name=\" \"\nbackend=\"openai\"", "needs a name"),
+        (
+            "name=\"x\"\nbackend=\"openai\"\nfirst_event_timeout_seconds=0",
+            "first_event_timeout_seconds must be positive",
+        ),
+        (
+            "name=\"ollama\"\nbackend=\"ollama\"\nhosts=[\"ftp://ollama\"]",
+            "host `ftp://ollama` must start with http:// or https://",
+        ),
+        (
+            "name=\"x\"\nbackend=\"openai\"\n[provider.definition.aliases]\n\"bad/name\"=\"m\"",
+            "aliases must be non-empty names without `/`",
+        ),
+        (
+            "name=\"x\"\nbackend=\"openai\"\n[provider.definition.aliases]\na=\" \"",
+            "alias `a` must point to a model",
+        ),
+        (
+            "name=\"x\"\nbackend=\"openai\"\nmodels=[\"m\"]\n[provider.definition.aliases]\na=\"other\"",
+            "which is not in models",
+        ),
+    ] {
+        let text = format!("{MIN}\n[[provider.definition]]\n{definition}\n");
+        let message = err(&text);
+        assert!(
+            message.contains(expected),
+            "expected {expected:?}, got {message:?}"
+        );
+    }
+}
+
+#[test]
+fn provider_cycle_resolution_and_global_validation_cover_rejections() {
+    let mut config = Config::from_toml_str(CYCLE_EXAMPLE).expect("cycle example parses");
+    assert!(config.resolve_cycle_selector("openrouter.luna").is_some());
+    assert!(config.resolve_cycle_selector("missing.model").is_none());
+
+    let openrouter = config
+        .provider
+        .definition
+        .iter_mut()
+        .find(|provider| provider.name == "openrouter")
+        .expect("cycle example defines OpenRouter");
+    openrouter.enabled = false;
+    assert!(config.resolve_cycle_selector("openrouter.luna").is_none());
+    config
+        .provider
+        .definition
+        .iter_mut()
+        .find(|provider| provider.name == "openrouter")
+        .expect("cycle example defines OpenRouter")
+        .enabled = true;
+    config.global.cycling_models_order = ["unknown.model".into()].into();
+    assert!(config.validate().is_err());
+
+    let mut ollama_without_hosts =
+        Config::from_toml_str(CYCLE_EXAMPLE).expect("cycle example parses");
+    let ollama = ollama_without_hosts
+        .provider
+        .definition
+        .iter_mut()
+        .find(|provider| provider.name == "ollama")
+        .expect("cycle example defines Ollama");
+    ollama.hosts.clear();
+    assert!(ollama_without_hosts.validate().is_err());
+}
+
+#[test]
+fn provider_and_tier_requirements_are_validated_without_a_provider() {
+    assert!(err("").contains("at least one enabled provider definition"));
+    let text = format!(
+        "{MIN}\n[[tiers]]\nname=\"cloud\"\nbackend=\"openai\"\nbase_url=\"https://api.openai.com/v1\"\n"
+    );
+    assert!(err(&text).contains("tier `cloud`: models must not be empty"));
+}
+
+#[test]
+fn timeout_estimator_provider_requirements_are_checked() {
+    let mut config = Config::from_toml_str(MIN).expect("minimal config parses");
+    config.router.timeout_estimator.model = TimeoutEstimatorModel::Haiku55;
+    assert!(config.validate().is_err());
+
+    let mut no_legacy_local = Config::from_toml_str(CYCLE_EXAMPLE).expect("cycle example parses");
+    no_legacy_local.router.timeout_estimator.model = TimeoutEstimatorModel::Nemotron35Lightning;
+    assert!(no_legacy_local.validate().is_err());
+
+    let mut openrouter = Config::from_toml_str(CYCLE_EXAMPLE).expect("cycle example parses");
+    openrouter.router.timeout_estimator.model = TimeoutEstimatorModel::OpenRouterHaiku;
+    let provider = openrouter
+        .provider
+        .definition
+        .iter_mut()
+        .find(|provider| provider.name == "openrouter")
+        .expect("cycle example defines OpenRouter");
+    provider.models.clear();
+    openrouter.global.deny_models = ["anthropic/claude-haiku-5.5".into()].into();
+    assert!(openrouter.validate().is_err());
+
+    let mut luna = Config::from_toml_str(CYCLE_EXAMPLE).expect("cycle example parses");
+    luna.router.timeout_estimator.model = TimeoutEstimatorModel::OpenRouterLuna;
+    let provider = luna
+        .provider
+        .definition
+        .iter_mut()
+        .find(|provider| provider.name == "openrouter")
+        .expect("cycle example defines OpenRouter");
+    provider.models.clear();
+    assert!(luna.validate().is_err());
+
+    let mut denied_haiku = Config::from_toml_str(CYCLE_EXAMPLE).expect("cycle example parses");
+    denied_haiku.global.cycling_models_order.clear();
+    denied_haiku.router.timeout_estimator.model = TimeoutEstimatorModel::OpenRouterHaiku;
+    denied_haiku
+        .global
+        .deny_models
+        .push("anthropic/claude-haiku-5.5".into());
+    assert!(denied_haiku.validate().is_err());
+
+    let mut denied_luna = Config::from_toml_str(CYCLE_EXAMPLE).expect("cycle example parses");
+    denied_luna.global.cycling_models_order.clear();
+    denied_luna.router.timeout_estimator.model = TimeoutEstimatorModel::OpenRouterLuna;
+    denied_luna
+        .global
+        .deny_models
+        .push("openai/gpt-6-luna".into());
+    assert!(denied_luna.validate().is_err());
+}
+
+#[test]
+fn a_profile_stage_must_select_a_provider_or_legacy_tier() {
+    let invalid = format!(
+        "{MIN}\n[[profiles]]\nname=\"p\"\nlanguages=[\"rust\"]\n[[profiles.stages]]\nname=\"s\"\nmodel=\"m\"\n"
+    );
+    assert!(err(&invalid).contains("define a provider (or a legacy tier)"));
+}
+
+#[test]
+fn api_key_startup_errors_are_formatted_by_error_kind() {
+    let read_path = PathBuf::from("/tmp/keys.toml");
+    let read = ConfigError::ApiKeysRead(read_path.clone(), std::io::Error::other("read failed"));
+    assert!(
+        api_keys_error_for_startup(&read)
+            .to_string()
+            .contains("cannot read API keys file")
+    );
+
+    let parse = ConfigError::ApiKeysParse(
+        read_path,
+        "keys = [".parse::<toml::Value>().expect_err("invalid TOML"),
+    );
+    assert!(
+        api_keys_error_for_startup(&parse)
+            .to_string()
+            .contains("invalid API keys file")
+    );
+    let invalid = ConfigError::Invalid("bad config".into());
+    assert_eq!(
+        api_keys_error_for_startup(&invalid).to_string(),
+        "config: config: bad config"
+    );
+    let keys = Err(ConfigError::Invalid("bad key file".into()));
+    assert!(validate_api_keys_result(&keys).is_err());
+    assert!(api_key_from_result(&keys, "OPENAI_API_KEY").is_none());
+}

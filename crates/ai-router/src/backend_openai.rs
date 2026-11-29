@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! OpenAI's first-party Chat Completions API adapter. Kept separate from
 //! [`super::compat`] so provider auth, endpoint, and future OpenAI-specific
 //! behavior do not leak into third-party compatibility hosts.

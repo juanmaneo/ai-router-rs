@@ -52,3 +52,11 @@ fn a_keyword_names_its_language_and_a_tie_names_none() {
     assert_eq!(detect("cargo build"), Some("rust"));
     assert_eq!(detect("rust and python"), None);
 }
+
+#[test]
+fn detection_without_compiled_regexes_is_conservative() {
+    assert_eq!(
+        detect_with_regexes("```rust\\nsrc/main.rs\\ncargo", None, None, None),
+        None
+    );
+}

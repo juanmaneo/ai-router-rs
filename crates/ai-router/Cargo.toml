@@ -18,9 +18,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "ai-router"
 path = "src/main.rs"
-# No unit tests in the binary. Without this, cargo also builds it as a test harness that runs
-# zero tests, and its copy of main.rs would count as uncovered in the coverage report.
-test = false
+
 
 [[test]]
 name = "unit_autocomplete"

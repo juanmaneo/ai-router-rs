@@ -21,6 +21,28 @@ fn temp_path() -> PathBuf {
 }
 
 #[test]
+fn catalog_serialization_errors_are_returned() {
+    struct FailsSerialization;
+    impl serde::Serialize for FailsSerialization {
+        fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: serde::Serializer,
+        {
+            Err(serde::ser::Error::custom("intentional test failure"))
+        }
+    }
+    assert!(serialize_catalog(&FailsSerialization).is_err());
+    assert!(
+        persist_serialized(
+            std::path::Path::new("unused.json.tmp"),
+            std::path::Path::new("unused.json"),
+            &FailsSerialization,
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn persists_smallest_first_ranking_until_model_snapshot_changes() {
     let path = temp_path();
     let cache = OllamaCatalog::open(path.clone());

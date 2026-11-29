@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Provider artifacts: what a provider needs back from its own earlier turns and the
 //! client never returns. Anthropic wants its thinking blocks, signatures included, back
 //! unchanged inside a tool loop; Gemini wants its thought signatures. The router keeps

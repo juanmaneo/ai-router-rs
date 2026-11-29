@@ -381,6 +381,60 @@ fn fallback_tries_other_models_before_higher_tiers() {
             },
         ]
     ));
+
+    stage.tier = None;
+    assert!(stage_steps(&stage, &c).is_empty());
+}
+
+#[tokio::test]
+async fn tools_and_completion_rewarm_handle_missing_stage_configuration() {
+    let mut config = cfg();
+    config.tiers.clear();
+    let app = std::sync::Arc::new(App::new(config).expect("test app builds"));
+    let mut conversation = conv("hi");
+    assert!(tools_ok(&app, &ProfileConfig::default(), &conversation).await);
+    conversation.tools.push(ai_router::ir::ToolDef {
+        name: "tool".into(),
+        description: None,
+        parameters: None,
+    });
+    assert!(!tools_ok(&app, &ProfileConfig::default(), &conversation).await);
+
+    let mut profile = ProfileConfig::default();
+    profile.stages.push(ai_router::config::StageConfig {
+        name: "local".into(),
+        tier: Some(Tier::Local),
+        model: "model".into(),
+        prompt: String::new(),
+        input: InputMode::default(),
+        tools: true,
+        effort: None,
+        temperature: None,
+        num_ctx: None,
+        keep_alive: None,
+        timeout_seconds: 1,
+        on_error: OnError::default(),
+        provider: None,
+        guard: None,
+    });
+    assert!(!tools_ok(&app, &profile, &conversation).await);
+    app.rewarm_completion_model(&profile);
+
+    let mut config = cfg();
+    config.tiers.retain(|tier| tier.name != Tier::Local);
+    config.completion = Some(ai_router::config::CompletionConfig {
+        tier: Tier::Local,
+        model: "completion-model".into(),
+        keep_alive: "-1".into(),
+        max_tokens: 128,
+        temperature: 0.0,
+        timeout_seconds: 1,
+        num_gpu: 0,
+        llama_cpp_url: None,
+        fallback_tiers: Vec::new(),
+    });
+    let app = std::sync::Arc::new(App::new(config).expect("test app builds"));
+    app.rewarm_completion_model(&profile);
 }
 
 #[test]

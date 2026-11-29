@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Mistral's native chat-completions endpoint. The wire format is compatible
 //! with Chat Completions, but this adapter owns Mistral authentication and
 //! transport rather than routing through the generic OpenAI-compatible backend.

@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! IR -> wire rendering per backend dialect. Pure
 //! functions, tested with the same fixture history for every dialect.
 

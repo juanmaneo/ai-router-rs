@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Metrics of a scorer on labelled examples.
 
 use crate::data::Example;

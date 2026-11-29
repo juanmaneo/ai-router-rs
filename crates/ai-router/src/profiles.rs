@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Profiles and pipelines: selection, the code-preserving guard
 //! and sequential stage execution.
 

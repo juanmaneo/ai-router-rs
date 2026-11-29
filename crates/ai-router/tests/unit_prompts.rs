@@ -163,3 +163,27 @@ fn unknown_braces_survive() {
     let out = render("fn f() { {nope} } {language}", "", "", "rust");
     assert_eq!(out, "fn f() { {nope} } rust");
 }
+
+#[test]
+fn bundled_pool_parser_and_fallback_paths_are_safe() {
+    let parsed =
+        parse_pool::<CitationFile>(r#"quote = [{ text = "hello", source = "test" }]"#, |file| {
+            file.quote
+        })
+        .expect("valid test pool should parse");
+    assert_eq!(parsed[0].text, "hello");
+    assert!(parse_pool::<CitationFile>("not = [valid", |file| file.quote).is_err());
+    assert!(parse_pool::<CitationFile>("quote = []", |file| file.quote).is_err());
+
+    let fallback = fallback_citation();
+    assert!(fallback.text.is_empty());
+    assert!(fallback.source.is_empty());
+    assert_eq!(fallback_pool().len(), 1);
+    assert_eq!(random_citation_from(&[]), " ()");
+
+    static BROKEN_CACHE: std::sync::OnceLock<Result<Vec<Citation>, String>> =
+        std::sync::OnceLock::new();
+    let pool = cached_pool::<CitationFile>(&BROKEN_CACHE, "quote = []", "test", |file| file.quote);
+    assert_eq!(pool.len(), 1);
+    assert_eq!(pool[0].text, "");
+}

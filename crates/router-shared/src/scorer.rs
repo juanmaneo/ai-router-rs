@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! The routing classifier: a transparent linear scorer.
 //!
 //! A request is turned into a handful of 0/1 features. Each tier has one weight
@@ -70,15 +71,20 @@ impl Measures {
 /// Distinct file paths or `@`-mentions with a source or config extension.
 fn count_files(text: &str) -> usize {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let Some(re) = RE
-        .get_or_init(|| {
+    count_files_with_regex(
+        text,
+        RE.get_or_init(|| {
             Regex::new(
                 r"[\w.\-/]+\.(rs|py|js|jsx|ts|tsx|go|java|kt|c|h|cc|cpp|hpp|cs|rb|php|swift|sh|sql|md|toml|yaml|yml|json|html|css)\b",
             )
             .ok()
         })
-        .as_ref()
-    else {
+        .as_ref(),
+    )
+}
+
+fn count_files_with_regex(text: &str, re: Option<&Regex>) -> usize {
+    let Some(re) = re else {
         return 0;
     };
     re.find_iter(text)
@@ -467,18 +473,22 @@ impl Scorer {
 impl Default for Scorer {
     fn default() -> Self {
         let weights = Weights::default();
-        let regexes = (
-            compile(&weights.keywords.cloud, "cloud"),
-            compile(&weights.keywords.remote, "remote"),
-        );
-        let (cloud_re, remote_re) = match regexes {
-            (Ok(cloud), Ok(remote)) => (cloud, remote),
-            _ => (None, None),
-        };
+        let cloud_re = compile(&weights.keywords.cloud, "cloud").unwrap_or(None);
+        let remote_re = compile(&weights.keywords.remote, "remote").unwrap_or(None);
         Scorer {
             weights,
             cloud_re,
             remote_re,
         }
+    }
+}
+
+#[cfg(test)]
+mod internal_tests {
+    use super::*;
+
+    #[test]
+    fn file_measurement_without_a_compiled_regex_is_zero() {
+        assert_eq!(count_files_with_regex("src/main.rs", None), 0);
     }
 }

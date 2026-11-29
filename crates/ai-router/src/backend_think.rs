@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Splits inline `<think>...</think>` blocks out of streamed text.
 //!
 //! Ollama normally returns thinking in a separate `thinking` field, but models

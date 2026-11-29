@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Gemini's own API (`POST {base_url}/models/{model}:streamGenerateContent?alt=sse`),
 //! for what its OpenAI-compatible endpoint cannot do:
 //!
@@ -136,14 +137,7 @@ pub fn request_body(conv: &Conversation, params: &Params, opts: &NativeOpts) -> 
             }
         };
         // all responses to one turn's calls, and the user text after them, form one turn
-        match contents.last_mut() {
-            Some(last) if last["role"] == role && last["parts"].is_array() => {
-                if let Some(existing) = last["parts"].as_array_mut() {
-                    existing.extend(parts);
-                }
-            }
-            _ => contents.push(json!({"role": role, "parts": parts})),
-        }
+        append_turn_parts(&mut contents, role, parts);
     }
     let mut body = Map::new();
     body.insert("contents".into(), Value::Array(contents));
@@ -238,6 +232,19 @@ fn user_parts(m: &Message) -> Vec<Value> {
         parts.push(json!({"text": "(empty)"}));
     }
     parts
+}
+
+fn append_turn_parts(contents: &mut Vec<Value>, role: &str, parts: Vec<Value>) {
+    let Some(last) = contents
+        .last_mut()
+        .filter(|last| last["role"] == role && last["parts"].is_array())
+    else {
+        contents.push(json!({"role": role, "parts": parts}));
+        return;
+    };
+    let _ = last["parts"]
+        .as_array_mut()
+        .map(|existing| existing.extend(parts));
 }
 
 fn model_parts(m: &Message) -> Vec<Value> {

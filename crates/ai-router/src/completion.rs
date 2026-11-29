@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Autocomplete for Zed edit predictions: `POST /v1/completions`. Zed renders
 //! fill-in-the-middle markers into the prompt according
 //! to its `prompt_format`; this module parses them back into (prefix, suffix)

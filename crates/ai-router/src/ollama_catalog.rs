@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Persistent Ollama model snapshots and their smallest-first startup order.
 
 use serde::{Deserialize, Serialize};
@@ -111,10 +112,22 @@ impl OllamaCatalog {
         };
         std::fs::create_dir_all(parent)?;
         let temporary = self.path.with_extension("json.tmp");
-        let bytes = serde_json::to_vec_pretty(file).map_err(std::io::Error::other)?;
-        std::fs::write(&temporary, bytes)?;
-        std::fs::rename(temporary, &self.path)
+        persist_serialized(&temporary, &self.path, file)
     }
+}
+
+fn persist_serialized<T: Serialize>(
+    temporary: &std::path::Path,
+    path: &std::path::Path,
+    file: &T,
+) -> std::io::Result<()> {
+    let bytes = serialize_catalog(file)?;
+    std::fs::write(temporary, bytes)?;
+    std::fs::rename(temporary, path)
+}
+
+fn serialize_catalog<T: Serialize>(file: &T) -> std::io::Result<Vec<u8>> {
+    serde_json::to_vec_pretty(file).map_err(std::io::Error::other)
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Shared command helpers used by the CLI and its integration tests.
 
 use anyhow::{Result, bail};

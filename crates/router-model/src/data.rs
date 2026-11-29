@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Labelled examples for the fit: read from the decision log and from
 //! hand-labelled JSONL files.
 

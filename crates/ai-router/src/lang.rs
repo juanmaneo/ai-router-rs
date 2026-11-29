@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Language names: canonicalisation (aliases) and a tiny detector used to pick
 //! a profile. Detection is deliberately conservative: when it
 //! is unsure it returns `None` and no profile fires.
@@ -82,6 +83,15 @@ fn word_re() -> Option<&'static Regex> {
 /// fences, file paths, then plain keywords. Returns `None` when there is no
 /// signal or when strong signals disagree.
 pub fn detect(text: &str) -> Option<&'static str> {
+    detect_with_regexes(text, fence_re(), path_re(), word_re())
+}
+
+fn detect_with_regexes(
+    text: &str,
+    fences: Option<&Regex>,
+    paths: Option<&Regex>,
+    words: Option<&Regex>,
+) -> Option<&'static str> {
     let mut counts: Vec<(&'static str, usize)> = Vec::new();
     let mut bump = |lang: &'static str, by: usize| {
         if let Some(e) = counts.iter_mut().find(|(l, _)| *l == lang) {
@@ -90,17 +100,17 @@ pub fn detect(text: &str) -> Option<&'static str> {
             counts.push((lang, by));
         }
     };
-    if let Some(re) = fence_re() {
+    if let Some(re) = fences {
         for l in re.captures_iter(text).filter_map(|c| canonical(&c[1])) {
             bump(l, 3);
         }
     }
-    if let Some(re) = path_re() {
+    if let Some(re) = paths {
         for l in re.captures_iter(text).filter_map(|c| canonical(&c[1])) {
             bump(l, 2);
         }
     }
-    if let Some(re) = word_re() {
+    if let Some(re) = words {
         let words = re
             .captures_iter(text)
             .map(|c| c[1].to_ascii_lowercase())

@@ -7,6 +7,16 @@ use ai_router::openai::{Event, Params};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+#[test]
+fn appends_parts_to_matching_gemini_turns() {
+    let mut contents = vec![json!({"role": "user", "parts": [{"text": "first"}]})];
+    append_turn_parts(&mut contents, "user", vec![json!({"text": "second"})]);
+    assert_eq!(contents[0]["parts"].as_array().map(Vec::len), Some(2));
+
+    append_turn_parts(&mut contents, "model", vec![json!({"text": "third"})]);
+    assert_eq!(contents.len(), 2);
+}
+
 fn call(id: &str, name: &str, args: &str) -> ToolCall {
     ToolCall {
         id: id.into(),

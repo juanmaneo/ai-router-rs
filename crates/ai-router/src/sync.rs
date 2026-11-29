@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Mutex access that survives poisoning. A panic while a lock is held (in a request task, say)
 //! must not take the whole router down, so every lock in the crate goes through here.
 

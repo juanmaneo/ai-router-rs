@@ -3,6 +3,12 @@
 
 use super::*;
 
+#[test]
+fn invalid_header_parser_falls_back_to_empty_header() {
+    let value = header_value_or_empty("invalid", |_| Err::<HeaderValue, _>("invalid"));
+    assert!(value.is_empty());
+}
+
 #[tokio::test]
 async fn cycle_chat_skips_remaining_models_after_provider_unavailable() {
     let mut config = match Config::from_toml_str(include_str!("../../../config.cycle.example.toml"))
@@ -180,6 +186,7 @@ fn header_values_are_sanitized() {
     let v = header_value("héllo\nworld");
     assert_eq!(v.to_str().expect("test setup failed"), "h?llo?world");
     assert!(header_value(&"x".repeat(1000)).len() <= 400);
+    assert!(header_value_or_empty("clean", |_| Err(())).is_empty());
 }
 
 #[test]

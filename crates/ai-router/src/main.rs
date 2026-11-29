@@ -108,15 +108,7 @@ fn summary(cfg: &Config) {
         );
     }
     for p in &cfg.profiles {
-        let chain: Vec<String> = p
-            .stages
-            .iter()
-            .map(|s| match (s.provider, s.tier) {
-                (Some(provider), _) => format!("{}@{}", s.model, provider.as_str()),
-                (None, Some(tier)) => format!("{}@{}", s.model, tier),
-                (None, None) => s.model.clone(),
-            })
-            .collect();
+        let chain: Vec<String> = p.stages.iter().map(profile_stage_label).collect();
         info!(
             "profile {}: languages {:?} tasks {:?} stages {}",
             p.name,
@@ -145,20 +137,26 @@ async fn shutdown_signal() {
     info!("shutting down");
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "ai_router=info".into()),
-        )
-        .with_writer(std::io::stderr)
-        .init();
+fn profile_stage_label(stage: &config::StageConfig) -> String {
+    match (stage.provider, stage.tier) {
+        (Some(provider), _) => format!("{}@{}", stage.model, provider.as_str()),
+        (None, Some(tier)) => format!("{}@{}", stage.model, tier),
+        (None, None) => stage.model.clone(),
+    }
+}
 
-    let cli = Cli::parse();
+fn validate_api_keys_result(result: std::result::Result<(), config::ConfigError>) -> Result<()> {
+    result?;
+    Ok(())
+}
+
+async fn run(
+    cli: Cli,
+    validate_api_keys: impl FnOnce() -> std::result::Result<(), config::ConfigError>,
+) -> Result<()> {
     let path = config_path(&cli)?;
     let mut cfg = Config::load(&path).with_context(|| format!("loading {}", path.display()))?;
-    config::validate_api_keys_file()?;
+    validate_api_keys_result(validate_api_keys())?;
     if let Some(l) = &cli.listen {
         cfg.server.listen = l.clone();
         cfg.validate()?;
@@ -170,4 +168,77 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     server::run(cfg, shutdown_signal()).await
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "ai_router=info".into()),
+        )
+        .with_writer(std::io::stderr)
+        .init();
+
+    let cli = Cli::parse();
+    run(cli, config::validate_api_keys_file).await
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::expect_used)]
+
+    use super::*;
+
+    #[test]
+    fn profile_stage_labels_cover_provider_tier_and_unqualified_stages() {
+        let mut stage = config::StageConfig {
+            name: "stage".into(),
+            tier: None,
+            model: "model-x".into(),
+            prompt: String::new(),
+            input: config::InputMode::default(),
+            tools: true,
+            effort: None,
+            temperature: None,
+            num_ctx: None,
+            keep_alive: None,
+            timeout_seconds: 1,
+            on_error: config::OnError::default(),
+            provider: None,
+            guard: None,
+        };
+        assert_eq!(profile_stage_label(&stage), "model-x");
+        stage.tier = Some(Tier::Local);
+        assert_eq!(profile_stage_label(&stage), "model-x@local");
+        stage.provider = Some(config::ProfileProvider::Anthropic);
+        assert_eq!(profile_stage_label(&stage), "model-x@anthropic");
+    }
+
+    #[test]
+    fn api_key_validation_errors_propagate() {
+        let error = config::ConfigError::Invalid("bad key file".into());
+        assert!(validate_api_keys_result(Err(error)).is_err());
+        assert!(validate_api_keys_result(Ok(())).is_ok());
+    }
+
+    #[tokio::test]
+    async fn run_propagates_api_key_validation_errors() {
+        let cli = Cli {
+            config: Some(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config.example.toml"),
+            ),
+            listen: None,
+            check: true,
+        };
+        let error = run(cli, || Err(config::ConfigError::Invalid("bad key".into()))).await;
+        assert!(error.is_err());
+    }
+
+    #[test]
+    fn summary_formats_profiles_with_languages_tasks_and_stage_chains() {
+        let config = config::Config::from_toml_str(include_str!("../../../config.example.toml"))
+            .expect("example config is valid");
+        summary(&config);
+    }
 }

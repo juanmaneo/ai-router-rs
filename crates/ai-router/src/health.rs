@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Health state: circuit breakers, cached Ollama probes, the network-up probe
 //! and the Anthropic quota state. All in memory, behind one short-lived lock
 //! (never held across an `.await`).

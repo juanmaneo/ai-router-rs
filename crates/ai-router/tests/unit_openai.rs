@@ -396,3 +396,33 @@ fn edge_shapes_of_tool_calls_and_images_render_as_expected() {
     assert_eq!(with_text["choices"][0]["message"]["content"], "here");
     with_text["choices"][0]["message"]["tool_calls"][0]["id"].take();
 }
+
+#[test]
+fn attribution_and_reasoning_edge_cases_are_handled_once() {
+    let mut no_provider = ChunkWriter::new("m", ReasoningField::Reasoning);
+    assert!(no_provider.take_attribution().is_none());
+
+    let mut writer = ChunkWriter::new("m", ReasoningField::Reasoning);
+    writer.set_provider("ollama");
+    let mut empty = json!({});
+    writer.prepend_attribution(&mut empty, &["reasoning"]);
+    assert!(writer.attribution_emitted);
+    assert!(writer.take_attribution().is_none());
+
+    let progress = writer
+        .chunk(&Event::Progress("thinking".into()))
+        .expect("reasoning progress is visible");
+    assert!(
+        progress["choices"][0]["delta"]["reasoning"]
+            .as_str()
+            .is_some_and(|text| text.contains("thinking"))
+    );
+
+    let mut cited = ChunkWriter::new("m", ReasoningField::Citation);
+    cited.citation_emitted = true;
+    assert!(cited.chunk(&Event::Reasoning("hidden".into())).is_none());
+
+    let mut hidden = ChunkWriter::new("m", ReasoningField::None);
+    assert!(hidden.chunk(&Event::Reasoning("hidden".into())).is_none());
+    assert!(hidden.chunk(&Event::Progress("hidden".into())).is_none());
+}

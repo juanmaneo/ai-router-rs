@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Default stage prompt templates (overridable through `[prompts]` in the
 //! config). Placeholders: `{request}`, `{previous}`, `{language}`.
 //!
@@ -97,13 +98,17 @@ pub fn is_haiku_model(model: &str) -> bool {
 /// Uniformly chooses a citation for this response. Claude Haiku models get an
 /// entry from their dedicated pool; other models use the general citation pool.
 pub fn random_citation_for(model: &str) -> String {
-    use rand::seq::IndexedRandom;
-
     let pool = if is_haiku_model(model) {
         haiku()
     } else {
         citations()
     };
+    random_citation_from(pool)
+}
+
+fn random_citation_from(pool: &[Citation]) -> String {
+    use rand::seq::IndexedRandom;
+
     let citation = pool
         .choose(&mut rand::rng())
         .unwrap_or_else(|| fallback_citation());

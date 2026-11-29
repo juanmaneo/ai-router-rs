@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! llama.cpp's `llama-server`, for autocomplete. Its `/completion` endpoint takes a raw
 //! prompt, so the fill-in-the-middle markers are written here in the layout Mellum was
 //! trained with: suffix first, then the prefix, then the middle marker. That is also the

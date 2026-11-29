@@ -93,6 +93,31 @@ fn an_existing_log_with_wider_permissions_is_tightened() {
 }
 
 #[test]
+fn append_helpers_report_closed_files_and_serialization_failures() {
+    assert!(append_record(None, &rec(1)).is_err());
+
+    struct FailsSerialization;
+    impl serde::Serialize for FailsSerialization {
+        fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: serde::Serializer,
+        {
+            Err(serde::ser::Error::custom("intentional test failure"))
+        }
+    }
+    assert!(serialize_record(&FailsSerialization).is_err());
+
+    let path = std::env::temp_dir().join(format!(
+        "ai-router-decision-serialize-{}.jsonl",
+        std::process::id()
+    ));
+    let mut file = std::fs::File::create(&path).expect("test setup failed");
+    assert!(append_record(Some(&mut file), &FailsSerialization).is_err());
+    drop(file);
+    std::fs::remove_file(path).expect("test cleanup failed");
+}
+
+#[test]
 fn ring_buffer_is_bounded_and_disabled_log_still_tracks_recent() {
     let log = DecisionLog::new(None);
     for i in 0..(RECENT as u64 + 5) {

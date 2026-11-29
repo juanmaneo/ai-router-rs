@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Anthropic's own Messages API (`POST {base_url}/messages`, streamed), for what its
 //! OpenAI-compatible endpoint cannot do:
 //!
@@ -123,14 +124,7 @@ pub fn request_body(model: &str, conv: &Conversation, params: &Params, opts: &Na
             Role::Assistant => ("assistant", assistant_blocks(m)),
         };
         // tool results and the user text after them form one user turn
-        match messages.last_mut() {
-            Some(last) if last["role"] == role && last["content"].is_array() => {
-                if let Some(content) = last["content"].as_array_mut() {
-                    content.extend(blocks);
-                }
-            }
-            _ => messages.push(json!({"role": role, "content": blocks})),
-        }
+        append_content_blocks(&mut messages, role, blocks);
     }
     let mut body = Map::new();
     body.insert("model".into(), model.into());
@@ -199,6 +193,19 @@ fn tool_choice(v: &Value) -> Option<Value> {
             .pointer("/function/name")
             .map(|n| json!({"type": "tool", "name": n})),
     }
+}
+
+fn append_content_blocks(messages: &mut Vec<Value>, role: &str, blocks: Vec<Value>) {
+    let Some(last) = messages
+        .last_mut()
+        .filter(|last| last["role"] == role && last["content"].is_array())
+    else {
+        messages.push(json!({"role": role, "content": blocks}));
+        return;
+    };
+    let _ = last["content"]
+        .as_array_mut()
+        .map(|content| content.extend(blocks));
 }
 
 fn image_block(i: &Image) -> Value {

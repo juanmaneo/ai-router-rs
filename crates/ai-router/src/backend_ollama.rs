@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Ollama native API: `/api/chat` (NDJSON stream), `/api/generate` (FIM),
 //! `/api/tags`, `/api/ps`, `/api/show`. The native API is used instead of
 //! Ollama's OpenAI shim because it accepts `num_ctx` and `keep_alive`.

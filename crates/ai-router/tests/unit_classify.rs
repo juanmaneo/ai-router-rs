@@ -97,3 +97,8 @@ fn a_long_request_is_cut_on_a_character_boundary() {
         .push(Message::text(Role::User, format!("a{}", "é".repeat(400))));
     assert_eq!(task(&conv), Task::Chat);
 }
+
+#[test]
+fn report_parser_without_a_valid_percent_regex_has_no_result() {
+    assert_eq!(coverage_report_is_short_with_regex("lines 99%", None), None);
+}
