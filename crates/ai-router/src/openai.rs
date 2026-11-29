@@ -8,7 +8,7 @@
 use crate::ir::{self, Conversation, Image, Message, Role, ToolCall, ToolDef};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Request fields the router understands. Everything else (`prompt_cache_key`,
 /// `reasoning_effort`, ...) lands in `extra`. It is deliberately *not*
@@ -116,7 +116,7 @@ const DROPPED_ASSISTANT_FIELDS: &[&str] = &[
 pub fn ingest(messages: &[Value], tools: Option<&[Value]>) -> (Conversation, Dropped) {
     let mut dropped = Dropped::default();
     let mut id_map: HashMap<String, String> = HashMap::new();
-    let mut known_calls: HashMap<String, String> = HashMap::new(); // id -> name
+    let mut known_calls: HashSet<String> = HashSet::new();
     let mut conv = Conversation::default();
 
     for raw in messages {
@@ -177,7 +177,7 @@ pub fn ingest(messages: &[Value], tools: Option<&[Value]>) -> (Conversation, Dro
                             }
                             new
                         };
-                        known_calls.insert(id.clone(), name.clone());
+                        known_calls.insert(id.clone());
                         msg.tool_calls.push(ToolCall {
                             id,
                             name,
@@ -199,7 +199,7 @@ pub fn ingest(messages: &[Value], tools: Option<&[Value]>) -> (Conversation, Dro
                     .get(foreign)
                     .cloned()
                     .unwrap_or_else(|| foreign.to_owned());
-                if known_calls.contains_key(&id) {
+                if known_calls.contains(&id) {
                     msg.tool_call_id = Some(id);
                 } else {
                     dropped.orphan_tool_results += 1;

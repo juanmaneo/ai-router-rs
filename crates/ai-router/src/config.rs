@@ -1073,7 +1073,7 @@ impl Config {
             }
             validate_tier(t, self.provider("ollama"))?;
         }
-        let mut seen_providers = HashSet::new();
+        let mut seen_providers: HashSet<&str> = HashSet::new();
         if self.tiers.is_empty()
             && !self.provider.definition.iter().any(|provider| {
                 provider.enabled
@@ -1088,7 +1088,7 @@ impl Config {
             if d.name.trim().is_empty() {
                 return invalid("provider.definition needs a name");
             }
-            if !seen_providers.insert(d.name.clone()) {
+            if !seen_providers.insert(d.name.as_str()) {
                 return invalid(format!("provider `{}` is defined twice", d.name));
             }
             if d.priority == 0 {
@@ -1312,8 +1312,8 @@ impl Config {
     }
 
     fn validate_profiles(&self) -> Result<(), ConfigError> {
-        let mut names = HashSet::new();
-        let mut claims: HashSet<(String, String)> = HashSet::new();
+        let mut names: HashSet<&str> = HashSet::new();
+        let mut claims: HashSet<(&'static str, Option<Task>)> = HashSet::new();
         for p in &self.profiles {
             let pn = &p.name;
             if pn.trim().is_empty() || pn.contains('/') || pn.contains(char::is_whitespace) {
@@ -1321,7 +1321,7 @@ impl Config {
                     "profile name `{pn}` must be non-empty, without spaces or `/`"
                 ));
             }
-            if !names.insert(pn.clone()) {
+            if !names.insert(pn.as_str()) {
                 return invalid(format!("profile `{pn}` is defined twice"));
             }
             if p.stages.is_empty() {
@@ -1338,31 +1338,32 @@ impl Config {
                 }
             }
             if !p.languages.is_empty() || !p.tasks.is_empty() {
-                let langs: Vec<String> = if p.languages.is_empty() {
-                    vec!["*".into()]
+                let langs: Vec<&'static str> = if p.languages.is_empty() {
+                    vec!["*"]
                 } else {
                     p.languages
                         .iter()
-                        .filter_map(|l| lang::canonical(l))
-                        .map(str::to_owned)
+                        .filter_map(|language| lang::canonical(language))
                         .collect()
                 };
-                let tasks: Vec<String> = if p.tasks.is_empty() {
-                    vec!["*".into()]
+                let tasks: Vec<Option<Task>> = if p.tasks.is_empty() {
+                    vec![None]
                 } else {
-                    p.tasks.iter().map(|t| format!("{t:?}")).collect()
+                    p.tasks.iter().copied().map(Some).collect()
                 };
-                for l in &langs {
-                    for t in &tasks {
-                        if !claims.insert((l.clone(), t.clone())) {
+                for language in langs {
+                    for task in &tasks {
+                        if !claims.insert((language, *task)) {
+                            let task_label =
+                                task.map_or_else(|| "*".to_owned(), |task| format!("{task:?}"));
                             return invalid(format!(
-                                "profile `{pn}` claims (language {l}, task {t}) which another profile already claims"
+                                "profile `{pn}` claims (language {language}, task {task_label}) which another profile already claims"
                             ));
                         }
                     }
                 }
             }
-            let mut stage_names = HashSet::new();
+            let mut stage_names: HashSet<&str> = HashSet::new();
             for (i, s) in p.stages.iter().enumerate() {
                 self.validate_stage(pn, i, s, &mut stage_names)?;
             }
@@ -1370,15 +1371,15 @@ impl Config {
         Ok(())
     }
 
-    fn validate_stage(
+    fn validate_stage<'a>(
         &self,
         profile: &str,
         idx: usize,
-        s: &StageConfig,
-        names: &mut HashSet<String>,
+        s: &'a StageConfig,
+        names: &mut HashSet<&'a str>,
     ) -> Result<(), ConfigError> {
         let at = format!("profile `{profile}` stage {} (`{}`)", idx + 1, s.name);
-        if s.name.trim().is_empty() || !names.insert(s.name.clone()) {
+        if s.name.trim().is_empty() || !names.insert(s.name.as_str()) {
             return invalid(format!("{at}: stage name must be unique and non-empty"));
         }
         if let Some(tier) = s.tier

@@ -503,11 +503,11 @@ enum Cloud {
 impl Cloud {
     async fn open(&self, model: &str, params: &Params) -> Result<EventStream, BackendError> {
         match self {
-            Cloud::Compat(c, body) => c.chat(body.clone()).await,
-            Cloud::Openai(o, body) => o.chat(body.clone()).await,
+            Cloud::Compat(c, body) => c.chat_ref(body).await,
+            Cloud::Openai(o, body) => o.chat_ref(body).await,
             Cloud::Anthropic(a, conv) => a.chat(model, conv, params).await,
             Cloud::Gemini(g, conv) => g.chat(model, conv, params).await,
-            Cloud::Mistral(m, body) => m.chat(body.clone()).await,
+            Cloud::Mistral(m, body) => m.chat_ref(body).await,
         }
     }
 }
@@ -2394,39 +2394,44 @@ impl App {
         loop_detected: bool,
     ) -> Vec<Step> {
         let mut groups: Vec<(String, Vec<Step>)> = Vec::new();
-        let mut seen_steps = Vec::new();
         let mut weighted_provider_order = Vec::new();
 
         for step in preferred {
             let provider = self.cycle_provider_key(&step);
-            if seen_steps.contains(&step) {
-                weighted_provider_order.push(provider);
+            let group = groups.iter().position(|(key, _)| key == &provider);
+            if let Some(index) = group
+                && groups[index].1.contains(&step)
+            {
+                weighted_provider_order.push(index);
                 continue;
             }
-            seen_steps.push(step.clone());
-            if !weighted_provider_order.contains(&provider) {
-                weighted_provider_order.push(provider.clone());
-            }
-            if let Some((_, models)) = groups.iter_mut().find(|(key, _)| key == &provider) {
-                models.push(step);
-            } else {
-                groups.push((provider, vec![step]));
+            let index = match group {
+                Some(index) => {
+                    groups[index].1.push(step);
+                    index
+                }
+                None => {
+                    groups.push((provider, vec![step]));
+                    groups.len() - 1
+                }
+            };
+            if !weighted_provider_order.contains(&index) {
+                weighted_provider_order.push(index);
             }
         }
 
         for step in fallback {
-            if seen_steps.contains(&step) {
+            if groups.iter().any(|(_, models)| models.contains(&step)) {
                 continue;
             }
-            seen_steps.push(step.clone());
             let provider = self.cycle_provider_key(&step);
-            if !groups.iter().any(|(key, _)| key == &provider) {
-                weighted_provider_order.push(provider.clone());
-            }
-            if let Some((_, models)) = groups.iter_mut().find(|(key, _)| key == &provider) {
-                models.push(step);
-            } else {
-                groups.push((provider, vec![step]));
+            let group = groups.iter().position(|(key, _)| key == &provider);
+            match group {
+                Some(index) => groups[index].1.push(step),
+                None => {
+                    groups.push((provider, vec![step]));
+                    weighted_provider_order.push(groups.len() - 1);
+                }
             }
         }
 
@@ -2435,12 +2440,7 @@ impl App {
                 .cycle_cursor
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 % weighted_provider_order.len();
-            let first_provider = &weighted_provider_order[start];
-            let position = groups
-                .iter()
-                .position(|(key, _)| key == first_provider)
-                .unwrap_or_default();
-            groups.rotate_left(position);
+            groups.rotate_left(weighted_provider_order[start]);
         }
 
         groups.into_iter().flat_map(|(_, models)| models).collect()

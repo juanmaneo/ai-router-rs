@@ -27,6 +27,10 @@ impl Openai {
 
     /// Streams a Chat Completions request to OpenAI's first-party API.
     pub async fn chat(&self, body: Value) -> Result<EventStream, BackendError> {
+        self.chat_ref(&body).await
+    }
+
+    pub(crate) async fn chat_ref(&self, body: &Value) -> Result<EventStream, BackendError> {
         let model = body["model"].as_str().unwrap_or("?");
         let what = format!("{} {model}", self.base_url);
         let response = self

@@ -182,12 +182,21 @@ pub struct Completed {
 }
 
 /// What the cache keeps of a completion.
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 struct Remembered {
     text: String,
     finish: FinishReason,
     backend: String,
     tier: String,
+}
+
+/// The borrowed form written to the cache, so storing does not copy the completion.
+#[derive(Serialize)]
+struct RememberedRef<'a> {
+    text: &'a str,
+    finish: FinishReason,
+    backend: &'a str,
+    tier: &'a str,
 }
 
 /// The sampling settings of one completion, after the config's defaults and caps.
@@ -244,11 +253,11 @@ pub async fn complete(app: &App, req: &CompletionRequest) -> Result<Completed, (
     if let Some((k, key)) = cache
         && !done.text.is_empty()
     {
-        let r = Remembered {
-            text: done.text.clone(),
+        let r = RememberedRef {
+            text: &done.text,
             finish: done.finish,
-            backend: done.backend.clone(),
-            tier: done.tier.clone(),
+            backend: &done.backend,
+            tier: &done.tier,
         };
         k.put(key, &r);
     }

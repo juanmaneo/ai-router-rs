@@ -291,16 +291,16 @@ impl State {
         p.get("text").is_some() && p.get("thoughtSignature").is_none()
     }
 
-    fn push_part(&mut self, p: &Value) {
+    fn push_part(&mut self, p: Value) {
         match self.parts.last_mut() {
             Some(last)
                 if State::plain(last)
-                    && State::plain(p)
+                    && State::plain(&p)
                     && last.get("thought") == p.get("thought") =>
             {
                 append_text(last, p["text"].as_str().unwrap_or(""));
             }
-            _ => self.parts.push(p.clone()),
+            _ => self.parts.push(p),
         }
     }
 
@@ -333,7 +333,7 @@ pub fn parse_line(line: &str, st: &mut State) -> Result<Vec<Event>, BackendError
     let Some(data) = line.strip_prefix("data:") else {
         return Ok(vec![]);
     };
-    let v: Value = serde_json::from_str(data.trim())
+    let mut v: Value = serde_json::from_str(data.trim())
         .map_err(|e| BackendError::Stream(format!("bad SSE data: {e}")))?;
     if let Some(e) = v.get("error") {
         let status = e
@@ -344,27 +344,38 @@ pub fn parse_line(line: &str, st: &mut State) -> Result<Vec<Event>, BackendError
             .unwrap_or(500);
         return Err(classify_http_error(status, &v.to_string(), None));
     }
+    let finish = v["candidates"][0]["finishReason"]
+        .as_str()
+        .map(str::to_owned);
+    let usage = v.get("usageMetadata").map(|usage| {
+        let number = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+        (
+            number("promptTokenCount"),
+            number("candidatesTokenCount") + number("thoughtsTokenCount"),
+            number("cachedContentTokenCount"),
+        )
+    });
+    let parts = v
+        .pointer_mut("/candidates/0/content/parts")
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+        .unwrap_or_default();
     let mut out = Vec::new();
-    let candidate = &v["candidates"][0];
-    for p in candidate["content"]["parts"]
-        .as_array()
-        .into_iter()
-        .flatten()
-    {
+    for p in parts {
         if let Some(call) = p.get("functionCall") {
             let id = new_tool_call_id();
-            let args = call
+            let arguments = call
                 .get("args")
-                .filter(|a| a.is_object())
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+                .filter(|args| args.is_object())
+                .map(Value::to_string)
+                .unwrap_or_else(|| "{}".to_owned());
             out.push(Event::ToolCall(ToolCall {
                 id: id.clone(),
                 name: call["name"].as_str().unwrap_or("").to_owned(),
-                arguments: args.to_string(),
+                arguments,
             }));
             st.call_ids.push(id);
-            st.parts.push(p.clone());
+            st.parts.push(p);
             continue;
         }
         let text = p["text"].as_str().unwrap_or("");
@@ -378,8 +389,8 @@ pub fn parse_line(line: &str, st: &mut State) -> Result<Vec<Event>, BackendError
         }
         st.push_part(p);
     }
-    if let Some(r) = candidate["finishReason"].as_str() {
-        st.finish = Some(match r {
+    if let Some(reason) = finish {
+        st.finish = Some(match reason.as_str() {
             "MAX_TOKENS" => FinishReason::Length,
             "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" => {
                 FinishReason::ContentFilter
@@ -387,11 +398,10 @@ pub fn parse_line(line: &str, st: &mut State) -> Result<Vec<Event>, BackendError
             _ => FinishReason::Stop,
         });
     }
-    if let Some(u) = v.get("usageMetadata") {
-        let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
-        st.prompt_tokens = n("promptTokenCount");
-        st.output_tokens = n("candidatesTokenCount") + n("thoughtsTokenCount");
-        st.cached_tokens = n("cachedContentTokenCount");
+    if let Some((prompt, completion, cached)) = usage {
+        st.prompt_tokens = prompt;
+        st.output_tokens = completion;
+        st.cached_tokens = cached;
     }
     Ok(out)
 }

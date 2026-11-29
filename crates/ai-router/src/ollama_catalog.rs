@@ -80,7 +80,7 @@ impl OllamaCatalog {
             return (cached.ranked.clone(), false);
         }
 
-        let mut ranked = snapshot.clone();
+        let mut ranked: Vec<&OllamaModelInfo> = snapshot.iter().collect();
         ranked.sort_by(|a, b| {
             let a_unknown = a.size == 0;
             let b_unknown = b.size == 0;
@@ -89,7 +89,7 @@ impl OllamaCatalog {
                 .then_with(|| a.size.cmp(&b.size))
                 .then_with(|| a.name.cmp(&b.name))
         });
-        let ranked: Vec<String> = ranked.into_iter().map(|model| model.name).collect();
+        let ranked: Vec<String> = ranked.into_iter().map(|model| model.name.clone()).collect();
         file.hosts.insert(
             host.to_owned(),
             HostCatalog {

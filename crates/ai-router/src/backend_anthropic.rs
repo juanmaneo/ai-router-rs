@@ -306,7 +306,7 @@ pub fn parse_line(line: &str, st: &mut State) -> Result<Vec<Event>, BackendError
     let Some(data) = line.strip_prefix("data:") else {
         return Ok(vec![]);
     };
-    let v: Value = serde_json::from_str(data.trim())
+    let mut v: Value = serde_json::from_str(data.trim())
         .map_err(|e| BackendError::Stream(format!("bad SSE data: {e}")))?;
     let mut out = Vec::new();
     match v["type"].as_str().unwrap_or("") {
@@ -318,7 +318,10 @@ pub fn parse_line(line: &str, st: &mut State) -> Result<Vec<Event>, BackendError
             st.output_tokens = number(u, "output_tokens");
         }
         "content_block_start" => {
-            let mut block = v["content_block"].clone();
+            let mut block = v
+                .as_object_mut()
+                .and_then(|object| object.remove("content_block"))
+                .unwrap_or_default();
             if block["type"] == "tool_use" {
                 let id = new_tool_call_id();
                 block["id"] = json!(id);

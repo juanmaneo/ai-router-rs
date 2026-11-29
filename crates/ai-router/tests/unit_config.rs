@@ -619,6 +619,10 @@ fn duplicate_claims_are_rejected_but_aliases_collapse() {
         "{MIN}\n[[profiles]]\nname=\"a\"\nlanguages=[\"js\"]\n{stage}\n[[profiles]]\nname=\"b\"\nlanguages=[\"javascript\"]\n{stage}"
     );
     assert!(err(&t).contains("already claims"));
+    let duplicate_task = format!(
+        "{MIN}\n[[profiles]]\nname=\"a\"\nlanguages=[\"js\"]\ntasks=[\"codegen\"]\n{stage}\n[[profiles]]\nname=\"b\"\nlanguages=[\"javascript\"]\ntasks=[\"codegen\"]\n{stage}"
+    );
+    assert!(err(&duplicate_task).contains("already claims"));
     // same language, different task: fine
     let t = format!(
         "{MIN}\n[[profiles]]\nname=\"a\"\nlanguages=[\"js\"]\ntasks=[\"codegen\"]\n{stage}\n[[profiles]]\nname=\"b\"\nlanguages=[\"js\"]\ntasks=[\"chat\"]\n{stage}"

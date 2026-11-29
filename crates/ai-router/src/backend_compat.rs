@@ -55,6 +55,10 @@ impl Compat {
 
     /// Sends a streaming request (the body must have `stream: true`).
     pub async fn chat(&self, body: Value) -> Result<EventStream, BackendError> {
+        self.chat_ref(&body).await
+    }
+
+    pub(crate) async fn chat_ref(&self, body: &Value) -> Result<EventStream, BackendError> {
         let Some(key) = self.api_key.as_deref() else {
             return Err(BackendError::NotConfigured(format!(
                 "no API key for {}",

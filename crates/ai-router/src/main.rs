@@ -27,9 +27,9 @@ struct Cli {
     check: bool,
 }
 
-fn config_path(cli: &Cli) -> Result<PathBuf> {
-    if let Some(p) = &cli.config {
-        return Ok(p.clone());
+fn config_path(config: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(path) = config {
+        return Ok(path);
     }
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(p) = std::env::var_os("AI_ROUTER_CONFIG") {
@@ -45,16 +45,17 @@ fn config_path(cli: &Cli) -> Result<PathBuf> {
         candidates.push(PathBuf::from(h).join(".config/ai-router/config.toml"));
     }
     candidates.push(PathBuf::from("config.toml"));
-    candidates
-        .iter()
-        .find(|p| p.is_file())
-        .cloned()
-        .with_context(|| {
-            format!(
-                "no config file found (looked in: {}). Copy config.example.toml to one of them or pass --config",
-                candidates.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
-            )
-        })
+    if let Some(index) = candidates.iter().position(|path| path.is_file()) {
+        return Ok(candidates.swap_remove(index));
+    }
+    Err(anyhow::anyhow!(
+        "no config file found (looked in: {}). Copy config.example.toml to one of them or pass --config",
+        candidates
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
 }
 
 fn summary(cfg: &Config) {
@@ -154,11 +155,11 @@ async fn run(
     cli: Cli,
     validate_api_keys: impl FnOnce() -> std::result::Result<(), config::ConfigError>,
 ) -> Result<()> {
-    let path = config_path(&cli)?;
+    let path = config_path(cli.config)?;
     let mut cfg = Config::load(&path).with_context(|| format!("loading {}", path.display()))?;
     validate_api_keys_result(validate_api_keys())?;
-    if let Some(l) = &cli.listen {
-        cfg.server.listen = l.clone();
+    if let Some(listen) = cli.listen {
+        cfg.server.listen = listen;
         cfg.validate()?;
     }
     info!("config: {}", path.display());
