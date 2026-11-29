@@ -577,7 +577,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
             model_name,
         )
     } else {
-        let fallback_model = if repeated_tool_loop && requested.starts_with("profile/") {
+        let fallback_model = if requested.starts_with("profile/") {
             "auto"
         } else {
             &requested

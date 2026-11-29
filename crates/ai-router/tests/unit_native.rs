@@ -219,13 +219,12 @@ prompt = "passthrough"
     let second = h
         .post(
             "/v1/chat/completions",
-            json!({"model": "auto", "stream": false, "tools": tools(), "messages": after_tool(&call)}),
+            json!({"model": "profile/code", "stream": true, "tools": tools(), "messages": after_tool(&call)}),
         )
         .await;
     assert_eq!(second.status, 200, "{}", second.body);
-    assert!(second.body.contains("two files"), "{}", second.body);
     assert!(
-        !second.body.contains("no endpoint is configured"),
+        second.sse_text("content").contains("two files"),
         "{}",
         second.body
     );
