@@ -563,11 +563,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         let (mut steps, mut reason) = (decision.steps, decision.reason);
         if repeated_tool_loop {
             if let Some(active) = pinned.as_ref() {
-                steps = if cycle_mode {
-                    app.advance_cycle_chain_after_target(steps, active).await
-                } else {
-                    app.advance_chain_after_target(steps, active).await
-                };
+                steps = app.advance_chain_after_target(steps, active).await;
             }
             if steps.is_empty() {
                 return Err(ApiError::new(

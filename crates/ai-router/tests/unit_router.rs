@@ -977,7 +977,7 @@ async fn loop_fallback_advances_after_current_model_in_configured_order() {
             _ => None,
         })
         .collect();
-    assert_eq!(remaining_openrouter, ["last"]);
+    assert_eq!(remaining_openrouter, ["last", "first"]);
     assert!(advanced.iter().any(|step| matches!(
         step,
         Step::Provider { name, model }
@@ -1772,7 +1772,7 @@ async fn cycle_loop_fallback_wraps_after_later_configured_candidates() {
         .expect("the test config defines OpenRouter")
         .0;
     let advanced = app
-        .advance_cycle_chain_after_target(decision.steps, &active)
+        .advance_chain_after_target(decision.steps, &active)
         .await;
     assert!(matches!(advanced.first(), Some(Step::OpenRouter { model }) if model == "last"));
     assert!(matches!(
@@ -1814,7 +1814,7 @@ async fn cycle_wrap_skips_the_active_model_among_individual_ollama_steps() {
         },
     ];
 
-    let wrapped = app.advance_cycle_chain_after_target(steps, &active).await;
+    let wrapped = app.advance_chain_after_target(steps, &active).await;
 
     assert_eq!(
         wrapped,
@@ -1832,6 +1832,44 @@ async fn cycle_wrap_skips_the_active_model_among_individual_ollama_steps() {
             },
         ]
     );
+}
+
+#[tokio::test]
+async fn auto_loop_fallback_keeps_earlier_providers_after_later_ones_are_exhausted() {
+    let mut config = cfg();
+    provider_mut(&mut config, "ollama", BackendKind::Ollama, "").priority = 10;
+    openrouter_def(&mut config, &["first"], 20);
+    let zen = provider_mut(
+        &mut config,
+        "zenmux",
+        BackendKind::OpenaiCompat,
+        "https://zenmux.invalid/api/v1",
+    );
+    zen.priority = 700;
+    zen.models = vec!["zen-model".into()];
+    let app = App::new(config).unwrap();
+    let steps = vec![
+        Step::Tier {
+            tier: Tier::Local,
+            models: Some(vec!["local-model".into()]),
+        },
+        Step::OpenRouter {
+            model: "first".into(),
+        },
+        Step::Provider {
+            name: "zenmux".into(),
+            model: "zen-model".into(),
+        },
+    ];
+    let zen_definition = app.cfg.provider("zenmux").expect("zenmux is configured");
+    let active = app.provider_target(zen_definition, "zen-model".into()).0;
+
+    let advanced = app.advance_chain_after_target(steps, &active).await;
+
+    assert!(matches!(
+        advanced.as_slice(),
+        [Step::Tier { tier: Tier::Local, .. }, Step::OpenRouter { model }] if model == "first"
+    ));
 }
 
 #[tokio::test]

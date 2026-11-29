@@ -2043,31 +2043,12 @@ impl App {
         candidate.is_some_and(|candidate| Self::same_provider_model(&candidate, target))
     }
 
-    /// Advances after a backend produced a repeated tool-call loop.
+    /// Advances after a backend produced a repeated tool-call loop. Once the later
+    /// candidates are exhausted, the chain wraps to the earlier ones so no provider is dropped.
     pub(crate) async fn advance_chain_after_target(
         &self,
         steps: Vec<Step>,
         active: &Target,
-    ) -> Vec<Step> {
-        self.advance_chain_after_target_inner(steps, active, false)
-            .await
-    }
-
-    /// Cycle mode wraps to the start of the ordered chain after exhausting later candidates.
-    pub(crate) async fn advance_cycle_chain_after_target(
-        &self,
-        steps: Vec<Step>,
-        active: &Target,
-    ) -> Vec<Step> {
-        self.advance_chain_after_target_inner(steps, active, true)
-            .await
-    }
-
-    async fn advance_chain_after_target_inner(
-        &self,
-        steps: Vec<Step>,
-        active: &Target,
-        wrap: bool,
     ) -> Vec<Step> {
         let mut advanced = Vec::new();
         let mut prefix = Vec::new();
@@ -2132,10 +2113,11 @@ impl App {
                 prefix.push(step);
             }
         }
-        if found && wrap {
-            advanced.extend(prefix);
+        if !found {
+            return Vec::new();
         }
-        if found { advanced } else { Vec::new() }
+        advanced.extend(prefix);
+        advanced
     }
 
     /// Decides the chain for a chat request.
