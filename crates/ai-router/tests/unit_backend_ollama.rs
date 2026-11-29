@@ -51,10 +51,14 @@ fn conv() -> Conversation {
 
 #[test]
 fn think_is_sent_only_when_set() {
+    let params = Params::default();
     let on = ChatOptions {
-        model: "m".into(),
+        model: "m",
+        num_ctx: None,
+        keep_alive: None,
         think: Some(true),
-        ..Default::default()
+        params: &params,
+        with_tools: false,
     };
     assert_eq!(chat_body(&conv(), &on)["think"], true);
     let off = ChatOptions {
@@ -68,17 +72,18 @@ fn think_is_sent_only_when_set() {
 
 #[test]
 fn chat_body_shape() {
+    let params = Params {
+        max_tokens: Some(100),
+        temperature: Some(0.2),
+        stop: vec!["x".into()],
+        ..Default::default()
+    };
     let opts = ChatOptions {
-        model: "m".into(),
+        model: "m",
         num_ctx: Some(32768),
-        keep_alive: Some("30m".into()),
+        keep_alive: Some("30m"),
         think: None,
-        params: Params {
-            max_tokens: Some(100),
-            temperature: Some(0.2),
-            stop: vec!["x".into()],
-            ..Default::default()
-        },
+        params: &params,
         with_tools: true,
     };
     let b = chat_body(&conv(), &opts);
@@ -288,12 +293,13 @@ async fn the_capability_probe_reports_errors_and_tolerates_missing_fields() {
 async fn a_chat_that_never_reaches_the_host_or_is_refused_is_an_error() {
     let hung_up = host("");
     let conv = Conversation::default();
+    let params = Params::default();
     let opts = ChatOptions {
-        model: "m".into(),
+        model: "m",
         num_ctx: None,
         keep_alive: None,
         think: None,
-        params: Params::default(),
+        params: &params,
         with_tools: false,
     };
     assert_eq!(
@@ -372,15 +378,16 @@ async fn a_failed_warm_up_is_logged_and_never_raised() {
 
 #[test]
 fn top_p_is_forwarded_as_an_option() {
+    let params = Params {
+        top_p: Some(0.5),
+        ..Default::default()
+    };
     let opts = ChatOptions {
-        model: "m".into(),
+        model: "m",
         num_ctx: None,
         keep_alive: None,
         think: None,
-        params: Params {
-            top_p: Some(0.5),
-            ..Default::default()
-        },
+        params: &params,
         with_tools: false,
     };
     let body = chat_body(&Conversation::default(), &opts);
@@ -432,12 +439,13 @@ fn history_with_unparseable_arguments_and_unknown_results_still_renders() {
         tool_call_id: Some("zzz".into()),
         artifact: None,
     });
+    let params = Params::default();
     let opts = ChatOptions {
-        model: "m".into(),
+        model: "m",
         num_ctx: None,
         keep_alive: None,
         think: None,
-        params: Params::default(),
+        params: &params,
         with_tools: false,
     };
     let body = chat_body(&conv, &opts);

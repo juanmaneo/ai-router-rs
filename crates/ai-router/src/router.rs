@@ -566,7 +566,7 @@ impl App {
     }
 
     fn with_client_builder(
-        cfg: Config,
+        mut cfg: Config,
         client_builder: impl FnOnce(
             Duration,
             Duration,
@@ -602,7 +602,7 @@ impl App {
             sticky: Sticky::new(Duration::from_secs(r.sticky_ttl_seconds)),
             log: DecisionLog::new(log_path),
             scorer: cfg.load_scorer()?,
-            cache: cfg.cache.clone().map(|c| Arc::new(ResponseCache::open(c))),
+            cache: cfg.cache.take().map(|c| Arc::new(ResponseCache::open(c))),
             artifacts: Arc::new(Artifacts::new(4096)),
             cycle_cursor: std::sync::atomic::AtomicUsize::new(0),
             lan,
@@ -1294,11 +1294,19 @@ impl App {
             config.base_url.as_deref().unwrap_or(""),
         );
         let mut outcomes = Vec::new();
-        for model in models {
+        let last = models.len().saturating_sub(1);
+        let mut provider_name = Some(provider_name);
+        for (index, model) in models.iter().enumerate() {
+            let provider = if index == last {
+                provider_name.take()
+            } else {
+                provider_name.clone()
+            }
+            .unwrap_or_default();
             let target = Target::Compat {
                 tier,
                 quota_fallback: false,
-                provider: provider_name.clone(),
+                provider,
                 model: model.clone(),
             };
             let result = self.try_target(&target, conv, opts).await;
@@ -1448,11 +1456,9 @@ impl App {
         let tags = match self.ollama_tags(host).await {
             Ok(t) => t,
             Err(e) => {
-                self.health.failure(
-                    &key,
-                    &BackendError::Unreachable(e.clone()),
-                    self.cfg.router.breaker_failures,
-                );
+                let error = BackendError::Unreachable(e);
+                self.health
+                    .failure(&key, &error, self.cfg.router.breaker_failures);
                 let t = Target::Ollama {
                     tier,
                     host: host.into(),
@@ -1461,7 +1467,7 @@ impl App {
                 return vec![(
                     Some(t),
                     Try::Skip {
-                        why: format!("unreachable: {e}"),
+                        why: error.to_string(),
                         unavailable: true,
                     },
                 )];
@@ -1551,13 +1557,9 @@ impl App {
                     .num_ctx
                     .or(tc.and_then(|config| config.num_ctx))
                     .or_else(|| provider.and_then(|definition| definition.num_ctx));
-                (
-                    "ollama".to_owned(),
-                    num_ctx,
-                    tc.and_then(|config| config.think),
-                )
+                ("ollama", num_ctx, tc.and_then(|config| config.think))
             }
-            Target::Compat { provider, .. } => (provider.clone(), None, None),
+            Target::Compat { provider, .. } => (provider.as_str(), None, None),
         };
         let p = &opts.params;
         let material = json!([
@@ -1669,15 +1671,17 @@ impl App {
                     None
                 };
                 let chat = ChatOptions {
-                    model: model.clone(),
+                    model,
                     num_ctx,
                     keep_alive: opts
                         .keep_alive
-                        .clone()
-                        .or_else(|| tc.and_then(|c| c.keep_alive.clone()))
-                        .or_else(|| provider.and_then(|definition| definition.keep_alive.clone())),
+                        .as_deref()
+                        .or_else(|| tc.and_then(|c| c.keep_alive.as_deref()))
+                        .or_else(|| {
+                            provider.and_then(|definition| definition.keep_alive.as_deref())
+                        }),
                     think,
-                    params: opts.params.clone(),
+                    params: &opts.params,
                     with_tools: needs_tools,
                 };
                 let ollama = self.ollama(host);

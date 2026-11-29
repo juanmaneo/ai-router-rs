@@ -20,14 +20,14 @@ pub struct Ollama {
     base: String,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct ChatOptions {
-    pub model: String,
+#[derive(Debug, Clone)]
+pub struct ChatOptions<'a> {
+    pub model: &'a str,
     pub num_ctx: Option<u32>,
-    pub keep_alive: Option<String>,
+    pub keep_alive: Option<&'a str>,
     /// Ollama's `think`; sent only when set (the caller checks the capability).
     pub think: Option<bool>,
-    pub params: Params,
+    pub params: &'a Params,
     /// Send the conversation's tool definitions (false for internal stages).
     pub with_tools: bool,
 }
@@ -123,7 +123,7 @@ impl Ollama {
     pub async fn chat(
         &self,
         conv: &Conversation,
-        opts: &ChatOptions,
+        opts: &ChatOptions<'_>,
     ) -> Result<EventStream, BackendError> {
         let body = chat_body(conv, opts);
         let what = format!("ollama {} {}", self.base, opts.model);
@@ -284,7 +284,7 @@ fn model_names(v: &Value) -> Vec<String> {
 }
 
 /// IR -> `/api/chat` body. Pure; unit-tested.
-pub fn chat_body(conv: &Conversation, opts: &ChatOptions) -> Value {
+pub fn chat_body(conv: &Conversation, opts: &ChatOptions<'_>) -> Value {
     let mut names = std::collections::HashMap::<&str, &str>::new();
     let mut messages = Vec::with_capacity(conv.messages.len());
     for m in &conv.messages {
