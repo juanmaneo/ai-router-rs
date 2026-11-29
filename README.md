@@ -130,7 +130,7 @@ git config core.hooksPath .githooks
 
 The `router-model` crate provides `init`, `explain`, `review`, `fit`, and `eval` commands for the routing scorer.
 
-Test coverage must stay at 100% for every source file, for lines and for regions. Run `cargo xtask coverage` to check; a change that lowers coverage must add tests before it is merged.
+Test coverage must stay at 100% for every source file, for lines, regions, and functions. Run `cargo xtask coverage` to check; a change that lowers coverage must add tests before it is merged.
 
 If you want to contribute, we recommend using `ai-router-rs` to work on its own codebase.
 
