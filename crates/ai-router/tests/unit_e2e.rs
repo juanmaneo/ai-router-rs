@@ -716,6 +716,15 @@ async fn rust_pipeline_chains_stages_and_streams_only_the_last() {
     assert!(progress.contains("Model: draft-m:latest"), "{progress}");
     assert!(progress.contains("Model: opt-m:latest"), "{progress}");
     assert_eq!(progress.matches("done in").count(), 3, "{progress}");
+    let chunks = r.sse();
+    let finish_chunks: Vec<_> = chunks
+        .iter()
+        .enumerate()
+        .filter(|(_, chunk)| !chunk["choices"][0]["finish_reason"].is_null())
+        .collect();
+    assert_eq!(finish_chunks.len(), 1, "{chunks:?}");
+    assert_eq!(finish_chunks[0].0, chunks.len() - 1, "{chunks:?}");
+    assert_eq!(finish_chunks[0].1["choices"][0]["finish_reason"], "stop");
     let first_stage = progress
         .find("stage 1/3 draft (draft-m)")
         .expect("test setup failed");

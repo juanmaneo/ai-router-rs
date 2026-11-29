@@ -604,15 +604,15 @@ pub fn run(
                         yield Ok(s.first);
                         let mut rest = s.rest;
                         let mut completed = true;
+                        let mut finish = None;
                         loop {
                             match tokio::time::timeout_at(deadline, rest.next()).await {
-                                Ok(Some(ev)) => {
-                                    let stop = ev.is_err();
-                                    yield ev;
-                                    if stop {
-                                        completed = false;
-                                        break;
-                                    }
+                                Ok(Some(Ok(Event::Done(reason)))) => finish = Some(reason),
+                                Ok(Some(Ok(event))) => yield Ok(event),
+                                Ok(Some(Err(error))) => {
+                                    completed = false;
+                                    yield Err(error);
+                                    break;
                                 }
                                 Ok(None) => break,
                                 Err(_) => {
@@ -627,8 +627,9 @@ pub fn run(
                         }
                         if completed {
                             yield Ok(Event::Progress(format!("  done in {}\n", fmt_secs(begun.elapsed()))));
+                            yield Ok(Event::Progress(target_attribution(&target)));
+                            yield Ok(Event::Done(finish.unwrap_or(FinishReason::Stop)));
                         }
-                        yield Ok(Event::Progress(target_attribution(&target)));
                     }
                     Err(f) if stage.on_error == OnError::Skip && !previous.trim().is_empty() => {
                         lock(&sm).push(format!("{label}: unavailable; returning previous stage output ({f})"));
