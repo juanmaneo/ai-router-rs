@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Argument parsing. Pure: no I/O, no process state.
 
 use crate::Error;

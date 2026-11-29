@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Process execution behind a trait, so tasks can be tested without spawning anything.
 
 use std::io::{self, Write};

@@ -1,3 +1,4 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! `cargo xtask coverage`: run the suite under cargo-llvm-cov and require 100% of lines,
 //! regions and functions in every source file.
 //!
