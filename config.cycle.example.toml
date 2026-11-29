@@ -39,10 +39,14 @@ deny_models = ["claude-opus-5-5", "claude-sonnet-5-5"]
 # weight which provider starts successive requests; duplicates are removed per request.
 cycling_models_order = [
     "openrouter.free",
+    "ollama.lfm",
+    "ollama.nemotron",
+    "ollama.gemma",
     "openrouter.luna",
     "openrouter.haiku",
     "openrouter.hydrogen",
     "openrouter.le-chonk",
+    "openrouter.auto",
 ]
 
 [[provider.definition]]
@@ -51,6 +55,18 @@ enabled = true
 priority = 10
 backend = "ollama"
 hosts = ["http://127.0.0.1:11434"]
+aliases = { lfm = "lfm3:latest", nemotron = "nemotron-3.5-lightning:30b-a3b", gemma = "gemma4:26b" }
+models = [
+  "lfm3:latest",
+  "nemotron-3.5-lightning:30b-a3b",
+  "gemma4:26b",
+]
+keep_alive = "-1"
+num_ctx = 262144
+first_event_timeout_seconds = 180
+image_models = [
+  "gemma4:26b"
+]
 
 [[provider.definition]]
 name = "openrouter"
@@ -58,15 +74,15 @@ enabled = true
 priority = 20
 backend = "openai_compat"
 api_key_env = "OPENROUTER_API_KEY"
-aliases = { luna = "openai/gpt-6-luna", haiku = "anthropic/claude-haiku-5.5", free = "openrouter/free", glm = "~z-ai/glm-flash-latest", hydrogen = "google/gemini-4-hydrogen", le-chonk = "mistralai/mistral-large-4-0" }
+aliases = { luna = "openai/gpt-6-luna", haiku = "anthropic/claude-haiku-5.5", free = "openrouter/free", hydrogen = "google/gemini-4-hydrogen", le-chonk = "mistralai/mistral-large-4-0", auto = "openrouter/auto-code" }
 image_models = ["openai/gpt-6-luna", "anthropic/claude-haiku-5.5"]
 models = [
     "openrouter/free",
-    "~z-ai/glm-flash-latest",
     "openai/gpt-6-luna",
     "anthropic/claude-haiku-5.5",
     "google/gemini-4-hydrogen",
     "mistralai/mistral-large-4-0",
+    "openrouter/auto-code",
 ]
 
 [[provider.definition]]
@@ -74,13 +90,14 @@ name = "openai"
 enabled = false
 priority = 30
 backend = "openai"
+aliases = { luna = "gpt-6-luna" }
 
 [[provider.definition]]
 name = "anthropic"
 enabled = false
 priority = 40
 backend = "anthropic"
-aliases = { luna = "claude-haiku-5-5", haiku = "claude-haiku-5-5" }
+aliases = { haiku = "claude-haiku-5-5" }
 
 [[provider.definition]]
 name = "gemini"
