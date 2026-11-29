@@ -539,23 +539,21 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         String,
     ) = if let Some(sel) = selection {
         let name = sel.profile.name.clone();
-        let piped = profiles::run(
-            app.clone(),
-            sel.profile.clone(),
-            sel.language,
-            conv.clone(),
-            params,
-        );
-        let reason = sel.reason.clone();
+        let piped = profiles::run(app.clone(), sel.profile.clone(), sel.language, conv, params);
         let stream = tap(
             piped.stream,
-            mk_fin(Some(name.clone()), reason.clone(), None, piped.final_target),
+            mk_fin(
+                Some(name.clone()),
+                sel.reason.clone(),
+                None,
+                piped.final_target,
+            ),
         );
         (
             stream,
             format!("pipeline:{name}"),
             "profile".into(),
-            reason,
+            sel.reason,
             Some(name.clone()),
             format!("profile/{name}"),
         )
@@ -640,12 +638,11 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
                         return;
                     }
                 };
-                let target = started.target.clone();
                 *target_cell
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(target.clone());
-                let mut writer = ChunkWriter::new(target.model(), stream_app.cfg.server.reasoning_field);
-                writer.set_provider(&target.backend_label());
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(started.target.clone());
+                let mut writer = ChunkWriter::new(started.target.model(), stream_app.cfg.server.reasoning_field);
+                writer.set_provider(&started.target.backend_label());
                 let events: EventStream = Box::pin(
                     futures_util::stream::once(async move { Ok(started.first) }).chain(started.rest),
                 );
