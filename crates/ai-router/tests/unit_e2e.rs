@@ -704,12 +704,27 @@ async fn rust_pipeline_chains_stages_and_streams_only_the_last() {
     );
     let progress = r.sse_text("reasoning_content");
     assert!(
+        progress.contains(")\n▸ stage 1/3 draft (draft-m)"),
+        "{progress}"
+    );
+    assert!(
         progress.contains("stage 1/3 draft (draft-m)")
             && progress.contains("stage 3/3 optimize (opt-m)"),
         "{progress}"
     );
     assert!(progress.contains("Provider: ollama@"), "{progress}");
+    assert!(progress.contains("Model: draft-m:latest"), "{progress}");
     assert!(progress.contains("Model: opt-m:latest"), "{progress}");
+    assert_eq!(progress.matches("done in").count(), 3, "{progress}");
+    let first_stage = progress
+        .find("stage 1/3 draft (draft-m)")
+        .expect("test setup failed");
+    let first_stage_text = &progress[first_stage..];
+    let done = first_stage_text.find("done in").expect("test setup failed");
+    let provider = first_stage_text
+        .find("Model: draft-m:latest")
+        .expect("test setup failed");
+    assert!(done < provider, "{progress}");
     assert_eq!(r.header("x-ai-router-profile"), "rust");
     assert_eq!(r.header("x-ai-router-backend"), "pipeline:rust");
 

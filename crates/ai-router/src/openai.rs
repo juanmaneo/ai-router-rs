@@ -409,7 +409,12 @@ pub struct ChunkWriter {
 
 fn append_reasoning_content(delta: &mut Value, text: &str) {
     let previous = delta["reasoning_content"].as_str().unwrap_or_default();
-    delta["reasoning_content"] = format!("{previous}{text}").into();
+    let separator = if !previous.is_empty() && !previous.ends_with('\n') && !text.is_empty() {
+        "\n"
+    } else {
+        ""
+    };
+    delta["reasoning_content"] = format!("{previous}{separator}{text}").into();
 }
 
 impl ChunkWriter {

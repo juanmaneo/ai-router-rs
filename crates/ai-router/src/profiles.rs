@@ -403,7 +403,7 @@ fn fmt_secs(d: Duration) -> String {
 
 fn target_attribution(target: &Target) -> String {
     format!(
-        "Provider: {}\nModel: {}\n\n",
+        "Provider: {}\nModel: {}\n",
         target.backend_label(),
         target.model()
     )
@@ -599,20 +599,24 @@ pub fn run(
                 match started {
                     Ok(s) => {
                         lock(&sm).push(format!("{label}: {}", s.who()));
-                        let attribution = target_attribution(&s.target);
-                        *lock(&ft) = Some(s.target);
-                        yield Ok(Event::Progress(attribution));
+                        let target = s.target;
+                        *lock(&ft) = Some(target.clone());
                         yield Ok(s.first);
                         let mut rest = s.rest;
+                        let mut completed = true;
                         loop {
                             match tokio::time::timeout_at(deadline, rest.next()).await {
                                 Ok(Some(ev)) => {
                                     let stop = ev.is_err();
                                     yield ev;
-                                    if stop { break; }
+                                    if stop {
+                                        completed = false;
+                                        break;
+                                    }
                                 }
                                 Ok(None) => break,
                                 Err(_) => {
+                                    completed = false;
                                     yield Err(BackendError::Timeout(format!(
                                         "{label} timed out after {}s",
                                         stage_timeout.as_secs()
@@ -621,6 +625,10 @@ pub fn run(
                                 }
                             }
                         }
+                        if completed {
+                            yield Ok(Event::Progress(format!("  done in {}\n", fmt_secs(begun.elapsed()))));
+                        }
+                        yield Ok(Event::Progress(target_attribution(&target)));
                     }
                     Err(f) if stage.on_error == OnError::Skip && !previous.trim().is_empty() => {
                         lock(&sm).push(format!("{label}: unavailable; returning previous stage output ({f})"));
@@ -660,6 +668,7 @@ pub fn run(
                     let note = format!("{label}: {who}, {}, {} chars", fmt_secs(begun.elapsed()), text.chars().count());
                     lock(&sm).push(note);
                     yield Ok(Event::Progress(format!("  done in {}\n", fmt_secs(begun.elapsed()))));
+                    yield Ok(Event::Progress(target_attribution(&target)));
                     previous = text;
                     previous_target = Some(target);
                 }
