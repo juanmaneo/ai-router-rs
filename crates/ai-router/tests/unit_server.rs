@@ -123,8 +123,12 @@ fn auto_style_is_auto_only_and_codegen_workflow_is_task_based() {
         "Implement a parser",
     ));
     apply_request_style(&mut coding, "openai.luna");
-    assert_eq!(coding.messages.len(), 2);
+    assert_eq!(coding.messages.len(), 3);
     assert_eq!(coding.messages[0].text, profiles::CODEGEN_WORKFLOW_PROMPT);
+    assert_eq!(
+        coding.messages[1].text,
+        ai_router::code_rules::for_language(None)[0]
+    );
 
     let mut rust_coding = ai_router::ir::Conversation::default();
     rust_coding.messages.push(ai_router::ir::Message::text(
@@ -132,7 +136,7 @@ fn auto_style_is_auto_only_and_codegen_workflow_is_task_based() {
         "Implement a Rust parser",
     ));
     apply_request_style(&mut rust_coding, "openai.luna");
-    assert_eq!(rust_coding.messages.len(), 3);
+    assert_eq!(rust_coding.messages.len(), 5);
     assert_eq!(
         rust_coding.messages[0].text,
         profiles::CODEGEN_WORKFLOW_PROMPT
@@ -140,6 +144,14 @@ fn auto_style_is_auto_only_and_codegen_workflow_is_task_based() {
     assert_eq!(
         rust_coding.messages[1].text,
         profiles::RUST_ERROR_HANDLING_PROMPT
+    );
+    assert_eq!(
+        rust_coding.messages[2].text,
+        ai_router::code_rules::for_language(None)[0]
+    );
+    assert_eq!(
+        rust_coding.messages[3].text,
+        ai_router::code_rules::for_language(Some("rust"))[1]
     );
 
     let mut chat = ai_router::ir::Conversation::default();
@@ -157,6 +169,21 @@ fn auto_style_is_auto_only_and_codegen_workflow_is_task_based() {
     ));
     apply_request_style(&mut docs, "profile/docs");
     assert_eq!(docs.messages.len(), 1);
+}
+
+#[test]
+fn codegen_injects_generic_then_language_rules() {
+    let mut conv = ai_router::ir::Conversation::default();
+    conv.messages.push(ai_router::ir::Message::text(
+        ai_router::ir::Role::User,
+        "Implement a parser in Python\n```python\ndef f(): pass\n```",
+    ));
+    apply_request_style(&mut conv, "openai.luna");
+    let texts: Vec<&str> = conv.messages.iter().map(|m| m.text.as_str()).collect();
+    let generic = ai_router::code_rules::for_language(None)[0];
+    let python = ai_router::code_rules::for_language(Some("python"))[1];
+    assert!(texts.contains(&generic));
+    assert!(texts.contains(&python));
 }
 
 #[test]

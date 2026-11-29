@@ -448,6 +448,9 @@ fn apply_request_style(conv: &mut crate::ir::Conversation, model: &str) {
         if crate::lang::detect(conv.last_user_text()) == Some("rust") {
             insert_router_instruction(conv, profiles::RUST_ERROR_HANDLING_PROMPT);
         }
+        for rules in crate::code_rules::for_text(conv.last_user_text()) {
+            insert_router_instruction(conv, rules);
+        }
     }
 }
 

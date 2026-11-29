@@ -29,6 +29,10 @@ name = "unit_binary"
 path = "tests/unit_binary.rs"
 
 [[test]]
+name = "unit_code_rules"
+path = "tests/unit_code_rules.rs"
+
+[[test]]
 name = "unit_cache_integration"
 path = "tests/unit_cache_integration.rs"
 

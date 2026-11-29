@@ -10,6 +10,7 @@ pub mod artifacts;
 pub mod backends;
 pub mod cache;
 pub mod classify;
+pub mod code_rules;
 pub mod completion;
 pub mod config;
 pub mod decisions;

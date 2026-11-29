@@ -232,7 +232,7 @@ pub(crate) fn is_router_style_prompt(text: &str) -> bool {
     matches!(
         text,
         AUTO_STYLE_PROMPT | CODEGEN_WORKFLOW_PROMPT | RUST_ERROR_HANDLING_PROMPT
-    )
+    ) || crate::code_rules::is_code_rule(text)
 }
 
 /// Extra system message for GLM Flash, which is prone to long preambles.
