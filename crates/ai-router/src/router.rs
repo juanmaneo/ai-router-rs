@@ -970,8 +970,7 @@ impl App {
                             .push("OpenAI fallback: not used (no primary cloud failure)".into());
                         continue;
                     }
-                    let Some((target, endpoint)) = self.openai_fallback_target(model.clone())
-                    else {
+                    let Some((target, endpoint)) = self.openai_fallback_target(model) else {
                         continue;
                     };
                     let host = reqwest::Url::parse(&endpoint.base_url)
@@ -980,31 +979,37 @@ impl App {
                     let allowed = self.cfg.provider_enabled("openai_compat")
                         && host.as_deref().is_none_or(|host| {
                             self.cfg.compat_host_enabled(host)
-                                && self.cfg.compat_model_allowed(host, &model)
+                                && self.cfg.compat_model_allowed(host, target.model())
                         });
                     let result = if allowed {
                         self.try_target_with_endpoint(&target, use_conv, opts, &endpoint)
                             .await
                     } else {
                         Try::Skip {
-                            why: format!("provider/model `{model}` is disabled or not allowed"),
+                            why: format!(
+                                "provider/model `{}` is disabled or not allowed",
+                                target.model()
+                            ),
                             unavailable: true,
                         }
                     };
                     vec![(Some(target), result)]
                 }
                 Step::OpenRouter { model } => {
-                    let Some((target, endpoint)) = self.openrouter_target(model.clone()) else {
-                        continue;
-                    };
                     let allowed = self.cfg.openrouter_enabled()
                         && self.cfg.model_allowed("openrouter", &model);
+                    let Some((target, endpoint)) = self.openrouter_target(model) else {
+                        continue;
+                    };
                     let result = if allowed {
                         self.try_target_with_endpoint(&target, use_conv, opts, &endpoint)
                             .await
                     } else {
                         Try::Skip {
-                            why: format!("OpenRouter model `{model}` is disabled or not allowed"),
+                            why: format!(
+                                "OpenRouter model `{}` is disabled or not allowed",
+                                target.model()
+                            ),
                             unavailable: true,
                         }
                     };
@@ -1014,13 +1019,17 @@ impl App {
                     let Some(definition) = self.cfg.provider(&name) else {
                         continue;
                     };
-                    let (target, endpoint) = self.provider_target(definition, model.clone());
-                    let result = if definition.enabled && self.cfg.model_allowed(&name, &model) {
+                    let allowed = definition.enabled && self.cfg.model_allowed(&name, &model);
+                    let (target, endpoint) = self.provider_target(definition, model);
+                    let result = if allowed {
                         self.try_target_with_endpoint(&target, use_conv, opts, &endpoint)
                             .await
                     } else {
                         Try::Skip {
-                            why: format!("provider/model `{model}` is disabled or not allowed"),
+                            why: format!(
+                                "provider/model `{}` is disabled or not allowed",
+                                target.model()
+                            ),
                             unavailable: true,
                         }
                     };
@@ -1786,7 +1795,7 @@ impl App {
                         render::openai_body(ep.dialect, model, &c2, &opts.params, true),
                     ),
                     BackendKind::Anthropic => Cloud::Anthropic(
-                        Anthropic::new(client, &ep.base_url, api_key, native.clone(), artifacts),
+                        Anthropic::new(client, &ep.base_url, api_key, native, artifacts),
                         self.artifacts.attach(anthropic::PROVIDER, &c2),
                     ),
                     BackendKind::Gemini => Cloud::Gemini(

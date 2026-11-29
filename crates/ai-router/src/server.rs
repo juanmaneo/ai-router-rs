@@ -367,21 +367,25 @@ struct Finalizer {
 
 impl Drop for Finalizer {
     fn drop(&mut self) {
-        let target = lock(&self.target).clone();
-        if let Some(t) = &target {
+        let guard = lock(&self.target);
+        let target = guard.as_ref();
+        if let Some(t) = target {
             self.app.sticky.set(self.thread_key, t.clone());
             self.app.account_usage(t, self.usage.0, self.usage.1);
         }
         let stats = Measures::of(&self.prompt);
-        let prompt: String = self.prompt.chars().take(4000).collect();
+        let mut prompt = std::mem::take(&mut self.prompt);
+        if let Some((cut, _)) = prompt.char_indices().nth(4000) {
+            prompt.truncate(cut);
+        }
         self.app.log.record(DecisionRecord {
             ts: crate::health::now_unix(),
-            requested_model: self.requested.clone(),
-            backend: target.as_ref().map(Target::backend_label),
-            model: target.as_ref().map(|t| t.model().to_owned()),
-            tier: target.as_ref().map(Target::tier),
-            profile: self.profile.clone(),
-            reason: self.reason.clone(),
+            requested_model: std::mem::take(&mut self.requested),
+            backend: target.map(Target::backend_label),
+            model: target.map(|t| t.model().to_owned()),
+            tier: target.map(Target::tier),
+            profile: self.profile.take(),
+            reason: std::mem::take(&mut self.reason),
             estimated_tokens: self.estimated_tokens,
             has_tools: self.has_tools,
             min_tier: self.min_tier,
@@ -507,15 +511,14 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     let finalizer_app = app.clone();
     let finalizer_thread_key = thread_key;
     let finalizer_requested = requested.clone();
-    let finalizer_prompt = finalizer_prompt.clone();
     let mk_fin = move |profile: Option<String>,
                        reason: String,
                        min_tier: Option<Tier>,
                        target: Arc<Mutex<Option<Target>>>| Finalizer {
-        app: finalizer_app.clone(),
+        app: finalizer_app,
         thread_key: finalizer_thread_key,
-        requested: finalizer_requested.clone(),
-        prompt: finalizer_prompt.clone(),
+        requested: finalizer_requested,
+        prompt: finalizer_prompt,
         estimated_tokens: finalizer_estimated_tokens,
         has_tools: finalizer_has_tools,
         profile,
@@ -605,9 +608,10 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
             // Return the SSE response before waiting for the backend's first event. In
             // particular, a cold Ollama model may need time to load into memory; without
             // an early response Zed sees an idle HTTP request and reports a disconnect.
-            let stream_app = app.clone();
-            let stream_conv = conv.clone();
-            let stream_opts = opts.clone();
+            // This branch returns, so the non-streaming path below never sees these moves.
+            let stream_app = app;
+            let stream_conv = conv;
+            let stream_opts = opts;
             let stream_reason = reason.clone();
             let stream_min_tier = min_tier;
             let stream_cycle_mode = cycle_mode;
@@ -786,9 +790,9 @@ async fn completions(State(app): State<Arc<App>>, body: Bytes) -> Result<Respons
     };
     let payload = completion::response_json(model, &done);
     let mut response = if req.stream {
-        let chunk = payload.clone();
+        let chunk = payload.to_string();
         let sse = futures_util::stream::iter([
-            Ok::<_, Infallible>(SseEvent::default().data(chunk.to_string())),
+            Ok::<_, Infallible>(SseEvent::default().data(chunk)),
             Ok(SseEvent::default().data("[DONE]")),
         ]);
         Sse::new(sse).into_response()

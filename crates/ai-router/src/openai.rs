@@ -168,12 +168,12 @@ pub fn ingest(messages: &[Value], tools: Option<&[Value]>) -> (Conversation, Dro
                         }
                         let foreign = c.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
                         let id = if foreign.starts_with("rt_") {
-                            foreign.clone()
+                            foreign
                         } else {
                             dropped.remapped_tool_ids += 1;
                             let new = ir::new_tool_call_id();
                             if !foreign.is_empty() {
-                                id_map.insert(foreign.clone(), new.clone());
+                                id_map.insert(foreign, new.clone());
                             }
                             new
                         };
