@@ -1560,6 +1560,83 @@ async fn an_unreachable_cycle_provider_skips_its_remaining_models() {
 }
 
 #[tokio::test]
+async fn cycle_403_and_404_fall_through_to_the_next_model_and_provider() {
+    let (auth_base, auth_server) = mock_http(vec![
+        (
+            403,
+            "application/json",
+            r#"{"error":{"message":"You have no permission to access this resource"}}"#.into(),
+        ),
+        (
+            404,
+            "application/json",
+            r#"{"error":{"message":"No endpoint found for this model"}}"#.into(),
+        ),
+    ]);
+    let (zdr_base, zdr_server) = mock_http(vec![(
+        404,
+        "application/json",
+        r#"{"error":{"message":"No endpoints found matching your data policy (ZDR)"}}"#.into(),
+    )]);
+    let mut config = Config::from_toml_str(CYCLE_EXAMPLE).unwrap();
+    let zenmux = provider_mut(
+        &mut config,
+        "zenmux",
+        BackendKind::OpenaiCompat,
+        &format!("{auth_base}/v1"),
+    );
+    zenmux.api_key = Some("test-key".into());
+    zenmux.models = vec!["first".into(), "second".into()];
+    let openrouter = provider_mut(
+        &mut config,
+        "openrouter",
+        BackendKind::OpenaiCompat,
+        &format!("{zdr_base}/v1"),
+    );
+    openrouter.api_key = Some("test-key".into());
+    openrouter.base_url = Some(format!("{zdr_base}/v1"));
+    openrouter.models = vec!["zdr-model".into()];
+    let app = App::new(config).unwrap();
+    let steps = vec![
+        Step::Provider {
+            name: "zenmux".into(),
+            model: "first".into(),
+        },
+        Step::Provider {
+            name: "zenmux".into(),
+            model: "second".into(),
+        },
+        Step::OpenRouter {
+            model: "zdr-model".into(),
+        },
+    ];
+
+    let Err(failure) = app
+        .walk_cycle(steps, &Conversation::default(), &CallOpts::default())
+        .await
+    else {
+        panic!("every test endpoint rejects the request");
+    };
+
+    assert_eq!(failure.attempts.len(), 3, "{failure:?}");
+    assert!(failure.attempts[0].contains("first"), "{failure:?}");
+    assert!(failure.attempts[1].contains("second"), "{failure:?}");
+    assert!(failure.attempts[2].contains("zdr-model"), "{failure:?}");
+    let auth_requests = auth_server.join().expect("ZenMux mock should finish");
+    let zdr_requests = zdr_server.join().expect("OpenRouter mock should finish");
+    assert_eq!(
+        auth_requests.len(),
+        2,
+        "both ZenMux models must be attempted"
+    );
+    assert_eq!(
+        zdr_requests.len(),
+        1,
+        "OpenRouter must be attempted after ZenMux"
+    );
+}
+
+#[tokio::test]
 async fn cycle_length_response_is_discarded_and_falls_through_to_next_model() {
     let first_response = concat!(
         "data: ",

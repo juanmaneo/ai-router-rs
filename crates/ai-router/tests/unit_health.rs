@@ -52,6 +52,30 @@ fn request_errors_do_not_trip_the_breaker() {
 }
 
 #[test]
+fn model_access_denial_does_not_open_a_provider_breaker_but_bad_credentials_do() {
+    let h = h();
+    h.failure(
+        "provider",
+        &BackendError::Auth {
+            status: 403,
+            message: "model access denied".into(),
+        },
+        1,
+    );
+    assert!(h.open_for("provider").is_none());
+
+    h.failure(
+        "provider",
+        &BackendError::Auth {
+            status: 401,
+            message: "invalid credentials".into(),
+        },
+        1,
+    );
+    assert!(h.open_for("provider").is_some());
+}
+
+#[test]
 fn quota_window() {
     let h = h();
     assert!(h.quota_exhausted_for().is_none());

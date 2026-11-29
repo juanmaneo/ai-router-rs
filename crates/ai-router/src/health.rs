@@ -87,12 +87,11 @@ impl Health {
             last_error: None,
         });
         b.last_error = Some(err.to_string());
-        if !err.trips_breaker()
-            && !matches!(
-                err,
-                BackendError::Auth { .. } | BackendError::NotConfigured(_)
-            )
-        {
+        let provider_auth_failure = matches!(
+            err,
+            BackendError::Auth { status: 401, .. } | BackendError::NotConfigured(_)
+        );
+        if !err.trips_breaker() && !provider_auth_failure {
             return;
         }
         b.failures += 1;
