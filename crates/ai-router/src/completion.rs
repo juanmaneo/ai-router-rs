@@ -347,12 +347,10 @@ async fn call(
                     continue;
                 }
                 Err(e) => {
-                    app.health.failure(
-                        &key,
-                        &BackendError::Unreachable(e.clone()),
-                        app.cfg.router.breaker_failures,
-                    );
-                    errors.push(format!("{key}: {e}"));
+                    let error = BackendError::Unreachable(e);
+                    app.health
+                        .failure(&key, &error, app.cfg.router.breaker_failures);
+                    errors.push(format!("{key}: {error}"));
                     continue;
                 }
             }

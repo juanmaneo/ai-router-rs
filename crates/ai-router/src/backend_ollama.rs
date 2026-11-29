@@ -285,7 +285,7 @@ fn model_names(v: &Value) -> Vec<String> {
 
 /// IR -> `/api/chat` body. Pure; unit-tested.
 pub fn chat_body(conv: &Conversation, opts: &ChatOptions) -> Value {
-    let mut names = std::collections::HashMap::new();
+    let mut names = std::collections::HashMap::<&str, &str>::new();
     let mut messages = Vec::with_capacity(conv.messages.len());
     for m in &conv.messages {
         let role = match m.role {
@@ -314,7 +314,7 @@ pub fn chat_body(conv: &Conversation, opts: &ChatOptions) -> Value {
                 .tool_calls
                 .iter()
                 .map(|c| {
-                    names.insert(c.id.clone(), c.name.clone());
+                    names.insert(c.id.as_str(), c.name.as_str());
                     let args: Value =
                         serde_json::from_str(&c.arguments).unwrap_or_else(|_| json!({}));
                     json!({"id": c.id, "function": {"name": c.name, "arguments": args}})
@@ -324,8 +324,8 @@ pub fn chat_body(conv: &Conversation, opts: &ChatOptions) -> Value {
         }
         if let Some(id) = &m.tool_call_id {
             o.insert("tool_call_id".into(), id.clone().into());
-            if let Some(n) = names.get(id) {
-                o.insert("tool_name".into(), n.clone().into());
+            if let Some(n) = names.get(id.as_str()) {
+                o.insert("tool_name".into(), (*n).into());
             }
         }
         messages.push(Value::Object(o));

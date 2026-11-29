@@ -170,10 +170,9 @@ fn error_message(body: &str) -> String {
         Ok(v) => v,
         Err(_) => return truncate(body.trim(), 500),
     };
-    let v = if let Some(first) = v.as_array().and_then(|a| a.first()) {
-        first.clone()
-    } else {
-        v
+    let v = match v {
+        serde_json::Value::Array(mut values) if !values.is_empty() => values.remove(0),
+        other => other,
     };
     let msg = v
         .pointer("/error/message")

@@ -1112,6 +1112,7 @@ impl App {
                     vec![(Some(target), result)]
                 }
             };
+            let mut mark_provider_unavailable = false;
             for (target, outcome) in tries {
                 let label = target
                     .as_ref()
@@ -1155,7 +1156,7 @@ impl App {
                             fallback_allowed = true;
                         }
                         if skip_unavailable_provider && unavailable {
-                            unavailable_provider = Some(provider_key.clone());
+                            mark_provider_unavailable = true;
                         }
                         attempts.push(format!("{label}: skipped ({why})"));
                     }
@@ -1166,12 +1167,15 @@ impl App {
                         if skip_unavailable_provider
                             && matches!(&e, BackendError::Unreachable(_) | BackendError::Timeout(_))
                         {
-                            unavailable_provider = Some(provider_key.clone());
+                            mark_provider_unavailable = true;
                         }
                         attempts.push(format!("{label}: {e}"));
                         last_error = Some(e);
                     }
                 }
+            }
+            if mark_provider_unavailable {
+                unavailable_provider = Some(provider_key);
             }
         }
         Err(RouteFailure {
