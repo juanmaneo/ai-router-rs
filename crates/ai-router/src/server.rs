@@ -279,15 +279,18 @@ async fn models(State(app): State<Arc<App>>) -> Json<Value> {
 
 async fn status(State(app): State<Arc<App>>) -> Json<Value> {
     let mut hosts = Vec::new();
+    let app_ref = app.as_ref();
     for t in &app.cfg.tiers {
         if t.backend != BackendKind::Ollama {
             continue;
         }
         for h in &t.hosts {
-            let (app, h, tier, models) = (app.clone(), h.clone(), t.name, t.models.clone());
+            let host = h.as_str();
+            let tier = t.name;
+            let models = t.models.as_slice();
             hosts.push(async move {
-                let tags = app.ollama_tags(&h).await;
-                let loaded = app.ollama(&h).loaded().await.unwrap_or_default();
+                let tags = app_ref.ollama_tags(host).await;
+                let loaded = app_ref.ollama(host).loaded().await.unwrap_or_default();
                 let models: Vec<Value> = models
                     .iter()
                     .map(|m| {
@@ -300,7 +303,7 @@ async fn status(State(app): State<Arc<App>>) -> Json<Value> {
                     })
                     .collect();
                 json!({
-                    "tier": tier.as_str(), "host": h,
+                    "tier": tier.as_str(), "host": host,
                     "reachable": tags.is_ok(), "error": tags.err(), "models": models,
                 })
             });

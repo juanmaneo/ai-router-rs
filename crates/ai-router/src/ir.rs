@@ -9,6 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -134,7 +135,7 @@ impl Conversation {
         else {
             return false;
         };
-        let mut previous: Option<Vec<(String, String)>> = None;
+        let mut previous: Option<Vec<(&str, Cow<'_, str>)>> = None;
         let mut consecutive = 0;
         for message in &self.messages[start + 1..] {
             if message.role != Role::Assistant {
@@ -150,10 +151,10 @@ impl Conversation {
                 .iter()
                 .map(|call| {
                     let arguments = serde_json::from_str::<Value>(&call.arguments).map_or_else(
-                        |_| call.arguments.trim().to_owned(),
-                        |value| value.to_string(),
+                        |_| Cow::Borrowed(call.arguments.trim()),
+                        |value| Cow::Owned(value.to_string()),
                     );
-                    (call.name.clone(), arguments)
+                    (call.name.as_str(), arguments)
                 })
                 .collect();
             if previous.as_ref() == Some(&signature) {
@@ -231,18 +232,12 @@ impl Conversation {
                     pending_calls.extend(m.tool_calls);
                 }
                 Role::Tool => {
-                    let name = m
+                    let call = m
                         .tool_call_id
                         .as_deref()
-                        .and_then(|id| pending_calls.iter().find(|c| c.id == *id))
-                        .map(|c| c.name.clone())
-                        .unwrap_or_else(|| "tool".into());
-                    let args = m
-                        .tool_call_id
-                        .as_deref()
-                        .and_then(|id| pending_calls.iter().find(|c| c.id == *id))
-                        .map(|c| c.arguments.clone())
-                        .unwrap_or_default();
+                        .and_then(|id| pending_calls.iter().find(|c| c.id == *id));
+                    let name = call.map_or("tool", |c| c.name.as_str());
+                    let args = call.map_or("", |c| c.arguments.as_str());
                     out.push_str(&format!(
                         "[Tool `{name}` was called with arguments {args}; it returned:]\n{}\n",
                         m.text.trim()

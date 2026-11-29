@@ -14,6 +14,7 @@ use crate::router::{App, Target, strip_scheme};
 use router_shared::Tier;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -145,25 +146,18 @@ pub struct CompletionRequest {
 }
 
 impl CompletionRequest {
-    pub fn prompt_text(&self) -> String {
+    pub fn prompt_text(&self) -> Cow<'_, str> {
         match &self.prompt {
-            Value::String(s) => s.clone(),
-            Value::Array(a) => a
-                .iter()
-                .filter_map(|v| v.as_str())
-                .collect::<Vec<_>>()
-                .join(""),
-            _ => String::new(),
+            Value::String(s) => Cow::Borrowed(s),
+            Value::Array(a) => Cow::Owned(a.iter().filter_map(Value::as_str).collect::<String>()),
+            _ => Cow::Borrowed(""),
         }
     }
 
-    fn stops(&self) -> Vec<String> {
+    fn stops(&self) -> Vec<&str> {
         match &self.stop {
-            Some(Value::String(s)) => vec![s.clone()],
-            Some(Value::Array(a)) => a
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
-                .collect(),
+            Some(Value::String(s)) => vec![s],
+            Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect(),
             _ => vec![],
         }
     }
@@ -200,11 +194,11 @@ struct RememberedRef<'a> {
 }
 
 /// The sampling settings of one completion, after the config's defaults and caps.
-struct Sampling {
+struct Sampling<'a> {
     num_predict: u32,
     temperature: f32,
     top_p: Option<f32>,
-    stops: Vec<String>,
+    stops: Vec<&'a str>,
 }
 
 /// The cache first, before any backend is looked at; then the configured tier and its
@@ -268,7 +262,7 @@ async fn call(
     app: &App,
     c: &CompletionConfig,
     fim: Fim,
-    s: &Sampling,
+    s: &Sampling<'_>,
 ) -> Result<Completed, (u16, String)> {
     let (num_predict, temperature, stops) = (s.num_predict, s.temperature, &s.stops);
     let timeout = Duration::from_secs(c.timeout_seconds);
