@@ -543,9 +543,7 @@ fn cycle_mode_rejects_a_configuration_with_no_allowed_candidates() {
     let error = app
         .chain_for("cycle", &Conversation::default())
         .unwrap_err();
-    assert!(
-        error.contains("cycle mode requires an enabled Ollama provider or OpenRouter provider")
-    );
+    assert!(error.contains("cycle mode has no enabled configured models"));
 }
 
 #[tokio::test]
@@ -1428,6 +1426,69 @@ fn configured_cycle_order_is_provider_agnostic_and_preserved_after_loops() {
         })
         .collect();
     assert_eq!(loop_order, ["openai", "anthropic"]);
+}
+
+#[test]
+fn disabled_cycle_provider_aliases_are_skipped() {
+    let mut config = Config::from_toml_str(CYCLE_EXAMPLE).unwrap();
+    provider_mut(&mut config, "ollama", BackendKind::Ollama, "").enabled = false;
+    provider_mut(&mut config, "openrouter", BackendKind::OpenaiCompat, "").enabled = false;
+    let openai = provider_mut(&mut config, "openai", BackendKind::Openai, "");
+    openai.enabled = true;
+    openai.models = vec!["gpt-6-luna".into()];
+    let anthropic = provider_mut(&mut config, "anthropic", BackendKind::Anthropic, "");
+    anthropic.enabled = true;
+    anthropic.models = vec!["claude-haiku-5-5".into()];
+    anthropic
+        .aliases
+        .insert("haiku".into(), "claude-haiku-5-5".into());
+    config.global.cycling_models_order = [
+        "openrouter.free".into(),
+        "openai.gpt-6-luna".into(),
+        "openrouter.le-chonk".into(),
+        "anthropic.haiku".into(),
+    ]
+    .into();
+    config
+        .validate()
+        .expect("disabled provider selectors should be ignored by validation");
+
+    let app = App::new(config).expect("disabled cycle selectors should not invalidate config");
+    let decision = app.cycle_decision(false).unwrap();
+    let models: Vec<(&str, &str)> = decision
+        .steps
+        .iter()
+        .map(|step| match step {
+            Step::Provider { name, model } => (name.as_str(), model.as_str()),
+            other => panic!("unexpected cycle step: {other:?}"),
+        })
+        .collect();
+
+    assert_eq!(
+        models,
+        [("openai", "gpt-6-luna"), ("anthropic", "claude-haiku-5-5"),]
+    );
+}
+
+#[test]
+fn disabled_cycle_selectors_can_fall_back_to_enabled_ollama() {
+    let mut config = Config::from_toml_str(CYCLE_EXAMPLE).unwrap();
+    provider_mut(&mut config, "openrouter", BackendKind::OpenaiCompat, "").enabled = false;
+    config.global.cycling_models_order = ["openrouter.free".into()].into();
+    config
+        .validate()
+        .expect("disabled provider selectors should be ignored by validation");
+
+    let app = App::new(config).expect("disabled provider selectors should be ignored");
+    let decision = app.cycle_decision(false).unwrap();
+
+    assert!(matches!(
+        decision.steps.as_slice(),
+        [Step::Tier {
+            tier: Tier::Local,
+            models: None,
+        }]
+    ));
 }
 
 #[test]

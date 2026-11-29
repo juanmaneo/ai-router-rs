@@ -987,6 +987,18 @@ impl Config {
         self.openrouter_definition().filter(|d| d.enabled)
     }
 
+    /// Whether a cycle selector refers to a provider that is configured but disabled.
+    /// Bare selectors retain their historic meaning as OpenRouter models.
+    pub(crate) fn cycle_selector_provider_disabled(&self, selector: &str) -> bool {
+        let name = selector
+            .split_once('.')
+            .filter(|(name, _)| self.provider(name).is_some())
+            .map(|(name, _)| name)
+            .unwrap_or("openrouter");
+        self.provider(name)
+            .is_some_and(|provider| !provider.enabled)
+    }
+
     /// Resolves a cycle selector as `<provider>.<model-or-alias>`. Bare selectors
     /// retain their historic meaning as OpenRouter models.
     pub fn resolve_cycle_selector<'a>(
@@ -1129,6 +1141,9 @@ impl Config {
             }
         }
         for selector in &self.global.cycling_models_order {
+            if self.cycle_selector_provider_disabled(selector) {
+                continue;
+            }
             if self.resolve_cycle_selector(selector).is_none() {
                 return invalid(format!(
                     "global.cycling_models_order entry `{selector}` must resolve to an enabled provider and allowed model; use `<provider>.<model-or-alias>`"
@@ -1194,14 +1209,13 @@ impl Config {
             }
             TimeoutEstimatorModel::OpenRouterLuna | TimeoutEstimatorModel::OpenRouterHaiku => {
                 let model = estimator.model.model_id();
-                if self
-                    .provider("openrouter")
-                    .filter(|provider| provider.enabled)
-                    .and_then(|provider| provider.resolve_model(model))
-                    .is_none_or(|resolved| !self.model_allowed("openrouter", &resolved))
+                if let Some(provider) = self.provider("openrouter").filter(|p| p.enabled)
+                    && provider
+                        .resolve_model(model)
+                        .is_none_or(|resolved| !self.model_allowed("openrouter", &resolved))
                 {
                     return invalid(format!(
-                        "router.timeout_estimator.model = `{}` requires an enabled OpenRouter model",
+                        "router.timeout_estimator.model = `{}` requires an allowed OpenRouter model",
                         match estimator.model {
                             TimeoutEstimatorModel::OpenRouterLuna => "openrouter.luna",
                             _ => "openrouter.haiku",

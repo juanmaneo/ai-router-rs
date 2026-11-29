@@ -2381,6 +2381,9 @@ impl App {
                 .cycling_models_order
                 .iter()
                 .map(|selector| {
+                    if self.cfg.cycle_selector_provider_disabled(selector) {
+                        return Ok(None);
+                    }
                     let (provider, model) =
                         self.cfg.resolve_cycle_selector(selector).ok_or_else(|| {
                             format!(
@@ -2402,9 +2405,12 @@ impl App {
                             model: model.into_owned(),
                         }
                     };
-                    Ok(step)
+                    Ok(Some(step))
                 })
                 .collect::<Result<Vec<_>, String>>()?
+                .into_iter()
+                .flatten()
+                .collect()
         } else {
             let mut steps = Vec::new();
             if self.cycle_ollama_enabled() {
@@ -2426,11 +2432,6 @@ impl App {
             steps
         };
 
-        if preferred.is_empty() {
-            return Err(
-                "cycle mode requires an enabled Ollama provider or OpenRouter provider".into(),
-            );
-        }
         let fallback = if configured
             && self.cycle_ollama_enabled()
             && !preferred.iter().any(|step| {
@@ -2449,6 +2450,9 @@ impl App {
         } else {
             Vec::new()
         };
+        if preferred.is_empty() && fallback.is_empty() {
+            return Err("cycle mode has no enabled configured models".into());
+        }
         let steps = self.order_cycle_steps(preferred, fallback, loop_detected);
         Ok(Decision {
             steps,
