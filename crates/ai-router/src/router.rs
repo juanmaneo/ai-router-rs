@@ -180,16 +180,17 @@ pub fn auto_chain(cfg: &Config, min: Tier, restrict: Restrict) -> Vec<Step> {
         let tc = cfg.tier(t);
         let provider = (t == Tier::Local).then(|| cfg.provider("ollama")).flatten();
         let models = tc
-            .map(|tc| tc.models.clone())
-            .or_else(|| provider.map(|provider| provider.models.clone()))
+            .map(|tc| tc.models.as_slice())
+            .or_else(|| provider.map(|provider| provider.models.as_slice()))
             .unwrap_or_default();
         let backend = tc
             .map(|tc| tc.backend)
             .or_else(|| provider.map(|provider| provider.backend))
             .unwrap_or(BackendKind::Ollama);
         let allowed: Vec<String> = models
-            .into_iter()
+            .iter()
             .filter(|m| cfg.model_allowed_for(backend, m))
+            .cloned()
             .collect();
         Step::Tier {
             tier: t,
@@ -956,7 +957,8 @@ impl App {
             let is_openrouter_step = matches!(step, Step::OpenRouter { .. });
             let tries: Vec<(Option<Target>, Try)> = match step {
                 Step::Pinned(t) => {
-                    vec![(Some(t.clone()), self.try_target(&t, use_conv, opts).await)]
+                    let result = self.try_target(&t, use_conv, opts).await;
+                    vec![(Some(t), result)]
                 }
                 Step::Tier { tier, models } => {
                     self.try_tier(
@@ -1062,14 +1064,17 @@ impl App {
                                             && self.cfg.compat_model_allowed(host, &model)
                                     }))
                         });
-                    let Some(t) = self.fallback_target(model.clone()) else {
+                    let Some(t) = self.fallback_target(model) else {
                         continue;
                     };
                     let result = if allowed {
                         self.try_target(&t, use_conv, opts).await
                     } else {
                         Try::Skip {
-                            why: format!("fallback model `{model}` is disabled or not allowed"),
+                            why: format!(
+                                "fallback model `{}` is disabled or not allowed",
+                                t.model()
+                            ),
                             unavailable: true,
                         }
                     };
@@ -2128,7 +2133,7 @@ impl App {
         let mut advanced = Vec::new();
         let mut prefix = Vec::new();
         let mut found = false;
-        for step in steps.iter().cloned() {
+        for step in steps {
             if found {
                 advanced.push(step);
                 continue;
