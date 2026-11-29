@@ -1300,8 +1300,8 @@ fn openrouter_steps_use_the_openrouter_endpoint() {
     assert_eq!(target.model(), "openrouter/free");
     assert_eq!(endpoint.base_url, "https://openrouter.ai/api/v1");
     assert_eq!(endpoint.key_env.as_deref(), Some("OPENROUTER_API_KEY"));
-    assert_eq!(endpoint.native.effort.as_deref(), Some("high"));
-    assert_eq!(endpoint.native.max_tokens, Some(512));
+    assert_eq!(endpoint.effort, Some("high"));
+    assert_eq!(endpoint.max_tokens, Some(512));
     assert_eq!(endpoint.num_ctx, Some(4096));
 }
 
@@ -2809,12 +2809,15 @@ async fn compat_image_gate_and_ollama_catalog_empty_candidates_are_covered() {
     let endpoint = Endpoint {
         kind: BackendKind::OpenaiCompat,
         base_url: "https://example.invalid/v1".into(),
-        key_lit: Some("test-key".into()),
+        key_lit: Some("test-key"),
         key_env: None,
         dialect: Dialect::Generic,
         num_ctx: None,
-        image_models: Vec::new(),
-        native: NativeOpts::default(),
+        image_models: &[],
+        effort: None,
+        thinking_level: None,
+        prompt_cache: PromptCache::Off,
+        max_tokens: None,
     };
     assert!(matches!(
         app.call_target_impl(

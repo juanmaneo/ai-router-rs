@@ -31,6 +31,7 @@ use router_shared::Tier;
 use router_shared::scorer::Scorer;
 use serde_json::Value;
 use serde_json::json;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -480,15 +481,20 @@ struct OllamaHostTry<'a> {
     breaker_was_open: bool,
 }
 
-struct Endpoint {
+/// Connection settings for one cloud call. Borrows from the config that outlives the
+/// request; owned defaults (built-in base URLs, env names) are `Cow`.
+struct Endpoint<'a> {
     kind: BackendKind,
-    base_url: String,
-    key_lit: Option<String>,
-    key_env: Option<String>,
+    base_url: Cow<'a, str>,
+    key_lit: Option<&'a str>,
+    key_env: Option<Cow<'a, str>>,
     dialect: Dialect,
     num_ctx: Option<u32>,
-    image_models: Vec<String>,
-    native: NativeOpts,
+    image_models: &'a [String],
+    effort: Option<&'a str>,
+    thinking_level: Option<&'a str>,
+    prompt_cache: PromptCache,
+    max_tokens: Option<u32>,
 }
 
 /// A cloud call ready to be sent (and sent again for the one retry).
@@ -519,21 +525,19 @@ fn build_clients(
     Ok((lan()?, cloud()?))
 }
 
-fn quota_fallback_endpoint(fallback: &QuotaFallback) -> Endpoint {
+fn quota_fallback_endpoint(fallback: &QuotaFallback) -> Endpoint<'_> {
     Endpoint {
         kind: fallback.backend,
-        base_url: fallback.base_url.clone(),
-        key_lit: fallback.api_key.clone(),
-        key_env: fallback.api_key_env.clone(),
+        base_url: Cow::Borrowed(&fallback.base_url),
+        key_lit: fallback.api_key.as_deref(),
+        key_env: fallback.api_key_env.as_deref().map(Cow::Borrowed),
         dialect: fallback.dialect,
         num_ctx: fallback.num_ctx,
-        image_models: fallback.image_models.clone(),
-        native: NativeOpts {
-            effort: fallback.effort.clone(),
-            thinking_level: fallback.thinking_level.clone(),
-            prompt_cache: fallback.prompt_cache,
-            max_tokens: fallback.max_tokens,
-        },
+        image_models: &fallback.image_models,
+        effort: fallback.effort.as_deref(),
+        thinking_level: fallback.thinking_level.as_deref(),
+        prompt_cache: fallback.prompt_cache,
+        max_tokens: fallback.max_tokens,
     }
 }
 
@@ -1308,17 +1312,17 @@ impl App {
 
     /// Only called when an enabled `openrouter` definition exists and its steps
     /// are in the chain.
-    fn openrouter_target(&self, model: String) -> Option<(Target, Endpoint)> {
+    fn openrouter_target(&self, model: String) -> Option<(Target, Endpoint<'_>)> {
         self.cfg
             .openrouter_definition()
             .map(|definition| self.provider_target(definition, model))
     }
 
-    fn provider_target(
+    fn provider_target<'a>(
         &self,
-        definition: &crate::config::ProviderDefinition,
+        definition: &'a crate::config::ProviderDefinition,
         model: String,
-    ) -> (Target, Endpoint) {
+    ) -> (Target, Endpoint<'a>) {
         let base_url = definition.endpoint_url();
         let target = Target::Compat {
             tier: Tier::Cloud,
@@ -1328,9 +1332,9 @@ impl App {
         };
         let endpoint = Endpoint {
             kind: definition.backend,
-            base_url: base_url.to_owned(),
-            key_lit: definition.api_key.clone(),
-            key_env: definition.api_key_env().map(str::to_owned),
+            base_url: Cow::Borrowed(base_url),
+            key_lit: definition.api_key.as_deref(),
+            key_env: definition.api_key_env().map(Cow::Borrowed),
             dialect: match definition.backend {
                 BackendKind::Anthropic => Dialect::Anthropic,
                 BackendKind::Gemini => Dialect::Gemini,
@@ -1338,19 +1342,17 @@ impl App {
                 _ => Dialect::for_openai_base_url(base_url),
             },
             num_ctx: definition.num_ctx,
-            image_models: definition.image_models.clone(),
-            native: NativeOpts {
-                effort: definition.effort.clone(),
-                thinking_level: None,
-                prompt_cache: PromptCache::Off,
-                max_tokens: definition.max_tokens,
-            },
+            image_models: &definition.image_models,
+            effort: definition.effort.as_deref(),
+            thinking_level: None,
+            prompt_cache: PromptCache::Off,
+            max_tokens: definition.max_tokens,
         };
         (target, endpoint)
     }
 
     /// Only called when the configured OpenAI fallback has been added to the chain.
-    fn openai_fallback_target(&self, model: String) -> Option<(Target, Endpoint)> {
+    fn openai_fallback_target(&self, model: String) -> Option<(Target, Endpoint<'_>)> {
         let fallback = self
             .cfg
             .cloud
@@ -1365,18 +1367,16 @@ impl App {
         };
         let endpoint = Endpoint {
             kind: BackendKind::OpenaiCompat,
-            base_url: fallback.base_url.clone(),
-            key_lit: fallback.api_key.clone(),
-            key_env: fallback.api_key_env.clone(),
+            base_url: Cow::Borrowed(&fallback.base_url),
+            key_lit: fallback.api_key.as_deref(),
+            key_env: fallback.api_key_env.as_deref().map(Cow::Borrowed),
             dialect: Dialect::for_openai_base_url(&fallback.base_url),
             num_ctx: fallback.num_ctx,
-            image_models: fallback.image_models.clone(),
-            native: NativeOpts {
-                effort: fallback.effort.clone(),
-                thinking_level: None,
-                prompt_cache: PromptCache::Off,
-                max_tokens: fallback.max_tokens,
-            },
+            image_models: &fallback.image_models,
+            effort: fallback.effort.as_deref(),
+            thinking_level: None,
+            prompt_cache: PromptCache::Off,
+            max_tokens: fallback.max_tokens,
         };
         Some((target, endpoint))
     }
@@ -1590,7 +1590,7 @@ impl App {
         t: &Target,
         conv: &Conversation,
         opts: &CallOpts,
-        endpoint: &Endpoint,
+        endpoint: &Endpoint<'_>,
     ) -> Try {
         match self.cached_try(t, conv, opts) {
             Some(hit) => hit,
@@ -1613,7 +1613,7 @@ impl App {
         conv: &Conversation,
         opts: &CallOpts,
         check_breaker: bool,
-        endpoint_override: Option<&Endpoint>,
+        endpoint_override: Option<&Endpoint<'_>>,
     ) -> Try {
         let record = self.chat_key(t, conv, opts);
         let key = t.breaker_key();
@@ -1727,7 +1727,7 @@ impl App {
                     }
                 }
                 let Some(api_key) =
-                    crate::config::resolve_secret(ep.key_lit.as_deref(), ep.key_env.as_deref())
+                    crate::config::resolve_secret(ep.key_lit, ep.key_env.as_deref())
                 else {
                     return Try::Skip {
                         why: format!(
@@ -1785,21 +1785,23 @@ impl App {
                 }
                 profiles::add_model_style(&mut c2, model);
                 let artifacts = self.artifacts.clone();
-                let mut native = ep.native.clone();
-                if let Some(effort) = &opts.effort {
-                    native.effort = Some(effort.clone());
-                }
+                let native = || NativeOpts {
+                    effort: opts.effort.as_deref().or(ep.effort).map(str::to_owned),
+                    thinking_level: ep.thinking_level.map(str::to_owned),
+                    prompt_cache: ep.prompt_cache,
+                    max_tokens: ep.max_tokens,
+                };
                 let cloud = match ep.kind {
                     BackendKind::Openai => Cloud::Openai(
                         Openai::new(client, &ep.base_url, api_key),
                         render::openai_body(ep.dialect, model, &c2, &opts.params, true),
                     ),
                     BackendKind::Anthropic => Cloud::Anthropic(
-                        Anthropic::new(client, &ep.base_url, api_key, native, artifacts),
+                        Anthropic::new(client, &ep.base_url, api_key, native(), artifacts),
                         self.artifacts.attach(anthropic::PROVIDER, &c2),
                     ),
                     BackendKind::Gemini => Cloud::Gemini(
-                        Gemini::new(client, &ep.base_url, api_key, native, artifacts),
+                        Gemini::new(client, &ep.base_url, api_key, native(), artifacts),
                         self.artifacts.attach(gemini::PROVIDER, &c2),
                     ),
                     BackendKind::Mistral => Cloud::Mistral(
@@ -1868,7 +1870,7 @@ impl App {
 
     /// Resolves a profile stage from its provider definition. Legacy cloud endpoint
     /// overrides remain supported for existing configurations.
-    fn profile_endpoint(&self, provider: ProfileProvider) -> Option<(Endpoint, String)> {
+    fn profile_endpoint(&self, provider: ProfileProvider) -> Option<(Endpoint<'_>, String)> {
         let has_legacy_override = match provider {
             ProfileProvider::Openai => self
                 .cfg
@@ -1897,15 +1899,15 @@ impl App {
                     .and_then(|c| c.openai_fallback.as_ref());
                 let (base_url, key_lit, key_env, kind) = match fallback {
                     Some(f) => (
-                        f.base_url.clone(),
-                        f.api_key.clone(),
-                        f.api_key_env.clone(),
+                        Cow::Borrowed(f.base_url.as_str()),
+                        f.api_key.as_deref(),
+                        f.api_key_env.as_deref().map(Cow::Borrowed),
                         BackendKind::OpenaiCompat,
                     ),
                     None => (
-                        "https://api.openai.com/v1".to_owned(),
+                        Cow::Borrowed("https://api.openai.com/v1"),
                         None,
-                        Some("OPENAI_API_KEY".to_owned()),
+                        Some(Cow::Borrowed("OPENAI_API_KEY")),
                         BackendKind::Openai,
                     ),
                 };
@@ -1919,37 +1921,30 @@ impl App {
                         key_env,
                         dialect,
                         num_ctx: None,
-                        image_models: fallback
-                            .map(|fallback| fallback.image_models.clone())
-                            .unwrap_or_default(),
-                        native: NativeOpts {
-                            effort: None,
-                            thinking_level: None,
-                            prompt_cache: PromptCache::Off,
-                            max_tokens: None,
-                        },
+                        image_models: fallback.map_or(&[], |f| f.image_models.as_slice()),
+                        effort: None,
+                        thinking_level: None,
+                        prompt_cache: PromptCache::Off,
+                        max_tokens: None,
                     },
                     label,
                 ))
             }
             ProfileProvider::Mistral => {
-                let base_url = MISTRAL_BASE_URL.to_owned();
-                let label = strip_scheme(&base_url).to_owned();
+                let label = strip_scheme(MISTRAL_BASE_URL).to_owned();
                 Some((
                     Endpoint {
                         kind: BackendKind::Mistral,
                         dialect: Dialect::Generic,
-                        base_url,
+                        base_url: Cow::Borrowed(MISTRAL_BASE_URL),
                         key_lit: None,
-                        key_env: Some("MISTRAL_API_KEY".to_owned()),
+                        key_env: Some(Cow::Borrowed("MISTRAL_API_KEY")),
                         num_ctx: None,
-                        image_models: Vec::new(),
-                        native: NativeOpts {
-                            effort: None,
-                            thinking_level: None,
-                            prompt_cache: PromptCache::Off,
-                            max_tokens: None,
-                        },
+                        image_models: &[],
+                        effort: None,
+                        thinking_level: None,
+                        prompt_cache: PromptCache::Off,
+                        max_tokens: None,
                     },
                     label,
                 ))
@@ -1970,7 +1965,7 @@ impl App {
 
     /// Connection settings of a cloud target. These targets are only built for configured
     /// endpoints, and validation requires `base_url` on every non-Ollama tier.
-    fn endpoint(&self, tier: Tier, fallback: bool) -> Option<Endpoint> {
+    fn endpoint(&self, tier: Tier, fallback: bool) -> Option<Endpoint<'_>> {
         if fallback {
             let fallback = self
                 .cfg
@@ -1982,18 +1977,16 @@ impl App {
             let tc = self.cfg.tier(tier)?;
             Some(Endpoint {
                 kind: tc.backend,
-                base_url: tc.base_url.clone()?,
-                key_lit: tc.api_key.clone(),
-                key_env: tc.api_key_env.clone(),
+                base_url: Cow::Borrowed(tc.base_url.as_deref()?),
+                key_lit: tc.api_key.as_deref(),
+                key_env: tc.api_key_env.as_deref().map(Cow::Borrowed),
                 dialect: tc.dialect,
                 num_ctx: tc.num_ctx,
-                image_models: tc.image_models.clone(),
-                native: NativeOpts {
-                    effort: tc.effort.clone(),
-                    thinking_level: tc.thinking_level.clone(),
-                    prompt_cache: tc.prompt_cache,
-                    max_tokens: tc.max_tokens,
-                },
+                image_models: &tc.image_models,
+                effort: tc.effort.as_deref(),
+                thinking_level: tc.thinking_level.as_deref(),
+                prompt_cache: tc.prompt_cache,
+                max_tokens: tc.max_tokens,
             })
         }
     }
