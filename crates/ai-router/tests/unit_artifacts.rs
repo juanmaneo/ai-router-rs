@@ -24,7 +24,7 @@ fn keep(a: &Artifacts, provider: &'static str, before: &[Message], turn: &Messag
     a.record(
         provider,
         Finished {
-            before,
+            before: Artifacts::prefix_key(before),
             call_ids: &ids,
             text: &turn.text,
             blocks: Some(vec![json!(tag)]),
@@ -70,13 +70,13 @@ fn turns_get_their_blocks_back_for_their_own_provider_only() {
         tools: vec![],
     };
 
-    let back = a.attach("anthropic", conv.clone());
+    let back = a.attach("anthropic", &conv);
     assert_eq!(
         tags(&back),
         [None, Some("one".into()), None, Some("two".into()), None]
     );
     assert_eq!(
-        tags(&a.attach("gemini", conv)),
+        tags(&a.attach("gemini", &conv)),
         [None, None, None, None, None]
     );
 }
@@ -97,7 +97,7 @@ fn a_turn_without_its_blocks_cuts_off_all_older_ones() {
         messages: msgs,
         tools: vec![],
     };
-    assert!(tags(&a.attach("gemini", conv)).iter().all(Option::is_none));
+    assert!(tags(&a.attach("gemini", &conv)).iter().all(Option::is_none));
 }
 
 #[test]
@@ -115,14 +115,14 @@ fn a_different_history_is_a_different_turn() {
         messages: vec![Message::text(Role::User, "b"), turn],
         tools: vec![],
     };
-    assert_eq!(tags(&a.attach("anthropic", conv)), [None, None]);
+    assert_eq!(tags(&a.attach("anthropic", &conv)), [None, None]);
 }
 
 #[test]
 fn prompt_cache_tokens_are_counted_per_provider_and_turns_without_blocks_are_not_kept() {
     let a = Artifacts::new(64);
     let finished = |read, written| Finished {
-        before: &[],
+        before: Artifacts::prefix_key(&[]),
         call_ids: &[],
         text: "t",
         blocks: None,

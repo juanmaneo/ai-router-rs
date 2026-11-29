@@ -336,7 +336,7 @@ fn a_streamed_turn_with_thinking_text_and_a_tool_call() {
         ]
     );
     assert_eq!(events.last(), Some(&Event::Done(FinishReason::ToolCalls)));
-    let f = st.finished(&[]);
+    let f = st.finished(Artifacts::prefix_key(&[]));
     assert_eq!(
         (f.text, f.cache_read, f.cache_written),
         ("Listing.", 500, 40)
@@ -372,7 +372,7 @@ fn a_turn_without_thinking_keeps_nothing_and_odd_tool_input_is_tolerated() {
     assert_eq!(args, ["{}", "{oops"]);
     assert!(args.iter().any(|arg| arg == "{}"));
     assert_eq!(events.last(), Some(&Event::Done(FinishReason::Stop)));
-    assert!(st.finished(&[]).blocks.is_none());
+    assert!(st.finished(Artifacts::prefix_key(&[])).blocks.is_none());
 }
 
 #[test]

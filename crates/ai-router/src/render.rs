@@ -6,6 +6,7 @@ use crate::config::Dialect;
 use crate::ir::{Conversation, Message, Role};
 use crate::openai;
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 
 /// Shape rules applied before the generic OpenAI rendering.
 ///
@@ -17,11 +18,11 @@ use serde_json::{Map, Value};
 /// - `Gemini`: a tool result must directly follow its call; anything else is
 ///   turned into user text. Several system messages are merged into one.
 /// - `Generic`: as is.
-pub fn conversation_for(dialect: Dialect, conv: &Conversation) -> Conversation {
+pub fn conversation_for<'a>(dialect: Dialect, conv: &'a Conversation) -> Cow<'a, Conversation> {
     match dialect {
-        Dialect::Generic | Dialect::Openai => conv.clone(),
-        Dialect::Anthropic => anthropic(conv),
-        Dialect::Gemini => gemini(conv),
+        Dialect::Generic | Dialect::Openai => Cow::Borrowed(conv),
+        Dialect::Anthropic => Cow::Owned(anthropic(conv)),
+        Dialect::Gemini => Cow::Owned(gemini(conv)),
     }
 }
 

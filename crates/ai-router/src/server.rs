@@ -38,7 +38,7 @@ pub fn build_router(app: Arc<App>) -> Router {
         .route("/v1/chat/completions", post(chat))
         .route("/v1/completions", post(completions))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
-        .layer(middleware::from_fn_with_state(app.clone(), auth))
+        .layer(middleware::from_fn_with_state(Arc::clone(&app), auth))
         .with_state(app)
 }
 
@@ -62,7 +62,7 @@ pub async fn run(
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("cannot bind {addr}"))?;
-    tokio::spawn(app.clone().run_ollama_background());
+    tokio::spawn(Arc::clone(&app).run_ollama_background());
     info!("ai-router listening on http://{addr}  (OpenAI base URL: http://{addr}/v1)");
     // axum documents that this future never fails; the error type is only kept for its API.
     axum::serve(listener, build_router(app))
@@ -370,11 +370,16 @@ struct Finalizer {
 
 impl Drop for Finalizer {
     fn drop(&mut self) {
-        let guard = lock(&self.target);
-        let target = guard.as_ref();
-        if let Some(t) = target {
-            self.app.sticky.set(self.thread_key, t.clone());
+        let target = lock(&self.target).take();
+        let (backend, model, tier) = target
+            .as_ref()
+            .map(|t| (t.backend_label(), t.model().to_owned(), t.tier()))
+            .map_or((None, None, None), |(b, m, t)| (Some(b), Some(m), Some(t)));
+        if let Some(t) = target.as_ref() {
             self.app.account_usage(t, self.usage.0, self.usage.1);
+        }
+        if let Some(t) = target {
+            self.app.sticky.set(self.thread_key, t);
         }
         let stats = Measures::of(&self.prompt);
         let mut prompt = std::mem::take(&mut self.prompt);
@@ -384,9 +389,9 @@ impl Drop for Finalizer {
         self.app.log.record(DecisionRecord {
             ts: crate::health::now_unix(),
             requested_model: std::mem::take(&mut self.requested),
-            backend: target.map(Target::backend_label),
-            model: target.map(|t| t.model().to_owned()),
-            tier: target.map(Target::tier),
+            backend,
+            model,
+            tier,
             profile: self.profile.take(),
             reason: std::mem::take(&mut self.reason),
             estimated_tokens: self.estimated_tokens,
@@ -514,7 +519,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     let finalizer_estimated_tokens = conv.estimated_tokens();
     let finalizer_has_tools = !conv.tools.is_empty();
     let target_cell = Arc::new(Mutex::new(None));
-    let finalizer_app = app.clone();
+    let finalizer_app = Arc::clone(&app);
     let finalizer_thread_key = thread_key;
     let finalizer_requested = requested.clone();
     let mk_fin = move |profile: Option<String>,
@@ -545,7 +550,15 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         String,
     ) = if let Some(sel) = selection {
         let name = sel.profile.name.clone();
-        let piped = profiles::run(app.clone(), sel.profile.clone(), sel.language, conv, params);
+        let piped = profiles::run(
+            Arc::clone(&app),
+            sel.profile.clone(),
+            sel.language,
+            conv,
+            params,
+        );
+        let backend = format!("pipeline:{name}");
+        let model_name = format!("profile/{name}");
         let stream = tap(
             piped.stream,
             mk_fin(
@@ -557,11 +570,11 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         );
         (
             stream,
-            format!("pipeline:{name}"),
+            backend,
             "profile".into(),
             sel.reason,
-            Some(name.clone()),
-            format!("profile/{name}"),
+            Some(name),
+            model_name,
         )
     } else {
         let fallback_model = if repeated_tool_loop && requested.starts_with("profile/") {

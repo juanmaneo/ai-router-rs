@@ -78,14 +78,17 @@ impl Anthropic {
             return Err(classify_http_error(status, &text, ra));
         }
         let mut ls = Box::pin(lines(r.bytes_stream()));
-        let (artifacts, before) = (self.artifacts.clone(), conv.messages.clone());
+        let (artifacts, before) = (
+            Arc::clone(&self.artifacts),
+            Artifacts::prefix_key(&conv.messages),
+        );
         Ok(Box::pin(async_stream::try_stream! {
             let mut st = State::default();
             while let Some(line) = ls.next().await {
                 let events = parse_line(&line?, &mut st)?;
                 if st.stopped {
                     // before `Done` goes out: a client may hang up right after it
-                    artifacts.record(PROVIDER, st.finished(&before));
+                    artifacts.record(PROVIDER, st.finished(before));
                 }
                 for ev in events {
                     yield ev;
@@ -161,13 +164,14 @@ pub fn request_body(model: &str, conv: &Conversation, params: &Params, opts: &Na
         body.insert("stop_sequences".into(), json!(params.stop));
     }
     if !shaped.tools.is_empty() {
+        let default_schema = json!({"type": "object"});
         let tools: Vec<Value> = shaped
             .tools
             .iter()
             .map(|t| {
                 let mut tool = json!({
                     "name": t.name,
-                    "input_schema": t.parameters.clone().unwrap_or_else(|| json!({"type": "object"})),
+                    "input_schema": t.parameters.as_ref().unwrap_or(&default_schema),
                 });
                 if let Some(d) = &t.description {
                     tool["description"] = json!(d);
@@ -275,7 +279,7 @@ pub struct State {
 impl State {
     /// The finished turn. Its blocks are kept only when it thought: without thinking
     /// blocks the plain rendering is the same.
-    fn finished<'a>(&'a mut self, before: &'a [Message]) -> Finished<'a> {
+    fn finished(&mut self, before: crate::cache::Key) -> Finished<'_> {
         let thought = self
             .blocks
             .iter()

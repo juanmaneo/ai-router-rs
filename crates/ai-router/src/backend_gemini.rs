@@ -79,7 +79,10 @@ impl Gemini {
             return Err(classify_http_error(status, &text, ra));
         }
         let mut ls = Box::pin(lines(r.bytes_stream()));
-        let (artifacts, before) = (self.artifacts.clone(), conv.messages.clone());
+        let (artifacts, before) = (
+            Arc::clone(&self.artifacts),
+            Artifacts::prefix_key(&conv.messages),
+        );
         Ok(Box::pin(async_stream::try_stream! {
             let mut st = State::default();
             while let Some(line) = ls.next().await {
@@ -91,7 +94,7 @@ impl Gemini {
                 Err(BackendError::Stream("the stream ended without a finish reason".into()))?;
             }
             let reason = st.finish.unwrap_or(FinishReason::Stop);
-            artifacts.record(PROVIDER, st.finished(&before));
+            artifacts.record(PROVIDER, st.finished(before));
             yield Event::Usage {
                 prompt_tokens: st.prompt_tokens,
                 completion_tokens: st.output_tokens,
@@ -164,15 +167,16 @@ pub fn request_body(conv: &Conversation, params: &Params, opts: &NativeOpts) -> 
     generation.insert("thinkingConfig".into(), thinking);
     body.insert("generationConfig".into(), Value::Object(generation));
     if !shaped.tools.is_empty() {
+        let default_schema = json!({"type": "object"});
         let declarations: Vec<Value> = shaped
             .tools
-            .into_iter()
+            .iter()
             .map(|t| {
                 let mut d = json!({
                     "name": t.name,
-                    "parametersJsonSchema": t.parameters.unwrap_or_else(|| json!({"type": "object"})),
+                    "parametersJsonSchema": t.parameters.as_ref().unwrap_or(&default_schema),
                 });
-                if let Some(desc) = t.description {
+                if let Some(desc) = &t.description {
                     d["description"] = json!(desc);
                 }
                 d
@@ -306,7 +310,7 @@ impl State {
 
     /// The finished turn. Its parts are kept only when they carry a signature: without
     /// one the plain rendering is the same.
-    fn finished<'a>(&'a mut self, before: &'a [Message]) -> Finished<'a> {
+    fn finished(&mut self, before: crate::cache::Key) -> Finished<'_> {
         let signed = self
             .parts
             .iter()

@@ -2,7 +2,7 @@
 //! Unit tests for `ai_router::router`, exercising the public API.
 
 use super::*;
-use ai_router::ir::{Message, Role};
+use ai_router::ir::{Message, Role, ToolDef};
 
 const EXAMPLE: &str = include_str!("../../../config.example.toml");
 const CYCLE_EXAMPLE: &str = include_str!("../../../config.cycle.example.toml");
@@ -272,6 +272,7 @@ async fn openai_and_mistral_tier_adapters_stream_from_their_native_dispatches() 
     for (backend, model) in [
         (BackendKind::Openai, "openai-model"),
         (BackendKind::Mistral, "mistral-model"),
+        (BackendKind::Openai, "z-ai/glm-flash-latest"),
     ] {
         let (base, server) = mock_http(vec![(200, "text/event-stream", response.into())]);
         let mut config = cfg();
@@ -286,14 +287,25 @@ async fn openai_and_mistral_tier_adapters_stream_from_their_native_dispatches() 
         cloud.api_key_env = None;
         cloud.models = vec![model.into()];
         let app = App::new(config).expect("test setup failed");
+        let conversation = Conversation {
+            tools: vec![ToolDef {
+                name: "test-tool".into(),
+                description: None,
+                parameters: None,
+            }],
+            ..Conversation::default()
+        };
         let started = app
             .walk(
                 vec![Step::Tier {
                     tier: Tier::Cloud,
                     models: Some(vec![model.into()]),
                 }],
-                &Conversation::default(),
-                &CallOpts::default(),
+                &conversation,
+                &CallOpts {
+                    with_tools: model.contains("glm-flash"),
+                    ..CallOpts::default()
+                },
             )
             .await
             .expect("the selected native adapter should start");
@@ -303,6 +315,11 @@ async fn openai_and_mistral_tier_adapters_stream_from_their_native_dispatches() 
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].0, "/v1/chat/completions");
         assert_eq!(requests[0].1["model"], model);
+        assert_eq!(
+            requests[0].1.get("tools").is_some(),
+            model.contains("glm-flash"),
+            "only the tool-capable GLM Flash request should include tools"
+        );
     }
 }
 

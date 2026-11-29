@@ -300,7 +300,7 @@ fn a_streamed_turn_with_thoughts_text_and_a_signed_call() {
         ]
     );
 
-    let f = st.finished(&[]);
+    let f = st.finished(Artifacts::prefix_key(&[]));
     assert_eq!(
         (f.text, f.cache_read, f.cache_written),
         ("Let me list.", 800, 0)
@@ -320,7 +320,7 @@ fn a_streamed_turn_with_thoughts_text_and_a_signed_call() {
 #[test]
 fn an_unsigned_turn_keeps_nothing_and_finish_reasons_map() {
     let (_, mut st) = run(&[chunk(json!([{"text": "hi"}]))]);
-    assert!(st.finished(&[]).blocks.is_none());
+    assert!(st.finished(Artifacts::prefix_key(&[])).blocks.is_none());
     for reason in [
         "STOP",
         "MAX_TOKENS",

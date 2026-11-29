@@ -29,8 +29,8 @@ pub struct Artifacts {
 
 /// What a finished provider turn leaves behind.
 pub struct Finished<'a> {
-    /// The conversation that was sent.
-    pub before: &'a [Message],
+    /// Fingerprint of the conversation that was sent.
+    pub before: Key,
     /// Router ids of the tool calls of the turn, in order.
     pub call_ids: &'a [String],
     pub text: &'a str,
@@ -50,10 +50,15 @@ impl Artifacts {
         }
     }
 
+    /// Fingerprint of the conversation prefix preceding a turn.
+    pub fn prefix_key(before: &[Message]) -> Key {
+        Key::of(&json!(before))
+    }
+
     /// A turn is its tool-call ids (router-issued, unique) or, without calls, its text.
     fn key<'a>(
         provider: &str,
-        before: &[Message],
+        before: Key,
         call_ids: impl Iterator<Item = &'a str>,
         text: &str,
     ) -> Key {
@@ -63,7 +68,8 @@ impl Artifacts {
         } else {
             json!(ids)
         };
-        Key::of(&json!(["artifact", provider, before, turn]))
+        let prefix = [(before.0 >> 64) as u64, before.0 as u64];
+        Key::of(&json!(["artifact", provider, prefix, turn]))
     }
 
     fn tokens(&self, provider: &str) -> &CacheTokens {
@@ -93,16 +99,26 @@ impl Artifacts {
     /// `conv` with the provider's own blocks on its assistant turns. Only a contiguous
     /// run of turns from the end gets them: the APIs accept older turns without their
     /// blocks, but not a turn without them between two turns with them.
-    pub fn attach(&self, provider: &str, mut out: Conversation) -> Conversation {
+    pub fn attach<'a>(
+        &self,
+        provider: &str,
+        conv: &'a Conversation,
+    ) -> std::borrow::Cow<'a, Conversation> {
+        let mut out = std::borrow::Cow::Borrowed(conv);
         for i in (0..out.messages.len()).rev() {
             let m = &out.messages[i];
             if m.role != Role::Assistant {
                 continue;
             }
             let ids = m.tool_calls.iter().map(|c| c.id.as_str());
-            let key = Artifacts::key(provider, &out.messages[..i], ids, &m.text);
+            let key = Artifacts::key(
+                provider,
+                Artifacts::prefix_key(&out.messages[..i]),
+                ids,
+                &m.text,
+            );
             match self.lru.get(key) {
-                Some(turn) => out.messages[i].artifact = Some(turn),
+                Some(turn) => out.to_mut().messages[i].artifact = Some(turn),
                 None => break,
             }
         }

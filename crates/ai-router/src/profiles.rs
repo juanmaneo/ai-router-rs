@@ -551,7 +551,7 @@ pub fn run(
 ) -> Piped {
     let final_target = Arc::new(Mutex::new(None));
     let summary = Arc::new(Mutex::new(Vec::new()));
-    let (ft, sm) = (final_target.clone(), summary.clone());
+    let (ft, sm) = (Arc::clone(&final_target), Arc::clone(&summary));
     let stream = async_stream::stream! {
         let mut conv = conv;
         let mut params = params;

@@ -42,12 +42,16 @@ fn roles(c: &Conversation) -> Vec<Role> {
 #[test]
 fn generic_is_identity() {
     let c = fixture();
-    assert_eq!(conversation_for(Dialect::Generic, &c), c);
+    assert!(std::ptr::eq(
+        conversation_for(Dialect::Generic, &c).as_ref(),
+        &c
+    ));
 }
 
 #[test]
 fn anthropic_alternates_and_keeps_tool_pairs() {
-    let c = conversation_for(Dialect::Anthropic, &fixture());
+    let input = fixture();
+    let c = conversation_for(Dialect::Anthropic, &input);
     let r = roles(&c);
     assert_eq!(r[0], Role::System);
     // user, assistant(call), tool, [orphan merged into user], assistant, user
@@ -102,7 +106,8 @@ fn anthropic_merges_consecutive_user_turns() {
 
 #[test]
 fn gemini_only_keeps_answered_tool_results() {
-    let c = conversation_for(Dialect::Gemini, &fixture());
+    let input = fixture();
+    let c = conversation_for(Dialect::Gemini, &input);
     let tools: Vec<_> = c.messages.iter().filter(|m| m.role == Role::Tool).collect();
     assert_eq!(tools.len(), 1);
     assert!(

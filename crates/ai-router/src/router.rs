@@ -54,15 +54,15 @@ pub enum Target {
 }
 
 impl Target {
-    pub fn breaker_key(&self) -> String {
+    pub fn breaker_key(&self) -> Cow<'_, str> {
         match self {
-            Target::Ollama { host, .. } => format!("ollama@{}", strip_scheme(host)),
-            Target::Compat { provider, .. } => provider.clone(),
+            Target::Ollama { host, .. } => Cow::Owned(format!("ollama@{}", strip_scheme(host))),
+            Target::Compat { provider, .. } => Cow::Borrowed(provider),
         }
     }
 
     pub fn backend_label(&self) -> String {
-        self.breaker_key()
+        self.breaker_key().into_owned()
     }
 
     pub fn tier_label(&self) -> &'static str {
@@ -477,7 +477,7 @@ pub struct App {
 struct OllamaHostTry<'a> {
     tier: Tier,
     host: &'a str,
-    wanted: &'a [String],
+    wanted: &'a [&'a str],
     discover_all: bool,
     breaker_was_open: bool,
 }
@@ -499,21 +499,21 @@ struct Endpoint<'a> {
 }
 
 /// A cloud call ready to be sent (and sent again for the one retry).
-enum Cloud {
+enum Cloud<'a> {
     Compat(Compat, Value),
     Openai(Openai, Value),
-    Anthropic(Anthropic, Conversation),
-    Gemini(Gemini, Conversation),
+    Anthropic(Anthropic, Cow<'a, Conversation>),
+    Gemini(Gemini, Cow<'a, Conversation>),
     Mistral(Mistral, Value),
 }
 
-impl Cloud {
+impl Cloud<'_> {
     async fn open(&self, model: &str, params: &Params) -> Result<EventStream, BackendError> {
         match self {
             Cloud::Compat(c, body) => c.chat_ref(body).await,
             Cloud::Openai(o, body) => o.chat_ref(body).await,
-            Cloud::Anthropic(a, conv) => a.chat(model, conv, params).await,
-            Cloud::Gemini(g, conv) => g.chat(model, conv, params).await,
+            Cloud::Anthropic(a, conv) => a.chat(model, conv.as_ref(), params).await,
+            Cloud::Gemini(g, conv) => g.chat(model, conv.as_ref(), params).await,
             Cloud::Mistral(m, body) => m.chat_ref(body).await,
         }
     }
@@ -713,7 +713,7 @@ impl App {
                 let models = if has_cycle_models || tier.models.is_empty() {
                     Arc::clone(&startup_models)
                 } else {
-                    Arc::from(tier.models.clone())
+                    Arc::from(tier.models.as_slice())
                 };
                 if let Some((_, existing)) = hosts.iter_mut().find(|(known, _)| known == host) {
                     if !models.is_empty() {
@@ -1218,19 +1218,20 @@ impl App {
             return vec![];
         }
         let requested = models
-            .map(<[String]>::to_vec)
-            .or_else(|| tc.map(|config| config.models.clone()))
-            .or_else(|| provider.map(|definition| definition.models.clone()))
+            .map(Cow::Borrowed)
+            .or_else(|| tc.map(|config| Cow::Borrowed(config.models.as_slice())))
+            .or_else(|| provider.map(|definition| Cow::Borrowed(definition.models.as_slice())))
             .unwrap_or_default();
         let discover_all_ollama = backend == BackendKind::Ollama && requested.is_empty();
-        let wanted: Vec<String> = requested
-            .into_iter()
+        let wanted: Vec<&str> = requested
+            .iter()
             .filter(|model| {
                 self.cfg.model_allowed_for(backend, model)
                     && compat_host
                         .as_deref()
                         .is_none_or(|host| self.cfg.compat_model_allowed(host, model))
             })
+            .map(String::as_str)
             .collect();
         match backend {
             BackendKind::Ollama => {
@@ -1285,7 +1286,7 @@ impl App {
         &self,
         tier: Tier,
         config: &TierConfig,
-        models: &[String],
+        models: &[&str],
         conv: &Conversation,
         opts: &CallOpts,
     ) -> Vec<(Option<Target>, Try)> {
@@ -1308,7 +1309,7 @@ impl App {
                 tier,
                 quota_fallback: false,
                 provider,
-                model: model.clone(),
+                model: (*model).to_owned(),
             };
             let result = self.try_target(&target, conv, opts).await;
             let stop_provider = matches!(
@@ -1443,7 +1444,7 @@ impl App {
             let t = Target::Ollama {
                 tier,
                 host: host.into(),
-                model: wanted.first().cloned().unwrap_or_default(),
+                model: wanted.first().copied().unwrap_or_default().to_owned(),
             };
             let left = self.health.open_for(&key).unwrap_or_default();
             return vec![(
@@ -1463,7 +1464,7 @@ impl App {
                 let t = Target::Ollama {
                     tier,
                     host: host.into(),
-                    model: wanted.first().cloned().unwrap_or_default(),
+                    model: wanted.first().copied().unwrap_or_default().to_owned(),
                 };
                 return vec![(
                     Some(t),
@@ -1499,7 +1500,7 @@ impl App {
             let t = Target::Ollama {
                 tier,
                 host: host.into(),
-                model: wanted.first().cloned().unwrap_or_default(),
+                model: wanted.first().copied().unwrap_or_default().to_owned(),
             };
             let why = if discover_all {
                 "no installed Ollama models are allowed by configuration".to_owned()
@@ -1793,12 +1794,18 @@ impl App {
                         unavailable: false,
                     };
                 }
-                let mut c2 = conv.clone();
-                if !needs_tools {
-                    c2.tools.clear();
-                }
-                profiles::add_model_style(&mut c2, model);
-                let artifacts = self.artifacts.clone();
+                let mut owned_conv;
+                let c2 = if !needs_tools || model.contains("glm-flash") {
+                    owned_conv = conv.clone();
+                    if !needs_tools {
+                        owned_conv.tools.clear();
+                    }
+                    profiles::add_model_style(&mut owned_conv, model);
+                    &owned_conv
+                } else {
+                    conv
+                };
+                let artifacts = Arc::clone(&self.artifacts);
                 let native = || NativeOpts {
                     effort: opts.effort.as_deref().or(ep.effort).map(str::to_owned),
                     thinking_level: ep.thinking_level.map(str::to_owned),
@@ -1808,7 +1815,7 @@ impl App {
                 let cloud = match ep.kind {
                     BackendKind::Openai => Cloud::Openai(
                         Openai::new(client, &ep.base_url, api_key),
-                        render::openai_body(ep.dialect, model, &c2, &opts.params, true),
+                        render::openai_body(ep.dialect, model, c2, &opts.params, true),
                     ),
                     BackendKind::Anthropic => Cloud::Anthropic(
                         Anthropic::new(client, &ep.base_url, api_key, native(), artifacts),
@@ -1820,11 +1827,11 @@ impl App {
                     ),
                     BackendKind::Mistral => Cloud::Mistral(
                         Mistral::new(client, &ep.base_url, api_key),
-                        render::openai_body(Dialect::Generic, model, &c2, &opts.params, true),
+                        render::openai_body(Dialect::Generic, model, c2, &opts.params, true),
                     ),
                     _ => Cloud::Compat(
                         Compat::new(client, &ep.base_url, Some(api_key), ep.dialect),
-                        render::openai_body(ep.dialect, model, &c2, &opts.params, true),
+                        render::openai_body(ep.dialect, model, c2, &opts.params, true),
                     ),
                 };
                 let first_timeout = self.first_event_timeout();
@@ -1860,7 +1867,7 @@ impl App {
             Ok((first, rest)) => {
                 self.health.success(&key);
                 let rest = match record {
-                    Some((cache, k)) => tee(cache.clone(), k, &first, rest),
+                    Some((cache, k)) => tee(Arc::clone(cache), k, &first, rest),
                     None => rest,
                 };
                 Try::Started(Started {
@@ -2438,7 +2445,7 @@ impl App {
                 })
                 .unwrap_or_else(|| "quota_fallback".to_owned()),
             Step::ProfileProvider { provider, .. } => provider.as_str().to_owned(),
-            Step::Pinned(target) => target.breaker_key(),
+            Step::Pinned(target) => target.breaker_key().into_owned(),
         }
     }
 
