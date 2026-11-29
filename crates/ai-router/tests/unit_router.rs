@@ -1523,6 +1523,28 @@ fn disabled_cycle_selectors_can_fall_back_to_enabled_ollama() {
 }
 
 #[test]
+fn ollama_startup_preload_uses_active_cycle_models_not_the_full_allowlist() {
+    let text = format!(
+        "{CYCLE_EXAMPLE}\n[[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"http://127.0.0.1:11434\"]\nmodels = [\"gemma4:26b\"]\n"
+    );
+    let mut config = Config::from_toml_str(&text).expect("test setup failed");
+    let ollama = provider_mut(&mut config, "ollama", BackendKind::Ollama, "");
+    ollama.models = ["lfm3:latest", "gemma4:26b"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    ollama.aliases.insert("lfm".into(), "lfm3:latest".into());
+    ollama.aliases.insert("gemm4".into(), "gemma4:26b".into());
+    config.global.cycling_models_order = ["ollama.lfm".into()].into();
+
+    let app = App::new(config).expect("test setup failed");
+    let hosts = app.ollama_startup_hosts();
+
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0].1, ["lfm3:latest"]);
+}
+
+#[test]
 fn interleaved_cycle_selectors_are_grouped_by_provider() {
     let mut config = Config::from_toml_str(CYCLE_EXAMPLE).expect("test setup failed");
     provider_mut(&mut config, "ollama", BackendKind::Ollama, "").enabled = false;

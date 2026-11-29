@@ -67,6 +67,18 @@ fn repeated_tool_call_loop_skips_non_assistant_and_resets_on_plain_replies() {
 }
 
 #[test]
+fn repeated_tool_call_loop_without_user_turn_is_false() {
+    let mut c = Conversation::default();
+    for id in ["rt_1", "rt_2"] {
+        let mut batch = Message::text(Role::Assistant, "");
+        batch.tool_calls.push(call(id));
+        c.messages.push(batch);
+        c.messages.push(Message::text(Role::Tool, "result"));
+    }
+    assert!(!c.has_repeated_tool_call_loop());
+}
+
+#[test]
 fn repeated_tool_call_loop_compares_malformed_arguments_verbatim() {
     let mut c = Conversation::default();
     c.messages.push(Message::text(Role::User, "inspect this"));

@@ -625,9 +625,26 @@ impl App {
         let provider = self.cfg.provider("ollama");
         let provider_hosts = provider.map(|p| p.hosts.as_slice()).unwrap_or_default();
         let provider_models = provider.map(|p| p.models.as_slice()).unwrap_or_default();
+        let cycle_models: Vec<String> = self
+            .cfg
+            .global
+            .cycling_models_order
+            .iter()
+            .filter_map(|selector| self.cfg.resolve_cycle_selector(selector))
+            .filter(|(definition, _)| {
+                definition.name == "ollama" && definition.backend == BackendKind::Ollama
+            })
+            .map(|(_, model)| model.into_owned())
+            .collect();
+        let has_cycle_models = !cycle_models.is_empty();
+        let startup_models = if has_cycle_models {
+            cycle_models
+        } else {
+            provider_models.to_vec()
+        };
         let mut hosts: Vec<(String, Vec<String>)> = provider_hosts
             .iter()
-            .map(|host| ((*host).clone(), provider_models.to_vec()))
+            .map(|host| ((*host).clone(), startup_models.clone()))
             .collect();
 
         for tier in self
@@ -642,7 +659,9 @@ impl App {
                 tier.hosts.as_slice()
             };
             for host in tier_hosts {
-                let models = if tier.models.is_empty() {
+                let models = if has_cycle_models {
+                    startup_models.clone()
+                } else if tier.models.is_empty() {
                     provider_models.to_vec()
                 } else {
                     tier.models.clone()
