@@ -843,10 +843,7 @@ async fn ollama_stops_after_an_unreachable_installed_model() {
             &HashSet::new(),
         )
         .await;
-    let models: Vec<_> = outcomes
-        .iter()
-        .filter_map(|(target, _)| target.as_ref().map(Target::model))
-        .collect();
+    let models: Vec<_> = outcomes.iter().map(|(target, _)| target.model()).collect();
     assert_eq!(models, ["alpha:latest"]);
     assert!(matches!(
         outcomes.first().map(|(_, outcome)| outcome),
@@ -2228,12 +2225,7 @@ fn pinned_steps_are_described() {
 
 #[test]
 fn an_empty_record_is_not_an_answer() {
-    let t = Target::Ollama {
-        tier: Tier::Local,
-        host: "http://h".into(),
-        model: "m".into(),
-    };
-    assert!(replay(&t, vec![]).is_none());
+    assert!(replay(vec![]).is_none());
 }
 
 #[tokio::test]
@@ -2922,7 +2914,7 @@ async fn compat_image_gate_and_ollama_catalog_empty_candidates_are_covered() {
         )
         .await;
     assert!(
-        matches!(result.as_slice(), [(Some(_), Try::Skip { why, unavailable: true })] if why.contains("no installed Ollama models"))
+        matches!(result.as_slice(), [(_, Try::Skip { why, unavailable: true })] if why.contains("no installed Ollama models"))
     );
     assert_eq!(server.join().expect("mock server thread").len(), 1);
 }
@@ -3174,7 +3166,10 @@ async fn unchanged_catalog_skips_warmup_and_configured_warmup_loads_model() {
     provider.models = vec![model.to_owned()];
     config.router.ollama_catalog_refresh_seconds = 0;
     let app = App::new(config).expect("test setup failed");
-    let host_config = vec![(host.clone(), Arc::<[String]>::from(vec![model.to_owned()]))];
+    let host_config = vec![(
+        Cow::Borrowed(host.as_str()),
+        Arc::<[String]>::from(vec![model.to_owned()]),
+    )];
     app.refresh_ollama_catalog(&host)
         .await
         .expect("initial refresh");

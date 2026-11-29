@@ -417,8 +417,15 @@ impl RouteFailure {
     }
 }
 
+struct StartedResponse {
+    first: Event,
+    rest: EventStream,
+    skipped: Vec<String>,
+    cached: bool,
+}
+
 enum Try {
-    Started(Started),
+    Started(StartedResponse),
     /// Not attempted. `unavailable` distinguishes skipped work from a backend error.
     Skip {
         why: String,
@@ -669,7 +676,7 @@ impl App {
         }
     }
 
-    fn ollama_startup_hosts(&self) -> Vec<(String, Arc<[String]>)> {
+    fn ollama_startup_hosts(&self) -> Vec<(Cow<'_, str>, Arc<[String]>)> {
         if !self.cfg.provider_enabled("ollama") {
             return Vec::new();
         }
@@ -693,9 +700,9 @@ impl App {
         } else {
             provider_models.to_vec().into()
         };
-        let mut hosts: Vec<(String, Arc<[String]>)> = provider_hosts
+        let mut hosts: Vec<(Cow<'_, str>, Arc<[String]>)> = provider_hosts
             .iter()
-            .map(|host| ((*host).clone(), Arc::clone(&startup_models)))
+            .map(|host| (Cow::Borrowed(host.as_str()), Arc::clone(&startup_models)))
             .collect();
 
         for tier in self
@@ -715,19 +722,22 @@ impl App {
                 } else {
                     Arc::from(tier.models.as_slice())
                 };
-                if let Some((_, existing)) = hosts.iter_mut().find(|(known, _)| known == host) {
+                if let Some((_, existing)) = hosts
+                    .iter_mut()
+                    .find(|(known, _)| known.as_ref() == host.as_str())
+                {
                     if !models.is_empty() {
                         *existing = models;
                     }
                 } else {
-                    hosts.push((host.clone(), models));
+                    hosts.push((Cow::Borrowed(host.as_str()), models));
                 }
             }
         }
         hosts
     }
 
-    async fn refresh_ollama_hosts(&self, hosts: &[(String, Arc<[String]>)], startup: bool) {
+    async fn refresh_ollama_hosts(&self, hosts: &[(Cow<'_, str>, Arc<[String]>)], startup: bool) {
         for (host, configured_models) in hosts {
             match self.refresh_ollama_catalog(host).await {
                 Ok((installed, changed)) => {
@@ -956,10 +966,10 @@ impl App {
                 _ => conv,
             };
             let is_openrouter_step = matches!(step, Step::OpenRouter { .. });
-            let tries: Vec<(Option<Target>, Try)> = match step {
+            let tries: Vec<(Target, Try)> = match step {
                 Step::Pinned(t) => {
                     let result = self.try_target(&t, use_conv, opts).await;
-                    vec![(Some(t), result)]
+                    vec![(t, result)]
                 }
                 Step::Tier { tier, models } => {
                     self.try_tier(
@@ -1000,7 +1010,7 @@ impl App {
                             unavailable: true,
                         }
                     };
-                    vec![(Some(target), result)]
+                    vec![(target, result)]
                 }
                 Step::OpenRouter { model } => {
                     let allowed = self.cfg.openrouter_enabled()
@@ -1020,7 +1030,7 @@ impl App {
                             unavailable: true,
                         }
                     };
-                    vec![(Some(target), result)]
+                    vec![(target, result)]
                 }
                 Step::Provider { name, model } => {
                     let Some(definition) = self.cfg.provider(&name) else {
@@ -1040,7 +1050,7 @@ impl App {
                             unavailable: true,
                         }
                     };
-                    vec![(Some(target), result)]
+                    vec![(target, result)]
                 }
                 Step::QuotaFallback { model } => {
                     if !fallback_allowed {
@@ -1079,7 +1089,7 @@ impl App {
                             unavailable: true,
                         }
                     };
-                    vec![(Some(t), result)]
+                    vec![(t, result)]
                 }
                 Step::ProfileProvider { provider, model } => {
                     let Some((endpoint, label)) = self.profile_endpoint(provider) else {
@@ -1111,22 +1121,23 @@ impl App {
                             unavailable: true,
                         }
                     };
-                    vec![(Some(target), result)]
+                    vec![(target, result)]
                 }
             };
             let mut mark_provider_unavailable = false;
             for (target, outcome) in tries {
-                let label = target
-                    .as_ref()
-                    .map(|t| format!("{} {}", t.backend_label(), t.model()))
-                    .unwrap_or_default();
+                let label = format!("{} {}", target.backend_label(), target.model());
                 // OpenRouter failures do not unlock the legacy quota-fallback path.
-                let fallback_source = !is_openrouter_step
-                    && target
-                        .as_ref()
-                        .is_some_and(Target::is_cloud_fallback_source);
+                let fallback_source = !is_openrouter_step && target.is_cloud_fallback_source();
                 match outcome {
-                    Try::Started(mut started) => {
+                    Try::Started(response) => {
+                        let mut started = Started {
+                            target,
+                            first: response.first,
+                            rest: response.rest,
+                            skipped: response.skipped,
+                            cached: response.cached,
+                        };
                         if skip_unavailable_provider || retry_on_output_limit {
                             let output_limited = matches!(
                                 &started.first,
@@ -1193,7 +1204,7 @@ impl App {
         conv: &Conversation,
         opts: &CallOpts,
         initially_open_ollama: &HashSet<String>,
-    ) -> Vec<(Option<Target>, Try)> {
+    ) -> Vec<(Target, Try)> {
         let tc = self.cfg.tier(tier);
         let provider = (tier == Tier::Local)
             .then(|| self.cfg.provider("ollama"))
@@ -1290,7 +1301,7 @@ impl App {
         models: &[&str],
         conv: &Conversation,
         opts: &CallOpts,
-    ) -> Vec<(Option<Target>, Try)> {
+    ) -> Vec<(Target, Try)> {
         let provider_name = provider_label(
             config.backend,
             config.dialect,
@@ -1322,7 +1333,7 @@ impl App {
                     }
                     | Try::Failed(BackendError::Unreachable(_) | BackendError::Timeout(_))
             );
-            outcomes.push((Some(target), result));
+            outcomes.push((target, result));
             if stop_provider {
                 break;
             }
@@ -1421,7 +1432,7 @@ impl App {
         request: OllamaHostTry<'_>,
         conv: &Conversation,
         opts: &CallOpts,
-    ) -> Vec<(Option<Target>, Try)> {
+    ) -> Vec<(Target, Try)> {
         let OllamaHostTry {
             tier,
             host,
@@ -1437,7 +1448,7 @@ impl App {
                 model: ollama::normalize_model(m),
             };
             if let Some(hit) = self.cached_try(&t, conv, opts) {
-                return vec![(Some(t), hit)];
+                return vec![(t, hit)];
             }
         }
         let key = format!("ollama@{}", strip_scheme(host));
@@ -1449,7 +1460,7 @@ impl App {
             };
             let left = self.health.open_for(&key).unwrap_or_default();
             return vec![(
-                Some(t),
+                t,
                 Try::Skip {
                     why: format!("circuit open for {}s", left.as_secs()),
                     unavailable: true,
@@ -1468,7 +1479,7 @@ impl App {
                     model: wanted.first().copied().unwrap_or_default().to_owned(),
                 };
                 return vec![(
-                    Some(t),
+                    t,
                     Try::Skip {
                         why: error.to_string(),
                         unavailable: true,
@@ -1509,7 +1520,7 @@ impl App {
                 format!("none of {wanted:?} is pulled on this host")
             };
             return vec![(
-                Some(t),
+                t,
                 Try::Skip {
                     why,
                     unavailable: true,
@@ -1533,7 +1544,7 @@ impl App {
                     }
                     | Try::Failed(BackendError::Unreachable(_) | BackendError::Timeout(_))
             );
-            outcomes.push((Some(t), r));
+            outcomes.push((t, r));
             if stop_host {
                 break;
             }
@@ -1588,7 +1599,7 @@ impl App {
     /// health check runs first: a cached answer is served even when `t` is down.
     fn cached_try(&self, t: &Target, conv: &Conversation, opts: &CallOpts) -> Option<Try> {
         let (cache, key) = self.chat_key(t, conv, opts)?;
-        replay(t, cache.get(key)?)
+        replay(cache.get(key)?)
     }
 
     /// The cache first, then the target itself.
@@ -1699,7 +1710,7 @@ impl App {
                         Duration::from_secs,
                     );
                 let r = start(timeout, is_answer, ollama.chat(conv, &chat)).await;
-                self.finish_try(t, r, self.cfg.router.breaker_failures, record)
+                self.finish_try(&key, model, r, self.cfg.router.breaker_failures, record)
             }
             Target::Compat {
                 tier,
@@ -1851,28 +1862,27 @@ impl App {
                         retry_after.unwrap_or_else(|| Duration::from_secs(self.quota_cooldown()));
                     self.health.mark_quota(cd, &e.to_string());
                 }
-                self.finish_try(t, r, 1, record)
+                self.finish_try(&key, model, r, 1, record)
             }
         }
     }
 
     fn finish_try(
         &self,
-        t: &Target,
+        key: &str,
+        model: &str,
         r: Result<(Event, EventStream), BackendError>,
         threshold: u32,
         record: Option<(&Arc<ResponseCache>, Key)>,
     ) -> Try {
-        let key = t.breaker_key();
         match r {
             Ok((first, rest)) => {
-                self.health.success(&key);
+                self.health.success(key);
                 let rest = match record {
                     Some((cache, k)) => tee(Arc::clone(cache), k, &first, rest),
                     None => rest,
                 };
-                Try::Started(Started {
-                    target: t.clone(),
+                Try::Started(StartedResponse {
                     first,
                     rest,
                     skipped: vec![],
@@ -1880,11 +1890,8 @@ impl App {
                 })
             }
             Err(e) => {
-                info!(
-                    "attempt failed: backend={key} model={} error={e}",
-                    t.model()
-                );
-                self.health.failure(&key, &e, threshold);
+                info!("attempt failed: backend={key} model={model} error={e}");
+                self.health.failure(key, &e, threshold);
                 Try::Failed(e)
             }
         }
@@ -2199,18 +2206,25 @@ impl App {
                     let models_were_explicit = models.is_some();
                     let models_were_explicitly_empty = models.as_ref().is_some_and(Vec::is_empty);
                     let mut candidates = models
-                        .or_else(|| config.map(|config| config.models.clone()))
-                        .or_else(|| provider.map(|provider| provider.models.clone()))
+                        .map(Cow::Owned)
+                        .or_else(|| config.map(|config| Cow::Borrowed(config.models.as_slice())))
+                        .or_else(|| {
+                            provider.map(|provider| Cow::Borrowed(provider.models.as_slice()))
+                        })
                         .unwrap_or_default();
                     if candidates.is_empty()
                         && let Target::Ollama { host, .. } = active
                         && let Ok(installed) = self.ollama_tags(host).await
                     {
-                        candidates = installed
-                            .iter()
-                            .filter(|model| self.cfg.model_allowed_for(BackendKind::Ollama, model))
-                            .cloned()
-                            .collect();
+                        candidates = Cow::Owned(
+                            installed
+                                .iter()
+                                .filter(|model| {
+                                    self.cfg.model_allowed_for(BackendKind::Ollama, model)
+                                })
+                                .cloned()
+                                .collect(),
+                        );
                     }
                     let active_model = active.model();
                     let model_position = candidates.iter().position(|model| match active {
@@ -2223,14 +2237,23 @@ impl App {
                         let models = if models_were_explicitly_empty {
                             Some(Vec::new())
                         } else {
-                            models_were_explicit.then_some(candidates)
+                            models_were_explicit.then(|| candidates.into_owned())
                         };
                         prefix.push(Step::Tier { tier, models });
                         continue;
                     };
-                    let mut candidate_models = candidates.into_iter();
-                    let earlier: Vec<_> = candidate_models.by_ref().take(position).collect();
-                    let remaining: Vec<_> = candidate_models.skip(1).collect();
+                    let (earlier, remaining): (Vec<String>, Vec<String>) = match candidates {
+                        Cow::Owned(candidates) => {
+                            let mut candidate_models = candidates.into_iter();
+                            let earlier = candidate_models.by_ref().take(position).collect();
+                            let remaining = candidate_models.skip(1).collect();
+                            (earlier, remaining)
+                        }
+                        Cow::Borrowed(candidates) => (
+                            candidates[..position].to_vec(),
+                            candidates[position + 1..].to_vec(),
+                        ),
+                    };
                     if !earlier.is_empty() {
                         prefix.push(Step::Tier {
                             tier,
@@ -2706,7 +2729,7 @@ fn provider_label(kind: BackendKind, dialect: Dialect, base_url: &str) -> String
 
 /// A stored answer as a started call. Tool calls get fresh router ids, so two threads
 /// never share one. `None` for an empty record.
-fn replay(t: &Target, events: Vec<Event>) -> Option<Try> {
+fn replay(events: Vec<Event>) -> Option<Try> {
     let mut events = events.into_iter().map(|e| match e {
         Event::ToolCall(c) => Event::ToolCall(ToolCall {
             id: new_tool_call_id(),
@@ -2716,8 +2739,7 @@ fn replay(t: &Target, events: Vec<Event>) -> Option<Try> {
     });
     let first = events.next()?;
     let rest: Vec<Result<Event, BackendError>> = events.map(Ok).collect();
-    Some(Try::Started(Started {
-        target: t.clone(),
+    Some(Try::Started(StartedResponse {
         first,
         rest: Box::pin(futures_util::stream::iter(rest)),
         skipped: vec![],
