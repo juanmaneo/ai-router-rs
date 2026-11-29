@@ -587,8 +587,9 @@ pub fn run(
                 match started {
                     Ok(s) => {
                         lock(&sm).push(format!("{label}: {}", s.who()));
-                        *lock(&ft) = Some(s.target.clone());
-                        yield Ok(Event::Progress(target_attribution(&s.target)));
+                        let attribution = target_attribution(&s.target);
+                        *lock(&ft) = Some(s.target);
+                        yield Ok(Event::Progress(attribution));
                         yield Ok(s.first);
                         let mut rest = s.rest;
                         loop {
@@ -611,12 +612,14 @@ pub fn run(
                     }
                     Err(f) if stage.on_error == OnError::Skip && !previous.trim().is_empty() => {
                         lock(&sm).push(format!("{label}: unavailable; returning previous stage output ({f})"));
-                        *lock(&ft) = previous_target.clone();
-                        if let Some(target) = previous_target.as_ref() {
-                            yield Ok(Event::Progress(target_attribution(target)));
+                        let target = previous_target.take();
+                        let attribution = target.as_ref().map(target_attribution);
+                        *lock(&ft) = target;
+                        if let Some(attribution) = attribution {
+                            yield Ok(Event::Progress(attribution));
                         }
                         yield Ok(Event::Progress("  unavailable; returning previous stage output\n".into()));
-                        yield Ok(Event::Text(previous.clone()));
+                        yield Ok(Event::Text(std::mem::take(&mut previous)));
                         yield Ok(Event::Done(FinishReason::Stop));
                     }
                     Err(f) => yield Err(BackendError::Stream(format!("{label} failed: {f}"))),
@@ -627,7 +630,7 @@ pub fn run(
             let attempt = tokio::time::timeout(stage_timeout, async {
                 let s = app.walk(stage_steps(stage, &app.cfg), &sconv, &opts).await.map_err(|f| BackendError::Stream(f.message()))?;
                 let who = s.who();
-                let target = s.target.clone();
+                let target = s.target;
                 collect_text(s.rest, s.first).await.map(|t| (t, who, target))
             })
             .await;
@@ -643,7 +646,7 @@ pub fn run(
             match result {
                 Ok((text, who, target)) => {
                     let note = format!("{label}: {who}, {}, {} chars", fmt_secs(begun.elapsed()), text.chars().count());
-                    lock(&sm).push(note.clone());
+                    lock(&sm).push(note);
                     yield Ok(Event::Progress(format!("  done in {}\n", fmt_secs(begun.elapsed()))));
                     previous = text;
                     previous_target = Some(target);
