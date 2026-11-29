@@ -259,7 +259,7 @@ pub struct Piped {
 fn stage_conversation(
     cfg: &Config,
     stage: &StageConfig,
-    conv: &Conversation,
+    conv: &mut Conversation,
     previous: &str,
     language: &str,
     is_last: bool,
@@ -268,7 +268,11 @@ fn stage_conversation(
         stage.prompt.as_str(),
         prompts::PASSTHROUGH | prompts::CITATION
     ) {
-        return conv.clone();
+        return if is_last {
+            std::mem::take(conv)
+        } else {
+            conv.clone()
+        };
     }
     let template = cfg.prompt_template(&stage.prompt).unwrap_or_default();
     let request = if matches!(stage.input, InputMode::Previous) {
@@ -294,7 +298,7 @@ fn stage_conversation(
         tools: vec![],
     };
     if is_last && stage.tools {
-        c.tools = conv.tools.clone();
+        c.tools = std::mem::take(&mut conv.tools);
     }
     c
 }
@@ -549,6 +553,8 @@ pub fn run(
     let summary = Arc::new(Mutex::new(Vec::new()));
     let (ft, sm) = (final_target.clone(), summary.clone());
     let stream = async_stream::stream! {
+        let mut conv = conv;
+        let mut params = params;
         let n = profile.stages.len();
         let lang_name = language.unwrap_or("the language of the request");
         let mut previous = String::new();
@@ -559,9 +565,15 @@ pub fn run(
             if n > 1 || !last {
                 yield Ok(Event::Progress(format!("▸ {label}\n")));
             }
-            let sconv = stage_conversation(&app.cfg, stage, &conv, &previous, lang_name, last);
+            let sconv = stage_conversation(&app.cfg, stage, &mut conv, &previous, lang_name, last);
+            let mut stage_params = if last {
+                std::mem::take(&mut params)
+            } else {
+                params.clone()
+            };
+            stage_params.temperature = stage.temperature.or(stage_params.temperature);
             let opts = CallOpts {
-                params: Params { temperature: stage.temperature.or(params.temperature), ..params.clone() },
+                params: stage_params,
                 num_ctx: stage.num_ctx,
                 keep_alive: stage.keep_alive.clone(),
                 effort: stage.effort.clone(),

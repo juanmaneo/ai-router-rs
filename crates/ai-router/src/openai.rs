@@ -55,12 +55,15 @@ pub struct Params {
 }
 
 impl ChatRequest {
-    pub fn params(&self) -> Params {
-        let stop = match &self.stop {
-            Some(Value::String(s)) => vec![s.clone()],
-            Some(Value::Array(a)) => a
-                .iter()
-                .filter_map(|v| v.as_str().map(str::to_owned))
+    pub fn take_params(&mut self) -> Params {
+        let stop = match self.stop.take() {
+            Some(Value::String(stop)) => vec![stop],
+            Some(Value::Array(values)) => values
+                .into_iter()
+                .filter_map(|value| match value {
+                    Value::String(stop) => Some(stop),
+                    _ => None,
+                })
                 .collect(),
             _ => vec![],
         };
@@ -69,7 +72,7 @@ impl ChatRequest {
             temperature: self.temperature,
             top_p: self.top_p,
             stop,
-            tool_choice: self.tool_choice.clone(),
+            tool_choice: self.tool_choice.take(),
             parallel_tool_calls: self.parallel_tool_calls,
         }
     }
@@ -113,14 +116,16 @@ const DROPPED_ASSISTANT_FIELDS: &[&str] = &[
 /// - Tool results whose call is unknown are kept as text, so no provider
 ///   sees a dangling `tool_call_id`.
 /// - Empty assistant messages (common after a thinking-only turn) vanish.
-pub fn ingest(messages: &[Value], tools: Option<&[Value]>) -> (Conversation, Dropped) {
+pub fn ingest(messages: Vec<Value>, tools: Option<Vec<Value>>) -> (Conversation, Dropped) {
     let mut dropped = Dropped::default();
     let mut id_map: HashMap<String, String> = HashMap::new();
     let mut known_calls: HashSet<String> = HashSet::new();
     let mut conv = Conversation::default();
 
-    for raw in messages {
-        let Some(obj) = raw.as_object() else { continue };
+    for mut raw in messages {
+        let Some(obj) = raw.as_object_mut() else {
+            continue;
+        };
         let role = match obj.get("role").and_then(Value::as_str) {
             Some("system") | Some("developer") => Role::System,
             Some("user") => Role::User,
@@ -128,7 +133,7 @@ pub fn ingest(messages: &[Value], tools: Option<&[Value]>) -> (Conversation, Dro
             Some("tool") => Role::Tool,
             _ => continue,
         };
-        let (text, images) = content_to_parts(obj.get("content"));
+        let (text, images) = content_to_parts(obj.remove("content"));
         let mut msg = Message {
             role,
             text,
@@ -145,28 +150,34 @@ pub fn ingest(messages: &[Value], tools: Option<&[Value]>) -> (Conversation, Dro
                         dropped.fields.push((*f).to_owned());
                     }
                 }
-                if let Some(calls) = obj.get("tool_calls").and_then(Value::as_array) {
-                    for c in calls {
-                        let f = c.get("function");
-                        let name = f
-                            .and_then(|f| f.get("name"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_owned();
-                        if name.is_empty() {
+                if let Some(calls) = obj.get_mut("tool_calls").and_then(Value::as_array_mut) {
+                    for call in calls {
+                        let Value::Object(mut call) = std::mem::take(call) else {
                             continue;
-                        }
-                        let arguments = match f.and_then(|f| f.get("arguments")) {
-                            Some(Value::String(s)) => s.clone(),
-                            Some(v) if !v.is_null() => v.to_string(),
+                        };
+                        let foreign = match call.remove("id") {
+                            Some(Value::String(id)) => id,
+                            _ => String::new(),
+                        };
+                        let mut function = match call.remove("function") {
+                            Some(Value::Object(function)) => function,
+                            Some(_) => continue,
+                            None => call,
+                        };
+                        let name = match function.remove("name") {
+                            Some(Value::String(name)) if !name.is_empty() => name,
+                            _ => continue,
+                        };
+                        let arguments = match function.remove("arguments") {
+                            Some(Value::String(arguments)) => arguments,
+                            Some(value) if !value.is_null() => value.to_string(),
                             _ => "{}".to_owned(),
                         };
-                        if f.and_then(|f| f.get("thought_signature")).is_some() {
+                        if function.contains_key("thought_signature") {
                             dropped
                                 .fields
                                 .push("tool_calls.function.thought_signature".into());
                         }
-                        let foreign = c.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
                         let id = if foreign.starts_with("rt_") {
                             foreign
                         } else {
@@ -192,13 +203,13 @@ pub fn ingest(messages: &[Value], tools: Option<&[Value]>) -> (Conversation, Dro
             }
             Role::Tool => {
                 let foreign = obj
-                    .get("tool_call_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let id = id_map
-                    .get(foreign)
-                    .cloned()
-                    .unwrap_or_else(|| foreign.to_owned());
+                    .remove("tool_call_id")
+                    .and_then(|id| match id {
+                        Value::String(id) => Some(id),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                let id = id_map.get(&foreign).cloned().unwrap_or(foreign);
                 if known_calls.contains(&id) {
                     msg.tool_call_id = Some(id);
                 } else {
@@ -213,18 +224,27 @@ pub fn ingest(messages: &[Value], tools: Option<&[Value]>) -> (Conversation, Dro
     }
 
     if let Some(tools) = tools {
-        for t in tools {
-            let f = t.get("function").unwrap_or(t);
-            let Some(name) = f.get("name").and_then(Value::as_str) else {
+        for tool in tools {
+            let Value::Object(mut tool) = tool else {
                 continue;
             };
+            let mut function = match tool.remove("function") {
+                Some(Value::Object(function)) => function,
+                Some(_) => continue,
+                None => tool,
+            };
+            let Some(Value::String(name)) = function.remove("name") else {
+                continue;
+            };
+            let description = match function.remove("description") {
+                Some(Value::String(description)) => Some(description),
+                _ => None,
+            };
+            let parameters = function.remove("parameters");
             conv.tools.push(ToolDef {
-                name: name.to_owned(),
-                description: f
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                parameters: f.get("parameters").cloned(),
+                name,
+                description,
+                parameters,
             });
         }
     }
@@ -233,26 +253,30 @@ pub fn ingest(messages: &[Value], tools: Option<&[Value]>) -> (Conversation, Dro
     (conv, dropped)
 }
 
-fn content_to_parts(content: Option<&Value>) -> (String, Vec<Image>) {
+fn content_to_parts(content: Option<Value>) -> (String, Vec<Image>) {
     match content {
-        Some(Value::String(s)) => (s.clone(), vec![]),
+        Some(Value::String(text)) => (text, vec![]),
         Some(Value::Array(parts)) => {
             let mut texts = Vec::new();
             let mut images = Vec::new();
-            for p in parts {
-                match p.get("type").and_then(Value::as_str) {
-                    Some("text") => {
-                        if let Some(t) = p.get("text").and_then(Value::as_str) {
-                            texts.push(t.to_owned());
+            for part in parts {
+                let Value::Object(mut part) = part else {
+                    continue;
+                };
+                let Some(Value::String(kind)) = part.remove("type") else {
+                    continue;
+                };
+                match kind.as_str() {
+                    "text" => {
+                        if let Some(Value::String(text)) = part.remove("text") {
+                            texts.push(text);
                         }
                     }
-                    Some("image_url") => {
-                        if let Some(u) = p
-                            .get("image_url")
-                            .and_then(|i| i.get("url"))
-                            .and_then(Value::as_str)
+                    "image_url" => {
+                        if let Some(Value::Object(mut image_url)) = part.remove("image_url")
+                            && let Some(Value::String(url)) = image_url.remove("url")
                         {
-                            images.push(Image { url: u.to_owned() });
+                            images.push(Image { url });
                         }
                     }
                     _ => {}

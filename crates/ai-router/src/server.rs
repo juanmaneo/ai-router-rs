@@ -457,19 +457,19 @@ fn apply_request_style(conv: &mut crate::ir::Conversation, model: &str) {
 // ------------------------------------------------------------------- chat
 
 async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiError> {
-    let req: ChatRequest = serde_json::from_slice(&body)
+    let mut req: ChatRequest = serde_json::from_slice(&body)
         .map_err(|e| ApiError::bad_request(format!("invalid request body: {e}")))?;
     if req.messages.is_empty() {
         return Err(ApiError::bad_request("`messages` must not be empty"));
     }
-    let (mut conv, dropped) = openai::ingest(&req.messages, req.tools.as_deref());
+    let params = req.take_params();
+    let (mut conv, dropped) = openai::ingest(req.messages, req.tools);
     if !dropped.is_empty() {
         debug!("sanitized the history: dropped {dropped:?}");
     }
     if conv.messages.is_empty() {
         return Err(ApiError::bad_request("no usable messages after sanitizing"));
     }
-    let params = req.params();
     let requested = req.model;
     let thread_key = conv.thread_key();
     apply_request_style(&mut conv, &requested);

@@ -28,8 +28,8 @@ pub fn messy_history() -> Vec<Value> {
 #[test]
 fn ingest_sanitizes_everything_model_bound() {
     let (conv, dropped) = ingest(
-        &messy_history(),
-        Some(&[
+        messy_history(),
+        Some(vec![
             json!({"type":"function","function":{"name":"read_file","parameters":{"type":"object"}}}),
         ]),
     );
@@ -92,7 +92,7 @@ fn router_ids_are_kept_so_the_mapping_is_stable_across_turns() {
         json!({"role": "assistant", "tool_calls": [{"id": "rt_abc", "type": "function", "function": {"name": "f", "arguments": "{}"}}]}),
         json!({"role": "tool", "tool_call_id": "rt_abc", "content": "r"}),
     ];
-    let (conv, dropped) = ingest(&msgs, None);
+    let (conv, dropped) = ingest(msgs, None);
     assert_eq!(conv.messages[1].tool_calls[0].id, "rt_abc");
     assert_eq!(conv.messages[2].tool_call_id.as_deref(), Some("rt_abc"));
     assert_eq!(dropped.remapped_tool_ids, 0);
@@ -104,18 +104,18 @@ fn non_string_arguments_are_serialized() {
     let msgs = vec![
         json!({"role": "assistant", "tool_calls": [{"id": "1", "function": {"name": "f", "arguments": {"a": 1}}}]}),
     ];
-    let (conv, _) = ingest(&msgs, None);
+    let (conv, _) = ingest(msgs, None);
     assert_eq!(conv.messages[0].tool_calls[0].arguments, r#"{"a":1}"#);
 }
 
 #[test]
 fn params_merge_max_tokens_variants_and_stop() {
-    let r: ChatRequest = serde_json::from_value(json!({
+    let mut r: ChatRequest = serde_json::from_value(json!({
         "model": "auto", "messages": [], "max_tokens": 10, "max_completion_tokens": 20,
         "stop": ["a", "b"], "prompt_cache_key": "zed-thread"
     }))
     .expect("test setup failed");
-    let p = r.params();
+    let p = r.take_params();
     assert_eq!(p.max_tokens, Some(20));
     assert_eq!(p.stop, ["a", "b"]);
     assert!(r.extra.contains_key("prompt_cache_key"));
@@ -299,12 +299,45 @@ fn a_non_streamed_tool_call_has_null_content_and_no_text() {
 
 #[test]
 fn the_stop_sequence_may_be_one_string_or_a_list() {
-    let one: ChatRequest =
+    let mut one: ChatRequest =
         serde_json::from_value(json!({"model": "m", "stop": "END"})).expect("test setup failed");
-    assert_eq!(one.params().stop, ["END"]);
-    let many: ChatRequest = serde_json::from_value(json!({"model": "m", "stop": ["A", 3, "B"]}))
-        .expect("test setup failed");
-    assert_eq!(many.params().stop, ["A", "B"]);
+    assert_eq!(one.take_params().stop, ["END"]);
+    let mut many: ChatRequest =
+        serde_json::from_value(json!({"model": "m", "stop": ["A", 3, "B"]}))
+            .expect("test setup failed");
+    assert_eq!(many.take_params().stop, ["A", "B"]);
+}
+
+#[test]
+fn ingest_skips_malformed_calls_tools_and_content_parts() {
+    let messages = vec![
+        json!({"role": "assistant", "tool_calls": [
+            "not an object",
+            {"function": null},
+            {"name": "flat_call", "arguments": "{}"}
+        ]}),
+        json!({"role": "tool", "tool_call_id": 42, "content": "orphan"}),
+        json!({"role": "user", "content": [
+            true,
+            {},
+            {"type": 42}
+        ]}),
+    ];
+    let tools = [
+        json!("not an object"),
+        json!({"function": false}),
+        json!({"name": "flat_tool", "parameters": {"type": "object"}}),
+    ];
+    let (conv, dropped) = ingest(messages, Some(tools.to_vec()));
+
+    assert_eq!(conv.messages[0].tool_calls.len(), 1);
+    assert_eq!(conv.messages[0].tool_calls[0].name, "flat_call");
+    assert_eq!(conv.messages[1].role, Role::User);
+    assert!(conv.messages[1].text.contains("orphan"));
+    assert_eq!(conv.messages[2].text, "");
+    assert_eq!(conv.tools.len(), 1);
+    assert_eq!(conv.tools[0].name, "flat_tool");
+    assert_eq!(dropped.orphan_tool_results, 1);
 }
 
 #[test]
@@ -324,7 +357,7 @@ fn ingest_skips_what_it_cannot_read_and_keeps_the_rest() {
         json!({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}),
     ];
     let tools = [json!({"type": "function", "function": {"description": "no name"}})];
-    let (conv, _) = ingest(&messages, Some(&tools));
+    let (conv, _) = ingest(messages, Some(tools.to_vec()));
 
     assert!(conv.tools.is_empty(), "a tool without a name is dropped");
     let roles: Vec<Role> = conv.messages.iter().map(|m| m.role).collect();
@@ -360,11 +393,13 @@ fn edge_shapes_of_tool_calls_and_images_render_as_expected() {
     // a call with no id from the client gets a fresh router id
     let messages = vec![
         json!({"role": "assistant", "content": "checking", "tool_calls": [
-            {"type": "function", "function": {"name": "ls", "arguments": "{}"}}
+            {"type": "function", "function": {"name": "ls", "arguments": "{}"}},
+            {"id": "flat-id", "name": "flat_ls", "arguments": "{}"}
         ]}),
     ];
-    let (conv, _) = ingest(&messages, None);
+    let (conv, _) = ingest(messages, None);
     assert!(conv.messages[0].tool_calls[0].id.starts_with("rt_"));
+    assert_eq!(conv.messages[0].tool_calls[1].name, "flat_ls");
 
     // an image without text renders as image parts only
     let mut images = Conversation::default();

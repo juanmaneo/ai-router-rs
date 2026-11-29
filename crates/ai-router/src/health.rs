@@ -6,12 +6,14 @@
 use crate::backends::BackendError;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_COOLDOWN: Duration = Duration::from_secs(600);
 
-#[derive(Debug, Clone)]
+type TagsResult = Result<Arc<[String]>, String>;
+
+#[derive(Debug)]
 struct Breaker {
     failures: u32,
     open_until: Option<Instant>,
@@ -30,8 +32,8 @@ pub struct BreakerView {
 #[derive(Default)]
 struct Inner {
     breakers: HashMap<String, Breaker>,
-    tags: HashMap<String, (Instant, Result<Vec<String>, String>)>,
-    caps: HashMap<(String, String), Vec<String>>,
+    tags: HashMap<String, (Instant, TagsResult)>,
+    caps: HashMap<String, HashMap<String, Vec<String>>>,
     net: HashMap<String, (Instant, bool)>,
     quota_until: Option<Instant>,
     quota_reason: Option<String>,
@@ -124,35 +126,36 @@ impl Health {
 
     // ------------------------------------------------------------ Ollama cache
 
-    pub fn cached_tags(&self, host: &str) -> Option<Result<Vec<String>, String>> {
+    pub fn cached_tags(&self, host: &str) -> Option<TagsResult> {
         let g = self.lock();
         let (at, r) = g.tags.get(host)?;
         (at.elapsed() < self.ttl).then(|| r.clone())
     }
 
-    pub fn store_tags(&self, host: &str, r: Result<Vec<String>, String>) {
+    pub fn store_tags(&self, host: &str, r: TagsResult) {
         self.lock()
             .tags
             .insert(host.to_owned(), (Instant::now(), r));
     }
 
-    pub fn cached_caps(&self, host: &str, model: &str) -> Option<Vec<String>> {
+    pub fn cached_cap(&self, host: &str, model: &str, cap: &str) -> Option<bool> {
         self.lock()
             .caps
-            .get(&(host.to_owned(), model.to_owned()))
-            .cloned()
+            .get(host)?
+            .get(model)
+            .map(|caps| caps.iter().any(|cached| cached == cap))
     }
 
     pub fn store_caps(&self, host: &str, model: &str, caps: Vec<String>) {
         self.lock()
             .caps
-            .insert((host.to_owned(), model.to_owned()), caps);
+            .entry(host.to_owned())
+            .or_default()
+            .insert(model.to_owned(), caps);
     }
 
     pub fn clear_caps_for_host(&self, host: &str) {
-        self.lock()
-            .caps
-            .retain(|(cached_host, _), _| cached_host != host);
+        self.lock().caps.remove(host);
     }
 
     // ------------------------------------------------------------ network probe

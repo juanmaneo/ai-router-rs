@@ -381,7 +381,7 @@ async fn tier_provider_host_and_whitelist_gates_return_no_candidates() {
     let app =
         App::new(ollama_config(host, r#"["blocked"]"#, None, false)).expect("test setup failed");
     app.health
-        .store_tags(host, Ok(vec!["installed:latest".into()]));
+        .store_tags(host, Ok(Arc::from(["installed:latest".into()])));
     let outcomes = app
         .try_tier(
             Tier::Local,
@@ -1148,13 +1148,14 @@ fn unconfigured_tiers_are_left_out() {
 #[test]
 fn provider_only_ollama_definition_routes_hosts_and_models() {
     let mut config = Config::from_toml_str(CYCLE_EXAMPLE).expect("test setup failed");
-    config
+    let ollama = config
         .provider
         .definition
         .iter_mut()
         .find(|provider| provider.name == "ollama")
-        .expect("test setup failed")
-        .enabled = true;
+        .expect("test setup failed");
+    ollama.enabled = true;
+    ollama.models.clear();
     assert!(config.tier(Tier::Local).is_none());
     assert!(
         auto_chain(&config, Tier::Local, Restrict::LanOnly).contains(&Step::Tier {
@@ -1383,12 +1384,15 @@ fn configured_cycle_order_resolves_aliases_and_weights_provider_start() {
     let conv = Conversation::default();
 
     let expected_ollama_first = [
-        ("ollama", "all-installed"),
+        ("ollama", "lfm3:latest"),
+        ("ollama", "nemotron-3.5-lightning:30b-a3b"),
+        ("ollama", "gemma4:26b"),
         ("openrouter", "openrouter/free"),
         ("openrouter", "openai/gpt-6-luna"),
         ("openrouter", "anthropic/claude-haiku-5.5"),
         ("openrouter", "google/gemini-4-hydrogen"),
         ("openrouter", "mistralai/mistral-large-4-0"),
+        ("openrouter", "openrouter/auto-code"),
     ];
     let expected_openrouter_first = [
         ("openrouter", "openrouter/free"),
@@ -1396,7 +1400,10 @@ fn configured_cycle_order_resolves_aliases_and_weights_provider_start() {
         ("openrouter", "anthropic/claude-haiku-5.5"),
         ("openrouter", "google/gemini-4-hydrogen"),
         ("openrouter", "mistralai/mistral-large-4-0"),
-        ("ollama", "all-installed"),
+        ("openrouter", "openrouter/auto-code"),
+        ("ollama", "lfm3:latest"),
+        ("ollama", "nemotron-3.5-lightning:30b-a3b"),
+        ("ollama", "gemma4:26b"),
     ];
 
     for expected_order in [
@@ -1411,8 +1418,15 @@ fn configured_cycle_order_resolves_aliases_and_weights_provider_start() {
             .map(|step| match step {
                 Step::Tier {
                     tier: Tier::Local,
-                    models: None,
-                } => ("ollama", "all-installed"),
+                    models: Some(models),
+                } => {
+                    assert_eq!(
+                        models.len(),
+                        1,
+                        "each configured Ollama selector is a single-model step"
+                    );
+                    ("ollama", models[0].as_str())
+                }
                 Step::OpenRouter { model } => ("openrouter", model.as_str()),
                 other => panic!("unexpected cycle step: {other:?}"),
             })
@@ -2295,7 +2309,7 @@ async fn ollama_tags_can_be_restored_from_the_persistent_catalog() -> Result<(),
     let app = App::new(c).map_err(|e| e.to_string())?;
     let names = app.ollama_tags("http://catalog-host").await?;
     let _ = std::fs::remove_file(path);
-    if names != ["catalog-model:latest"] {
+    if names.as_ref() != ["catalog-model:latest"] {
         return Err(format!("unexpected catalog names: {names:?}"));
     }
     Ok(())
@@ -2338,7 +2352,7 @@ async fn startup_refreshes_and_persists_ollama_catalog() -> Result<(), String> {
         .join()
         .map_err(|_| "mock Ollama server thread failed".to_owned())?;
     let _ = std::fs::remove_file(path);
-    if names != ["catalog-model:latest"] {
+    if names.as_ref() != ["catalog-model:latest"] {
         return Err(format!("unexpected startup catalog: {names:?}"));
     }
     if requests.len() != 3 {

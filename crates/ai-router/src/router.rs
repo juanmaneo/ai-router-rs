@@ -620,12 +620,12 @@ impl App {
     }
 
     /// Ollama model names from the short-lived health cache or persistent catalog.
-    pub async fn ollama_tags(&self, host: &str) -> Result<Vec<String>, String> {
+    pub async fn ollama_tags(&self, host: &str) -> Result<Arc<[String]>, String> {
         if let Some(r) = self.health.cached_tags(host) {
             return r;
         }
         if let Some(names) = self.ollama_catalog.cached_names(host) {
-            self.health.store_tags(host, Ok(names.clone()));
+            self.health.store_tags(host, Ok(Arc::clone(&names)));
             return Ok(names);
         }
         self.refresh_ollama_catalog(host)
@@ -633,7 +633,7 @@ impl App {
             .map(|(names, _)| names)
     }
 
-    async fn refresh_ollama_catalog(&self, host: &str) -> Result<(Vec<String>, bool), String> {
+    async fn refresh_ollama_catalog(&self, host: &str) -> Result<(Arc<[String]>, bool), String> {
         let models = self
             .ollama(host)
             .model_catalog()
@@ -643,7 +643,7 @@ impl App {
         if changed {
             self.health.clear_caps_for_host(host);
         }
-        self.health.store_tags(host, Ok(names.clone()));
+        self.health.store_tags(host, Ok(Arc::clone(&names)));
         Ok((names, changed))
     }
 
@@ -742,7 +742,7 @@ impl App {
                     );
                     self.warm_first_ollama_model(host, configured_models, &installed)
                         .await;
-                    for model in &installed {
+                    for model in installed.iter() {
                         let _ = self.ollama_has_capability(host, model, "tools").await;
                     }
                 }
@@ -812,8 +812,8 @@ impl App {
     /// Whether Ollama reports `cap` (`tools`, `thinking`, ...) for `model` on
     /// `host`. Cached per model; unknown (the probe failed) = no.
     pub async fn ollama_has_capability(&self, host: &str, model: &str, cap: &str) -> bool {
-        if let Some(caps) = self.health.cached_caps(host, model) {
-            return caps.iter().any(|c| c == cap);
+        if let Some(supported) = self.health.cached_cap(host, model, cap) {
+            return supported;
         }
         match self.ollama(host).capabilities(model).await {
             Ok(caps) => {
@@ -1478,8 +1478,8 @@ impl App {
             .map(|model| ollama::normalize_model(model))
             .collect();
         let candidates: Vec<String> = if discover_all {
-            tags.into_iter()
-                .map(|model| ollama::normalize_model(&model))
+            tags.iter()
+                .map(|model| ollama::normalize_model(model))
                 .collect()
         } else {
             wanted
@@ -2165,8 +2165,9 @@ impl App {
                     && let Ok(installed) = self.ollama_tags(host).await
                 {
                     candidates = installed
-                        .into_iter()
+                        .iter()
                         .filter(|model| self.cfg.model_allowed_for(BackendKind::Ollama, model))
+                        .cloned()
                         .collect();
                 }
                 let active_model = active.model();

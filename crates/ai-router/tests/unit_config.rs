@@ -36,21 +36,26 @@ fn cycle_example_enables_ollama_and_openrouter_with_alias_order() {
         config.provider("ollama").expect("test setup failed").hosts,
         ["http://127.0.0.1:11434"]
     );
-    assert!(
-        config
-            .provider("ollama")
-            .expect("test setup failed")
-            .models
-            .is_empty()
+    assert_eq!(
+        config.provider("ollama").expect("test setup failed").models,
+        [
+            "lfm3:latest",
+            "nemotron-3.5-lightning:30b-a3b",
+            "gemma4:26b"
+        ]
     );
     assert_eq!(
         config.global.cycling_models_order,
         [
             "openrouter.free",
+            "ollama.lfm",
+            "ollama.nemotron",
+            "ollama.gemma",
             "openrouter.luna",
             "openrouter.haiku",
             "openrouter.hydrogen",
-            "openrouter.le-chonk"
+            "openrouter.le-chonk",
+            "openrouter.auto"
         ]
     );
     assert_eq!(
@@ -70,11 +75,11 @@ fn cycle_example_enables_ollama_and_openrouter_with_alias_order() {
             .models,
         [
             "openrouter/free",
-            "~z-ai/glm-flash-latest",
             "openai/gpt-6-luna",
             "anthropic/claude-haiku-5.5",
             "google/gemini-4-hydrogen",
-            "mistralai/mistral-large-4-0"
+            "mistralai/mistral-large-4-0",
+            "openrouter/auto-code"
         ]
     );
     assert_eq!(
@@ -1076,12 +1081,16 @@ fn profile_stage_inline_settings_cannot_mix_with_explicit_stages() {
 #[test]
 fn an_ollama_backend_under_another_name_is_not_routable() {
     let config = Config::from_toml_str(CYCLE_EXAMPLE).expect("test setup failed");
-    let renamed = CYCLE_EXAMPLE.replace("name = \"ollama\"", "name = \"local-ollama\"");
+    let renamed = CYCLE_EXAMPLE
+        .replace("name = \"ollama\"", "name = \"local-ollama\"")
+        .replace("    \"ollama.lfm\",\n", "")
+        .replace("    \"ollama.nemotron\",\n", "")
+        .replace("    \"ollama.gemma\",\n", "");
     let renamed = Config::from_toml_str(&renamed).expect("test setup failed");
-    assert!(config.resolve_cycle_selector("ollama.gemm4").is_some());
+    assert!(config.resolve_cycle_selector("ollama.gemma").is_some());
     assert!(
         renamed
-            .resolve_cycle_selector("local-ollama.gemma4")
+            .resolve_cycle_selector("local-ollama.gemma")
             .is_none()
     );
 }

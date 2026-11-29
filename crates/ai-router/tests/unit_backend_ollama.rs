@@ -460,6 +460,28 @@ fn history_with_unparseable_arguments_and_unknown_results_still_renders() {
 }
 
 #[test]
+fn stream_parser_skips_malformed_calls_and_accepts_flat_calls() {
+    let mut state = StreamState::default();
+    let events = parse_line(
+        r#"{"message":{"tool_calls":["not an object",{"function":"invalid"},{"name":"flat_call","arguments":"{}"}]},"done":false}"#,
+        &mut state,
+    )
+    .expect("malformed tool calls are ignored and a flat call is accepted");
+    let calls: Vec<&ToolCall> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::ToolCall(call) => Some(call),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(calls.len(), 1, "only the valid flat call should be emitted");
+    assert_eq!(calls[0].name, "flat_call");
+    assert_eq!(calls[0].arguments, "{}");
+    assert!(state.saw_tool_call);
+}
+
+#[test]
 fn stream_lines_are_read_leniently_and_errors_are_kept() {
     let mut st = StreamState::default();
     assert!(

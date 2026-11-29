@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OllamaModelInfo {
@@ -18,7 +18,25 @@ pub struct OllamaModelInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct HostCatalog {
     snapshot: Vec<OllamaModelInfo>,
-    ranked: Vec<String>,
+    #[serde(
+        serialize_with = "serialize_arc_slice",
+        deserialize_with = "deserialize_arc_slice"
+    )]
+    ranked: Arc<[String]>,
+}
+
+fn serialize_arc_slice<S>(values: &Arc<[String]>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    values.as_ref().serialize(serializer)
+}
+
+fn deserialize_arc_slice<'de, D>(deserializer: D) -> Result<Arc<[String]>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Vec::<String>::deserialize(deserializer).map(Arc::from)
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -60,16 +78,16 @@ impl OllamaCatalog {
         }
     }
 
-    pub fn cached_names(&self, host: &str) -> Option<Vec<String>> {
+    pub fn cached_names(&self, host: &str) -> Option<Arc<[String]>> {
         crate::sync::lock(&self.file)
             .hosts
             .get(host)
-            .map(|catalog| catalog.ranked.clone())
+            .map(|catalog| Arc::clone(&catalog.ranked))
     }
 
     /// Reuses the saved order while the installed model snapshot is unchanged.
     /// A changed name, digest, or size produces a new size-ascending ranking.
-    pub fn update(&self, host: &str, models: Vec<OllamaModelInfo>) -> (Vec<String>, bool) {
+    pub fn update(&self, host: &str, models: Vec<OllamaModelInfo>) -> (Arc<[String]>, bool) {
         let mut snapshot = models;
         snapshot.sort_by(|a, b| a.name.cmp(&b.name));
 
@@ -77,7 +95,7 @@ impl OllamaCatalog {
         if let Some(cached) = file.hosts.get(host)
             && cached.snapshot == snapshot
         {
-            return (cached.ranked.clone(), false);
+            return (Arc::clone(&cached.ranked), false);
         }
 
         let mut ranked: Vec<&OllamaModelInfo> = snapshot.iter().collect();
@@ -89,12 +107,12 @@ impl OllamaCatalog {
                 .then_with(|| a.size.cmp(&b.size))
                 .then_with(|| a.name.cmp(&b.name))
         });
-        let ranked: Vec<String> = ranked.into_iter().map(|model| model.name.clone()).collect();
+        let ranked: Arc<[String]> = ranked.into_iter().map(|model| model.name.clone()).collect();
         file.hosts.insert(
             host.to_owned(),
             HostCatalog {
                 snapshot,
-                ranked: ranked.clone(),
+                ranked: Arc::clone(&ranked),
             },
         );
         if let Err(error) = self.persist(&file) {

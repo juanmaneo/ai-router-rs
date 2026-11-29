@@ -53,12 +53,15 @@ fn persists_smallest_first_ranking_until_model_snapshot_changes() {
             model("small:latest", "small-digest", 5),
         ],
     );
-    assert_eq!(ranked, ["small:latest", "large:latest"]);
+    assert_eq!(ranked.as_ref(), ["small:latest", "large:latest"]);
     assert!(changed);
 
     drop(cache);
     let cache = OllamaCatalog::open(path.clone());
-    assert_eq!(cache.cached_names("http://ollama"), Some(ranked.clone()));
+    assert_eq!(
+        cache.cached_names("http://ollama"),
+        Some(Arc::clone(&ranked))
+    );
     let (same_order, changed) = cache.update(
         "http://ollama",
         vec![
@@ -77,7 +80,10 @@ fn persists_smallest_first_ranking_until_model_snapshot_changes() {
             model("medium:latest", "medium-digest", 10),
         ],
     );
-    assert_eq!(updated, ["small:latest", "medium:latest", "large:latest"]);
+    assert_eq!(
+        updated.as_ref(),
+        ["small:latest", "medium:latest", "large:latest"]
+    );
     assert!(changed);
     let _ = std::fs::remove_file(path);
 }
@@ -105,11 +111,11 @@ fn a_catalog_that_cannot_be_written_still_ranks_in_memory() -> std::io::Result<(
     std::fs::write(&blocker, b"file")?;
     let cache = OllamaCatalog::open(blocker.join("models.json"));
     let (ranked, changed) = cache.update("host", vec![model("a:latest", "d", 1)]);
-    assert_eq!(ranked, ["a:latest"]);
+    assert_eq!(ranked.as_ref(), ["a:latest"]);
     assert!(changed);
     assert_eq!(
         cache.cached_names("host"),
-        Some(vec!["a:latest".to_owned()])
+        Some(Arc::from(["a:latest".to_owned()]))
     );
     std::fs::remove_dir_all(&dir)
 }
@@ -125,7 +131,7 @@ fn a_catalog_whose_temporary_file_cannot_be_written_still_ranks_in_memory() -> s
     std::fs::create_dir_all(path.with_extension("json.tmp"))?;
     let cache = OllamaCatalog::open(path.clone());
     let (ranked, changed) = cache.update("host", vec![model("a:latest", "d", 1)]);
-    assert_eq!(ranked, ["a:latest"]);
+    assert_eq!(ranked.as_ref(), ["a:latest"]);
     assert!(changed);
     assert!(!path.exists());
     std::fs::remove_dir_all(&dir)
@@ -135,7 +141,7 @@ fn a_catalog_whose_temporary_file_cannot_be_written_still_ranks_in_memory() -> s
 fn a_catalog_path_without_a_parent_is_kept_in_memory() {
     let cache = OllamaCatalog::open(PathBuf::new());
     let (ranked, changed) = cache.update("host", vec![model("a:latest", "d", 1)]);
-    assert_eq!(ranked, ["a:latest"]);
+    assert_eq!(ranked.as_ref(), ["a:latest"]);
     assert!(changed);
 }
 

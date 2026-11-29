@@ -166,13 +166,13 @@ pub fn request_body(conv: &Conversation, params: &Params, opts: &NativeOpts) -> 
     if !shaped.tools.is_empty() {
         let declarations: Vec<Value> = shaped
             .tools
-            .iter()
+            .into_iter()
             .map(|t| {
                 let mut d = json!({
                     "name": t.name,
-                    "parametersJsonSchema": t.parameters.clone().unwrap_or_else(|| json!({"type": "object"})),
+                    "parametersJsonSchema": t.parameters.unwrap_or_else(|| json!({"type": "object"})),
                 });
-                if let Some(desc) = &t.description {
+                if let Some(desc) = t.description {
                     d["description"] = json!(desc);
                 }
                 d
@@ -306,16 +306,21 @@ impl State {
 
     /// The finished turn. Its parts are kept only when they carry a signature: without
     /// one the plain rendering is the same.
-    fn finished<'a>(&'a self, before: &'a [Message]) -> Finished<'a> {
+    fn finished<'a>(&'a mut self, before: &'a [Message]) -> Finished<'a> {
         let signed = self
             .parts
             .iter()
             .any(|p| p.get("thoughtSignature").is_some());
+        let blocks = if signed {
+            Some(std::mem::take(&mut self.parts))
+        } else {
+            None
+        };
         Finished {
             before,
             call_ids: &self.call_ids,
             text: &self.text,
-            blocks: signed.then(|| self.parts.clone()),
+            blocks,
             cache_read: self.cached_tokens,
             cache_written: 0,
         }

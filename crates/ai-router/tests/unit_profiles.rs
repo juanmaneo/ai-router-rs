@@ -251,11 +251,18 @@ fn stage_prompt_rendering_respects_input_mode() {
         .iter()
         .find(|p| p.name == "code")
         .expect("test setup failed");
-    let conversation = conv("make a parser");
-    let draft = stage_conversation(&c, &code.stages[0], &conversation, "", "rust", false);
+    let mut conversation = conv("make a parser");
+    let draft = stage_conversation(&c, &code.stages[0], &mut conversation, "", "rust", false);
     assert!(draft.messages[0].text.contains("make a parser"));
     assert!(draft.tools.is_empty());
-    let refine = stage_conversation(&c, &code.stages[1], &conversation, "PREV", "rust", false);
+    let refine = stage_conversation(
+        &c,
+        &code.stages[1],
+        &mut conversation,
+        "PREV",
+        "rust",
+        false,
+    );
     assert!(
         refine.messages[0].text.contains("make a parser")
             && refine.messages[0].text.contains("PREV")
@@ -263,7 +270,7 @@ fn stage_prompt_rendering_respects_input_mode() {
     let mut cleanup_stage = code.stages[1].clone();
     cleanup_stage.input = InputMode::Previous;
     cleanup_stage.prompt = "cleanup".into();
-    let cleanup = stage_conversation(&c, &cleanup_stage, &conversation, "PREV", "rust", false);
+    let cleanup = stage_conversation(&c, &cleanup_stage, &mut conversation, "PREV", "rust", false);
     assert!(
         cleanup.messages[0].text.contains("PREV")
             && !cleanup.messages[0].text.contains("make a parser")
@@ -288,7 +295,7 @@ fn router_style_instructions_survive_profile_prompt_rendering() {
     conversation
         .messages
         .insert(2, Message::text(Role::System, RUST_ERROR_HANDLING_PROMPT));
-    let stage = stage_conversation(&c, &code.stages[0], &conversation, "", "rust", false);
+    let stage = stage_conversation(&c, &code.stages[0], &mut conversation, "", "rust", false);
     assert_eq!(stage.messages[0].role, Role::System);
     assert_eq!(stage.messages[0].text, AUTO_STYLE_PROMPT);
     assert_eq!(stage.messages[1].role, Role::System);
@@ -322,24 +329,56 @@ fn only_the_last_stage_gets_tools_and_passthrough_keeps_the_conversation() {
         description: None,
         parameters: None,
     });
-    let s = stage_conversation(&c, &chat.stages[0], &conversation, "", "unknown", true);
+    let mut passthrough_last = conversation.clone();
+    let s = stage_conversation(
+        &c,
+        &chat.stages[0],
+        &mut passthrough_last,
+        "",
+        "unknown",
+        true,
+    );
     assert_eq!(s, conversation);
+    assert_eq!(passthrough_last, Conversation::default());
+
+    let mut passthrough_intermediate = conversation.clone();
+    let intermediate = stage_conversation(
+        &c,
+        &chat.stages[0],
+        &mut passthrough_intermediate,
+        "",
+        "unknown",
+        false,
+    );
+    assert_eq!(intermediate, conversation);
+    assert_eq!(passthrough_intermediate, conversation);
+
     let code = c
         .profiles
         .iter()
         .find(|p| p.name == "code")
         .expect("test setup failed");
-    let mid = stage_conversation(&c, &code.stages[0], &conversation, "p", "rust", false);
+    let mut intermediate_conversation = conversation.clone();
+    let mid = stage_conversation(
+        &c,
+        &code.stages[0],
+        &mut intermediate_conversation,
+        "p",
+        "rust",
+        false,
+    );
     assert!(mid.tools.is_empty());
+    let mut final_conversation = conversation.clone();
     let end = stage_conversation(
         &c,
         code.stages.last().expect("test setup failed"),
-        &conversation,
+        &mut final_conversation,
         "p",
         "rust",
         true,
     );
     assert_eq!(end.tools.len(), 1);
+    assert!(final_conversation.tools.is_empty());
 }
 
 #[test]

@@ -148,8 +148,23 @@ fn cached_answers_expire_with_their_ttl() {
     let no_cache = Health::new(Duration::from_secs(30), Duration::ZERO, Duration::ZERO);
     no_cache.store_net("host", true);
     assert_eq!(no_cache.cached_net("host"), None);
-    no_cache.store_tags("host", Ok(vec!["m".into()]));
+    no_cache.store_tags("host", Ok(std::sync::Arc::from(["m".into()])));
     assert_eq!(no_cache.cached_tags("host"), None);
+}
+
+#[test]
+fn capability_cache_checks_a_single_capability_and_clears_by_host() {
+    let h = h();
+    h.store_caps("host", "model", vec!["tools".into(), "thinking".into()]);
+    h.store_caps("other", "model", vec!["images".into()]);
+
+    assert_eq!(h.cached_cap("host", "model", "tools"), Some(true));
+    assert_eq!(h.cached_cap("host", "model", "images"), Some(false));
+    assert_eq!(h.cached_cap("host", "missing", "tools"), None);
+
+    h.clear_caps_for_host("host");
+    assert_eq!(h.cached_cap("host", "model", "tools"), None);
+    assert_eq!(h.cached_cap("other", "model", "images"), Some(true));
 }
 
 #[test]

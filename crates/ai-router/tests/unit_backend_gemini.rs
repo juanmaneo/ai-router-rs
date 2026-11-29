@@ -258,7 +258,7 @@ fn chunk(parts: Value) -> Value {
 
 #[test]
 fn a_streamed_turn_with_thoughts_text_and_a_signed_call() {
-    let (events, st) = run(&[
+    let (events, mut st) = run(&[
         chunk(json!([{"text": "Thinking ", "thought": true}])),
         chunk(json!([{"text": "hard.", "thought": true}])),
         chunk(json!([{"text": "Let me "}, {"text": "list."}])),
@@ -319,7 +319,7 @@ fn a_streamed_turn_with_thoughts_text_and_a_signed_call() {
 
 #[test]
 fn an_unsigned_turn_keeps_nothing_and_finish_reasons_map() {
-    let (_, st) = run(&[chunk(json!([{"text": "hi"}]))]);
+    let (_, mut st) = run(&[chunk(json!([{"text": "hi"}]))]);
     assert!(st.finished(&[]).blocks.is_none());
     for reason in [
         "STOP",

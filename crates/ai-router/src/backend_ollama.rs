@@ -388,7 +388,7 @@ pub fn parse_line(line: &str, st: &mut StreamState) -> Result<Vec<Event>, Backen
     if line.is_empty() {
         return Ok(vec![]);
     }
-    let v: Value = serde_json::from_str(line)
+    let mut v: Value = serde_json::from_str(line)
         .map_err(|e| BackendError::Stream(format!("bad NDJSON line: {e}")))?;
     if let Some(e) = v.get("error") {
         return Err(BackendError::Stream(
@@ -398,7 +398,7 @@ pub fn parse_line(line: &str, st: &mut StreamState) -> Result<Vec<Event>, Backen
         ));
     }
     let mut out = Vec::new();
-    if let Some(msg) = v.get("message") {
+    if let Some(msg) = v.get_mut("message") {
         if let Some(t) = msg
             .get("thinking")
             .and_then(Value::as_str)
@@ -413,21 +413,28 @@ pub fn parse_line(line: &str, st: &mut StreamState) -> Result<Vec<Event>, Backen
         {
             out.extend(st.think.push(t));
         }
-        if let Some(calls) = msg.get("tool_calls").and_then(Value::as_array) {
-            for c in calls {
-                let f = c.get("function").unwrap_or(c);
-                let Some(name) = f.get("name").and_then(Value::as_str) else {
+        if let Some(calls) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) {
+            for call in calls {
+                let Value::Object(mut call) = std::mem::take(call) else {
                     continue;
                 };
-                let arguments = match f.get("arguments") {
-                    Some(Value::String(s)) => s.clone(),
-                    Some(a) if !a.is_null() => a.to_string(),
+                let mut function = match call.remove("function") {
+                    Some(Value::Object(function)) => function,
+                    Some(_) => continue,
+                    None => call,
+                };
+                let Some(Value::String(name)) = function.remove("name") else {
+                    continue;
+                };
+                let arguments = match function.remove("arguments") {
+                    Some(Value::String(arguments)) => arguments,
+                    Some(value) if !value.is_null() => value.to_string(),
                     _ => "{}".into(),
                 };
                 st.saw_tool_call = true;
                 out.push(Event::ToolCall(ToolCall {
                     id: new_tool_call_id(),
-                    name: name.to_owned(),
+                    name,
                     arguments,
                 }));
             }
