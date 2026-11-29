@@ -1541,7 +1541,8 @@ fn ollama_startup_preload_uses_active_cycle_models_not_the_full_allowlist() {
     let hosts = app.ollama_startup_hosts();
 
     assert_eq!(hosts.len(), 1);
-    assert_eq!(hosts[0].1, ["lfm3:latest"]);
+    assert_eq!(hosts[0].1.len(), 1);
+    assert_eq!(hosts[0].1[0], "lfm3:latest");
 }
 
 #[test]

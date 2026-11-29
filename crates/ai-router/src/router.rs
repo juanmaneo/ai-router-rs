@@ -618,7 +618,7 @@ impl App {
         }
     }
 
-    fn ollama_startup_hosts(&self) -> Vec<(String, Vec<String>)> {
+    fn ollama_startup_hosts(&self) -> Vec<(String, Arc<[String]>)> {
         if !self.cfg.provider_enabled("ollama") {
             return Vec::new();
         }
@@ -637,14 +637,14 @@ impl App {
             .map(|(_, model)| model.into_owned())
             .collect();
         let has_cycle_models = !cycle_models.is_empty();
-        let startup_models = if has_cycle_models {
-            cycle_models
+        let startup_models: Arc<[String]> = if has_cycle_models {
+            cycle_models.into()
         } else {
-            provider_models.to_vec()
+            provider_models.to_vec().into()
         };
-        let mut hosts: Vec<(String, Vec<String>)> = provider_hosts
+        let mut hosts: Vec<(String, Arc<[String]>)> = provider_hosts
             .iter()
-            .map(|host| ((*host).clone(), startup_models.clone()))
+            .map(|host| ((*host).clone(), Arc::clone(&startup_models)))
             .collect();
 
         for tier in self
@@ -659,12 +659,10 @@ impl App {
                 tier.hosts.as_slice()
             };
             for host in tier_hosts {
-                let models = if has_cycle_models {
-                    startup_models.clone()
-                } else if tier.models.is_empty() {
-                    provider_models.to_vec()
+                let models = if has_cycle_models || tier.models.is_empty() {
+                    Arc::clone(&startup_models)
                 } else {
-                    tier.models.clone()
+                    Arc::from(tier.models.clone())
                 };
                 if let Some((_, existing)) = hosts.iter_mut().find(|(known, _)| known == host) {
                     if !models.is_empty() {
@@ -678,7 +676,7 @@ impl App {
         hosts
     }
 
-    async fn refresh_ollama_hosts(&self, hosts: &[(String, Vec<String>)], startup: bool) {
+    async fn refresh_ollama_hosts(&self, hosts: &[(String, Arc<[String]>)], startup: bool) {
         for (host, configured_models) in hosts {
             match self.refresh_ollama_catalog(host).await {
                 Ok((installed, changed)) => {
@@ -712,19 +710,21 @@ impl App {
             .iter()
             .map(|model| ollama::normalize_model(model))
             .collect();
-        let candidates: Vec<String> = if configured_models.is_empty() {
-            installed.to_vec()
+        let model = if configured_models.is_empty() {
+            installed
+                .iter()
+                .map(|model| ollama::normalize_model(model))
+                .find(|model| self.cfg.model_allowed_for(BackendKind::Ollama, model))
         } else {
             configured_models
                 .iter()
                 .map(|model| ollama::normalize_model(model))
-                .filter(|model| installed_set.contains(model))
-                .collect()
+                .find(|model| {
+                    installed_set.contains(model)
+                        && self.cfg.model_allowed_for(BackendKind::Ollama, model)
+                })
         };
-        let Some(model) = candidates
-            .into_iter()
-            .find(|model| self.cfg.model_allowed_for(BackendKind::Ollama, model))
-        else {
+        let Some(model) = model else {
             debug!("no allowed installed Ollama model to preload on {host}");
             return;
         };
