@@ -306,7 +306,7 @@ fn stage_conversation(
 /// A stage starts with its configured provider or legacy tier. With
 /// `on_error = "fallback"`, it may continue through configured provider alternatives;
 /// tier-only stages also try the remaining models and configured tiers.
-fn stage_steps(stage: &StageConfig, cfg: &Config) -> Vec<Step> {
+pub(crate) fn stage_steps(stage: &StageConfig, cfg: &Config) -> Vec<Step> {
     if let Some(provider) = stage.provider {
         let mut steps = vec![Step::ProfileProvider {
             provider,
@@ -538,6 +538,14 @@ async fn estimated_stage_timeout(app: &App, stage: &StageConfig, conv: &Conversa
 /// Runs a profile. The returned stream first emits progress as `Reasoning`
 /// events, runs the intermediate stages internally, then streams the last
 /// stage as normal content.
+pub(crate) fn matches_target(app: &App, profile: &ProfileConfig, target: &Target) -> bool {
+    profile.stages.iter().any(|stage| {
+        stage_steps(stage, &app.cfg)
+            .iter()
+            .any(|step| app.step_matches_target(step, target))
+    })
+}
+
 pub fn run(
     app: Arc<App>,
     profile: ProfileConfig,

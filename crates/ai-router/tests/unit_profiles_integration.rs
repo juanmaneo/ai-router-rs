@@ -29,6 +29,137 @@ tasks = ["codegen"]
 "#;
 
 #[tokio::test]
+async fn a_profile_is_retried_when_auto_recovers_on_its_stage_model() {
+    let local = spawn_ollama(&["draft-m"], &["draft-m"]).await;
+    let toml = format!(
+        r#"
+[router]
+log_decisions = ""
+breaker_failures = 5
+first_event_timeout_seconds = 20
+
+[router.timeout_estimator]
+enabled = false
+
+[[tiers]]
+name = "local"
+backend = "ollama"
+hosts = ["{}"]
+models = ["draft-m"]
+num_ctx = 32768
+
+[[profiles]]
+name = "rust"
+languages = ["rust"]
+tasks = ["codegen"]
+
+  [[profiles.stages]]
+  name = "draft"
+  tier = "local"
+  model = "draft-m"
+  prompt = "draft"
+"#,
+        local.url
+    );
+    let h = start(&toml).await;
+    local.set(|behavior| {
+        behavior.model_error_sequences.insert(
+            "draft-m:latest".into(),
+            vec![(500, "temporary model error".into())],
+        );
+    });
+
+    let response = h.chat("auto", user(ASK), false).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(
+        response.header("x-ai-router-profile"),
+        "rust",
+        "{}; reason={}",
+        response.body,
+        response.header("x-ai-router-reason")
+    );
+    assert!(
+        response.body.contains("reply from draft-m"),
+        "{}",
+        response.body
+    );
+    assert_eq!(
+        local.count("/api/chat"),
+        3,
+        "initial profile attempt, auto response, and profile retry"
+    );
+}
+
+#[tokio::test]
+async fn auto_failure_falls_back_to_cycle_and_retries_the_matching_profile() {
+    let local = spawn_ollama(&["draft-m:latest"], &["draft-m:latest"]).await;
+    let toml = format!(
+        r#"
+[router]
+log_decisions = ""
+breaker_failures = 5
+first_event_timeout_seconds = 20
+
+[router.timeout_estimator]
+enabled = false
+
+[[tiers]]
+name = "local"
+backend = "ollama"
+hosts = ["{}"]
+models = ["draft-m:latest"]
+num_ctx = 32768
+
+[[provider.definition]]
+name = "ollama"
+backend = "ollama"
+hosts = ["{}"]
+models = ["draft-m:latest"]
+
+[global]
+cycling_models_order = ["ollama.draft-m:latest"]
+
+[[profiles]]
+name = "rust"
+languages = ["rust"]
+tasks = ["codegen"]
+
+  [[profiles.stages]]
+  name = "draft"
+  tier = "local"
+  model = "draft-m:latest"
+  prompt = "draft"
+"#,
+        local.url, local.url
+    );
+    let h = start(&toml).await;
+    local.set(|behavior| {
+        behavior.model_error_sequences.insert(
+            "draft-m:latest".into(),
+            vec![
+                (500, "profile attempt failed".into()),
+                (500, "auto attempt failed".into()),
+            ],
+        );
+    });
+
+    let response = h.chat("auto", user(ASK), false).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.header("x-ai-router-profile"), "rust");
+    assert_eq!(
+        local.count("/api/chat"),
+        4,
+        "profile, auto, cycle, profile retry"
+    );
+    let body = response.json();
+    let reasoning = body["choices"][0]["message"]["reasoning_content"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(reasoning.contains("switching to auto"), "{reasoning}");
+    assert!(reasoning.contains("switching to cycle"), "{reasoning}");
+}
+
+#[tokio::test]
 async fn the_estimated_deadline_covers_the_final_stage_model_call() {
     let local = spawn_ollama(&[QWEN, "draft-m:latest"], &[QWEN]).await;
     let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
@@ -48,11 +179,13 @@ async fn the_estimated_deadline_covers_the_final_stage_model_call() {
 
     let begun = std::time::Instant::now();
     let response = h.chat("auto", user(ASK), false).await;
-    assert_ne!(
-        response.status, 200,
-        "the delayed final stage must time out"
-    );
+    assert_eq!(response.status, 200, "{}", response.body);
     assert!(response.body.contains("timed out"), "{}", response.body);
+    assert!(
+        response.body.contains("switching to auto"),
+        "{}",
+        response.body
+    );
     assert!(begun.elapsed() < Duration::from_secs(3));
     assert_eq!(
         cloud.count("/v1/chat/completions"),

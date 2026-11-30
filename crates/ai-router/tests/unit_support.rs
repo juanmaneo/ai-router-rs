@@ -37,6 +37,8 @@ pub struct Behavior {
     pub model_errors: HashMap<String, (u16, String)>,
     /// Status of `/api/show` (the capability probe) when set.
     pub show_status: Option<u16>,
+    /// Per-model errors returned on successive requests, then no error.
+    pub model_error_sequences: HashMap<String, Vec<(u16, String)>>,
     /// Holds every chat response back for this long (to exercise the first-event timeout).
     pub delay: Option<std::time::Duration>,
     /// Sends this body verbatim with status 200 instead of a reply.
@@ -55,6 +57,7 @@ impl Default for Behavior {
             status: None,
             model_errors: HashMap::new(),
             show_status: None,
+            model_error_sequences: HashMap::new(),
             delay: None,
             raw: None,
             error_body: "{}".into(),
@@ -69,6 +72,7 @@ impl Default for Behavior {
 pub struct MockState {
     pub behavior: Mutex<Behavior>,
     pub seen: Mutex<Vec<(String, Value)>>,
+    pub model_calls: Mutex<HashMap<String, usize>>,
     pub models: Vec<String>,
     pub tool_models: Vec<String>,
     pub thinking_models: Vec<String>,
@@ -101,6 +105,17 @@ impl Mock {
     pub fn count(&self, path: &str) -> usize {
         self.seen(path).len()
     }
+}
+
+fn model_error(s: &MockState, behavior: &Behavior, model: &str) -> Option<(u16, String)> {
+    if let Some(sequence) = behavior.model_error_sequences.get(model) {
+        let mut calls = s.model_calls.lock().expect("test setup failed");
+        let index = calls.entry(model.to_owned()).or_insert(0);
+        let error = sequence.get(*index).cloned();
+        *index += 1;
+        return error;
+    }
+    behavior.model_errors.get(model).cloned()
 }
 
 fn reply_text(b: &Behavior, model: &str) -> String {
@@ -181,12 +196,11 @@ async fn ollama_chat(State(s): State<Arc<MockState>>, Json(body): Json<Value>) -
         )
             .into_response();
     }
-    if let Some((code, text)) = body["model"].as_str().and_then(|m| b.model_errors.get(m)) {
-        return (
-            StatusCode::from_u16(*code).expect("test setup failed"),
-            text.clone(),
-        )
-            .into_response();
+    if let Some((code, text)) = body["model"]
+        .as_str()
+        .and_then(|model| model_error(&s, &b, model))
+    {
+        return (StatusCode::from_u16(code).expect("test setup failed"), text).into_response();
     }
     if let Some(raw) = &b.raw {
         return (
@@ -265,6 +279,7 @@ pub async fn spawn_ollama_with_vision(
     let state = Arc::new(MockState {
         behavior: Mutex::new(Behavior::default()),
         seen: Mutex::new(vec![]),
+        model_calls: Mutex::new(HashMap::new()),
         models: models.iter().map(|s| s.to_string()).collect(),
         tool_models: tool_models.iter().map(|s| s.to_string()).collect(),
         thinking_models: thinking_models.iter().map(|s| s.to_string()).collect(),
@@ -302,11 +317,14 @@ async fn compat_chat(State(s): State<Arc<MockState>>, Json(body): Json<Value>) -
         )
             .into_response();
     }
-    if let Some((code, text)) = body["model"].as_str().and_then(|m| b.model_errors.get(m)) {
+    if let Some((code, text)) = body["model"]
+        .as_str()
+        .and_then(|model| model_error(&s, &b, model))
+    {
         return (
-            StatusCode::from_u16(*code).expect("test setup failed"),
+            StatusCode::from_u16(code).expect("test setup failed"),
             [(header::CONTENT_TYPE, "application/json")],
-            text.clone(),
+            text,
         )
             .into_response();
     }
@@ -340,6 +358,7 @@ pub async fn spawn_compat() -> Mock {
     let state = Arc::new(MockState {
         behavior: Mutex::new(Behavior::default()),
         seen: Mutex::new(vec![]),
+        model_calls: Mutex::new(HashMap::new()),
         models: vec![],
         tool_models: vec![],
         thinking_models: vec![],
@@ -376,6 +395,7 @@ pub async fn spawn_llama_cpp() -> Mock {
     let state = Arc::new(MockState {
         behavior: Mutex::new(Behavior::default()),
         seen: Mutex::new(vec![]),
+        model_calls: Mutex::new(HashMap::new()),
         models: vec![],
         tool_models: vec![],
         thinking_models: vec![],

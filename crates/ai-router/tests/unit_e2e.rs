@@ -863,12 +863,14 @@ tasks = ["codegen"]
 }
 
 #[tokio::test]
-async fn a_failing_stage_with_on_error_fail_surfaces_the_stage() {
+async fn a_failing_profile_stage_falls_back_to_auto() {
     let extra = RUST_PIPELINE.replace("model = \"draft-m\"", "model = \"not-pulled\"");
     let (_local, h) = pipeline_world(&extra).await;
     let r = h.chat("auto", user(ASK), false).await;
-    assert_eq!(r.status, 502, "{}", r.body);
-    assert!(r.body.contains("stage 1/3"), "{}", r.body);
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains("reply from qwen3.6:35b-a3b"), "{}", r.body);
+    assert!(r.body.contains("profile rust failed"), "{}", r.body);
+    assert!(r.body.contains("switching to auto"), "{}", r.body);
 }
 
 #[tokio::test]

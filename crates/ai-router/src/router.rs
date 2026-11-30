@@ -2207,10 +2207,24 @@ impl App {
         }
     }
 
-    fn step_matches_target(&self, step: &Step, target: &Target) -> bool {
+    pub(crate) fn step_matches_target(&self, step: &Step, target: &Target) -> bool {
         match step {
             Step::Pinned(candidate) => Self::same_provider_model(candidate, target),
-            Step::Tier { .. } => false,
+            Step::Tier { tier, models } => {
+                self.tier_matches_target(*tier, target)
+                    && models.as_ref().is_none_or(|models| {
+                        models.iter().any(|model| match target {
+                            Target::Ollama {
+                                model: target_model,
+                                ..
+                            } => {
+                                ollama::normalize_model(model)
+                                    == ollama::normalize_model(target_model)
+                            }
+                            _ => model == target.model(),
+                        })
+                    })
+            }
             Step::OpenRouter { model } => {
                 self.cfg.openrouter_definition().is_some_and(|definition| {
                     Self::compat_matches_target(

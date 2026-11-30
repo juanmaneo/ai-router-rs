@@ -424,6 +424,483 @@ fn tap(mut s: EventStream, mut fin: Finalizer) -> EventStream {
     })
 }
 
+struct FinalizerContext {
+    app: Arc<App>,
+    thread_key: u64,
+    requested: String,
+    prompt: String,
+    estimated_tokens: usize,
+    has_tools: bool,
+}
+
+impl FinalizerContext {
+    fn make(
+        &self,
+        profile: Option<String>,
+        reason: String,
+        min_tier: Option<Tier>,
+        target: Arc<Mutex<Option<Target>>>,
+    ) -> Finalizer {
+        Finalizer {
+            app: Arc::clone(&self.app),
+            thread_key: self.thread_key,
+            requested: self.requested.clone(),
+            prompt: self.prompt.clone(),
+            estimated_tokens: self.estimated_tokens,
+            has_tools: self.has_tools,
+            profile,
+            reason,
+            min_tier,
+            target,
+            usage: (0, 0),
+            saw_done: false,
+            failed: false,
+        }
+    }
+}
+
+struct CollectedAttempt {
+    events: Vec<Event>,
+    error: Option<BackendError>,
+    target: Option<Target>,
+}
+
+async fn collect_events(mut stream: EventStream) -> (Vec<Event>, Option<BackendError>) {
+    let mut events = Vec::new();
+    let mut error = None;
+    while let Some(item) = stream.next().await {
+        match item {
+            Ok(event) => events.push(event),
+            Err(failure) => {
+                if error.is_none() {
+                    error = Some(failure);
+                }
+            }
+        }
+    }
+    (events, error)
+}
+
+fn finish_attempt(events: &[Event], error: Option<&BackendError>, mut fin: Finalizer) {
+    for event in events {
+        match event {
+            Event::Usage {
+                prompt_tokens,
+                completion_tokens,
+            } => fin.usage = (*prompt_tokens, *completion_tokens),
+            Event::Done(_) => fin.saw_done = true,
+            _ => {}
+        }
+    }
+    if let Some(error) = error {
+        warn!("stream failed: {error}");
+        fin.failed = true;
+    }
+    drop(fin);
+}
+
+fn keep_progress(events: Vec<Event>) -> Vec<Event> {
+    events
+        .into_iter()
+        .filter(|event| matches!(event, Event::Progress(_)))
+        .collect()
+}
+
+fn progress_message(text: impl Into<String>) -> Event {
+    Event::Progress(format!("  {}\n", text.into()))
+}
+
+async fn run_profile_attempt(
+    app: Arc<App>,
+    profile: &crate::config::ProfileConfig,
+    language: Option<&'static str>,
+    conv: crate::ir::Conversation,
+    params: crate::openai::Params,
+    reason: String,
+    finalizers: &FinalizerContext,
+) -> CollectedAttempt {
+    let piped = profiles::run(Arc::clone(&app), profile.clone(), language, conv, params);
+    let target_cell = Arc::clone(&piped.final_target);
+    let (events, error) = collect_events(piped.stream).await;
+    let target = lock(&target_cell).clone();
+    finish_attempt(
+        &events,
+        error.as_ref(),
+        finalizers.make(Some(profile.name.clone()), reason, None, target_cell),
+    );
+    CollectedAttempt {
+        events,
+        error,
+        target,
+    }
+}
+
+struct RouteOutcome {
+    events: Vec<Event>,
+    backend: String,
+    attribution_backend: String,
+    tier: String,
+    reason: String,
+    profile_name: Option<String>,
+    model_name: String,
+}
+
+struct ModeAttempt {
+    collected: CollectedAttempt,
+    backend: String,
+    attribution_backend: String,
+    tier: String,
+    reason: String,
+    model_name: String,
+}
+
+async fn run_mode_attempt(
+    app: Arc<App>,
+    mode: &str,
+    conv: &crate::ir::Conversation,
+    opts: &CallOpts,
+    finalizers: &FinalizerContext,
+) -> Result<ModeAttempt, ApiError> {
+    let decision = app
+        .chain_for(mode, conv)
+        .map_err(|message| ApiError::new(404, "model_not_found", message))?;
+    let min_tier = decision.min_tier;
+    let mut reason = decision.reason;
+    let started = if mode == "cycle" {
+        app.walk_cycle(decision.steps, conv, opts).await
+    } else {
+        app.walk_auto(decision.steps, conv, opts).await
+    }
+    .map_err(ApiError::from_failure)?;
+    if !started.skipped.is_empty() {
+        reason = format!("{reason}; skipped: {}", started.skipped.join(" | "));
+    }
+    if started.cached {
+        reason = format!("{reason}; cache hit");
+    }
+    let target = started.target;
+    let (backend, attribution_backend, tier, model_name) = (
+        target.backend_label(),
+        app.display_backend_label(&target),
+        target.tier_label().to_owned(),
+        target.model().to_owned(),
+    );
+    let target_cell = Arc::new(Mutex::new(Some(target.clone())));
+    let events: EventStream =
+        Box::pin(futures_util::stream::once(async move { Ok(started.first) }).chain(started.rest));
+    let (events, error) = collect_events(events).await;
+    finish_attempt(
+        &events,
+        error.as_ref(),
+        finalizers.make(None, reason.clone(), min_tier, target_cell),
+    );
+    Ok(ModeAttempt {
+        collected: CollectedAttempt {
+            events,
+            error,
+            target: Some(target),
+        },
+        backend,
+        attribution_backend,
+        tier,
+        reason,
+        model_name,
+    })
+}
+
+fn profile_outcome(
+    profile: &crate::config::ProfileConfig,
+    mut events: Vec<Event>,
+    attempt: CollectedAttempt,
+    reason: String,
+) -> RouteOutcome {
+    events.extend(attempt.events);
+    RouteOutcome {
+        events,
+        backend: format!("pipeline:{}", profile.name),
+        attribution_backend: String::new(),
+        tier: "profile".into(),
+        reason,
+        profile_name: Some(profile.name.clone()),
+        model_name: format!("profile/{}", profile.name),
+    }
+}
+
+fn mode_outcome(mut events: Vec<Event>, attempt: ModeAttempt, reason: String) -> RouteOutcome {
+    events.extend(attempt.collected.events);
+    RouteOutcome {
+        events,
+        backend: attempt.backend,
+        attribution_backend: attempt.attribution_backend,
+        tier: attempt.tier,
+        reason: format!("{reason}; {}", attempt.reason),
+        profile_name: None,
+        model_name: attempt.model_name,
+    }
+}
+
+fn attempt_error(attempt: &CollectedAttempt) -> String {
+    attempt
+        .error
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "profile failed without a backend error".into())
+}
+
+async fn run_profile_fallback(
+    app: Arc<App>,
+    profile: crate::config::ProfileConfig,
+    language: Option<&'static str>,
+    profile_reason: String,
+    conv: crate::ir::Conversation,
+    params: crate::openai::Params,
+    finalizers: &FinalizerContext,
+) -> Result<RouteOutcome, ApiError> {
+    let initial = run_profile_attempt(
+        Arc::clone(&app),
+        &profile,
+        language,
+        conv.clone(),
+        params.clone(),
+        profile_reason.clone(),
+        finalizers,
+    )
+    .await;
+    if initial.error.is_none() {
+        return Ok(profile_outcome(&profile, vec![], initial, profile_reason));
+    }
+
+    let first_failure = attempt_error(&initial);
+    let mut history = keep_progress(initial.events);
+    history.push(progress_message(format!(
+        "profile {} failed ({first_failure}); switching to auto",
+        profile.name
+    )));
+    let mut auto_conv = conv.clone();
+    apply_request_style(&mut auto_conv, "auto");
+    let opts = CallOpts {
+        params: params.clone(),
+        num_ctx: None,
+        keep_alive: None,
+        effort: None,
+        with_tools: true,
+    };
+
+    let auto = run_mode_attempt(Arc::clone(&app), "auto", &auto_conv, &opts, finalizers).await;
+    let auto_failure = match auto {
+        Ok(auto) => {
+            if auto
+                .collected
+                .target
+                .as_ref()
+                .is_some_and(|target| profiles::matches_target(&app, &profile, target))
+            {
+                let retry = run_profile_attempt(
+                    Arc::clone(&app),
+                    &profile,
+                    language,
+                    conv.clone(),
+                    params.clone(),
+                    format!(
+                        "{}; retried after auto selected a profile-stage model",
+                        profile_reason
+                    ),
+                    finalizers,
+                )
+                .await;
+                if retry.error.is_none() {
+                    return Ok(profile_outcome(
+                        &profile,
+                        history,
+                        retry,
+                        format!(
+                            "{}; recovered after auto selected a profile-stage model",
+                            profile_reason
+                        ),
+                    ));
+                }
+                let retry_failure = attempt_error(&retry);
+                history.extend(keep_progress(retry.events));
+                history.push(progress_message(format!(
+                    "profile retry failed ({retry_failure}); retaining the auto response"
+                )));
+            }
+            if auto.collected.error.is_none() {
+                return Ok(mode_outcome(
+                    history,
+                    auto,
+                    format!("profile {} failed; fallback to auto", profile.name),
+                ));
+            }
+            let failure = auto
+                .collected
+                .error
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "auto response failed".into());
+            history.extend(keep_progress(auto.collected.events));
+            history.push(progress_message(format!(
+                "auto failed ({failure}); switching to cycle"
+            )));
+            failure
+        }
+        Err(error) => {
+            let failure = error.message.clone();
+            history.push(progress_message(format!(
+                "auto could not start ({failure}); switching to cycle"
+            )));
+            failure
+        }
+    };
+
+    let cycle = run_mode_attempt(Arc::clone(&app), "cycle", &auto_conv, &opts, finalizers).await;
+    match cycle {
+        Ok(cycle) => {
+            if cycle
+                .collected
+                .target
+                .as_ref()
+                .is_some_and(|target| profiles::matches_target(&app, &profile, target))
+            {
+                let retry = run_profile_attempt(
+                    Arc::clone(&app),
+                    &profile,
+                    language,
+                    conv,
+                    params,
+                    format!(
+                        "{}; retried after cycle selected a profile-stage model",
+                        profile_reason
+                    ),
+                    finalizers,
+                )
+                .await;
+                if retry.error.is_none() {
+                    return Ok(profile_outcome(
+                        &profile,
+                        history,
+                        retry,
+                        format!(
+                            "{}; recovered after cycle selected a profile-stage model",
+                            profile_reason
+                        ),
+                    ));
+                }
+                let retry_failure = attempt_error(&retry);
+                history.extend(keep_progress(retry.events));
+                history.push(progress_message(format!(
+                    "profile retry failed ({retry_failure}); retaining the cycle response"
+                )));
+            }
+            if cycle.collected.error.is_none() {
+                return Ok(mode_outcome(
+                    history,
+                    cycle,
+                    format!("profile and auto failed; fallback to cycle ({auto_failure})"),
+                ));
+            }
+            let cycle_failure = cycle
+                .collected
+                .error
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_else(|| "cycle response failed".into());
+            history.extend(keep_progress(cycle.collected.events));
+            let mut error = ApiError::from_backend(
+                cycle
+                    .collected
+                    .error
+                    .as_ref()
+                    .unwrap_or(&BackendError::Stream(cycle_failure.clone())),
+            );
+            error.message = format!(
+                "profile failed ({first_failure}); auto failed ({auto_failure}); cycle failed ({cycle_failure})"
+            );
+            let progress = progress_text(&history);
+            if !progress.is_empty() {
+                error.message = format!("{progress}\n{error}", error = error.message);
+            }
+            Err(error)
+        }
+        Err(mut error) => {
+            let cycle_failure = error.message.clone();
+            error.message = format!(
+                "profile failed ({first_failure}); auto failed ({auto_failure}); cycle could not start ({cycle_failure})"
+            );
+            let progress = progress_text(&history);
+            if !progress.is_empty() {
+                error.message = format!("{progress}\n{}", error.message);
+            }
+            Err(error)
+        }
+    }
+}
+
+fn progress_text(events: &[Event]) -> String {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Progress(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn profile_fallback_sse(
+    app: Arc<App>,
+    profile: crate::config::ProfileConfig,
+    language: Option<&'static str>,
+    reason: String,
+    conv: crate::ir::Conversation,
+    params: crate::openai::Params,
+    finalizers: FinalizerContext,
+) -> Response {
+    let profile_name = profile.name.clone();
+    let stream_profile_name = profile_name.clone();
+    let route_reason = format!("{reason}; profile failure falls back to auto, then cycle");
+    let reasoning_field = app.cfg.server.reasoning_field;
+    let sse = async_stream::stream! {
+        yield Ok::<_, Infallible>(SseEvent::default().comment("ai-router is selecting a model"));
+        match run_profile_fallback(app.clone(), profile, language, reason, conv, params, &finalizers).await {
+            Ok(outcome) => {
+                let mut writer = ChunkWriter::new(&outcome.model_name, reasoning_field);
+                if outcome.profile_name.is_none() {
+                    writer.set_provider(&outcome.attribution_backend);
+                }
+                for event in &outcome.events {
+                    if let Some(value) = writer.chunk(event) {
+                        yield Ok(SseEvent::default().data(value.to_string()));
+                    }
+                }
+            }
+            Err(error) => {
+                let mut writer =
+                    ChunkWriter::new(&format!("profile/{stream_profile_name}"), reasoning_field);
+                for event in [
+                    Event::Text(format!("\n\n[ai-router error: {}]", error.message)),
+                    Event::Done(openai::FinishReason::Stop),
+                ] {
+                    if let Some(value) = writer.chunk(&event) {
+                        yield Ok(SseEvent::default().data(value.to_string()));
+                    }
+                }
+            }
+        }
+        yield Ok(SseEvent::default().data("[DONE]"));
+    };
+    let mut response = Sse::new(sse)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
+        .into_response();
+    add_route_headers(
+        response.headers_mut(),
+        &format!("pipeline:{profile_name}"),
+        "profile",
+        &route_reason,
+        Some(&profile_name),
+    );
+    response
+}
+
 fn is_auto_or_profile(model: &str) -> bool {
     matches!(model, "auto" | "auto:local" | "auto:cloud" | "cycle") || model.starts_with("profile/")
 }
@@ -515,231 +992,207 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         }
     }
 
-    let finalizer_prompt = conv.last_user_text().to_owned();
-    let finalizer_estimated_tokens = conv.estimated_tokens();
-    let finalizer_has_tools = !conv.tools.is_empty();
-    let target_cell = Arc::new(Mutex::new(None));
-    let finalizer_app = Arc::clone(&app);
-    let finalizer_thread_key = thread_key;
-    let finalizer_requested = requested.clone();
-    let mk_fin = move |profile: Option<String>,
-                       reason: String,
-                       min_tier: Option<Tier>,
-                       target: Arc<Mutex<Option<Target>>>| Finalizer {
-        app: finalizer_app,
-        thread_key: finalizer_thread_key,
-        requested: finalizer_requested,
-        prompt: finalizer_prompt,
-        estimated_tokens: finalizer_estimated_tokens,
-        has_tools: finalizer_has_tools,
-        profile,
-        reason,
-        min_tier,
-        target,
-        usage: (0, 0),
-        saw_done: false,
-        failed: false,
+    let finalizers = FinalizerContext {
+        app: Arc::clone(&app),
+        thread_key,
+        requested: requested.clone(),
+        prompt: conv.last_user_text().to_owned(),
+        estimated_tokens: conv.estimated_tokens(),
+        has_tools: !conv.tools.is_empty(),
     };
+    let target_cell = Arc::new(Mutex::new(None));
 
-    let (stream, backend, attribution_backend, tier, reason, profile_name, model_name): (
-        EventStream,
-        String,
-        String,
-        String,
-        String,
-        Option<String>,
-        String,
-    ) = if let Some(sel) = selection {
-        let name = sel.profile.name.clone();
-        let piped = profiles::run(
+    if let Some(selection) = selection {
+        let profile = selection.profile.clone();
+        let language = selection.language;
+        let reason = selection.reason;
+        if req.stream {
+            return Ok(profile_fallback_sse(
+                Arc::clone(&app),
+                profile,
+                language,
+                reason,
+                conv,
+                params,
+                finalizers,
+            ));
+        }
+        let outcome = run_profile_fallback(
             Arc::clone(&app),
-            sel.profile.clone(),
-            sel.language,
+            profile,
+            language,
+            reason,
             conv,
             params,
-        );
-        let backend = format!("pipeline:{name}");
-        let model_name = format!("profile/{name}");
-        let stream = tap(
-            piped.stream,
-            mk_fin(
-                Some(name.clone()),
-                sel.reason.clone(),
-                None,
-                piped.final_target,
-            ),
-        );
-        (
-            stream,
-            backend,
-            String::new(),
-            "profile".into(),
-            sel.reason,
-            Some(name),
-            model_name,
+            &finalizers,
         )
+        .await?;
+        let mut writer = ChunkWriter::new(&outcome.model_name, app.cfg.server.reasoning_field);
+        if outcome.profile_name.is_none() {
+            writer.set_provider(&outcome.attribution_backend);
+        }
+        let mut response = Json(writer.complete(&outcome.events)).into_response();
+        add_route_headers(
+            response.headers_mut(),
+            &outcome.backend,
+            &outcome.tier,
+            &outcome.reason,
+            outcome.profile_name.as_deref(),
+        );
+        return Ok(response);
+    }
+
+    let fallback_model = if requested.starts_with("profile/") {
+        "auto"
     } else {
-        let fallback_model = if requested.starts_with("profile/") {
-            "auto"
-        } else {
-            &requested
-        };
-        let cycle_mode = fallback_model == "cycle";
-        let retry_on_output_limit = matches!(fallback_model, "auto" | "auto:local" | "auto:cloud");
-        let decision = app
-            .chain_for(fallback_model, &conv)
-            .map_err(|m| ApiError::new(404, "model_not_found", m))?;
-        let min_tier = decision.min_tier;
-        let (mut steps, mut reason) = (decision.steps, decision.reason);
-        if repeated_tool_loop {
-            if let Some(active) = pinned.as_ref() {
-                steps = app.advance_chain_after_target(steps, active).await;
-            }
-            if steps.is_empty() {
-                return Err(ApiError::new(
-                    503,
-                    "no_backend_available",
-                    "repeated tool-call loop detected; no later configured model is available",
-                ));
-            }
-            conv.textualize_pending_tool_loop();
-            reason =
-                format!("loop-of-death detected; advancing to the next configured model; {reason}");
-        } else if let Some(t) = pinned {
-            reason = format!(
-                "tool loop: sticky to {} {}; {reason}",
-                t.backend_label(),
-                t.model()
+        &requested
+    };
+    let cycle_mode = fallback_model == "cycle";
+    let retry_on_output_limit = matches!(fallback_model, "auto" | "auto:local" | "auto:cloud");
+    let decision = app
+        .chain_for(fallback_model, &conv)
+        .map_err(|message| ApiError::new(404, "model_not_found", message))?;
+    let min_tier = decision.min_tier;
+    let (mut steps, mut reason) = (decision.steps, decision.reason);
+    if repeated_tool_loop {
+        if let Some(active) = pinned.as_ref() {
+            steps = app.advance_chain_after_target(steps, active).await;
+        }
+        if steps.is_empty() {
+            return Err(ApiError::new(
+                503,
+                "no_backend_available",
+                "repeated tool-call loop detected; no later configured model is available",
+            ));
+        }
+        conv.textualize_pending_tool_loop();
+        reason =
+            format!("loop-of-death detected; advancing to the next configured model; {reason}");
+    } else if let Some(target) = pinned {
+        reason = format!(
+            "tool loop: sticky to {} {}; {reason}",
+            target.backend_label(),
+            target.model()
+        );
+        steps.insert(0, Step::Pinned(target));
+    }
+    if let Some(note) = profile_note {
+        reason = format!("{note}; {reason}");
+    }
+    let opts = CallOpts {
+        params,
+        num_ctx: None,
+        keep_alive: None,
+        effort: None,
+        with_tools: true,
+    };
+    if req.stream {
+        // Return the SSE response before waiting for the backend's first event. In
+        // particular, a cold Ollama model may need time to load into memory; without
+        // an early response Zed sees an idle HTTP request and reports a disconnect.
+        let stream_app = app;
+        let stream_conv = conv;
+        let stream_opts = opts;
+        let stream_reason = reason.clone();
+        let stream_min_tier = min_tier;
+        let stream_cycle_mode = cycle_mode;
+        let stream_retry_on_output_limit = retry_on_output_limit;
+        let stream_target_cell = Arc::clone(&target_cell);
+        let stream_finalizers = finalizers;
+        let mut response = Sse::new(async_stream::stream! {
+            yield Ok::<_, Infallible>(SseEvent::default().comment("ai-router is selecting a model"));
+            let started = match if stream_cycle_mode {
+                stream_app.walk_cycle(steps, &stream_conv, &stream_opts).await
+            } else if stream_retry_on_output_limit {
+                stream_app.walk_auto(steps, &stream_conv, &stream_opts).await
+            } else {
+                stream_app.walk(steps, &stream_conv, &stream_opts).await
+            } {
+                Ok(started) => started,
+                Err(error) => {
+                    let mut writer = ChunkWriter::new("ai-router", stream_app.cfg.server.reasoning_field);
+                    let text = Event::Text(format!("\n\n[ai-router error: {}]", error.message()));
+                    for event in [text, Event::Done(openai::FinishReason::Stop)] {
+                        if let Some(value) = writer.chunk(&event) {
+                            yield Ok(SseEvent::default().data(value.to_string()));
+                        }
+                    }
+                    yield Ok(SseEvent::default().data("[DONE]"));
+                    return;
+                }
+            };
+            let mut writer = ChunkWriter::new(started.target.model(), stream_app.cfg.server.reasoning_field);
+            let attribution_backend = stream_app.display_backend_label(&started.target);
+            writer.set_provider(&attribution_backend);
+            *stream_target_cell
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(started.target);
+            let events: EventStream = Box::pin(
+                futures_util::stream::once(async move { Ok(started.first) }).chain(started.rest),
             );
-            steps.insert(0, Step::Pinned(t));
-        }
-        if let Some(n) = profile_note {
-            reason = format!("{n}; {reason}");
-        }
-        let opts = CallOpts {
-            params,
-            num_ctx: None,
-            keep_alive: None,
-            effort: None,
-            with_tools: true,
-        };
-        if req.stream {
-            // Return the SSE response before waiting for the backend's first event. In
-            // particular, a cold Ollama model may need time to load into memory; without
-            // an early response Zed sees an idle HTTP request and reports a disconnect.
-            // This branch returns, so the non-streaming path below never sees these moves.
-            let stream_app = app;
-            let stream_conv = conv;
-            let stream_opts = opts;
-            let stream_reason = reason.clone();
-            let stream_min_tier = min_tier;
-            let stream_cycle_mode = cycle_mode;
-            let stream_retry_on_output_limit = retry_on_output_limit;
-            let mut response = Sse::new(async_stream::stream! {
-                // Flush headers immediately. KeepAlive then sends comments while the
-                // router waits for model startup / the first backend token.
-                yield Ok::<_, Infallible>(SseEvent::default().comment("ai-router is selecting a model"));
-                let started = match if stream_cycle_mode {
-                    stream_app.walk_cycle(steps, &stream_conv, &stream_opts).await
-                } else if stream_retry_on_output_limit {
-                    stream_app.walk_auto(steps, &stream_conv, &stream_opts).await
-                } else {
-                    stream_app.walk(steps, &stream_conv, &stream_opts).await
-                } {
-                    Ok(started) => started,
+            let stream = tap(
+                events,
+                stream_finalizers.make(None, stream_reason, stream_min_tier, stream_target_cell),
+            );
+            let mut stream = stream;
+            while let Some(event) = stream.next().await {
+                match event {
+                    Ok(event) => {
+                        if let Some(value) = writer.chunk(&event) {
+                            yield Ok(SseEvent::default().data(value.to_string()));
+                        }
+                    }
                     Err(error) => {
-                        let mut writer = ChunkWriter::new("ai-router", stream_app.cfg.server.reasoning_field);
-                        let text = Event::Text(format!("\n\n[ai-router error: {}]", error.message()));
+                        let text = Event::Text(format!("\n\n[ai-router error: {error}]"));
                         for event in [text, Event::Done(openai::FinishReason::Stop)] {
                             if let Some(value) = writer.chunk(&event) {
                                 yield Ok(SseEvent::default().data(value.to_string()));
                             }
                         }
-                        yield Ok(SseEvent::default().data("[DONE]"));
-                        return;
-                    }
-                };
-                let mut writer = ChunkWriter::new(started.target.model(), stream_app.cfg.server.reasoning_field);
-                let attribution_backend = stream_app.display_backend_label(&started.target);
-                writer.set_provider(&attribution_backend);
-                *target_cell
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(started.target);
-                let events: EventStream = Box::pin(
-                    futures_util::stream::once(async move { Ok(started.first) }).chain(started.rest),
-                );
-                let stream = tap(
-                    events,
-                    mk_fin(None, stream_reason, stream_min_tier, target_cell),
-                );
-                let mut stream = stream;
-                while let Some(event) = stream.next().await {
-                    match event {
-                        Ok(event) => {
-                            if let Some(value) = writer.chunk(&event) {
-                                yield Ok(SseEvent::default().data(value.to_string()));
-                            }
-                        }
-                        Err(error) => {
-                            let text = Event::Text(format!("\n\n[ai-router error: {error}]"));
-                            for event in [text, Event::Done(openai::FinishReason::Stop)] {
-                                if let Some(value) = writer.chunk(&event) {
-                                    yield Ok(SseEvent::default().data(value.to_string()));
-                                }
-                            }
-                            break;
-                        }
+                        break;
                     }
                 }
-                yield Ok(SseEvent::default().data("[DONE]"));
-            })
-            .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
-            .into_response();
-            add_route_headers(response.headers_mut(), "routing", "pending", &reason, None);
-            return Ok(response);
-        }
+            }
+            yield Ok(SseEvent::default().data("[DONE]"));
+        })
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
+        .into_response();
+        add_route_headers(response.headers_mut(), "routing", "pending", &reason, None);
+        return Ok(response);
+    }
 
-        let started = if cycle_mode {
-            app.walk_cycle(steps, &conv, &opts).await
-        } else if retry_on_output_limit {
-            app.walk_auto(steps, &conv, &opts).await
-        } else {
-            app.walk(steps, &conv, &opts).await
-        }
-        .map_err(ApiError::from_failure)?;
-        if !started.skipped.is_empty() {
-            reason = format!("{reason}; skipped: {}", started.skipped.join(" | "));
-        }
-        if started.cached {
-            reason = format!("{reason}; cache hit");
-        }
-        let (backend, attribution_backend, tier, model) = (
-            started.target.backend_label(),
-            app.display_backend_label(&started.target),
-            started.target.tier_label().to_owned(),
-            started.target.model().to_owned(),
-        );
-        *target_cell
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(started.target);
-        let events: EventStream = Box::pin(
-            futures_util::stream::once(async move { Ok(started.first) }).chain(started.rest),
-        );
-        (
-            tap(events, mk_fin(None, reason.clone(), min_tier, target_cell)),
-            backend,
-            attribution_backend,
-            tier,
-            reason,
-            None,
-            model,
-        )
-    };
+    let started = if cycle_mode {
+        app.walk_cycle(steps, &conv, &opts).await
+    } else if retry_on_output_limit {
+        app.walk_auto(steps, &conv, &opts).await
+    } else {
+        app.walk(steps, &conv, &opts).await
+    }
+    .map_err(ApiError::from_failure)?;
+    if !started.skipped.is_empty() {
+        reason = format!("{reason}; skipped: {}", started.skipped.join(" | "));
+    }
+    if started.cached {
+        reason = format!("{reason}; cache hit");
+    }
+    let (backend, attribution_backend, tier, model_name) = (
+        started.target.backend_label(),
+        app.display_backend_label(&started.target),
+        started.target.tier_label().to_owned(),
+        started.target.model().to_owned(),
+    );
+    *target_cell
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(started.target);
+    let events: EventStream =
+        Box::pin(futures_util::stream::once(async move { Ok(started.first) }).chain(started.rest));
+    let stream = tap(
+        events,
+        finalizers.make(None, reason.clone(), min_tier, target_cell),
+    );
 
     let mut writer = ChunkWriter::new(&model_name, app.cfg.server.reasoning_field);
-    if profile_name.is_none() {
-        writer.set_provider(&attribution_backend);
-    }
+    writer.set_provider(&attribution_backend);
     let mut response = if req.stream {
         let sse = async_stream::stream! {
             let mut s = stream;
@@ -780,13 +1233,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         }
         Json(writer.complete(&events)).into_response()
     };
-    add_route_headers(
-        response.headers_mut(),
-        &backend,
-        &tier,
-        &reason,
-        profile_name.as_deref(),
-    );
+    add_route_headers(response.headers_mut(), &backend, &tier, &reason, None);
     Ok(response)
 }
 
