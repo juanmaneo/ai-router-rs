@@ -1,7 +1,7 @@
 #![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::sync`.
 
-use super::*;
+use ai_router::sync::*;
 
 #[test]
 fn a_poisoned_lock_is_still_usable() {

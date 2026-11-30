@@ -151,9 +151,8 @@ pub async fn tools_ok(app: &App, p: &ProfileConfig, conv: &Conversation) -> bool
             return true;
         }
         let resolved_model = provider
-            .aliases
-            .get(&last.model)
-            .map_or(last.model.as_str(), String::as_str);
+            .alias_target(&last.model)
+            .unwrap_or(last.model.as_str());
         let model = crate::backends::ollama::normalize_model(resolved_model);
         let tier = app.cfg.tier(router_shared::Tier::Local);
         let hosts = if provider.hosts.is_empty() {
@@ -472,7 +471,7 @@ fn stage_timeout_cap(stage: &StageConfig, cfg: &Config) -> Duration {
 fn parse_timeout_estimate(text: &str, min_seconds: u64, max_seconds: u64) -> Option<Duration> {
     // The estimate is model-written text: anything but a plain number means no estimate.
     let estimate = text.trim().parse::<u64>().ok()?;
-    if estimate == 0 || max_seconds == 0 {
+    if estimate == 0 {
         return None;
     }
     Some(Duration::from_secs(
@@ -711,7 +710,3 @@ impl App {
         tokio::spawn(async move { ollama.warm(&model, &keep, Some(gpu)).await });
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit_profiles.rs"]
-mod tests;

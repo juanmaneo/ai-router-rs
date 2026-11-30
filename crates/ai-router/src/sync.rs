@@ -2,12 +2,8 @@
 //! Mutex access that survives poisoning. A panic while a lock is held (in a request task, say)
 //! must not take the whole router down, so every lock in the crate goes through here.
 
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|p| p.into_inner())
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
-
-#[cfg(test)]
-#[path = "../tests/unit_sync.rs"]
-mod tests;

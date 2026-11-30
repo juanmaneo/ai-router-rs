@@ -1,7 +1,11 @@
 #![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::completion`, exercising the public API.
 
-use super::*;
+#[path = "unit_support.rs"]
+mod support;
+
+use ai_router::completion::*;
+use ai_router::router::App;
 
 use serde_json::json;
 
@@ -75,7 +79,55 @@ fn request_prompt_can_be_an_array_and_stops_parse() {
     )
     .expect("test setup failed");
     assert_eq!(r.prompt_text(), "ab");
-    assert_eq!(r.stops(), ["x"]);
+}
+
+fn completion_config(local: &str) -> String {
+    format!(
+        r#"
+[router]
+log_decisions = ""
+
+[[tiers]]
+name = "local"
+backend = "ollama"
+hosts = ["{local}"]
+models = ["{}"]
+
+[completion]
+tier = "local"
+model = "mellum"
+"#,
+        support::QWEN
+    )
+}
+
+#[tokio::test]
+async fn a_stop_list_is_sent_and_a_stop_of_another_shape_is_ignored() {
+    let local = support::spawn_ollama(&["mellum:latest"], &[]).await;
+    let h = support::start(&completion_config(&local.url)).await;
+    let listed: CompletionRequest = serde_json::from_value(
+        json!({"prompt": "<fim_prefix>a<fim_suffix>b<fim_middle>", "stop": ["x", 1, "y"]}),
+    )
+    .expect("a stop list should deserialize");
+    complete(&h.app, &listed)
+        .await
+        .expect("the local host has the model and should answer");
+    let odd: CompletionRequest = serde_json::from_value(json!({"prompt": "c", "stop": 7}))
+        .expect("a numeric stop should deserialize");
+    complete(&h.app, &odd)
+        .await
+        .expect("the local host has the model and should answer");
+    let sent = local.seen("/api/generate");
+    assert_eq!(
+        sent[0]["options"]["stop"],
+        json!(["x", "y"]),
+        "only the string entries of a stop list should be sent"
+    );
+    assert!(
+        sent[1]["options"].get("stop").is_none(),
+        "a stop that is neither text nor a list should be dropped: {}",
+        sent[1]
+    );
 }
 
 #[tokio::test]
@@ -118,22 +170,14 @@ model = "autocomplete"
 }
 
 #[test]
-fn a_segment_start_that_is_not_a_marker_is_empty() {
-    // parse_fim only asks for the two marker positions it found, so this
-    // branch is defensive; the helper is what makes it reachable.
-    assert_eq!(segment("abc", &[], 0, false), "");
-    assert_eq!(segment("abc", &[(0, 1, true)], 9, true), "");
-    // and the normal path still takes the text up to the next marker
+fn a_segment_runs_to_the_end_when_no_marker_follows_it() {
+    // Codestral has no middle marker, so the trailing prefix segment ends the prompt.
+    assert_eq!(parse_fim("[SUFFIX]b[PREFIX]a", None), fim("a", "b"));
+    // an empty segment between adjacent markers stays empty
     assert_eq!(
-        segment("aXbY", &[(0, 1, true), (2, 1, false)], 0, false),
-        "X"
+        parse_fim("<fim_prefix><fim_suffix>tail<fim_middle>", None),
+        fim("", "tail")
     );
-    assert_eq!(
-        segment("aXbY", &[(0, 1, true), (2, 1, false)], 2, false),
-        "Y"
-    );
-    assert_eq!(
-        segment(" a b ", &[(0, 1, true), (4, 1, false)], 0, true),
-        "a b"
-    );
+    // Code Llama padding is stripped on both sides, even without a middle marker
+    assert_eq!(parse_fim("<PRE> a b <SUF> c ", None), fim("a b", "c"));
 }

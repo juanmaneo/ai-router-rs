@@ -77,7 +77,3 @@ impl Openai {
         }))
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit_backend_openai.rs"]
-mod tests;

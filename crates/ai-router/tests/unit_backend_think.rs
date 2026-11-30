@@ -1,4 +1,5 @@
 #![allow(clippy::expect_used)]
+//! `ThinkSplitter`: inline `<think>` blocks split into reasoning and text.
 use ai_router::backends::ThinkSplitter;
 use ai_router::openai::Event;
 

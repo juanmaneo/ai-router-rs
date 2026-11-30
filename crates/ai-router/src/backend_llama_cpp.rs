@@ -75,7 +75,3 @@ impl LlamaCpp {
         ))
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit_backend_llama_cpp.rs"]
-mod tests;

@@ -1,227 +1,512 @@
 #![allow(clippy::expect_used)]
-//! Unit tests for `ai_router::server`, exercising the public API.
+//! Tests for `ai_router::server` through its HTTP surface (`build_router`): bearer-token
+//! checks, response-header sanitizing, the system instructions injected before routing,
+//! and the cycle error and model listing on the example configuration.
 
-use super::*;
+#[path = "unit_support.rs"]
+mod support;
 
-#[test]
-fn invalid_header_parser_falls_back_to_empty_header() {
-    let value = header_value_or_empty("invalid", |_| Err::<HeaderValue, _>("invalid"));
-    assert!(value.is_empty());
+use ai_router::config::Config;
+use ai_router::router::App;
+use ai_router::server::build_router;
+use serde_json::{Value, json};
+use std::sync::Arc;
+use support::*;
+
+const EXAMPLE: &str = include_str!("../../../config.example.toml");
+
+fn user(text: &str) -> Value {
+    json!([{"role": "user", "content": text}])
+}
+
+struct World {
+    local: Mock,
+    remote: Mock,
+    h: Harness,
+}
+
+async fn world(extra: &str) -> World {
+    let local = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let cloud = spawn_compat().await;
+    let gem = spawn_compat().await;
+    let h = start(&config(
+        &local.url,
+        &remote.url,
+        &cloud.url,
+        &gem.url,
+        extra,
+    ))
+    .await;
+    World { local, remote, h }
+}
+
+/// The system and user texts of the last request the local Ollama received.
+fn last_local_messages(local: &Mock) -> Vec<(String, String)> {
+    let sent = local
+        .seen("/api/chat")
+        .pop()
+        .expect("the local model should have been called");
+    sent["messages"]
+        .as_array()
+        .expect("the backend request should carry messages")
+        .iter()
+        .map(|message| {
+            (
+                message["role"]
+                    .as_str()
+                    .expect("backend message role should be a string")
+                    .to_owned(),
+                message["content"]
+                    .as_str()
+                    .expect("backend message content should be a string")
+                    .to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn lan_counts(w: &World) -> (usize, usize) {
+    (w.local.count("/api/chat"), w.remote.count("/api/chat"))
+}
+
+fn new_lan_messages(w: &World, before: (usize, usize)) -> Vec<(String, String)> {
+    let after = lan_counts(w);
+    match (after.0 - before.0, after.1 - before.1) {
+        (1, 0) => last_local_messages(&w.local),
+        (0, 1) => last_local_messages(&w.remote),
+        changes => panic!("exactly one LAN backend should be called, got {changes:?}"),
+    }
+}
+
+fn roles(messages: &[(String, String)]) -> Vec<&str> {
+    messages.iter().map(|(role, _)| role.as_str()).collect()
+}
+
+fn generic_rules() -> &'static str {
+    ai_router::code_rules::for_language(None)
+        .first()
+        .copied()
+        .expect("the generic rules should exist")
+}
+
+fn language_rules(language: &str) -> &'static str {
+    ai_router::code_rules::for_language(Some(language))
+        .get(1)
+        .copied()
+        .expect("the language rules should follow the generic rules")
+}
+
+// -------------------------------------------------------------------- auth
+
+async fn send_with_authorization(h: &Harness, value: reqwest::header::HeaderValue) -> u16 {
+    h.client
+        .get(format!("{}/v1/models", h.base))
+        .header(reqwest::header::AUTHORIZATION, value)
+        .send()
+        .await
+        .expect("the request should reach the router")
+        .status()
+        .as_u16()
 }
 
 #[tokio::test]
-async fn cycle_chat_skips_remaining_models_after_provider_unavailable() {
-    let mut config = match Config::from_toml_str(include_str!("../../../config.example.toml")) {
-        Ok(config) => config,
-        Err(error) => panic!("cycle example must parse: {error}"),
+async fn the_bearer_token_must_match_exactly_byte_for_byte() {
+    let w = world("[server]\nauth_token = \"secret\"\n").await;
+    let status = |text: &'static str| {
+        send_with_authorization(&w.h, reqwest::header::HeaderValue::from_static(text))
     };
-    if let Some(ollama) = config
-        .provider
-        .definition
-        .iter_mut()
-        .find(|provider| provider.name == "ollama")
-    {
-        ollama.enabled = false;
-    }
-    let Some(openrouter) = config
-        .provider
-        .definition
-        .iter_mut()
-        .find(|provider| provider.name == "openrouter")
-    else {
-        panic!("cycle example must define OpenRouter");
-    };
-    openrouter.base_url = Some("http://127.0.0.1:1/v1".into());
-    openrouter.api_key = Some("test-key".into());
 
-    let Some(openai) = config
+    assert_eq!(status("Bearer secret").await, 200, "the exact token passes");
+    assert_eq!(
+        status("Bearer  secret ").await,
+        200,
+        "spaces around the token are ignored"
+    );
+    assert_eq!(
+        status("Bearer secreu").await,
+        401,
+        "a token of the same length that differs in one byte is rejected"
+    );
+    assert_eq!(
+        status("Bearer secrets").await,
+        401,
+        "a longer token with the right prefix is rejected"
+    );
+    assert_eq!(status("Bearer ").await, 401, "an empty token is rejected");
+    assert_eq!(
+        status("secret").await,
+        401,
+        "a token without the Bearer scheme is rejected"
+    );
+    let non_ascii = reqwest::header::HeaderValue::from_bytes(b"Bearer s\xe9cret")
+        .expect("obs-text bytes are a valid header value");
+    assert_eq!(
+        send_with_authorization(&w.h, non_ascii).await,
+        401,
+        "a header that is not visible ASCII cannot carry the token"
+    );
+    let rejected =
+        w.h.post_with(
+            "/v1/chat/completions",
+            json!({"model": "auto", "messages": user("hi")}),
+            &[("authorization", "Bearer secreu")],
+        )
+        .await;
+    assert_eq!(rejected.status, 401, "{}", rejected.body);
+    assert_eq!(
+        rejected.json()["error"]["type"],
+        "authentication_error",
+        "{}",
+        rejected.body
+    );
+    assert_eq!(
+        w.local.count("/api/chat"),
+        0,
+        "a rejected request never reaches a backend"
+    );
+}
+
+// ----------------------------------------------------------------- headers
+
+fn passthrough_profile(name: &str) -> String {
+    format!(
+        "[[profiles]]\nname = \"{name}\"\n[[profiles.stages]]\nname = \"only\"\ntier = \"local\"\nmodel = \"{QWEN}\"\nprompt = \"passthrough\"\n"
+    )
+}
+
+#[tokio::test]
+async fn route_headers_are_printable_ascii_and_bounded() {
+    let long_name = "p".repeat(1000);
+    let w = world(&format!(
+        "{}{}",
+        passthrough_profile("h\\u00e9llo\\u0007world"),
+        passthrough_profile(&long_name)
+    ))
+    .await;
+
+    let odd =
+        w.h.chat("profile/h\u{e9}llo\u{7}world", user("hi"), false)
+            .await;
+    assert_eq!(odd.status, 200, "{}", odd.body);
+    assert_eq!(
+        odd.header("x-ai-router-profile"),
+        "h?llo?world",
+        "non-ASCII and control characters become `?`"
+    );
+    assert!(
+        odd.header("x-ai-router-reason")
+            .contains("explicit profile/h?llo?world"),
+        "the reason is sanitized the same way: {}",
+        odd.header("x-ai-router-reason")
+    );
+
+    let long =
+        w.h.chat(&format!("profile/{long_name}"), user("hi"), false)
+            .await;
+    assert_eq!(long.status, 200, "{}", long.body);
+    assert_eq!(
+        long.header("x-ai-router-profile"),
+        "p".repeat(400),
+        "header values are cut at 400 characters"
+    );
+    assert_eq!(
+        long.header("x-ai-router-reason").chars().count(),
+        400,
+        "the reason is cut at 400 characters"
+    );
+}
+
+// ----------------------------------------------------- request instructions
+
+#[tokio::test]
+async fn auto_gets_the_style_instruction_after_the_client_system_prompt() {
+    let w = world("").await;
+    let before = lan_counts(&w);
+    let response =
+        w.h.chat(
+            "auto:local",
+            json!([
+                {"role": "system", "content": "existing system instruction"},
+                {"role": "user", "content": "hello"}
+            ]),
+            false,
+        )
+        .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+
+    let messages = new_lan_messages(&w, before);
+    assert_eq!(
+        roles(&messages),
+        ["system", "system", "user"],
+        "{messages:?}"
+    );
+    assert_eq!(messages[0].1, "existing system instruction");
+    assert!(
+        messages[1].1.starts_with("Be concise."),
+        "the auto style instruction follows the client's own: {messages:?}"
+    );
+    assert_eq!(messages[2].1, "hello");
+}
+
+#[tokio::test]
+async fn the_style_instruction_is_not_repeated_when_the_client_sends_it_back() {
+    let w = world("").await;
+    let before_first = lan_counts(&w);
+    let first = w.h.chat("auto:local", user("hello"), false).await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    let style = new_lan_messages(&w, before_first)
+        .into_iter()
+        .find(|(role, _)| role == "system")
+        .map(|(_, text)| text)
+        .expect("auto:local should get the style instruction");
+    assert!(style.starts_with("Be concise."), "{style}");
+
+    let before_second = lan_counts(&w);
+    let second =
+        w.h.chat(
+            "auto:local",
+            json!([
+                {"role": "system", "content": style},
+                {"role": "user", "content": "hello"}
+            ]),
+            false,
+        )
+        .await;
+    assert_eq!(second.status, 200, "{}", second.body);
+    let messages = new_lan_messages(&w, before_second);
+    assert_eq!(
+        messages.iter().filter(|(_, text)| *text == style).count(),
+        1,
+        "an instruction already present is not inserted again: {messages:?}"
+    );
+    assert_eq!(roles(&messages), ["system", "user"], "{messages:?}");
+}
+
+#[tokio::test]
+async fn a_pinned_model_gets_no_style_instruction_for_a_question() {
+    let w = world("").await;
+    let response =
+        w.h.chat(&format!("local/{QWEN}"), user("What is a monad?"), false)
+            .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    let messages = last_local_messages(&w.local);
+    assert_eq!(
+        roles(&messages),
+        ["user"],
+        "a question to a pinned model is forwarded untouched: {messages:?}"
+    );
+}
+
+#[tokio::test]
+async fn code_generation_gets_the_workflow_then_the_generic_rules() {
+    let w = world("").await;
+    let response =
+        w.h.chat(&format!("local/{QWEN}"), user("Implement a parser"), false)
+            .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    let messages = last_local_messages(&w.local);
+    assert_eq!(
+        roles(&messages),
+        ["system", "system", "user"],
+        "{messages:?}"
+    );
+    assert!(
+        messages[0]
+            .1
+            .starts_with("For coding tasks, plan the work before implementation."),
+        "the workflow instruction comes first: {messages:?}"
+    );
+    assert_eq!(messages[1].1, generic_rules(), "then the generic rules");
+    assert_eq!(messages[2].1, "Implement a parser");
+}
+
+#[tokio::test]
+async fn rust_code_generation_adds_error_handling_and_rust_rules() {
+    let w = world("").await;
+    let response =
+        w.h.chat(
+            &format!("local/{QWEN}"),
+            user("Implement a Rust parser"),
+            false,
+        )
+        .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    let messages = last_local_messages(&w.local);
+    assert_eq!(
+        roles(&messages),
+        ["system", "system", "system", "system", "user"],
+        "{messages:?}"
+    );
+    assert!(
+        messages[0].1.starts_with("For coding tasks"),
+        "{messages:?}"
+    );
+    assert!(
+        messages[1]
+            .1
+            .starts_with("For Rust code, avoid unwrap() and expect()"),
+        "the Rust error-handling instruction follows the workflow: {messages:?}"
+    );
+    assert_eq!(messages[2].1, generic_rules(), "generic rules come first");
+    assert_eq!(messages[3].1, language_rules("rust"), "then the Rust rules");
+}
+
+#[tokio::test]
+async fn python_code_generation_gets_the_generic_and_python_rules_only() {
+    let w = world("").await;
+    let response =
+        w.h.chat(
+            &format!("local/{QWEN}"),
+            user("Implement a parser in Python\n```python\ndef f(): pass\n```"),
+            false,
+        )
+        .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    let texts: Vec<String> = last_local_messages(&w.local)
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect();
+    let generic = texts.iter().position(|text| text == generic_rules());
+    let python = texts
+        .iter()
+        .position(|text| text == language_rules("python"));
+    assert!(
+        generic.is_some() && python.is_some() && generic < python,
+        "the generic rules precede the Python rules: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text.starts_with("For Rust code")),
+        "the Rust instruction is for Rust only: {texts:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_explicit_docs_profile_gets_no_router_instruction() {
+    let w = world(&passthrough_profile("docs")).await;
+    let response =
+        w.h.chat(
+            "profile/docs",
+            user("Write documentation for this crate"),
+            false,
+        )
+        .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.header("x-ai-router-profile"), "docs");
+    let messages = last_local_messages(&w.local);
+    assert_eq!(
+        roles(&messages),
+        ["user"],
+        "documentation is neither auto nor code generation: {messages:?}"
+    );
+}
+
+// ------------------------------------------------- example configuration
+
+/// Serves `cfg` with its own Ollama catalog file and returns the base URL.
+async fn serve(mut cfg: Config) -> String {
+    let catalog = tempfile::NamedTempFile::new().expect("a temp catalog file should be created");
+    cfg.router.ollama_catalog_path = catalog.path().to_string_lossy().into_owned();
+    let app = Arc::new(App::new(cfg).expect("the example configuration should build an app"));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("a loopback port should be free");
+    let addr = listener
+        .local_addr()
+        .expect("the listener should have an address");
+    tokio::spawn(async move {
+        // The catalog file lives as long as the server task.
+        let _catalog = catalog;
+        axum::serve(listener, build_router(app))
+            .await
+            .expect("the test server should keep serving");
+    });
+    format!("http://{addr}")
+}
+
+fn provider<'a>(
+    config: &'a mut Config,
+    name: &str,
+) -> &'a mut ai_router::config::ProviderDefinition {
+    config
         .provider
         .definition
         .iter_mut()
-        .find(|provider| provider.name == "openai")
-    else {
-        panic!("cycle example must define OpenAI");
-    };
+        .find(|provider| provider.name == name)
+        .expect("the example configuration should define the provider")
+}
+
+#[tokio::test]
+async fn cycle_skips_the_rest_of_an_unavailable_provider_and_reports_every_attempt() {
+    let mut config =
+        Config::from_toml_str(EXAMPLE).expect("the example configuration should parse");
+    provider(&mut config, "ollama").enabled = false;
+    let openrouter = provider(&mut config, "openrouter");
+    openrouter.base_url = Some(dead_url().await);
+    openrouter.api_key = Some("test-key".into());
+    let openai = provider(&mut config, "openai");
     openai.enabled = true;
-    openai.models = vec!["gpt-6-luna".into()];
+    openai.models = vec![ai_router::config::ModelDefinition {
+        id: "gpt-6-luna".into(),
+        alias: None,
+        support_image: false,
+    }];
     openai.api_key_env = Some("AI_ROUTER_CYCLE_TEST_MISSING_KEY".into());
     config.global.cycling_models_order =
         ["openrouter.luna", "openrouter.haiku", "openai.gpt-6-luna"]
             .into_iter()
             .map(str::to_owned)
             .collect();
+    let base = serve(config).await;
 
-    let app = match App::new(config) {
-        Ok(app) => Arc::new(app),
-        Err(error) => panic!("cycle test app must build: {error}"),
-    };
-    let body = match serde_json::to_vec(&json!({
-        "model": "cycle",
-        "messages": [{"role": "user", "content": "hello"}],
-    })) {
-        Ok(body) => body,
-        Err(error) => panic!("cycle request must serialize: {error}"),
-    };
-    let error = match chat(State(app), Bytes::from(body)).await {
-        Ok(_) => panic!("all configured cycle test backends must fail"),
-        Err(error) => error,
-    };
-
-    assert_eq!(error.attempts.len(), 3, "{:#?}", error.attempts);
-    assert!(error.attempts[0].contains("luna"), "{:#?}", error.attempts);
+    let response = reqwest::Client::new()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({"model": "cycle", "messages": user("hello")}))
+        .send()
+        .await
+        .expect("the router should answer");
     assert!(
-        error.attempts[1].contains("skipped after it was unavailable"),
-        "{:#?}",
-        error.attempts
+        !response.status().is_success(),
+        "every cycle backend is down or unconfigured"
     );
+    let body: Value = response
+        .json()
+        .await
+        .expect("the error body should be JSON");
+    let attempts: Vec<&str> = body["error"]["attempts"]
+        .as_array()
+        .expect("the error should list the attempts")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(attempts.len(), 3, "{attempts:#?}");
+    assert!(attempts[0].contains("luna"), "{attempts:#?}");
     assert!(
-        error.attempts[2].contains("no API key"),
-        "{:#?}",
-        error.attempts
+        attempts[1].contains("skipped after it was unavailable"),
+        "{attempts:#?}"
     );
+    assert!(attempts[2].contains("no API key"), "{attempts:#?}");
 }
 
 #[tokio::test]
 async fn model_listing_includes_enabled_provider_aliases() {
-    let config =
-        ai_router::config::Config::from_toml_str(include_str!("../../../config.example.toml"))
-            .expect("cycle example parses");
-    let Json(response) = models(State(Arc::new(App::new(config).expect("app builds")))).await;
-    let ids: Vec<&str> = response["data"]
+    let config = Config::from_toml_str(EXAMPLE).expect("the example configuration should parse");
+    let base = serve(config).await;
+    let body: Value = reqwest::Client::new()
+        .get(format!("{base}/v1/models"))
+        .send()
+        .await
+        .expect("the router should answer")
+        .json()
+        .await
+        .expect("the model list should be JSON");
+    let ids: Vec<&str> = body["data"]
         .as_array()
-        .expect("model list is an array")
+        .expect("the model list should be an array")
         .iter()
         .filter_map(|model| model["id"].as_str())
         .collect();
-
-    assert!(ids.contains(&"openrouter.le-chonk"));
-    assert!(ids.contains(&"openrouter.hydrogen"));
-    assert!(ids.contains(&"openai.luna"));
-}
-
-#[test]
-fn auto_style_is_auto_only_and_codegen_workflow_is_task_based() {
-    let mut auto = ai_router::ir::Conversation::default();
-    auto.messages.push(ai_router::ir::Message::text(
-        ai_router::ir::Role::System,
-        "existing system instruction",
-    ));
-    auto.messages.push(ai_router::ir::Message::text(
-        ai_router::ir::Role::User,
-        "hello",
-    ));
-    apply_request_style(&mut auto, "auto");
-    assert_eq!(auto.messages.len(), 3);
-    assert_eq!(auto.messages[1].text, profiles::AUTO_STYLE_PROMPT);
-    assert_eq!(auto.messages[2].role, ai_router::ir::Role::User);
-
-    let mut coding = ai_router::ir::Conversation::default();
-    coding.messages.push(ai_router::ir::Message::text(
-        ai_router::ir::Role::User,
-        "Implement a parser",
-    ));
-    apply_request_style(&mut coding, "openai.luna");
-    assert_eq!(coding.messages.len(), 3);
-    assert_eq!(coding.messages[0].text, profiles::CODEGEN_WORKFLOW_PROMPT);
-    assert_eq!(
-        coding.messages[1].text,
-        ai_router::code_rules::for_language(None)[0]
-    );
-
-    let mut rust_coding = ai_router::ir::Conversation::default();
-    rust_coding.messages.push(ai_router::ir::Message::text(
-        ai_router::ir::Role::User,
-        "Implement a Rust parser",
-    ));
-    apply_request_style(&mut rust_coding, "openai.luna");
-    assert_eq!(rust_coding.messages.len(), 5);
-    assert_eq!(
-        rust_coding.messages[0].text,
-        profiles::CODEGEN_WORKFLOW_PROMPT
-    );
-    assert_eq!(
-        rust_coding.messages[1].text,
-        profiles::RUST_ERROR_HANDLING_PROMPT
-    );
-    assert_eq!(
-        rust_coding.messages[2].text,
-        ai_router::code_rules::for_language(None)[0]
-    );
-    assert_eq!(
-        rust_coding.messages[3].text,
-        ai_router::code_rules::for_language(Some("rust"))[1]
-    );
-
-    let mut chat = ai_router::ir::Conversation::default();
-    chat.messages.push(ai_router::ir::Message::text(
-        ai_router::ir::Role::User,
-        "What is a monad?",
-    ));
-    apply_request_style(&mut chat, "openai.luna");
-    assert_eq!(chat.messages.len(), 1);
-
-    let mut docs = ai_router::ir::Conversation::default();
-    docs.messages.push(ai_router::ir::Message::text(
-        ai_router::ir::Role::User,
-        "Write documentation for this crate",
-    ));
-    apply_request_style(&mut docs, "profile/docs");
-    assert_eq!(docs.messages.len(), 1);
-}
-
-#[test]
-fn codegen_injects_generic_then_language_rules() {
-    let mut conv = ai_router::ir::Conversation::default();
-    conv.messages.push(ai_router::ir::Message::text(
-        ai_router::ir::Role::User,
-        "Implement a parser in Python\n```python\ndef f(): pass\n```",
-    ));
-    apply_request_style(&mut conv, "openai.luna");
-    let texts: Vec<&str> = conv.messages.iter().map(|m| m.text.as_str()).collect();
-    let generic = ai_router::code_rules::for_language(None)[0];
-    let python = ai_router::code_rules::for_language(Some("python"))[1];
-    assert!(texts.contains(&generic));
-    assert!(texts.contains(&python));
-}
-
-#[test]
-fn router_instructions_are_not_inserted_twice() {
-    let mut conv = ai_router::ir::Conversation::default();
-    conv.messages.push(ai_router::ir::Message::text(
-        ai_router::ir::Role::User,
-        "hello",
-    ));
-    apply_request_style(&mut conv, "auto");
-    let once = conv.messages.len();
-    apply_request_style(&mut conv, "auto");
-    assert_eq!(conv.messages.len(), once);
-    assert_eq!(conv.messages[0].text, profiles::AUTO_STYLE_PROMPT);
-}
-
-#[test]
-fn constant_time_compare() {
-    assert!(ct_eq("abc", "abc"));
-    assert!(!ct_eq("abc", "abd"));
-    assert!(!ct_eq("abc", "abcd"));
-    assert!(ct_eq("", ""));
-}
-
-#[test]
-fn header_values_are_sanitized() {
-    let v = header_value("héllo\nworld");
-    assert_eq!(v.to_str().expect("test setup failed"), "h?llo?world");
-    assert!(header_value(&"x".repeat(1000)).len() <= 400);
-    assert!(header_value_or_empty("clean", |_| Err(())).is_empty());
-}
-
-#[test]
-fn auto_and_profile_ids() {
-    assert!(
-        is_auto_or_profile("auto")
-            && is_auto_or_profile("auto:local")
-            && is_auto_or_profile("auto:cloud")
-            && is_auto_or_profile("cycle")
-            && is_auto_or_profile("profile/code")
-    );
-    assert!(!is_auto_or_profile("local/x"));
+    for alias in ["openrouter.le-chonk", "openrouter.hydrogen", "openai.luna"] {
+        assert!(ids.contains(&alias), "{alias} should be listed: {ids:?}");
+    }
 }

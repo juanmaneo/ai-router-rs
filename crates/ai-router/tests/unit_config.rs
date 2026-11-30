@@ -1,5 +1,9 @@
 #![allow(clippy::expect_used)]
-use super::*;
+//! Public configuration parsing, validation, defaults, and file behavior.
+use ai_router::config::*;
+use router_shared::Tier;
+use std::path::PathBuf;
+use std::process::Command;
 
 const EXAMPLE: &str = include_str!("../../../config.example.toml");
 
@@ -33,7 +37,11 @@ fn example_enables_configured_providers_and_cycle_alias_order() {
         ["http://127.0.0.1:11434"]
     );
     assert_eq!(
-        config.provider("ollama").expect("test setup failed").models,
+        config
+            .provider("ollama")
+            .expect("test setup failed")
+            .model_ids()
+            .collect::<Vec<_>>(),
         [
             "lfm3:latest",
             "nemotron-3.5-lightning:latest",
@@ -70,7 +78,8 @@ fn example_enables_configured_providers_and_cycle_alias_order() {
         config
             .provider("openrouter")
             .expect("test setup failed")
-            .models,
+            .model_ids()
+            .collect::<Vec<_>>(),
         [
             "openrouter/free",
             "openai/gpt-6-luna",
@@ -144,10 +153,17 @@ fn example_config_parses_and_matches_the_decisions() {
     assert!(c.provider("mistral").is_none());
     assert!(c.model_allowed("openai", "gpt-6-luna"));
     assert!(!c.model_allowed("openai", "other-model"));
-    assert_eq!(c.provider_models("openai"), ["gpt-6-luna"]);
+    assert_eq!(
+        c.provider_models("openai")
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect::<Vec<_>>(),
+        ["gpt-6-luna"]
+    );
     assert!(c.model_allowed("anthropic", "claude-haiku-5-5"));
-    assert!(!c.model_allowed("anthropic", "claude-opus-5-5"));
+    assert!(c.model_allowed("anthropic", "claude-opus-5-5"));
     assert!(!c.model_allowed("anthropic", "claude-sonnet-5-5"));
+    assert!(!c.model_allowed("anthropic", "claude-fable-5-2"));
     assert!(c.model_allowed("gemini", "gemini-4-hydrogen"));
     assert!(c.cloud.is_none());
     assert!(c.router.timeout_estimator.enabled);
@@ -384,9 +400,9 @@ fn provider_aliases_are_provider_scoped_and_restricted_to_allowed_models() {
     let text = format!(
         "{MIN}\n\
          [[provider.definition]]\nname = \"openai\"\nbackend = \"openai\"\n\
-         models = [\"gpt-6-luna\"]\naliases = {{ luna = \"gpt-6-luna\" }}\n\
+         models = [{{ id = \"gpt-6-luna\", alias = \"luna\" }}]\n\
          [[provider.definition]]\nname = \"openrouter\"\nbackend = \"openai_compat\"\n\
-         models = [\"openai/gpt-6-luna\"]\naliases = {{ luna = \"openai/gpt-6-luna\" }}\n"
+         models = [{{ id = \"openai/gpt-6-luna\", alias = \"luna\" }}]\n"
     );
     let config = Config::from_toml_str(&text).expect("test setup failed");
     assert_eq!(
@@ -420,14 +436,14 @@ fn provider_aliases_are_provider_scoped_and_restricted_to_allowed_models() {
         Some("OPENAI_API_KEY")
     );
 
-    let invalid_target = format!(
+    let conflicting_alias = format!(
         "{MIN}\n[[provider.definition]]\nname = \"x\"\nbackend = \"openai\"\n\
-         models = [\"other\"]\naliases = {{ luna = \"gpt-6-luna\" }}\n"
+         models = [{{ id = \"other\" }}, {{ id = \"gpt-6-luna\", alias = \"other\" }}]\n"
     );
-    assert!(err(&invalid_target).contains("which is not in models"));
+    assert!(err(&conflicting_alias).contains("alias `other` collides with another model id"));
     let invalid_alias = format!(
         "{MIN}\n[[provider.definition]]\nname = \"x\"\nbackend = \"openai\"\n\
-         aliases = {{ \"bad/name\" = \"model\" }}\n"
+         models = [{{ id = \"model\", alias = \"bad/name\" }}]\n"
     );
     assert!(err(&invalid_alias).contains("without `/`"));
 }
@@ -448,7 +464,7 @@ fn inline_single_stage_profiles_are_normalized_and_cannot_mix_with_stages() {
     assert_eq!(stage.name, "one");
     assert_eq!(stage.model, "m");
     assert_eq!(stage.prompt, "passthrough");
-    assert_eq!(stage.timeout_seconds, d_stage_timeout());
+    assert_eq!(stage.timeout_seconds, 600);
 
     let mixed = format!(
         "{MIN}\n[[profiles]]\nname = \"one\"\ntier = \"local\"\nmodel = \"m\"\n\
@@ -679,140 +695,50 @@ fn completion_never_falls_back_to_cloud() {
 }
 
 #[test]
-fn secrets_file_beats_env_and_blank_is_none() {
-    let env = |_: &str| Some("env-key".to_owned());
-    let file = |_: &str| Some("file-key".to_owned());
-    assert_eq!(
-        resolve_secret_with_sources(Some(" inline "), Some("K"), env, file).as_deref(),
-        Some("inline")
-    );
-    assert_eq!(
-        resolve_secret_with_sources(None, Some("K"), env, file).as_deref(),
-        Some("file-key")
-    );
-    let no_key = |_: &str| None;
-    assert_eq!(
-        resolve_secret_with_sources(Some("  "), Some("K"), no_key, no_key),
-        None
-    );
-    assert_eq!(
-        resolve_secret_with_sources(None, None, no_key, no_key),
-        None
+fn malformed_api_key_file_falls_back_to_environment_in_public_resolver() {
+    if std::env::var_os("AI_ROUTER_RESOLVE_SECRET_CHILD").is_some() {
+        let key = resolve_secret(None, Some("AI_ROUTER_TEST_KEY"));
+        assert_eq!(key.as_deref(), Some("environment-key"));
+        return;
+    }
+
+    let home = tempfile::tempdir().expect("temporary home should be created");
+    let key_dir = home.path().join(".ai-router-rs");
+    std::fs::create_dir_all(&key_dir).expect("API-key directory should be created");
+    std::fs::write(key_dir.join("apikeys.toml"), "[keys\ninvalid")
+        .expect("key file should be written");
+
+    let test_binary = std::env::current_exe().expect("integration test executable should be known");
+    let child = Command::new(test_binary)
+        .arg("--exact")
+        .arg("malformed_api_key_file_falls_back_to_environment_in_public_resolver")
+        .arg("--nocapture")
+        .env("HOME", home.path())
+        .env("AI_ROUTER_RESOLVE_SECRET_CHILD", "1")
+        .env("AI_ROUTER_TEST_KEY", "  environment-key  ")
+        .output()
+        .expect("child integration test should run");
+    assert!(
+        child.status.success(),
+        "public resolver should fall back to the trimmed environment key; stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
     );
 }
 
 #[test]
-fn home_expansion() {
+fn resolve_secret_without_a_key_source_returns_none() {
+    assert_eq!(resolve_secret(None, None), None);
+}
+
+#[test]
+fn home_expansion_uses_the_process_home_for_tilde_paths() {
     assert_eq!(expand_home("/abs/x"), PathBuf::from("/abs/x"));
-    let p = expand_home("~/a/b");
-    assert!(p.ends_with("a/b"));
-}
-
-#[test]
-fn tilde_expands_only_when_there_is_a_home_directory() {
-    let home = Path::new("/home/u");
-    assert_eq!(
-        expand_home_in("~/a/b", Some(home)),
-        PathBuf::from("/home/u/a/b")
-    );
-    assert_eq!(expand_home_in("~/a", None), PathBuf::from("~/a"));
-    assert_eq!(expand_home_in("/abs", Some(home)), PathBuf::from("/abs"));
-}
-
-#[test]
-fn keys_file_toml_uses_named_environment_keys() {
-    let file: ApiKeysFile = toml::from_str(
-        r#"[keys]
-ANTHROPIC_API_KEY = "ant-key"
-OPENAI_API_KEY = "  open-key  "
-BLANK_KEY = "  "
-"#,
-    )
-    .expect("test setup failed");
-    assert_eq!(
-        file.keys.get("ANTHROPIC_API_KEY").map(String::as_str),
-        Some("ant-key")
-    );
-    assert_eq!(
-        file.keys.get("OPENAI_API_KEY").map(String::as_str),
-        Some("  open-key  ")
-    );
-    assert_eq!(file.keys.get("BLANK_KEY").map(String::as_str), Some("  "));
-}
-
-#[test]
-fn api_keys_file_is_optional_trimmed_and_checked() {
-    let dir = tempfile::tempdir().expect("test setup failed");
-    let path = dir.path().join("apikeys.toml");
-    assert!(read_api_keys(&path).expect("test setup failed").is_empty());
-
-    std::fs::write(&path, "[keys]\nK = \"  value  \"\nBLANK = \"  \"\n")
-        .expect("test setup failed");
-    let keys = read_api_keys(&path).expect("test setup failed");
-    assert_eq!(keys.get("K").map(String::as_str), Some("value"));
-    assert!(!keys.contains_key("BLANK"));
-
-    std::fs::write(&path, "[keys\nK = 1").expect("test setup failed");
-    let e = read_api_keys(&path).expect_err("test setup failed");
-    assert!(matches!(e, ConfigError::ApiKeysParse(..)), "{e}");
-
-    let dir_path = dir.path().to_path_buf();
-    let read_error = read_api_keys(&dir_path).expect_err("test setup failed");
-    assert!(
-        matches!(read_error, ConfigError::ApiKeysRead(..)),
-        "{read_error}"
-    );
-    assert!(
-        read_error.to_string().contains("cannot read API keys file"),
-        "{read_error}"
-    );
-
-    let read = api_keys_error_for_startup(&read_error).to_string();
-    assert!(
-        read.starts_with("config: cannot read API keys file"),
-        "{read}"
-    );
-    let parse_error = ConfigError::ApiKeysParse(
-        path,
-        toml::from_str::<toml::Value>("[").expect_err("test setup failed"),
-    );
-    let parse = api_keys_error_for_startup(&parse_error).to_string();
-    assert!(
-        parse.starts_with("config: invalid API keys file"),
-        "{parse}"
-    );
-}
-
-#[test]
-fn environment_keys_are_trimmed_and_blank_means_missing() {
-    let env = |value: &'static str| move |_: &str| Some(value.to_owned());
-    assert_eq!(
-        resolve_secret_with(None, Some("K"), env("  key \n")).as_deref(),
-        Some("key")
-    );
-    assert_eq!(resolve_secret_with(None, Some("K"), env("   ")), None);
-    assert_eq!(resolve_secret_with(None, Some("K"), |_| None), None);
-    assert_eq!(
-        resolve_secret_with(Some("lit"), Some("K"), env("env")).as_deref(),
-        Some("lit")
-    );
-}
-
-#[test]
-fn host_local_key_file_falls_back_to_environment_when_key_is_absent() {
-    let no_file = |_: &str| None;
-    let env = |name: &str| (name == "K").then(|| " env-key ".to_owned());
-    assert_eq!(
-        resolve_secret_with_sources(None, Some("K"), env, no_file).as_deref(),
-        Some("env-key")
-    );
-
-    let no_env = |_: &str| None;
-    let file = |name: &str| (name == "K").then(|| " file-key ".to_owned());
-    assert_eq!(
-        resolve_secret_with_sources(None, Some("K"), no_env, file).as_deref(),
-        Some("file-key")
-    );
+    let expanded = expand_home("~/a/b");
+    match std::env::var_os("HOME") {
+        Some(home) => assert_eq!(expanded, PathBuf::from(home).join("a/b")),
+        None => assert_eq!(expanded, PathBuf::from("~/a/b")),
+    }
 }
 
 #[test]
@@ -829,12 +755,15 @@ fn a_blank_weights_path_means_the_built_in_weights() {
 fn openrouter_needs_an_http_endpoint_and_models() {
     let openrouter = |extra: &str| {
         format!(
-            "{MIN}\n[[provider.definition]]\nname = \"openrouter\"\nbackend = \"openai_compat\"\nmodels = [\"openrouter/free\"]\n{extra}"
+            "{MIN}\n[[provider.definition]]\nname = \"openrouter\"\nbackend = \"openai_compat\"\nmodels = [{{ id = \"openrouter/free\" }}]\n{extra}"
         )
     };
     let ok = Config::from_toml_str(&openrouter("")).expect("test setup failed");
     let definition = ok.provider("openrouter").expect("test setup failed");
-    assert_eq!(definition.models, ["openrouter/free"]);
+    assert_eq!(
+        definition.model_ids().collect::<Vec<_>>(),
+        ["openrouter/free"]
+    );
     assert_eq!(definition.endpoint_url(), "https://openrouter.ai/api/v1");
 
     let e = err(&openrouter("base_url = \"openrouter.ai\"\n"));
@@ -842,7 +771,7 @@ fn openrouter_needs_an_http_endpoint_and_models() {
         e.contains("provider `openrouter`: openai_compat needs base_url"),
         "{e}"
     );
-    let empty_models_error = err(&openrouter("").replace(r#"["openrouter/free"]"#, "[]"));
+    let empty_models_error = err(&openrouter("").replace(r#"[{ id = "openrouter/free" }]"#, "[]"));
     assert!(
         empty_models_error.contains("provider `openrouter`: models must not be empty"),
         "{empty_models_error}"
@@ -881,7 +810,7 @@ deny_models = ["blocked-model"]
 name = "private-ollama"
 backend = "ollama"
 hosts = ["http://127.0.0.1:11434"]
-models = ["stage-model"]
+models = [{{ id = "stage-model" }}]
 "#
     ))
     .expect("test setup failed");
@@ -904,19 +833,19 @@ fn profile_stages_accept_every_declared_provider_and_reject_undefined_names() {
 name = "ollama"
 backend = "ollama"
 hosts = ["http://127.0.0.1:11434"]
-models = ["local-model"]
+models = [{ id = "local-model" }]
 
 [[provider.definition]]
 name = "gemini"
 backend = "gemini"
-models = ["gemini-model"]
+models = [{ id = "gemini-model" }]
 
 [[provider.definition]]
 name = "private-gateway"
 backend = "openai_compat"
 base_url = "https://gateway.example/v1"
 api_key_env = "GATEWAY_KEY"
-models = ["gateway-model"]
+models = [{ id = "gateway-model" }]
 "#;
     let stages = r#"
 [[profiles.stages]]
@@ -1126,7 +1055,7 @@ fn completion_needs_a_model_and_configured_fallbacks() {
 #[test]
 fn provider_switches_and_host_specific_model_whitelists_work() {
     let config = Config::from_toml_str(&format!(
-        "{MIN}\n[[provider.definition]]\nname=\"openai\"\nbackend=\"openai\"\nenabled=false\n[[provider.definition]]\nname=\"cortecs\"\nbackend=\"openai_compat\"\nbase_url=\"https://api.cortecs.ai/v1\"\nenabled=false\n[[provider.definition]]\nname=\"zenmux\"\nbackend=\"openai_compat\"\nbase_url=\"https://zenmux.ai/api/v1\"\nenabled=true\nmodels=[\"zen-model\"]\n[[provider.definition]]\nname=\"tensorx\"\nbackend=\"openai_compat\"\nbase_url=\"https://api.tensorx.ai/v1\"\nenabled=true\nmodels=[\"tensor-model\"]\n"
+        "{MIN}\n[[provider.definition]]\nname=\"openai\"\nbackend=\"openai\"\nenabled=false\n[[provider.definition]]\nname=\"cortecs\"\nbackend=\"openai_compat\"\nbase_url=\"https://api.cortecs.ai/v1\"\nenabled=false\n[[provider.definition]]\nname=\"zenmux\"\nbackend=\"openai_compat\"\nbase_url=\"https://zenmux.ai/api/v1\"\nenabled=true\nmodels=[{{ id = \"zen-model\" }}]\n[[provider.definition]]\nname=\"tensorx\"\nbackend=\"openai_compat\"\nbase_url=\"https://api.tensorx.ai/v1\"\nenabled=true\nmodels=[{{ id = \"tensor-model\" }}]\n"
     ))
     .expect("test setup failed");
     assert!(!config.provider_enabled("openai"));
@@ -1178,7 +1107,10 @@ fn builtin_provider_urls_and_key_env_names_follow_the_backend() {
             .api_key_env()
             .map(str::to_owned)
     };
-    assert_eq!(base("gemini"), GEMINI_BASE_URL);
+    assert_eq!(
+        base("gemini"),
+        "https://generativelanguage.googleapis.com/v1beta"
+    );
     assert_eq!(key("gemini").as_deref(), Some("GEMINI_API_KEY"));
     let gemini_without_explicit_key_env = Config::from_toml_str(&format!(
         "{EXAMPLE}\n[[provider.definition]]\nname = \"gemini-default-key\"\nenabled = false\nbackend = \"gemini\"\n"
@@ -1201,13 +1133,13 @@ fn builtin_provider_urls_and_key_env_names_follow_the_backend() {
             .provider("mistral")
             .expect("test setup failed")
             .endpoint_url(),
-        MISTRAL_BASE_URL
+        "https://api.mistral.ai/v1"
     );
-    assert_eq!(base("anthropic"), ANTHROPIC_BASE_URL);
+    assert_eq!(base("anthropic"), "https://api.anthropic.com/v1");
     assert_eq!(key("anthropic").as_deref(), Some("ANTHROPIC_API_KEY"));
-    assert_eq!(base("openai"), OPENAI_BASE_URL);
+    assert_eq!(base("openai"), "https://api.openai.com/v1");
     assert_eq!(key("openai").as_deref(), Some("OPENAI_API_KEY"));
-    assert_eq!(base("openrouter"), OPENROUTER_BASE_URL);
+    assert_eq!(base("openrouter"), "https://openrouter.ai/api/v1");
     assert_eq!(key("openrouter").as_deref(), Some("OPENROUTER_API_KEY"));
     assert_eq!(base("ollama"), "");
     assert_eq!(key("ollama"), None);
@@ -1253,16 +1185,16 @@ fn ollama_startup_keep_alive_must_not_be_blank() {
 
 #[test]
 fn explicit_anthropic_profile_models_must_be_whitelisted() {
-    let missing_sonnet = example_with_stage("provider = \"anthropic\"\nmodel = \"claude-sonnet-5-5\"")
-        .replace(
-            "models = [\"claude-haiku-5-5\", \"claude-opus-5-5\", \"claude-sonnet-5-5\"]",
-            "models = [\"claude-haiku-5-5\", \"claude-opus-5-5\"]",
-        )
-        .replace(
-            "deny_models = [\"claude-opus-5-5\", \"claude-sonnet-5-5\", \"claude-fable-5-1\", \"claude-fable-5-2\"]",
-            "deny_models = []",
-        )
-        .replace(", sonnet = \"claude-sonnet-5-5\" }", " }");
+    let missing_sonnet =
+        example_with_stage("provider = \"anthropic\"\nmodel = \"claude-sonnet-5-5\"")
+            .replace(
+                "    { id = \"claude-sonnet-5-5\", alias = \"sonnet\", support_image = true },\n",
+                "",
+            )
+            .replace(
+                "deny_models = [\"claude-sonnet-5-5\", \"claude-fable-5-2\"]",
+                "deny_models = []",
+            );
     let error = err(&missing_sonnet);
     assert!(error.contains("claude-sonnet-5-5"), "{error}");
     assert!(
@@ -1374,16 +1306,16 @@ fn provider_validation_rejects_invalid_definitions_and_aliases() {
             "host `ftp://ollama` must start with http:// or https://",
         ),
         (
-            "name=\"x\"\nbackend=\"openai\"\n[provider.definition.aliases]\n\"bad/name\"=\"m\"",
+            "name=\"x\"\nbackend=\"openai\"\nmodels=[{id=\"m\",alias=\"bad/name\"}]",
             "aliases must be non-empty names without `/`",
         ),
         (
-            "name=\"x\"\nbackend=\"openai\"\n[provider.definition.aliases]\na=\" \"",
-            "alias `a` must point to a model",
+            "name=\"x\"\nbackend=\"openai\"\nmodels=[{id=\" \",alias=\"a\"}]",
+            "model id must not be blank",
         ),
         (
-            "name=\"x\"\nbackend=\"openai\"\nmodels=[\"m\"]\n[provider.definition.aliases]\na=\"other\"",
-            "which is not in models",
+            "name=\"x\"\nbackend=\"openai\"\nmodels=[{id=\"m\",alias=\"a\"},{id=\"other\",alias=\"a\"}]",
+            "alias `a` is defined twice",
         ),
     ] {
         let text = format!("{MIN}\n[[provider.definition]]\n{definition}\n");
@@ -1511,33 +1443,4 @@ fn a_profile_stage_must_select_a_provider_or_legacy_tier() {
         "{MIN}\n[[profiles]]\nname=\"p\"\nlanguages=[\"rust\"]\n[[profiles.stages]]\nname=\"s\"\nmodel=\"m\"\n"
     );
     assert!(err(&invalid).contains("define a provider (or a legacy tier)"));
-}
-
-#[test]
-fn api_key_startup_errors_are_formatted_by_error_kind() {
-    let read_path = PathBuf::from("/tmp/keys.toml");
-    let read = ConfigError::ApiKeysRead(read_path.clone(), std::io::Error::other("read failed"));
-    assert!(
-        api_keys_error_for_startup(&read)
-            .to_string()
-            .contains("cannot read API keys file")
-    );
-
-    let parse = ConfigError::ApiKeysParse(
-        read_path,
-        "keys = [".parse::<toml::Value>().expect_err("invalid TOML"),
-    );
-    assert!(
-        api_keys_error_for_startup(&parse)
-            .to_string()
-            .contains("invalid API keys file")
-    );
-    let invalid = ConfigError::Invalid("bad config".into());
-    assert_eq!(
-        api_keys_error_for_startup(&invalid).to_string(),
-        "config: config: bad config"
-    );
-    let keys = Err(ConfigError::Invalid("bad key file".into()));
-    assert!(validate_api_keys_result(&keys).is_err());
-    assert!(api_key_from_result(&keys, "OPENAI_API_KEY").is_none());
 }

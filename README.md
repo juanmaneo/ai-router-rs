@@ -85,7 +85,20 @@ For edit predictions, Zed can use the router's `/v1/completions` endpoint with m
 | `local/<model>`, `remote/<model>` | Force routing through the local or remote route. |
 | `<provider>.<model-or-alias>` | Pin a configured provider explicitly, e.g. `openai.luna`, `openrouter.luna`, or `anthropic.haiku`. |
 
-Declare aliases and optional model allowlists inside each `[[provider.definition]]`; the provider prefix disambiguates identical aliases. Enabled providers' qualified aliases and configured models are listed by `/v1/models`. `[global].cycling_models_order` accepts `<provider>.<model-or-alias>` selectors; bare model IDs select OpenRouter models. Selector order is the model-candidate ring: each request starts with the next model and attempts the rest once, wrapping around, until one succeeds or a full circle fails. Duplicate selectors weight which model starts successive requests without retrying duplicates in the same request. When a provider is unreachable, its remaining model candidates are marked skipped for that request only; model errors and timeouts advance to the next candidate. Failed models are eligible again when their turn returns, even before a circuit-breaker cooldown expires. Exhaustion reports that a full circle was completed and no candidate could serve the request. These rules are built in; no skip/fallback configuration flag is needed. For image requests, cloud providers use their `image_models` allowlist, while Ollama vision support is discovered per model.
+Declare optional model allowlists inside each `[[provider.definition]]` using inline tables:
+
+```toml
+models = [
+    { id = "gpt-6-luna", alias = "luna", support_image = true },
+    { id = "text-only-model" },
+]
+```
+
+Each entry requires `id`; `alias` is optional and `support_image` defaults to `false`. The provider prefix disambiguates identical aliases.
+
+**Breaking migration:** replace each string in a provider's `models` list with an inline table, move its provider-level `aliases` mapping into `alias`, and set `support_image = true` for IDs previously in `image_models`. Remove the provider-level `aliases` and `image_models` fields: both fields and string model entries are rejected, with no backward compatibility. Existing tier and fallback schemas are unchanged.
+
+Enabled providers' qualified aliases and configured models are listed by `/v1/models`. `[global].cycling_models_order` accepts `<provider>.<model-or-alias>` selectors; bare model IDs select OpenRouter models. Selector order is the model-candidate ring: each request starts with the next model and attempts the rest once, wrapping around, until one succeeds or a full circle fails. Duplicate selectors weight which model starts successive requests without retrying duplicates in the same request. When a provider is unreachable, its remaining model candidates are marked skipped for that request only; model errors and timeouts advance to the next candidate. Failed models are eligible again when their turn returns, even before a circuit-breaker cooldown expires. Exhaustion reports that a full circle was completed and no candidate could serve the request. These rules are built in; no skip/fallback configuration flag is needed. For image requests, cloud providers use each model's `support_image` flag, while Ollama vision support is discovered per model.
 
 Profiles in `config.example.toml`:
 

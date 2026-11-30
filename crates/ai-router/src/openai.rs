@@ -499,15 +499,10 @@ impl ChunkWriter {
         Some(attribution)
     }
 
-    fn prepend_attribution(&mut self, delta: &mut Value, fields: &[&str]) {
-        let Some(attribution) = self.take_attribution() else {
-            return;
-        };
-        for field in fields {
-            if let Some(text) = delta[*field].as_str() {
-                delta[*field] = format!("{attribution}{text}").into();
-            }
-        }
+    /// A reasoning delta in both reasoning fields, the first one led by the attribution.
+    fn reasoning_delta(&mut self, text: &str) -> Value {
+        let attributed = format!("{}{text}", self.take_attribution().unwrap_or_default());
+        serde_json::json!({"reasoning": attributed, "reasoning_content": attributed})
     }
 
     fn envelope(&self, delta: &Value, finish: Option<&str>, usage: Option<Value>) -> Value {
@@ -541,11 +536,7 @@ impl ChunkWriter {
                         }
                         delta
                     }
-                    R::Reasoning => {
-                        let mut delta = serde_json::json!({"reasoning": t, "reasoning_content": t});
-                        self.prepend_attribution(&mut delta, &["reasoning", "reasoning_content"]);
-                        delta
-                    }
+                    R::Reasoning => self.reasoning_delta(t),
                     R::None => return None,
                 };
                 self.envelope(&delta, None, None)
@@ -557,11 +548,7 @@ impl ChunkWriter {
                         self.add_citation(&mut delta);
                         append_reasoning_content(&mut delta, text);
                     }
-                    R::Reasoning => {
-                        delta["reasoning"] = text.as_str().into();
-                        delta["reasoning_content"] = text.as_str().into();
-                        self.prepend_attribution(&mut delta, &["reasoning", "reasoning_content"]);
-                    }
+                    R::Reasoning => delta = self.reasoning_delta(text),
                     R::None => return None,
                 }
                 self.envelope(&delta, None, None)
@@ -668,7 +655,3 @@ impl ChunkWriter {
         })
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit_openai.rs"]
-mod tests;

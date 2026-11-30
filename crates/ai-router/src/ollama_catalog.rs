@@ -1,6 +1,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Persistent Ollama model snapshots and their smallest-first startup order.
 
+use futures_util::TryFutureExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -58,12 +59,6 @@ pub struct OllamaCatalog {
 }
 
 impl OllamaCatalog {
-    /// Opens the catalog at its user data-directory location.
-    #[must_use]
-    pub fn open_default() -> Self {
-        Self::open(Self::default_path())
-    }
-
     /// The catalog file under the user's data directory, honoring `XDG_DATA_HOME`.
     pub fn default_path() -> PathBuf {
         let data_dir = std::env::var_os("XDG_DATA_HOME")
@@ -147,21 +142,20 @@ impl OllamaCatalog {
 
     /// Atomically rewrites the file with the current in-memory catalog.
     async fn persist(&self) -> std::io::Result<()> {
-        self.persist_from(&self.file).await
-    }
-
-    /// Atomically rewrites the file with the contents of `file`. Generic over the
-    /// contents so a test can feed one that fails to serialize.
-    async fn persist_from<T: Serialize>(&self, file: &Mutex<T>) -> std::io::Result<()> {
         let Some(parent) = self.path.parent() else {
             return Ok(());
         };
         // Serializing after taking the writer lock means the last write holds the newest state.
         let _writer = self.writer.lock().await;
-        let bytes = serialize_catalog(&*crate::sync::lock(file))?;
+        // The catalog is plain data with string keys, so its serialization error only travels
+        // along with the write's.
+        let bytes = serde_json::to_vec_pretty(&*crate::sync::lock(&self.file))
+            .map_err(std::io::Error::from);
         tokio::fs::create_dir_all(parent).await?;
         let temporary = self.path.with_extension("json.tmp");
-        tokio::fs::write(&temporary, bytes).await?;
+        futures_util::future::ready(bytes)
+            .and_then(|contents| tokio::fs::write(&temporary, contents))
+            .await?;
         tokio::fs::rename(&temporary, &self.path).await
     }
 }
@@ -190,11 +184,3 @@ fn read_catalog(path: &Path) -> Option<CatalogFile> {
         }
     }
 }
-
-fn serialize_catalog<T: Serialize>(file: &T) -> std::io::Result<Vec<u8>> {
-    serde_json::to_vec_pretty(file).map_err(std::io::Error::from)
-}
-
-#[cfg(test)]
-#[path = "../tests/unit_ollama_catalog.rs"]
-mod tests;

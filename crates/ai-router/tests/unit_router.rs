@@ -1,8 +1,21 @@
 #![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::router`, exercising the public API.
 
-use super::*;
-use ai_router::ir::{Message, Role, ToolDef};
+use ai_router::backends::BackendError;
+use ai_router::config::{
+    BackendKind, Config, Dialect, ModelDefinition, ProfileProvider, ProviderDefinition,
+};
+use ai_router::ir::{Conversation, Message, Role, ToolDef};
+use ai_router::openai::Event;
+use ai_router::router::*;
+use futures_util::StreamExt;
+use router_shared::Tier;
+use serde_json::{Value, json};
+
+#[path = "unit_support.rs"]
+mod unit_support;
+use std::sync::Arc;
+use std::time::Duration;
 
 const EXAMPLE: &str = include_str!("../../../config.example.toml");
 
@@ -48,40 +61,126 @@ models = ["glm-4.7-flash:latest"]
     c
 }
 
-#[test]
-fn display_backend_labels_include_the_endpoint_scheme() {
+async fn chat_payload(app: &Arc<App>, body: Value) -> unit_support::Resp {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("router listener should bind");
+    let address = listener
+        .local_addr()
+        .expect("listener should have an address");
+    let router = ai_router::server::build_router(Arc::clone(app));
+    let (shutdown, stopped) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async { stopped.await.expect("shutdown should be signalled") })
+            .await
+            .expect("router should serve the request");
+    });
+    let harness = unit_support::Harness {
+        base: format!("http://{address}"),
+        app: Arc::clone(app),
+        client: reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("HTTP client should build"),
+    };
+    let response = harness.post("/v1/chat/completions", body).await;
+    drop(harness);
+    shutdown.send(()).expect("router should still be running");
+    task.await.expect("router task should finish");
+    response
+}
+
+async fn chat(app: &Arc<App>, model: &str, messages: Value) -> unit_support::Resp {
+    chat_payload(
+        app,
+        json!({"model": model, "messages": messages, "stream": false}),
+    )
+    .await
+}
+
+fn user_message() -> Value {
+    json!([{"role": "user", "content": "hello"}])
+}
+
+async fn failed_walk(app: &App, steps: Vec<Step>) -> RouteFailure {
+    match app
+        .walk(steps, &Conversation::default(), &CallOpts::default())
+        .await
+    {
+        Err(failure) => failure,
+        Ok(_) => panic!("the configured candidates should not serve a response"),
+    }
+}
+
+async fn successful_walk(app: &App, steps: Vec<Step>) -> (Target, Vec<Event>) {
+    let started = app
+        .walk(steps, &Conversation::default(), &CallOpts::default())
+        .await
+        .expect("a mock backend should serve the configured candidate");
+    let target = started.target.clone();
+    let mut events = vec![started.first];
+    events.extend(
+        started
+            .rest
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .filter_map(Result::ok),
+    );
+    (target, events)
+}
+
+#[tokio::test]
+async fn display_backend_labels_include_the_endpoint_scheme() {
+    let backend = unit_support::spawn_compat().await;
     let mut config = cfg();
-    provider_mut(
+    let provider = provider_mut(
         &mut config,
         "custom-http",
         BackendKind::OpenaiCompat,
-        "http://127.0.0.1:8080/v1",
+        &backend.url,
     );
-    let app = App::new(config).expect("test setup failed");
-    let definition = app
-        .cfg
-        .provider("custom-http")
-        .expect("provider definition is present");
-    let (target, _) = app.provider_target(definition, "model".into());
+    provider.api_key = Some("test-key".into());
+    provider.models = vec![model_definition("model")];
+    let app = Arc::new(App::new(config).expect("app should initialize"));
+    let response = chat(&app, "custom-http.model", user_message()).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    let body = response.json();
+    let citation = body["choices"][0]["message"]["reasoning_content"]
+        .as_str()
+        .expect("provider citation should be present");
+    assert!(
+        citation.contains(&format!("Provider: {}", backend.url)),
+        "{citation}"
+    );
+    assert!(citation.contains("Model: model"), "{citation}");
 
-    assert_eq!(
-        app.display_backend_label(&target),
-        "http://127.0.0.1:8080/v1"
+    let ollama = unit_support::spawn_ollama(&["model:latest"], &[]).await;
+    let local = Arc::new(
+        App::new(ollama_config(&ollama.url, r#"["model"]"#, None, false))
+            .expect("local app should initialize"),
     );
+    cache_ollama_state(&local, &ollama.url, &["model:latest"]);
+    let local_response = chat(&local, "local/model", user_message()).await;
+    assert_eq!(local_response.status, 200, "{}", local_response.body);
+    let local_body = local_response.json();
+    let local_citation = local_body["choices"][0]["message"]["reasoning_content"]
+        .as_str()
+        .expect("Ollama citation should be present");
+    assert!(
+        local_citation.contains(&format!("Provider: ollama@{}", ollama.url)),
+        "{local_citation}"
+    );
+}
 
-    let ollama = Target::Ollama {
-        tier: Tier::Local,
-        host: "127.0.0.1:11434".into(),
-        model: "model".into(),
-    };
-    assert_eq!(
-        app.display_backend_label(&ollama),
-        "ollama@http://127.0.0.1:11434"
-    );
-    assert_eq!(
-        with_http_scheme("https://api.example.com/v1", "http"),
-        "https://api.example.com/v1"
-    );
+fn model_definition(id: &str) -> ModelDefinition {
+    ModelDefinition {
+        id: id.to_owned(),
+        alias: None,
+        support_image: false,
+    }
 }
 
 /// Find or create a `[[provider.definition]]` entry, for tests that flip
@@ -91,12 +190,12 @@ fn provider_mut<'a>(
     name: &str,
     backend: BackendKind,
     base_url: &str,
-) -> &'a mut ai_router::config::ProviderDefinition {
+) -> &'a mut ProviderDefinition {
     let definitions = &mut c.provider.definition;
     if let Some(pos) = definitions.iter().position(|d| d.name == name) {
         &mut definitions[pos]
     } else {
-        definitions.push(ai_router::config::ProviderDefinition {
+        definitions.push(ProviderDefinition {
             name: name.to_owned(),
             enabled: true,
             priority: 100,
@@ -106,8 +205,7 @@ fn provider_mut<'a>(
             api_key: None,
             hosts: Vec::new(),
             models: Vec::new(),
-            aliases: Default::default(),
-            image_models: Vec::new(),
+
             num_ctx: None,
             keep_alive: None,
             effort: None,
@@ -123,7 +221,7 @@ fn openrouter_def<'a>(
     c: &'a mut Config,
     models: &[&str],
     priority: u32,
-) -> &'a mut ai_router::config::ProviderDefinition {
+) -> &'a mut ProviderDefinition {
     let def = provider_mut(
         c,
         "openrouter",
@@ -132,7 +230,7 @@ fn openrouter_def<'a>(
     );
     def.api_key_env = Some("OPENROUTER_API_KEY".into());
     def.priority = priority;
-    def.models = models.iter().map(|m| (*m).to_owned()).collect();
+    def.models = models.iter().map(|id| model_definition(id)).collect();
     def
 }
 
@@ -235,73 +333,40 @@ fn cache_ollama_state(app: &App, host: &str, models: &[&str]) {
 }
 
 #[test]
-fn provider_priority_covers_profile_pinned_and_fallback_variants() {
+fn quota_fallback_order_uses_the_compatible_host_priority() {
     let mut config = cfg();
-    provider_mut(&mut config, "openai", BackendKind::Openai, "").priority = 11;
-    provider_mut(&mut config, "anthropic", BackendKind::Anthropic, "").priority = 12;
-    provider_mut(&mut config, "mistral", BackendKind::Mistral, "").priority = 13;
-    let app = App::new(config).expect("test setup failed");
-    let pinned = Target::Ollama {
-        tier: Tier::Local,
-        host: "http://127.0.0.1:11434".into(),
-        model: "pinned".into(),
-    };
-    let pinned_compat = Target::Compat {
-        tier: Tier::Cloud,
-        quota_fallback: false,
-        provider: "pinned-compat".into(),
-        model: "pinned".into(),
-    };
-    let cases = [
-        (
-            Step::ProfileProvider {
-                provider: ProfileProvider::Openai,
-                model: "m".into(),
-            },
-            11,
-        ),
-        (
-            Step::ProfileProvider {
-                provider: ProfileProvider::Anthropic,
-                model: "m".into(),
-            },
-            12,
-        ),
-        (
-            Step::ProfileProvider {
-                provider: ProfileProvider::Mistral,
-                model: "m".into(),
-            },
-            13,
-        ),
-        (Step::Pinned(pinned), 100),
-        (Step::Pinned(pinned_compat), 100),
-    ];
-    for (step, expected) in cases {
-        assert_eq!(step_provider_priority(&app.cfg, &step), expected);
-    }
-
-    let mut quota_config = cfg();
-    let fallback = quota_config
+    let fallback = config
         .cloud
         .as_mut()
-        .expect("test setup failed")
+        .expect("cloud is configured")
         .quota_fallback
         .as_mut()
-        .expect("test setup failed");
+        .expect("quota fallback is configured");
     fallback.backend = BackendKind::OpenaiCompat;
+    fallback.dialect = Dialect::Generic;
     fallback.base_url = "https://api.cortecs.ai/v1".into();
     provider_mut(
-        &mut quota_config,
+        &mut config,
         "cortecs",
         BackendKind::OpenaiCompat,
         "https://api.cortecs.ai/v1",
     )
-    .priority = 3;
-    let quota_app = App::new(quota_config).expect("test setup failed");
-    assert_eq!(
-        step_provider_priority(&quota_app.cfg, &Step::QuotaFallback { model: "m".into() }),
-        3
+    .priority = 1;
+    let preferred_first = (0..256)
+        .filter(|_| {
+            let steps = auto_chain(&config, Tier::Cloud, Restrict::None);
+            matches!(
+                steps.iter().find(|step| matches!(
+                    step,
+                    Step::QuotaFallback { .. } | Step::QuotaOpenaiFallback { .. }
+                )),
+                Some(Step::QuotaFallback { .. })
+            )
+        })
+        .count();
+    assert!(
+        preferred_first > 230,
+        "the lower host priority should lead the fallback group; got {preferred_first}/256"
     );
 }
 
@@ -370,6 +435,12 @@ async fn openai_and_mistral_tier_adapters_stream_from_their_native_dispatches() 
 async fn tier_provider_host_and_whitelist_gates_return_no_candidates() {
     let host = "http://127.0.0.1:1";
     let mut config = ollama_config(host, r#"["blocked"]"#, None, true);
+    let cloud = config
+        .tiers
+        .iter_mut()
+        .find(|tier| tier.name == Tier::Cloud)
+        .expect("cloud tier is configured");
+    cloud.api_key = Some("test-key".into());
     provider_mut(
         &mut config,
         "openai_compat",
@@ -377,18 +448,22 @@ async fn tier_provider_host_and_whitelist_gates_return_no_candidates() {
         &format!("{host}/v1"),
     )
     .enabled = false;
-    let app = App::new(config.clone()).expect("test setup failed");
+    let disabled = App::new(config.clone()).expect("disabled config should initialize");
+    let disabled_failure = failed_walk(
+        &disabled,
+        vec![Step::Tier {
+            tier: Tier::Cloud,
+            models: None,
+        }],
+    )
+    .await;
     assert!(
-        app.try_tier(
-            Tier::Cloud,
-            None,
-            &Conversation::default(),
-            &CallOpts::default(),
-            &HashSet::new(),
-            WalkPolicy::Standard,
-        )
-        .await
-        .is_empty()
+        disabled_failure.attempts.is_empty(),
+        "disabled provider should yield no candidates"
+    );
+    assert_eq!(
+        disabled_failure.message(),
+        "no backend is configured for this request"
     );
 
     provider_mut(
@@ -397,30 +472,36 @@ async fn tier_provider_host_and_whitelist_gates_return_no_candidates() {
         BackendKind::OpenaiCompat,
         &format!("{host}/v1"),
     )
-    .models = vec!["allowed-only".into()];
-    let whitelist_app = App::new(config).expect("test setup failed");
+    .enabled = true;
+    provider_mut(
+        &mut config,
+        "openai_compat",
+        BackendKind::OpenaiCompat,
+        &format!("{host}/v1"),
+    )
+    .models = vec![model_definition("allowed-only")];
+    let whitelist = App::new(config).expect("whitelist config should initialize");
+    let whitelist_failure = failed_walk(
+        &whitelist,
+        vec![Step::Tier {
+            tier: Tier::Cloud,
+            models: None,
+        }],
+    )
+    .await;
     assert!(
-        whitelist_app
-            .try_tier(
-                Tier::Cloud,
-                None,
-                &Conversation::default(),
-                &CallOpts::default(),
-                &HashSet::new(),
-                WalkPolicy::Standard,
-            )
-            .await
-            .is_empty()
+        whitelist_failure.attempts.is_empty(),
+        "whitelist mismatch should yield no candidates"
     );
 
     let mut cortecs_config = cfg();
-    let cloud = cortecs_config
+    let cortecs_cloud = cortecs_config
         .tiers
         .iter_mut()
         .find(|tier| tier.name == Tier::Cloud)
-        .expect("test setup failed");
-    cloud.backend = BackendKind::OpenaiCompat;
-    cloud.base_url = Some("https://api.cortecs.invalid/v1".into());
+        .expect("cloud tier is configured");
+    cortecs_cloud.backend = BackendKind::OpenaiCompat;
+    cortecs_cloud.base_url = Some("https://api.cortecs.invalid/v1".into());
     provider_mut(
         &mut cortecs_config,
         "cortecs",
@@ -428,40 +509,37 @@ async fn tier_provider_host_and_whitelist_gates_return_no_candidates() {
         "https://api.cortecs.invalid/v1",
     )
     .enabled = false;
-    let cortecs_app = App::new(cortecs_config).expect("test setup failed");
+    let cortecs = App::new(cortecs_config).expect("disabled host config should initialize");
+    let cortecs_failure = failed_walk(
+        &cortecs,
+        vec![Step::Tier {
+            tier: Tier::Cloud,
+            models: None,
+        }],
+    )
+    .await;
     assert!(
-        cortecs_app
-            .try_tier(
-                Tier::Cloud,
-                None,
-                &Conversation::default(),
-                &CallOpts::default(),
-                &HashSet::new(),
-                WalkPolicy::Standard,
-            )
-            .await
-            .is_empty()
+        cortecs_failure.attempts.is_empty(),
+        "disabled Cortecs host should yield no candidates"
     );
 
-    let local_app =
-        App::new(ollama_config(host, r#"["blocked"]"#, None, false)).expect("test setup failed");
-    local_app
-        .health
-        .store_tags(host, Ok(Arc::from(["installed:latest".into()])));
-    let outcomes = local_app
-        .try_tier(
-            Tier::Local,
-            None,
-            &Conversation::default(),
-            &CallOpts::default(),
-            &HashSet::new(),
-            WalkPolicy::Standard,
-        )
-        .await;
-    assert!(matches!(
-        outcomes.as_slice(),
-        [(_, Try::Skip { why, unavailable: false })] if why.contains("none of [\"blocked\"]")
-    ));
+    let local = App::new(ollama_config(host, r#"["blocked"]"#, None, false))
+        .expect("local config should initialize");
+    cache_ollama_state(&local, host, &["installed:latest"]);
+    let local_failure = failed_walk(
+        &local,
+        vec![Step::Tier {
+            tier: Tier::Local,
+            models: None,
+        }],
+    )
+    .await;
+    assert!(
+        local_failure.attempts.iter().any(|attempt| {
+            attempt.contains("none of [\"blocked\"]") && attempt.contains("skipped")
+        }),
+        "installed models outside the whitelist should be skipped: {local_failure:?}"
+    );
 }
 
 #[tokio::test]
@@ -499,11 +577,13 @@ async fn provider_whitelists_skip_openrouter_quota_and_profile_steps() {
         BackendKind::OpenaiCompat,
         "https://api.cortecs.ai/v1",
     )
-    .models = vec!["other".into()];
-    provider_mut(&mut config, "gemini", BackendKind::Gemini, "").models = vec!["other".into()];
-    provider_mut(&mut config, "mistral", BackendKind::Mistral, "").models = vec!["other".into()];
+    .models = vec![model_definition("other")];
+    provider_mut(&mut config, "gemini", BackendKind::Gemini, "").models =
+        vec![model_definition("other")];
+    provider_mut(&mut config, "mistral", BackendKind::Mistral, "").models =
+        vec![model_definition("other")];
     provider_mut(&mut config, "anthropic", BackendKind::Anthropic, "").models =
-        vec!["other".into()];
+        vec![model_definition("other")];
     let app = App::new(config).expect("test setup failed");
     let walk_result = app
         .walk(
@@ -601,10 +681,14 @@ async fn direct_compat_calls_honor_a_disabled_provider_host() {
         provider: "api.cortecs.invalid".into(),
         model: "model".into(),
     };
-    assert!(matches!(
-        app.call_target(&target, &Conversation::default(), &CallOpts::default(), WalkPolicy::Standard).await,
-        Try::Skip { why, unavailable: true } if why.contains("provider api.cortecs.invalid is disabled")
-    ));
+    let failure = failed_walk(&app, vec![Step::Pinned(target)]).await;
+    assert!(
+        failure
+            .attempts
+            .iter()
+            .any(|attempt| attempt.contains("provider api.cortecs.invalid is disabled")),
+        "disabled compat host should be visible in attempts: {failure:?}"
+    );
 }
 
 #[test]
@@ -647,7 +731,7 @@ async fn named_ollama_provider_profile_stage_uses_its_configured_host() {
     let mut config = ollama_config(&host, r#"["stage-model"]"#, None, false);
     let provider = provider_mut(&mut config, "private-ollama", BackendKind::Ollama, "");
     provider.hosts = vec![host.clone()];
-    provider.models = vec!["stage-model".into()];
+    provider.models = vec![model_definition("stage-model")];
     let app = App::new(config).expect("test setup failed");
     cache_ollama_state(&app, &host, &["stage-model:latest"]);
 
@@ -683,7 +767,7 @@ async fn disabled_named_ollama_provider_is_skipped_without_calling_its_host() {
     let provider = provider_mut(&mut config, "private-ollama", BackendKind::Ollama, "");
     provider.enabled = false;
     provider.hosts = vec![host];
-    provider.models = vec!["allowed-model".into()];
+    provider.models = vec![model_definition("allowed-model")];
     let app = App::new(config).expect("test setup failed");
 
     let error = match app
@@ -729,7 +813,7 @@ async fn ollama_tier_uses_custom_provider_settings_when_the_host_matches() {
         .hosts = vec![host.clone()];
     let provider = provider_mut(&mut config, "private-ollama", BackendKind::Ollama, "");
     provider.hosts = vec![host.clone()];
-    provider.models = vec!["stage-model".into()];
+    provider.models = vec![model_definition("stage-model")];
     provider.keep_alive = Some("45m".into());
     provider.num_ctx = Some(8192);
     let app = App::new(config).expect("test setup failed");
@@ -997,50 +1081,53 @@ async fn configured_fallback_runs_after_a_request_rejection() {
 }
 
 #[tokio::test]
-async fn ollama_tier_skips_models_that_are_not_installed() {
+async fn ollama_tier_skips_uninstalled_models_and_stops_after_unreachable_first_install() {
     let host = "http://127.0.0.1:1";
-    let app =
-        App::new(ollama_config(host, r#"["a", "b"]"#, None, false)).expect("test setup failed");
+    let app = App::new(ollama_config(host, r#"["a", "b"]"#, None, false))
+        .expect("test setup should initialize");
     cache_ollama_state(&app, host, &["other:latest"]);
-    let outcomes = app
-        .try_tier(
-            Tier::Local,
-            None,
-            &Conversation::default(),
-            &CallOpts::default(),
-            &HashSet::new(),
-            WalkPolicy::Standard,
-        )
-        .await;
-    assert_eq!(outcomes.len(), 1);
-    assert!(matches!(
-        &outcomes[0].1,
-        Try::Skip { why, .. } if why.contains("none of")
-    ));
-}
+    let uninstalled = failed_walk(
+        &app,
+        vec![Step::Tier {
+            tier: Tier::Local,
+            models: None,
+        }],
+    )
+    .await;
+    assert_eq!(
+        uninstalled.attempts.len(),
+        1,
+        "one tier skip should be recorded"
+    );
+    assert!(
+        uninstalled.attempts[0].contains("none of"),
+        "configured models absent from tags should be skipped: {uninstalled:?}"
+    );
 
-#[tokio::test]
-async fn ollama_stops_after_an_unreachable_installed_model() {
-    let host = "http://127.0.0.1:1";
-    let app = App::new(ollama_config(host, "[]", None, false)).expect("test setup failed");
-    cache_ollama_state(&app, host, &["alpha:latest", "beta:latest"]);
-
-    let outcomes = app
-        .try_tier(
-            Tier::Local,
-            None,
-            &Conversation::default(),
-            &CallOpts::default(),
-            &HashSet::new(),
-            WalkPolicy::Standard,
-        )
-        .await;
-    let models: Vec<_> = outcomes.iter().map(|(target, _)| target.model()).collect();
-    assert_eq!(models, ["alpha:latest"]);
-    assert!(matches!(
-        outcomes.first().map(|(_, outcome)| outcome),
-        Some(Try::Failed(BackendError::Unreachable(_)))
-    ));
+    let unavailable_app = App::new(ollama_config(host, "[]", None, false))
+        .expect("unreachable-host config should initialize");
+    cache_ollama_state(&unavailable_app, host, &["alpha:latest", "beta:latest"]);
+    let unavailable = failed_walk(
+        &unavailable_app,
+        vec![Step::Tier {
+            tier: Tier::Local,
+            models: None,
+        }],
+    )
+    .await;
+    assert_eq!(
+        unavailable.attempts.len(),
+        1,
+        "routing stops after the first installed model is unreachable"
+    );
+    assert!(
+        unavailable.attempts[0].contains("alpha:latest"),
+        "first installed model should be the only attempted candidate: {unavailable:?}"
+    );
+    assert!(
+        matches!(unavailable.last_error, Some(BackendError::Unreachable(_))),
+        "unreachable backend error should be preserved: {unavailable:?}"
+    );
 }
 
 #[test]
@@ -1086,67 +1173,154 @@ fn tiers(steps: &[Step]) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn profile_provider_uses_the_official_openai_endpoint_without_an_override() {
-    let mut c = cfg();
-    c.cloud.as_mut().expect("test setup failed").openai_fallback = None;
-    let app = App::new(c).expect("test setup failed");
-    let (endpoint, label) = app
-        .profile_endpoint(ProfileProvider::Openai)
-        .expect("the built-in OpenAI profile endpoint is available");
-    assert_eq!(endpoint.kind, BackendKind::Openai);
-    assert_eq!(endpoint.base_url, "https://api.openai.com/v1");
-    assert_eq!(endpoint.key_env.as_deref(), Some("OPENAI_API_KEY"));
-    assert_eq!(label, "api.openai.com/v1");
+#[tokio::test]
+async fn profile_provider_uses_the_configured_openai_endpoint() {
+    let backend = unit_support::spawn_compat().await;
+    let mut config = cfg();
+    config
+        .cloud
+        .as_mut()
+        .expect("cloud tier is configured")
+        .openai_fallback = None;
+    let openai = provider_mut(&mut config, "openai", BackendKind::Openai, &backend.url);
+    openai.api_key = Some("test-key".into());
+    openai.models = vec![model_definition("gpt-6-luna")];
+    let app = App::new(config).expect("configured profile app should initialize");
+    let (target, events) = successful_walk(
+        &app,
+        vec![Step::ProfileProvider {
+            provider: ProfileProvider::Openai,
+            model: "gpt-6-luna".into(),
+        }],
+    )
+    .await;
+    assert_eq!(target.model(), "gpt-6-luna");
+    assert!(
+        events.iter().any(|event| matches!(event, Event::Text(_))),
+        "OpenAI profile should stream a response"
+    );
+    let requests = backend.seen("/v1/chat/completions");
+    assert_eq!(
+        requests.len(),
+        1,
+        "the configured profile endpoint should receive one request"
+    );
+    assert_eq!(requests[0]["model"], "gpt-6-luna");
     assert_eq!(
         tiers(&[Step::ProfileProvider {
             provider: ProfileProvider::Openai,
-            model: "gpt-6-luna".into(),
+            model: "gpt-6-luna".into()
         }]),
         ["openai"]
     );
 }
 
-#[test]
-fn anthropic_profile_provider_uses_the_configured_quota_fallback() {
-    let app = App::new(cfg()).expect("test setup failed");
-    let (endpoint, label) = app
-        .profile_endpoint(ProfileProvider::Anthropic)
-        .expect("the configured Anthropic endpoint is available");
-    assert_eq!(endpoint.kind, BackendKind::Anthropic);
-    assert_eq!(endpoint.base_url, "https://api.anthropic.com/v1");
-    assert_eq!(endpoint.key_env.as_deref(), Some("ANTHROPIC_API_KEY"));
-    assert_eq!(endpoint.dialect, Dialect::Anthropic);
-    assert_eq!(label, "anthropic");
-}
-
-#[test]
-fn profile_and_fallback_dialects_follow_the_openai_base_url() {
-    let mut official_config = cfg();
-    official_config
+#[tokio::test]
+async fn anthropic_profile_provider_uses_the_configured_quota_fallback() {
+    let backend = unit_support::spawn_native().await;
+    backend.reply(200, unit_support::sse(&[
+        json!({"type":"message_start","message":{"usage":{"input_tokens":1}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}),
+        json!({"type":"message_stop"}),
+    ]));
+    let mut config = cfg();
+    let fallback = config
         .cloud
         .as_mut()
-        .expect("test setup failed")
-        .openai_fallback = None;
-    let app = App::new(official_config).expect("test setup failed");
-    let (official, _) = app
-        .profile_endpoint(ProfileProvider::Openai)
-        .expect("the built-in OpenAI profile endpoint is available");
-    assert_eq!(official.dialect, Dialect::Openai);
-
-    let mut c = cfg();
-    c.cloud
+        .expect("cloud is configured")
+        .quota_fallback
         .as_mut()
-        .expect("test setup failed")
+        .expect("fallback is configured");
+    fallback.backend = BackendKind::Anthropic;
+    fallback.base_url = format!("{}/v1", backend.url);
+    fallback.api_key = Some("test-key".into());
+    fallback.api_key_env = None;
+    let app = App::new(config).expect("Anthropic fallback app should initialize");
+    let (target, events) = successful_walk(
+        &app,
+        vec![Step::ProfileProvider {
+            provider: ProfileProvider::Anthropic,
+            model: "claude-haiku-5-5".into(),
+        }],
+    )
+    .await;
+    assert_eq!(target.backend_label(), "anthropic");
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Event::Text(text) if text == "ok")),
+        "Anthropic profile should stream its response"
+    );
+    let requests = backend.calls("/v1/messages");
+    assert_eq!(
+        requests.len(),
+        1,
+        "the configured quota fallback should receive the profile request"
+    );
+    assert_eq!(requests[0].body["model"], "claude-haiku-5-5");
+}
+
+#[tokio::test]
+async fn profile_and_fallback_dialects_follow_the_openai_base_url() {
+    let standard_backend = unit_support::spawn_compat().await;
+    let mut standard_config = cfg();
+    standard_config
+        .cloud
+        .as_mut()
+        .expect("cloud is configured")
+        .openai_fallback = None;
+    let openai = provider_mut(
+        &mut standard_config,
+        "openai",
+        BackendKind::Openai,
+        &standard_backend.url,
+    );
+    openai.api_key = Some("test-key".into());
+    let standard_app = App::new(standard_config).expect("OpenAI endpoint config should initialize");
+    successful_walk(
+        &standard_app,
+        vec![Step::ProfileProvider {
+            provider: ProfileProvider::Openai,
+            model: "model".into(),
+        }],
+    )
+    .await;
+    assert_eq!(
+        standard_backend.seen("/v1/chat/completions").len(),
+        1,
+        "the official OpenAI dialect should use chat completions"
+    );
+
+    let generic_backend = unit_support::spawn_compat().await;
+    let mut generic_config = cfg();
+    let fallback = generic_config
+        .cloud
+        .as_mut()
+        .expect("cloud is configured")
         .openai_fallback
         .as_mut()
-        .expect("test setup failed")
-        .base_url = "https://openrouter.ai/api/v1".into();
-    let custom_app = App::new(c).expect("test setup failed");
-    let (custom, _) = custom_app
-        .profile_endpoint(ProfileProvider::Openai)
-        .expect("the configured OpenAI profile endpoint is available");
-    assert_eq!(custom.dialect, Dialect::Generic);
+        .expect("OpenAI fallback is configured");
+    fallback.base_url = generic_backend.url.clone();
+    fallback.api_key = Some("test-key".into());
+    fallback.api_key_env = None;
+    let generic_app =
+        App::new(generic_config).expect("compatible endpoint config should initialize");
+    successful_walk(
+        &generic_app,
+        vec![Step::ProfileProvider {
+            provider: ProfileProvider::Openai,
+            model: "model".into(),
+        }],
+    )
+    .await;
+    assert_eq!(
+        generic_backend.seen("/v1/chat/completions").len(),
+        1,
+        "the generic OpenAI-compatible dialect should use chat completions"
+    );
 }
 
 #[test]
@@ -1172,72 +1346,99 @@ fn openrouter_models_are_candidates_alongside_the_cloud_tier() {
     )));
 }
 
-#[tokio::test]
-async fn loop_fallback_advances_after_current_model_in_configured_order() {
-    let mut config = cfg();
-    openrouter_def(&mut config, &["first", "active", "last"], 10);
-    let secondary = provider_mut(
-        &mut config,
-        "cortecs",
-        BackendKind::OpenaiCompat,
-        "https://api.cortecs.invalid/v1",
-    );
-    secondary.priority = 20;
-    secondary.models = vec!["secondary-model".into()];
-    let app = App::new(config).expect("test setup failed");
-    let steps = auto_chain(&app.cfg, Tier::Cloud, Restrict::None);
-    let active = app
-        .openrouter_target("active".into())
-        .expect("the test config defines OpenRouter")
-        .0;
-
-    let original_openrouter: Vec<String> = steps
-        .iter()
-        .filter_map(|step| match step {
-            Step::OpenRouter { model } => Some(model.clone()),
-            _ => None,
-        })
-        .collect();
-    let active_index = original_openrouter
-        .iter()
-        .position(|model| model == "active")
-        .expect("active model is included in the auto chain");
-    let expected_openrouter: Vec<_> = original_openrouter[active_index + 1..]
-        .iter()
-        .chain(&original_openrouter[..active_index])
-        .map(String::as_str)
-        .collect();
-    let advanced = app.advance_chain_after_target(steps, &active).await;
-    let remaining_openrouter: Vec<_> = advanced
-        .iter()
-        .filter_map(|step| match step {
-            Step::OpenRouter { model } => Some(model.as_str()),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(remaining_openrouter, expected_openrouter);
-    assert!(advanced.iter().any(|step| matches!(
-        step,
-        Step::Provider { name, model }
-            if name == "cortecs" && model == "secondary-model"
-    )));
+fn repeated_tool_messages() -> Value {
+    json!([
+        {"role":"user","content":"inspect"},
+        {"role":"assistant","content":"","tool_calls":[{"id":"call-1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a\"}"}}]},
+        {"role":"tool","tool_call_id":"call-1","content":"result"},
+        {"role":"assistant","content":"","tool_calls":[{"id":"call-2","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a\"}"}}]},
+        {"role":"tool","tool_call_id":"call-2","content":"result"}
+    ])
 }
 
 #[tokio::test]
-async fn loop_fallback_never_restarts_chain_when_active_target_is_missing() {
+async fn loop_fallback_advances_after_current_model_and_missing_active_returns_503() {
+    let backend = unit_support::spawn_compat().await;
     let mut config = cfg();
-    openrouter_def(&mut config, &["first", "last"], 10);
-    let app = App::new(config).expect("test setup failed");
-    let steps = auto_chain(&app.cfg, Tier::Cloud, Restrict::None);
-    let unknown = app
-        .openrouter_target("not-in-chain".into())
-        .expect("the test config defines OpenRouter")
-        .0;
-
+    let openrouter = openrouter_def(&mut config, &["first", "active", "last"], 10);
+    openrouter.base_url = Some(backend.url.clone());
+    openrouter.api_key = Some("test-key".into());
+    openrouter.api_key_env = None;
+    config.tiers.clear();
+    config.cloud = None;
+    let app = Arc::new(App::new(config.clone()).expect("loop app should initialize"));
+    let messages = repeated_tool_messages();
+    let (conversation, _) = ai_router::openai::ingest(
+        messages.as_array().expect("messages are an array").clone(),
+        None,
+    );
     assert!(
-        app.advance_chain_after_target(steps, &unknown)
-            .await
-            .is_empty()
+        conversation.has_repeated_tool_call_loop(),
+        "the request should contain a repeated tool-call loop"
+    );
+    let active = Target::Compat {
+        tier: Tier::Cloud,
+        quota_fallback: false,
+        provider: backend.url.trim_start_matches("http://").to_owned(),
+        model: "active".into(),
+    };
+    app.sticky.set(conversation.thread_key(), active);
+    let response = chat_payload(
+        &app,
+        json!({"model":"auto","messages":messages,"stream":false}),
+    )
+    .await;
+    assert_eq!(
+        response.status, 200,
+        "a later configured model should serve: {}",
+        response.body
+    );
+    let requests = backend.seen("/v1/chat/completions");
+    assert_eq!(requests.len(), 1, "one later model should be called");
+    let served_model = requests[0]["model"]
+        .as_str()
+        .expect("request should identify its model");
+    assert!(
+        matches!(served_model, "first" | "last"),
+        "loop fallback should advance beyond active: {served_model}"
+    );
+
+    let mut missing_config = config;
+    openrouter_def(&mut missing_config, &["first", "last"], 10).base_url =
+        Some("http://127.0.0.1:1/v1".into());
+    let missing_app =
+        Arc::new(App::new(missing_config).expect("missing-active app should initialize"));
+    let (missing_conversation, _) = ai_router::openai::ingest(
+        repeated_tool_messages()
+            .as_array()
+            .expect("messages are an array")
+            .clone(),
+        None,
+    );
+    missing_app.sticky.set(
+        missing_conversation.thread_key(),
+        Target::Compat {
+            tier: Tier::Cloud,
+            quota_fallback: false,
+            provider: "127.0.0.1:1/v1".into(),
+            model: "missing-active".into(),
+        },
+    );
+    let missing = chat_payload(
+        &missing_app,
+        json!({"model":"auto","messages":repeated_tool_messages(),"stream":false}),
+    )
+    .await;
+    assert_eq!(
+        missing.status, 503,
+        "an unknown active model must not restart the chain"
+    );
+    assert!(
+        missing
+            .body
+            .contains("repeated tool-call loop detected; no later configured model is available"),
+        "{}",
+        missing.body
     );
 }
 
@@ -1295,7 +1496,7 @@ fn automatic_candidates_include_enabled_providers_and_quota_fallbacks() {
         BackendKind::OpenaiCompat,
         "https://api.cortecs.invalid/v1",
     );
-    cortecs.models = vec!["secondary".into()];
+    cortecs.models = vec![model_definition("secondary")];
     cortecs.enabled = false;
     assert!(
         !auto_chain(&c, Tier::Local, Restrict::None)
@@ -1305,60 +1506,34 @@ fn automatic_candidates_include_enabled_providers_and_quota_fallbacks() {
 }
 
 #[test]
-fn weighted_random_candidates_favor_lower_numeric_priority_without_model_count_bias() {
-    let mut c = cfg();
-    provider_mut(&mut c, "openai", BackendKind::Openai, "").priority = 1;
-    provider_mut(
-        &mut c,
+fn weighted_auto_candidates_favor_priority_over_model_count() {
+    let mut config = cfg();
+    config.cloud = None;
+    config.tiers.clear();
+    let openai = provider_mut(&mut config, "openai", BackendKind::Openai, "");
+    openai.priority = 1;
+    openai.models = vec![model_definition("preferred")];
+    let cortecs = provider_mut(
+        &mut config,
         "cortecs",
         BackendKind::OpenaiCompat,
         "https://api.cortecs.invalid/v1",
-    )
-    .priority = 100;
-    c.cloud = None;
-    let candidates = std::iter::once(Step::Provider {
-        name: "openai".into(),
-        model: "preferred".into(),
-    })
-    .chain((0..20).map(|index| Step::Provider {
-        name: "cortecs".into(),
-        model: format!("secondary-{index}"),
-    }))
-    .chain([
-        Step::Pinned(Target::Ollama {
-            tier: Tier::Local,
-            host: "http://127.0.0.1:11434".into(),
-            model: "pinned-local".into(),
-        }),
-        Step::Pinned(Target::Compat {
-            tier: Tier::Cloud,
-            quota_fallback: false,
-            provider: "pinned-compat".into(),
-            model: "pinned-compat-model".into(),
-        }),
-        Step::QuotaOpenaiFallback {
-            model: "openai-fallback".into(),
-        },
-        Step::QuotaFallback {
-            model: "quota-fallback".into(),
-        },
-        Step::ProfileProvider {
-            provider: ProfileProvider::Mistral,
-            model: "profile-model".into(),
-        },
-    ])
-    .collect::<Vec<_>>();
+    );
+    cortecs.priority = 100;
+    cortecs.models = (0..20)
+        .map(|index| model_definition(&format!("secondary-{index}")))
+        .collect();
     let openai_first = (0..256)
         .filter(|_| {
             matches!(
-                weighted_shuffle_steps(&c, candidates.clone()).first(),
-                Some(Step::Provider { name, .. }) if name == "openai"
+                auto_chain(&config, Tier::Cloud, Restrict::None).first(),
+                Some(Step::Provider { name, model }) if name == "openai" && model == "preferred"
             )
         })
         .count();
     assert!(
         openai_first > 230,
-        "provider priority should dominate model count; OpenAI was first only {openai_first}/256 times"
+        "priority should dominate model count; OpenAI was first only {openai_first}/256 times"
     );
 }
 
@@ -1486,16 +1661,16 @@ fn provider_only_ollama_definition_routes_hosts_and_models() {
 fn provider_aliases_select_the_configured_provider_without_ambiguous_bare_models() {
     let mut config = cfg();
     let openrouter = provider_mut(&mut config, "openrouter", BackendKind::OpenaiCompat, "");
-    openrouter.models = vec!["openai/gpt-6-luna".into()];
-    openrouter
-        .aliases
-        .insert("luna".into(), "openai/gpt-6-luna".into());
+    openrouter.models = vec![ModelDefinition {
+        alias: Some("luna".into()),
+        ..model_definition("openai/gpt-6-luna")
+    }];
 
     let anthropic = provider_mut(&mut config, "anthropic", BackendKind::Anthropic, "");
-    anthropic.models = vec!["claude-haiku-5-5".into()];
-    anthropic
-        .aliases
-        .insert("luna".into(), "claude-haiku-5-5".into());
+    anthropic.models = vec![ModelDefinition {
+        alias: Some("luna".into()),
+        ..model_definition("claude-haiku-5-5")
+    }];
 
     let app = App::new(config).expect("test setup failed");
     let conv = Conversation::default();
@@ -1523,13 +1698,6 @@ fn provider_aliases_select_the_configured_provider_without_ambiguous_bare_models
             .to_string()
             .contains("unknown model")
     );
-    let (target, endpoint) = app.provider_target(
-        app.cfg.provider("anthropic").expect("test setup failed"),
-        "claude-haiku-5-5".into(),
-    );
-    assert_eq!(target.model(), "claude-haiku-5-5");
-    assert_eq!(endpoint.base_url, "https://api.anthropic.com/v1");
-    assert_eq!(endpoint.key_env.as_deref(), Some("ANTHROPIC_API_KEY"));
 }
 
 #[test]
@@ -1598,66 +1766,146 @@ fn anthropic_dialect_counts_as_an_anthropic_quota_fallback() {
     );
 }
 
-#[test]
-fn openrouter_steps_use_the_openrouter_endpoint() {
-    let mut c = cfg();
-    let openrouter = openrouter_def(&mut c, &["openrouter/free"], 100);
+#[tokio::test]
+async fn openrouter_steps_use_the_configured_endpoint_and_request_options() {
+    let backend = unit_support::spawn_compat().await;
+    let mut config = cfg();
+    let openrouter = openrouter_def(&mut config, &["openrouter/free"], 100);
+    openrouter.base_url = Some(backend.url.clone());
+    openrouter.api_key = Some("test-key".into());
+    openrouter.api_key_env = None;
     openrouter.num_ctx = Some(4096);
     openrouter.effort = Some("high".into());
     openrouter.max_tokens = Some(512);
-    let app = App::new(c).expect("test setup failed");
-    let (target, endpoint) = app
-        .openrouter_target("openrouter/free".into())
-        .expect("the test config defines OpenRouter");
+    let app = App::new(config).expect("OpenRouter app should initialize");
+    let (target, _) = successful_walk(
+        &app,
+        vec![Step::OpenRouter {
+            model: "openrouter/free".into(),
+        }],
+    )
+    .await;
     assert_eq!(target.model(), "openrouter/free");
-    assert_eq!(endpoint.base_url, "https://openrouter.ai/api/v1");
-    assert_eq!(endpoint.key_env.as_deref(), Some("OPENROUTER_API_KEY"));
-    assert_eq!(endpoint.effort, Some("high"));
-    assert_eq!(endpoint.max_tokens, Some(512));
-    assert_eq!(endpoint.num_ctx, Some(4096));
+    let requests = backend.seen("/v1/chat/completions");
+    assert_eq!(
+        requests.len(),
+        1,
+        "the configured OpenRouter endpoint should receive the call"
+    );
+    assert_eq!(requests[0]["model"], "openrouter/free");
+    assert_eq!(requests[0]["stream"], true);
 }
 
-#[test]
-fn configured_compatible_provider_routes_without_a_tier() {
+#[tokio::test]
+async fn provider_definition_effort_and_max_tokens_reach_a_native_provider() {
+    let backend = unit_support::spawn_native().await;
+    backend.reply(200, unit_support::sse(&[
+        json!({"type":"message_start","message":{"usage":{"input_tokens":1}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}),
+        json!({"type":"message_stop"}),
+    ]));
+    let mut config = cfg();
+    let anthropic = provider_mut(
+        &mut config,
+        "anthropic",
+        BackendKind::Anthropic,
+        &format!("{}/v1", backend.url),
+    );
+    anthropic.api_key = Some("test-key".into());
+    anthropic.models = vec![model_definition("claude-haiku-5-5")];
+    anthropic.effort = Some("high".into());
+    anthropic.max_tokens = Some(512);
+    let app = App::new(config).expect("Anthropic provider app should initialize");
+    let (target, events) = successful_walk(
+        &app,
+        vec![Step::Provider {
+            name: "anthropic".into(),
+            model: "claude-haiku-5-5".into(),
+        }],
+    )
+    .await;
+    assert_eq!(target.model(), "claude-haiku-5-5");
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Event::Text(text) if text == "ok")),
+        "the provider should stream its response"
+    );
+    let requests = backend.calls("/v1/messages");
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests[0].body["model"], "claude-haiku-5-5");
+    assert_eq!(requests[0].body["max_tokens"], 512);
+    assert_eq!(requests[0].body["output_config"]["effort"], "high");
+}
+
+#[tokio::test]
+async fn configured_compatible_provider_routes_without_a_tier() {
+    let backend = unit_support::spawn_compat().await;
     let mut config = cfg();
     let definition = provider_mut(
         &mut config,
         "nebius",
         BackendKind::OpenaiCompat,
-        "https://api.studio.nebius.com/v1/",
+        &backend.url,
     );
-    definition.models = vec!["nebius-model".into()];
-    definition.api_key_env = Some("NEBIUS_API_KEY".into());
+    definition.models = vec![model_definition("nebius-model")];
+    definition.api_key = Some("test-key".into());
+    definition.api_key_env = None;
     definition.priority = 15;
-
     let steps = auto_chain(&config, Tier::Cloud, Restrict::None);
     assert!(steps.contains(&Step::Provider {
         name: "nebius".into(),
-        model: "nebius-model".into(),
+        model: "nebius-model".into()
     }));
-    let app = App::new(config).expect("test setup failed");
-    let nebius = app.cfg.provider("nebius").expect("test setup failed");
-    let (target, endpoint) = app.provider_target(nebius, "nebius-model".into());
+    let app = App::new(config).expect("provider app should initialize");
+    let (target, _) = successful_walk(
+        &app,
+        vec![Step::Provider {
+            name: "nebius".into(),
+            model: "nebius-model".into(),
+        }],
+    )
+    .await;
     assert_eq!(target.model(), "nebius-model");
-    assert_eq!(endpoint.kind, BackendKind::OpenaiCompat);
-    assert_eq!(endpoint.base_url, "https://api.studio.nebius.com/v1/");
-    assert_eq!(endpoint.key_env.as_deref(), Some("NEBIUS_API_KEY"));
+    let requests = backend.seen("/v1/chat/completions");
+    assert_eq!(
+        requests.len(),
+        1,
+        "configured compatible provider should receive its routed request"
+    );
+    assert_eq!(requests[0]["model"], "nebius-model");
 }
 
-#[test]
-fn mistral_profile_provider_uses_the_mistral_endpoint() {
-    let app = App::new(cfg()).expect("test setup failed");
-    let (endpoint, label) = app
-        .profile_endpoint(ProfileProvider::Mistral)
-        .expect("the built-in Mistral profile endpoint is available");
-    assert_eq!(endpoint.kind, BackendKind::Mistral);
-    assert_eq!(endpoint.base_url, "https://api.mistral.ai/v1");
-    assert_eq!(endpoint.key_env.as_deref(), Some("MISTRAL_API_KEY"));
-    assert_eq!(label, "api.mistral.ai/v1");
+#[tokio::test]
+async fn mistral_profile_provider_uses_its_configured_endpoint() {
+    let backend = unit_support::spawn_compat().await;
+    let mut config = cfg();
+    let mistral = provider_mut(&mut config, "mistral", BackendKind::Mistral, &backend.url);
+    mistral.api_key = Some("test-key".into());
+    let app = App::new(config).expect("Mistral profile app should initialize");
+    let (target, _) = successful_walk(
+        &app,
+        vec![Step::ProfileProvider {
+            provider: ProfileProvider::Mistral,
+            model: "mistral-code-latest".into(),
+        }],
+    )
+    .await;
+    assert_eq!(target.model(), "mistral-code-latest");
+    let requests = backend.seen("/v1/chat/completions");
+    assert_eq!(
+        requests.len(),
+        1,
+        "Mistral profile should call its configured endpoint"
+    );
+    assert_eq!(requests[0]["model"], "mistral-code-latest");
     assert_eq!(
         tiers(&[Step::ProfileProvider {
             provider: ProfileProvider::Mistral,
-            model: "mistral-code-latest".into(),
+            model: "mistral-code-latest".into()
         }]),
         ["mistral"]
     );
@@ -1802,14 +2050,13 @@ fn disabled_cycle_provider_aliases_are_skipped() {
     provider_mut(&mut config, "openrouter", BackendKind::OpenaiCompat, "").enabled = false;
     let openai = provider_mut(&mut config, "openai", BackendKind::Openai, "");
     openai.enabled = true;
-    openai.models = vec!["gpt-6-luna".into()];
+    openai.models = vec![model_definition("gpt-6-luna")];
     let anthropic = provider_mut(&mut config, "anthropic", BackendKind::Anthropic, "");
     anthropic.enabled = true;
-    anthropic.models = vec!["claude-haiku-5-5".into()];
-    anthropic.aliases.clear();
-    anthropic
-        .aliases
-        .insert("haiku".into(), "claude-haiku-5-5".into());
+    anthropic.models = vec![ModelDefinition {
+        alias: Some("haiku".into()),
+        ..model_definition("claude-haiku-5-5")
+    }];
     config.global.cycling_models_order = [
         "openrouter.free".into(),
         "openai.gpt-6-luna".into(),
@@ -1822,7 +2069,9 @@ fn disabled_cycle_provider_aliases_are_skipped() {
         .expect("disabled provider selectors should be ignored by validation");
 
     let app = App::new(config).expect("disabled cycle selectors should not invalidate config");
-    let decision = app.cycle_decision().expect("test setup failed");
+    let decision = app
+        .chain_for("cycle", &Conversation::default())
+        .expect("test setup failed");
     let models: Vec<(&str, &str)> = decision
         .steps
         .iter()
@@ -1848,7 +2097,9 @@ fn disabled_cycle_selectors_can_fall_back_to_enabled_ollama() {
         .expect("disabled provider selectors should be ignored by validation");
 
     let app = App::new(config).expect("disabled provider selectors should be ignored");
-    let decision = app.cycle_decision().expect("test setup failed");
+    let decision = app
+        .chain_for("cycle", &Conversation::default())
+        .expect("test setup failed");
 
     let models: Vec<&str> = decision
         .steps
@@ -1872,27 +2123,54 @@ fn disabled_cycle_selectors_can_fall_back_to_enabled_ollama() {
     );
 }
 
-#[test]
-fn ollama_startup_preload_uses_active_cycle_models_not_the_full_allowlist() {
+#[tokio::test]
+async fn ollama_startup_preload_uses_active_cycle_models_not_the_full_allowlist() {
+    let mock = unit_support::spawn_ollama(&["lfm3:latest", "gemma4:26b"], &[]).await;
     let text = format!(
-        "{EXAMPLE}\n[[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"http://127.0.0.1:11434\"]\nmodels = [\"gemma4:26b\"]\n"
+        "{EXAMPLE}\n[[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"{}\"]\nmodels = [\"gemma4:26b\"]\n",
+        mock.url
     );
     let mut config = Config::from_toml_str(&text).expect("test setup failed");
+    config.router.ollama_catalog_refresh_seconds = 0;
+    config.router.ollama_catalog_path = std::env::temp_dir()
+        .join(format!(
+            "ai-router-ollama-startup-{}.json",
+            uuid::Uuid::new_v4()
+        ))
+        .to_string_lossy()
+        .into_owned();
     let ollama = provider_mut(&mut config, "ollama", BackendKind::Ollama, "");
-    ollama.models = ["lfm3:latest", "gemma4:26b"]
+    ollama.hosts = vec![mock.url.clone()];
+    ollama.models = [("lfm3:latest", "lfm"), ("gemma4:26b", "gemm4")]
         .into_iter()
-        .map(str::to_owned)
+        .map(|(id, alias)| ModelDefinition {
+            alias: Some(alias.into()),
+            ..model_definition(id)
+        })
         .collect();
-    ollama.aliases.insert("lfm".into(), "lfm3:latest".into());
-    ollama.aliases.insert("gemm4".into(), "gemma4:26b".into());
     config.global.cycling_models_order = ["ollama.lfm".into()].into();
 
-    let app = App::new(config).expect("test setup failed");
-    let hosts = app.ollama_startup_hosts();
+    let app = Arc::new(App::new(config).expect("test setup failed"));
+    // A zero refresh period makes the background task return right after the startup pass.
+    Arc::clone(&app).run_ollama_background().await;
 
-    assert_eq!(hosts.len(), 1);
-    assert_eq!(hosts[0].1.len(), 1);
-    assert_eq!(hosts[0].1[0], "lfm3:latest");
+    let warmed: Vec<String> = mock
+        .seen("/api/generate")
+        .iter()
+        .map(|body| body["model"].as_str().unwrap_or("").to_owned())
+        .collect();
+    assert_eq!(
+        warmed,
+        ["lfm3:latest"],
+        "only the active cycle model is preloaded, once, on the single shared host"
+    );
+    let mut tags = app
+        .ollama_tags(&mock.url)
+        .await
+        .expect("startup refresh should have cached the catalog")
+        .to_vec();
+    tags.sort();
+    assert_eq!(tags, ["gemma4:26b", "lfm3:latest"]);
 }
 
 #[test]
@@ -1982,14 +2260,15 @@ fn cycle_expands_and_rotates_discovered_ollama_models_after_catalog_warmup() {
     let host = "http://127.0.0.1:11434";
     let app = App::new(ollama_config(host, "[]", None, false)).expect("test setup failed");
 
-    let initial = app.cycle_decision().expect("test setup failed");
+    let conv = Conversation::default();
+    let initial = app.chain_for("cycle", &conv).expect("test setup failed");
     assert!(matches!(
         initial.steps.as_slice(),
         [Step::Tier { models: None, .. }]
     ));
 
     cache_ollama_state(&app, host, &["alpha:latest", "beta:latest"]);
-    let next = app.cycle_decision().expect("test setup failed");
+    let next = app.chain_for("cycle", &conv).expect("test setup failed");
     let models: Vec<&str> = next
         .steps
         .iter()
@@ -2004,9 +2283,33 @@ fn cycle_expands_and_rotates_discovered_ollama_models_after_catalog_warmup() {
     assert_eq!(models, ["beta:latest", "alpha:latest"]);
 }
 
+/// The example config with its on-disk cache turned into a per-process memory cache,
+/// so HTTP-level tests never touch the user's real cache directory.
+fn example_cfg() -> Config {
+    let mut config = Config::from_toml_str(EXAMPLE).expect("test setup failed");
+    config
+        .cache
+        .as_mut()
+        .expect("the example has a [cache]")
+        .path
+        .clear();
+    config
+}
+
+/// `error.attempts` of a failed chat response, in order.
+fn error_attempts(response: &unit_support::Resp) -> Vec<String> {
+    response.json()["error"]["attempts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("attempts should be listed: {}", response.body))
+        .iter()
+        .map(|attempt| attempt.as_str().unwrap_or("").to_owned())
+        .collect()
+}
+
 #[tokio::test]
 async fn an_unreachable_cycle_provider_skips_its_remaining_models() {
-    let mut config = Config::from_toml_str(EXAMPLE).expect("test setup failed");
+    let mut config = example_cfg();
+    provider_mut(&mut config, "ollama", BackendKind::Ollama, "").enabled = false;
     let openrouter = provider_mut(
         &mut config,
         "openrouter",
@@ -2015,124 +2318,83 @@ async fn an_unreachable_cycle_provider_skips_its_remaining_models() {
     );
     openrouter.base_url = Some("http://127.0.0.1:1/v1".into());
     openrouter.api_key = Some("test-key".into());
-    openrouter.models = vec!["first".into(), "second".into()];
+    openrouter.api_key_env = None;
+    openrouter.models = vec![model_definition("first"), model_definition("second")];
     let openai = provider_mut(&mut config, "openai", BackendKind::Openai, "");
     openai.enabled = true;
     openai.api_key_env = Some("AI_ROUTER_CYCLE_TEST_MISSING_KEY".into());
-    let app = App::new(config).expect("test setup failed");
-    let Err(failure) = app
-        .walk_cycle(
-            vec![
-                Step::OpenRouter {
-                    model: "first".into(),
-                },
-                Step::OpenRouter {
-                    model: "second".into(),
-                },
-                Step::Provider {
-                    name: "openai".into(),
-                    model: "gpt-6-luna".into(),
-                },
-            ],
-            &Conversation::default(),
-            &CallOpts::default(),
-        )
-        .await
-    else {
-        panic!("all test endpoints should fail without an upstream call");
-    };
+    config.global.cycling_models_order = [
+        "openrouter.first".into(),
+        "openrouter.second".into(),
+        "openai.gpt-6-luna".into(),
+    ]
+    .into();
+    let app = Arc::new(App::new(config).expect("test setup failed"));
 
-    assert_eq!(failure.attempts.len(), 3, "{failure:?}");
+    // First circle: first -> second -> openai.
+    let response = chat(&app, "cycle", user_message()).await;
+    assert_eq!(response.status, 502, "{}", response.body);
+    let error = response.json()["error"].clone();
+    assert_eq!(error["type"], "upstream_error", "{}", response.body);
     assert!(
-        matches!(failure.last_error, Some(BackendError::Unreachable(_))),
-        "{failure:?}"
-    );
-    assert!(failure.attempts[0].contains("first"), "{failure:?}");
-    assert!(
-        failure.attempts[1].contains("skipped after it was unavailable"),
-        "{failure:?}"
-    );
-    assert!(failure.attempts[2].contains("no API key"), "{failure:?}");
-    assert!(
-        failure
-            .message()
+        error["message"]
+            .as_str()
+            .unwrap_or("")
             .contains("cycle exhausted after one full circle"),
         "{}",
-        failure.message()
+        response.body
     );
+    let attempts = error_attempts(&response);
+    assert_eq!(attempts.len(), 3, "{attempts:?}");
+    assert!(attempts[0].contains("first"), "{attempts:?}");
+    assert!(
+        attempts[1].contains("skipped after it was unavailable"),
+        "{attempts:?}"
+    );
+    assert!(attempts[2].contains("no API key"), "{attempts:?}");
 
-    let Err(next_failure) = app
-        .walk_cycle(
-            vec![
-                Step::OpenRouter {
-                    model: "second".into(),
-                },
-                Step::OpenRouter {
-                    model: "first".into(),
-                },
-            ],
-            &Conversation::default(),
-            &CallOpts::default(),
-        )
-        .await
-    else {
-        panic!("provider is still unreachable")
-    };
+    // Second circle starts one model later: second -> openai -> first.
+    let next_response = chat(&app, "cycle", user_message()).await;
+    assert_eq!(next_response.status, 502, "{}", next_response.body);
+    let next_attempts = error_attempts(&next_response);
+    assert_eq!(next_attempts.len(), 3, "{next_attempts:?}");
+    assert!(next_attempts[0].contains("second"), "{next_attempts:?}");
     assert!(
-        matches!(next_failure.last_error, Some(BackendError::Unreachable(_))),
-        "{next_failure:?}"
+        !next_attempts[0].contains("circuit open"),
+        "{next_attempts:?}"
     );
+    assert!(next_attempts[1].contains("no API key"), "{next_attempts:?}");
     assert!(
-        next_failure.attempts[0].contains("second"),
-        "{next_failure:?}"
-    );
-    assert!(
-        !next_failure.attempts[0].contains("circuit open"),
-        "{next_failure:?}"
-    );
-    assert!(
-        next_failure.attempts[1].contains("skipped after it was unavailable"),
-        "{next_failure:?}"
+        next_attempts[2].contains("skipped after it was unavailable"),
+        "{next_attempts:?}"
     );
 }
 
 #[tokio::test]
 async fn cycle_continues_to_installed_ollama_model_after_an_unpulled_candidate() {
-    let success = concat!(
-        r#"{"message":{"role":"assistant","content":"ok"},"done":false}"#,
-        "\n",
-        r#"{"done":true}"#,
-        "\n"
+    let mock = unit_support::spawn_ollama(&["good:latest"], &[]).await;
+    let app = Arc::new(
+        App::new(ollama_config(
+            &mock.url,
+            r#"["not-installed", "good"]"#,
+            None,
+            false,
+        ))
+        .expect("test setup failed"),
     );
-    let (host, server) = mock_http(vec![(200, "application/x-ndjson", success.into())]);
-    let app = App::new(ollama_config(
-        &host,
-        r#"["not-installed", "good"]"#,
-        None,
-        false,
-    ))
-    .expect("test setup failed");
-    cache_ollama_state(&app, &host, &["good:latest"]);
 
-    let steps = app
-        .cycle_decision()
-        .expect("cycle should include configured Ollama models")
-        .steps;
-    let started = app
-        .walk_cycle(steps, &Conversation::default(), &CallOpts::default())
-        .await
-        .expect("cycle should try the installed model after an unpulled one");
+    let response = chat(&app, "cycle", user_message()).await;
 
-    assert_eq!(started.target.model(), "good:latest");
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["model"], "good:latest");
+    let reason = response.header("x-ai-router-reason");
     assert!(
-        started
-            .skipped
-            .iter()
-            .any(|attempt| attempt.contains("not-installed"))
+        reason.contains("skipped") && reason.contains("not-installed"),
+        "{reason}"
     );
-    let requests = server.join().expect("mock server thread");
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].1["model"], "good:latest");
+    let requests = mock.seen("/api/chat");
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests[0]["model"], "good:latest");
 }
 
 #[tokio::test]
@@ -2154,15 +2416,18 @@ async fn cycle_403_and_404_fall_through_to_the_next_model_and_provider() {
         "application/json",
         r#"{"error":{"message":"No endpoints found matching your data policy (ZDR)"}}"#.into(),
     )]);
-    let mut config = Config::from_toml_str(EXAMPLE).expect("test setup failed");
+    let mut config = example_cfg();
+    provider_mut(&mut config, "ollama", BackendKind::Ollama, "").enabled = false;
     let zenmux = provider_mut(
         &mut config,
         "zenmux",
         BackendKind::OpenaiCompat,
         &format!("{auth_base}/v1"),
     );
+    zenmux.base_url = Some(format!("{auth_base}/v1"));
     zenmux.api_key = Some("test-key".into());
-    zenmux.models = vec!["first".into(), "second".into()];
+    zenmux.api_key_env = None;
+    zenmux.models = vec![model_definition("first"), model_definition("second")];
     let openrouter = provider_mut(
         &mut config,
         "openrouter",
@@ -2170,34 +2435,32 @@ async fn cycle_403_and_404_fall_through_to_the_next_model_and_provider() {
         &format!("{zdr_base}/v1"),
     );
     openrouter.api_key = Some("test-key".into());
+    openrouter.api_key_env = None;
     openrouter.base_url = Some(format!("{zdr_base}/v1"));
-    openrouter.models = vec!["zdr-model".into()];
-    let app = App::new(config).expect("test setup failed");
-    let steps = vec![
-        Step::Provider {
-            name: "zenmux".into(),
-            model: "first".into(),
-        },
-        Step::Provider {
-            name: "zenmux".into(),
-            model: "second".into(),
-        },
-        Step::OpenRouter {
-            model: "zdr-model".into(),
-        },
-    ];
+    openrouter.models = vec![model_definition("zdr-model")];
+    config.global.cycling_models_order = [
+        "zenmux.first".into(),
+        "zenmux.second".into(),
+        "openrouter.zdr-model".into(),
+    ]
+    .into();
+    let app = Arc::new(App::new(config).expect("test setup failed"));
 
-    let Err(failure) = app
-        .walk_cycle(steps, &Conversation::default(), &CallOpts::default())
-        .await
-    else {
-        panic!("every test endpoint rejects the request");
-    };
+    let response = chat(&app, "cycle", user_message()).await;
 
-    assert_eq!(failure.attempts.len(), 3, "{failure:?}");
-    assert!(failure.attempts[0].contains("first"), "{failure:?}");
-    assert!(failure.attempts[1].contains("second"), "{failure:?}");
-    assert!(failure.attempts[2].contains("zdr-model"), "{failure:?}");
+    // The last answer was a plain 404 without a model hint: a rejected request.
+    assert_eq!(response.status, 400, "{}", response.body);
+    assert_eq!(
+        response.json()["error"]["type"],
+        "invalid_request_error",
+        "{}",
+        response.body
+    );
+    let attempts = error_attempts(&response);
+    assert_eq!(attempts.len(), 3, "{attempts:?}");
+    assert!(attempts[0].contains("first"), "{attempts:?}");
+    assert!(attempts[1].contains("second"), "{attempts:?}");
+    assert!(attempts[2].contains("zdr-model"), "{attempts:?}");
     let auth_requests = auth_server.join().expect("ZenMux mock should finish");
     let zdr_requests = zdr_server.join().expect("OpenRouter mock should finish");
     assert_eq!(
@@ -2232,45 +2495,27 @@ async fn cycle_length_response_is_discarded_and_falls_through_to_next_model() {
         (200, "text/event-stream", first_response.into()),
         (200, "text/event-stream", next_response.into()),
     ]);
-    let mut config = cfg();
+    let mut config = example_cfg();
+    provider_mut(&mut config, "ollama", BackendKind::Ollama, "").enabled = false;
     let provider = openrouter_def(&mut config, &["first", "second"], 10);
     provider.base_url = Some(format!("{base}/v1"));
     provider.api_key = Some("test-key".into());
     provider.api_key_env = None;
-    let app = App::new(config).expect("test setup failed");
+    config.global.cycling_models_order =
+        ["openrouter.first".into(), "openrouter.second".into()].into();
+    let app = Arc::new(App::new(config).expect("test setup failed"));
 
-    let started = app
-        .walk_cycle(
-            vec![
-                Step::OpenRouter {
-                    model: "first".into(),
-                },
-                Step::OpenRouter {
-                    model: "second".into(),
-                },
-            ],
-            &Conversation::default(),
-            &CallOpts::default(),
-        )
-        .await
-        .expect("the next model should serve a complete response");
+    let response = chat(&app, "cycle", user_message()).await;
 
-    assert_eq!(started.target.model(), "second");
-    let mut events = vec![started.first];
-    events.extend(
-        started
-            .rest
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .filter_map(Result::ok),
-    );
-    assert_eq!(
-        events,
-        [
-            Event::Text("complete".into()),
-            Event::Done(ai_router::openai::FinishReason::Stop),
-        ]
+    assert_eq!(response.status, 200, "{}", response.body);
+    let body = response.json();
+    assert_eq!(body["model"], "second", "{}", response.body);
+    assert_eq!(body["choices"][0]["message"]["content"], "complete");
+    assert_eq!(body["choices"][0]["finish_reason"], "stop");
+    let reason = response.header("x-ai-router-reason");
+    assert!(
+        reason.contains("first") && reason.contains("response reached its output limit"),
+        "{reason}"
     );
     let requests = server.join().expect("test setup failed");
     assert_eq!(requests.len(), 2);
@@ -2278,8 +2523,10 @@ async fn cycle_length_response_is_discarded_and_falls_through_to_next_model() {
     assert_eq!(requests[1].1["model"], "second");
 }
 
+/// Auto mode shares the output-limit discard with cycle mode; after auto runs out of
+/// candidates, the cycle answer is taken and auto is restarted once more.
 #[tokio::test]
-async fn auto_length_response_is_discarded_and_falls_through_to_next_model() {
+async fn auto_length_response_is_discarded_then_cycle_answers_and_auto_restarts() {
     let first_response = concat!(
         "data: ",
         r#"{"choices":[{"delta":{"content":"truncated"},"finish_reason":null}]}"#,
@@ -2297,2263 +2544,126 @@ async fn auto_length_response_is_discarded_and_falls_through_to_next_model() {
     let (base, server) = mock_http(vec![
         (200, "text/event-stream", first_response.into()),
         (200, "text/event-stream", next_response.into()),
+        (200, "text/event-stream", next_response.into()),
     ]);
-    let mut config = cfg();
-    let provider = openrouter_def(&mut config, &["first", "second"], 10);
-    provider.base_url = Some(format!("{base}/v1"));
-    provider.api_key = Some("test-key".into());
-    provider.api_key_env = None;
-    let app = App::new(config).expect("test setup failed");
-    let steps = vec![
-        Step::OpenRouter {
-            model: "first".into(),
-        },
-        Step::OpenRouter {
-            model: "second".into(),
-        },
-    ];
-
-    let started = app
-        .walk_auto(steps, &Conversation::default(), &CallOpts::default())
-        .await
-        .expect("the next model should serve a complete response");
-
-    assert_eq!(started.target.model(), "second");
-    let mut events = vec![started.first];
-    events.extend(
-        started
-            .rest
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .filter_map(Result::ok),
-    );
-    assert_eq!(
-        events,
-        [
-            Event::Text("complete".into()),
-            Event::Done(ai_router::openai::FinishReason::Stop),
-        ]
-    );
-    let requests = server.join().expect("test setup failed");
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0].1["model"], "first");
-    assert_eq!(requests[1].1["model"], "second");
-}
-
-#[tokio::test]
-async fn normal_walk_still_returns_an_output_limited_response() {
-    let response = concat!(
-        "data: ",
-        r#"{"choices":[{"delta":{"content":"truncated"},"finish_reason":null}]}"#,
-        "\n\ndata: ",
-        r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#,
-        "\n\ndata: [DONE]\n\n"
-    );
-    let (base, server) = mock_http(vec![(200, "text/event-stream", response.into())]);
-    let mut config = cfg();
+    let mut config = example_cfg();
+    // No cache: the auto restart must reach the backend instead of replaying the cycle answer.
+    config.cache = None;
+    // Leave openrouter as the only enabled provider so auto has exactly one candidate.
+    for definition in &mut config.provider.definition {
+        definition.enabled = definition.name == "openrouter";
+    }
     let provider = openrouter_def(&mut config, &["first"], 10);
     provider.base_url = Some(format!("{base}/v1"));
     provider.api_key = Some("test-key".into());
     provider.api_key_env = None;
-    let app = App::new(config).expect("test setup failed");
-
-    let started = app
-        .walk(
-            vec![Step::OpenRouter {
-                model: "first".into(),
-            }],
-            &Conversation::default(),
-            &CallOpts::default(),
-        )
-        .await
-        .expect("normal routing keeps the first started response");
-
-    assert_eq!(started.target.model(), "first");
-    let mut events = vec![started.first];
-    events.extend(
-        started
-            .rest
-            .collect::<Vec<_>>()
-            .await
-            .into_iter()
-            .filter_map(Result::ok),
-    );
-    assert_eq!(
-        events,
-        [
-            Event::Text("truncated".into()),
-            Event::Done(ai_router::openai::FinishReason::Length),
-        ]
-    );
-    assert_eq!(server.join().expect("test setup failed").len(), 1);
-}
-
-#[tokio::test]
-async fn cycle_loop_fallback_wraps_after_later_configured_candidates() {
-    let mut config = cfg();
-    provider_mut(&mut config, "ollama", BackendKind::Ollama, "").priority = 30;
-    openrouter_def(&mut config, &["first", "active", "last"], 10);
-    let app = App::new(config).expect("test setup failed");
-    let mut conv = Conversation::default();
-    conv.messages.push(Message::text(Role::User, "inspect"));
-    let call = |id: &str| ai_router::ir::ToolCall {
-        id: id.into(),
-        name: "read_file".into(),
-        arguments: r#"{"path":"a"}"#.into(),
-    };
-    let mut first = Message::text(Role::Assistant, "");
-    first.tool_calls.push(call("call-1"));
-    conv.messages.push(first);
-    conv.messages.push(Message::text(Role::Tool, "result"));
-    let mut repeated = Message::text(Role::Assistant, "");
-    repeated.tool_calls.push(call("call-2"));
-    conv.messages.push(repeated);
-    conv.messages.push(Message::text(Role::Tool, "result"));
-
-    let decision = app.chain_for("cycle", &conv).expect("test setup failed");
-    assert_eq!(decision.reason, "cycle: round-robin");
-    assert!(matches!(
-        decision.steps.first(),
-        Some(Step::Tier {
-            tier: Tier::Local,
-            ..
-        })
-    ));
-    let active = app
-        .openrouter_target("active".into())
-        .expect("the test config defines OpenRouter")
-        .0;
-    let advanced = app
-        .advance_chain_after_target(decision.steps, &active)
-        .await;
-    assert!(matches!(advanced.first(), Some(Step::OpenRouter { model }) if model == "last"));
-    assert!(matches!(
-        advanced.get(1),
-        Some(Step::Tier {
-            tier: Tier::Local,
-            ..
-        })
-    ));
-    assert!(matches!(
-        advanced.get(2),
-        Some(Step::OpenRouter { model }) if model == "first"
-    ));
-}
-
-#[tokio::test]
-async fn cycle_wrap_skips_the_active_model_among_individual_ollama_steps() {
-    let app = App::new(cfg()).expect("test setup failed");
-    let active = Target::Ollama {
-        tier: Tier::Local,
-        host: "http://127.0.0.1:11434".into(),
-        model: "active".into(),
-    };
-    let steps = vec![
-        Step::Tier {
-            tier: Tier::Local,
-            models: Some(vec!["first".into()]),
-        },
-        Step::Tier {
-            tier: Tier::Local,
-            models: Some(vec!["active".into()]),
-        },
-        Step::OpenRouter {
-            model: "later-provider-model".into(),
-        },
-        Step::Tier {
-            tier: Tier::Local,
-            models: Some(vec!["later-ollama-model".into()]),
-        },
-    ];
-
-    let wrapped = app.advance_chain_after_target(steps, &active).await;
-
-    assert_eq!(
-        wrapped,
-        [
-            Step::OpenRouter {
-                model: "later-provider-model".into()
-            },
-            Step::Tier {
-                tier: Tier::Local,
-                models: Some(vec!["later-ollama-model".into()]),
-            },
-            Step::Tier {
-                tier: Tier::Local,
-                models: Some(vec!["first".into()]),
-            },
-        ]
-    );
-}
-
-#[tokio::test]
-async fn auto_loop_fallback_keeps_earlier_providers_after_later_ones_are_exhausted() {
-    let mut config = cfg();
-    provider_mut(&mut config, "ollama", BackendKind::Ollama, "").priority = 10;
-    openrouter_def(&mut config, &["first"], 20);
-    let zen = provider_mut(
-        &mut config,
-        "zenmux",
-        BackendKind::OpenaiCompat,
-        "https://zenmux.invalid/api/v1",
-    );
-    zen.priority = 700;
-    zen.models = vec!["zen-model".into()];
-    let app = App::new(config).expect("test setup failed");
-    let steps = vec![
-        Step::Tier {
-            tier: Tier::Local,
-            models: Some(vec!["local-model".into()]),
-        },
-        Step::OpenRouter {
-            model: "first".into(),
-        },
-        Step::Provider {
-            name: "zenmux".into(),
-            model: "zen-model".into(),
-        },
-    ];
-    let zen_definition = app.cfg.provider("zenmux").expect("zenmux is configured");
-    let active = app.provider_target(zen_definition, "zen-model".into()).0;
-
-    let advanced = app.advance_chain_after_target(steps, &active).await;
-
-    assert!(matches!(
-        advanced.as_slice(),
-        [Step::Tier { tier: Tier::Local, .. }, Step::OpenRouter { model }] if model == "first"
-    ));
-}
-
-#[tokio::test]
-async fn a_cloud_target_without_an_endpoint_is_skipped_without_panicking() {
-    let mut config = cfg();
-    config.tiers.retain(|tier| tier.name != Tier::Cloud);
-    let app = App::new(config).expect("test setup failed");
-    let target = Target::Compat {
-        tier: Tier::Cloud,
-        quota_fallback: false,
-        provider: "missing.example".into(),
-        model: "model".into(),
-    };
-
-    let result = app
-        .try_target(
-            &target,
-            &Conversation::default(),
-            &CallOpts::default(),
-            WalkPolicy::Standard,
-        )
-        .await;
-    assert!(matches!(
-        result,
-        Try::Skip {
-            unavailable: true,
-            ..
-        }
-    ));
-}
-
-#[test]
-fn the_scorer_picks_the_minimum_tier() {
-    let app = App::new(cfg()).expect("test setup failed");
-    let mut conv = Conversation::default();
-    conv.messages.push(ai_router::ir::Message::text(
-        ai_router::ir::Role::User,
-        "is this deadlock real?",
-    ));
-    let d = app.chain_for("auto", &conv).expect("test setup failed");
-    assert_eq!(d.min_tier, Some(Tier::Cloud));
-    assert_eq!(
-        d.reason,
-        "auto: scorer: cloud (cloud_keyword `deadlock` +10.0) -> min cloud"
-    );
-    assert_eq!(
-        sorted_tiers(&d.steps),
-        ["cloud", "cloud-fallback", "local", "openai", "remote"]
-    );
-    let local_only = app
-        .chain_for("auto:local", &conv)
-        .expect("test setup failed");
-    assert!(
-        local_only.reason.ends_with("min remote (LAN only)"),
-        "{}",
-        local_only.reason
-    );
-    assert_eq!(sorted_tiers(&local_only.steps), ["local", "remote"]);
-    let cloud_only = app
-        .chain_for("auto:cloud", &conv)
-        .expect("test setup failed");
-    assert_eq!(cloud_only.min_tier, None);
-}
-
-#[test]
-fn sticky_expires() {
-    let s = Sticky::new(Duration::from_millis(30));
-    let t = Target::Ollama {
-        tier: Tier::Local,
-        host: "http://h:1".into(),
-        model: "m".into(),
-    };
-    s.set(1, t.clone());
-    assert_eq!(s.get(1), Some(t));
-    std::thread::sleep(Duration::from_millis(40));
-    assert_eq!(s.get(1), None);
-}
-
-#[test]
-fn private_hosts_bypass_proxies_and_the_network_probe() {
-    for h in [
-        "localhost",
-        "127.0.0.1",
-        "::1",
-        "[::1]",
-        "192.168.1.50",
-        "10.0.0.2",
-        "172.16.5.5",
-        "169.254.1.1",
-        "nas.local",
-        "fd00::1",
-    ] {
-        assert!(is_private_host(h), "{h}");
-    }
-    for h in [
-        "api.anthropic.com",
-        "8.8.8.8",
-        "172.32.0.1",
-        "generativelanguage.googleapis.com",
-        "2001:db8::1",
-    ] {
-        assert!(!is_private_host(h), "{h}");
-    }
-}
-
-#[test]
-fn labels() {
-    let t = Target::Ollama {
-        tier: Tier::Remote,
-        host: "http://192.168.1.50:11434/".into(),
-        model: "m".into(),
-    };
-    assert_eq!(t.backend_label(), "ollama@192.168.1.50:11434");
-    assert_eq!(t.tier_label(), "remote");
-    let g = Target::Compat {
-        tier: Tier::Cloud,
-        quota_fallback: true,
-        provider: "gemini".into(),
-        model: "x".into(),
-    };
-    assert_eq!(g.tier_label(), "cloud-fallback");
-    assert!(!g.is_primary_cloud());
-}
-
-#[test]
-fn pinned_steps_are_described() {
-    let pinned = Step::Pinned(Target::Ollama {
-        tier: Tier::Local,
-        host: "http://127.0.0.1:11434".into(),
-        model: "m".into(),
-    });
-    assert_eq!(tiers(&[pinned]), ["pinned"]);
-}
-
-#[test]
-fn an_empty_record_is_not_an_answer() {
-    assert!(replay(vec![]).is_none());
-}
-
-#[tokio::test]
-async fn start_reports_a_stream_that_yields_nothing() {
-    let empty: EventStream = Box::pin(futures_util::stream::empty());
-    let r = start(Duration::from_secs(5), |_| true, async { Ok(empty) }).await;
-    let e = r.err().expect("an empty stream is not a success");
-    assert_eq!(e.to_string(), "stream error: empty response");
-}
-
-#[tokio::test]
-async fn start_does_not_count_reasoning_as_an_answer() {
-    let thinking: EventStream = Box::pin(
-        futures_util::stream::iter(vec![Ok(Event::Reasoning("hmm".into()))])
-            .chain(futures_util::stream::pending()),
-    );
-    let r = start(Duration::from_millis(50), is_answer, async { Ok(thinking) }).await;
-    let e = r.err().expect("silent thinking is a stall, not a start");
-    assert!(matches!(e, BackendError::Timeout(_)));
-}
-
-#[tokio::test]
-async fn start_replays_reasoning_before_the_first_answer() {
-    let stream: EventStream = Box::pin(futures_util::stream::iter(vec![
-        Ok(Event::Reasoning("hmm".into())),
-        Ok(Event::Text("hi".into())),
-        Ok(Event::Done(ai_router::openai::FinishReason::Stop)),
-    ]));
-    let (first, mut rest) = start(Duration::from_secs(5), is_answer, async { Ok(stream) })
-        .await
-        .expect("test setup failed");
-    assert!(matches!(first, Event::Reasoning(ref t) if t == "hmm"));
-    assert!(matches!(rest.next().await, Some(Ok(Event::Text(t))) if t == "hi"));
-    assert!(matches!(rest.next().await, Some(Ok(Event::Done(_)))));
-}
-
-#[tokio::test]
-async fn start_reports_reasoning_that_ends_without_an_answer() {
-    let stream: EventStream = Box::pin(futures_util::stream::iter(vec![Ok(Event::Reasoning(
-        "hmm".into(),
-    ))]));
-    let r = start(Duration::from_secs(5), is_answer, async { Ok(stream) }).await;
-    let e = r.err().expect("no answer is not a start");
-    assert_eq!(e.to_string(), "stream error: no answer");
-}
-
-#[tokio::test]
-async fn a_cached_network_answer_is_used_without_probing() {
-    let app = App::new(cfg()).expect("test setup failed");
-    app.health.store_net("cached.invalid", true);
-    assert!(app.net_up("cached.invalid").await);
-}
-
-#[test]
-fn the_sticky_map_drops_expired_entries_once_it_is_large() {
-    let sticky = Sticky::new(Duration::ZERO);
-    let target = Target::Ollama {
-        tier: Tier::Local,
-        host: "http://127.0.0.1:11434".into(),
-        model: "m".into(),
-    };
-    for key in 0..=10_001 {
-        sticky.set(key, target.clone());
-    }
-    assert_eq!(lock(&sticky.map).len(), 1);
-    assert!(sticky.get(0).is_none());
-}
-
-#[tokio::test]
-async fn ollama_tags_can_be_restored_from_the_persistent_catalog() -> Result<(), String> {
-    let path = std::env::temp_dir().join(format!(
-        "ai-router-router-catalog-{}.json",
-        uuid::Uuid::new_v4()
-    ));
-    let catalog = crate::ollama_catalog::OllamaCatalog::open(path.clone());
-    let (_, changed) = catalog
-        .update(
-            "http://catalog-host",
-            vec![crate::ollama_catalog::OllamaModelInfo {
-                name: "catalog-model:latest".into(),
-                digest: "digest".into(),
-                size: 1,
-            }],
-        )
-        .await;
-    if !changed {
-        return Err("initial catalog update must persist".into());
-    }
-    drop(catalog);
-    let mut c = cfg();
-    c.router.ollama_catalog_path = path.to_string_lossy().into_owned();
-    let app = App::new(c).map_err(|e| e.to_string())?;
-    let names = app
-        .ollama_tags("http://catalog-host")
-        .await
-        .map_err(|e| e.to_string())?;
-    std::fs::remove_file(path).map_err(|error| format!("removing the test catalog: {error}"))?;
-    if names.as_ref() != ["catalog-model:latest"] {
-        return Err(format!("unexpected catalog names: {names:?}"));
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn startup_refreshes_and_persists_ollama_catalog() -> Result<(), String> {
-    let model = "catalog-model:latest";
-    let (host, server) = mock_http(vec![
-        (
-            200,
-            "application/json",
-            format!("{{\"models\":[{{\"name\":\"{model}\"}}]}}"),
-        ),
-        (
-            200,
-            "application/json",
-            format!("{{\"models\":[{{\"name\":\"{model}\"}}]}}"),
-        ),
-        (
-            200,
-            "application/json",
-            "{\"capabilities\":[\"tools\"]}".into(),
-        ),
-    ]);
-    let mut c = ollama_config(&host, "[\"catalog-model:latest\"]", None, false);
-    let provider = provider_mut(&mut c, "ollama", BackendKind::Ollama, "");
-    provider.hosts = vec![host.clone()];
-    provider.models = vec![model.to_owned()];
-    let path = std::env::temp_dir().join(format!(
-        "ai-router-startup-catalog-{}.json",
-        uuid::Uuid::new_v4()
-    ));
-    c.router.ollama_catalog_path = path.to_string_lossy().into_owned();
-    c.router.ollama_catalog_refresh_seconds = 0;
-    let app = Arc::new(App::new(c).map_err(|e| e.to_string())?);
-    app.clone().run_ollama_background().await;
-    let names = app
-        .ollama_tags(&host)
-        .await
-        .map_err(|error| error.to_string())?;
-    let requests = server
-        .join()
-        .map_err(|panic| format!("mock Ollama server thread failed: {panic:?}"))?;
-    std::fs::remove_file(path)
-        .map_err(|error| format!("removing the persisted catalog: {error}"))?;
-    if names.as_ref() != ["catalog-model:latest"] {
-        return Err(format!("unexpected startup catalog: {names:?}"));
-    }
-    if requests.len() != 3 {
-        return Err(format!(
-            "expected tags, loaded-models, and show requests; got {requests:?}"
-        ));
-    }
-    Ok(())
-}
-
-#[test]
-fn an_explicit_provider_alias_that_does_not_resolve_is_refused() -> Result<(), String> {
-    let mut c = cfg();
-    openrouter_def(&mut c, &["gpt-6-luna"], 10);
-    let app = App::new(c).map_err(|e| e.to_string())?;
-    let conv = Conversation::default();
-    let Err(message) = app.chain_for("openrouter.no-such-alias", &conv) else {
-        return Err("an unknown alias must not route".into());
-    };
-    if !message
-        .to_string()
-        .contains("unknown model or alias `no-such-alias`")
-    {
-        return Err(format!("unexpected message: {message}"));
-    }
-    Ok(())
-}
-
-#[test]
-fn an_ollama_provider_without_hosts_or_a_local_tier_is_refused() -> Result<(), String> {
-    let mut c = cfg();
-    c.tiers.retain(|t| t.name != Tier::Local);
-    let definition = provider_mut(&mut c, "ollama", BackendKind::Ollama, "");
-    definition.hosts.clear();
-    definition.models = vec!["m:latest".into()];
-    let app = App::new(c).map_err(|e| e.to_string())?;
-    let Err(message) = app.chain_for("ollama.m:latest", &Conversation::default()) else {
-        return Err("an Ollama provider with no hosts must not route".into());
-    };
-    if !message
-        .to_string()
-        .contains("has no configured Ollama hosts")
-    {
-        return Err(format!("unexpected message: {message}"));
-    }
-    Ok(())
-}
-
-#[test]
-fn an_anthropic_request_without_an_anthropic_provider_is_refused() -> Result<(), String> {
-    let mut c = cfg();
-    c.provider.definition.retain(|p| p.name != "anthropic");
-    c.cloud = None;
-    let app = App::new(c).map_err(|e| e.to_string())?;
-    let Err(message) = app.chain_for("anthropic/claude-haiku-5-5", &Conversation::default()) else {
-        return Err("anthropic/ must be refused without an anthropic provider".into());
-    };
-    if message.to_string() != "anthropic is not configured (define provider `anthropic`)" {
-        return Err(format!("unexpected message: {message}"));
-    }
-    Ok(())
-}
-
-#[test]
-fn router_target_comparisons_cover_normalization_and_tier_configuration() {
-    let app = App::new(cfg()).expect("test setup failed");
-    let ollama = |tier, model: &str| Target::Ollama {
-        tier,
-        host: "http://localhost:11434".into(),
-        model: model.into(),
-    };
-    let compat = |tier, fallback, provider: &str, model: &str| Target::Compat {
-        tier,
-        quota_fallback: fallback,
-        provider: provider.into(),
-        model: model.into(),
-    };
-    assert!(App::same_provider_model(
-        &ollama(Tier::Local, "foo"),
-        &ollama(Tier::Local, "foo:latest")
-    ));
-    assert!(!App::same_provider_model(
-        &ollama(Tier::Local, "foo"),
-        &ollama(Tier::Remote, "foo")
-    ));
-    assert!(App::same_provider_model(
-        &compat(Tier::Cloud, false, "host", "m"),
-        &compat(Tier::Cloud, true, "host", "m")
-    ));
-    assert!(!App::same_provider_model(
-        &compat(Tier::Cloud, false, "host", "m"),
-        &ollama(Tier::Cloud, "m")
-    ));
-
-    assert!(app.tier_matches_target(Tier::Local, &ollama(Tier::Local, "m")));
-    assert!(!app.tier_matches_target(Tier::Cloud, &ollama(Tier::Local, "m")));
-    let cloud_label = app
-        .cfg
-        .tier(Tier::Cloud)
-        .map(|config| {
-            provider_label(
-                config.backend,
-                config.dialect,
-                config.base_url.as_deref().unwrap_or(""),
-            )
-        })
-        .expect("cloud tier configured");
-    assert!(app.tier_matches_target(Tier::Cloud, &compat(Tier::Cloud, false, &cloud_label, "m")));
-    assert!(!app.tier_matches_target(Tier::Cloud, &compat(Tier::Cloud, true, &cloud_label, "m")));
-
-    let mut no_local_tier = cfg();
-    no_local_tier.tiers.retain(|tier| tier.name != Tier::Local);
-    let local_provider = provider_mut(&mut no_local_tier, "ollama", BackendKind::Ollama, "");
-    local_provider.hosts = vec!["http://localhost:11434".into()];
-    let no_local_app = App::new(no_local_tier).expect("test setup failed");
-    assert!(no_local_app.tier_matches_target(Tier::Local, &ollama(Tier::Local, "m")));
-    assert!(no_local_app.tier_matches_target(Tier::Remote, &ollama(Tier::Remote, "m")));
-
-    let mut wrong_backend = cfg();
-    wrong_backend.tiers.retain(|tier| tier.name != Tier::Local);
-    provider_mut(
-        &mut wrong_backend,
-        "ollama",
-        BackendKind::OpenaiCompat,
-        "https://example.com",
-    );
-    let wrong_backend_app = App::new(wrong_backend).expect("test setup failed");
-    assert!(!wrong_backend_app.tier_matches_target(Tier::Local, &ollama(Tier::Local, "m")));
-}
-
-#[test]
-fn router_step_matching_covers_each_step_constructor() {
-    let mut config = cfg();
-    openrouter_def(&mut config, &["router-model"], 10);
-    provider_mut(
-        &mut config,
-        "zenmux",
-        BackendKind::OpenaiCompat,
-        "https://zenmux.example/v1",
-    )
-    .models = vec!["zen-model".into()];
-    let app = App::new(config).expect("test setup failed");
-    let target = app
-        .openrouter_target("router-model".into())
-        .expect("OpenRouter configured")
-        .0;
-    assert!(app.step_matches_target(
-        &Step::OpenRouter {
-            model: "router-model".into()
-        },
-        &target
-    ));
-    assert!(
-        app.step_matches_target(
-            &Step::Provider {
-                name: "zenmux".into(),
-                model: "zen-model".into()
-            },
-            &app.provider_target(
-                app.cfg.provider("zenmux").expect("ZenMux configured"),
-                "zen-model".into()
-            )
-            .0
-        )
-    );
-    assert!(!app.step_matches_target(
-        &Step::Pinned(target.clone()),
-        &Target::Compat {
-            tier: Tier::Cloud,
-            quota_fallback: false,
-            provider: "different".into(),
-            model: "router-model".into()
-        }
-    ));
-    assert!(!app.step_matches_target(
-        &Step::Tier {
-            tier: Tier::Cloud,
-            models: None
-        },
-        &target
-    ));
-    assert!(!app.step_matches_target(
-        &Step::Provider {
-            name: "missing".into(),
-            model: "m".into()
-        },
-        &target
-    ));
-
-    let mut no_fallbacks = cfg();
-    no_fallbacks.cloud = None;
-    openrouter_def(&mut no_fallbacks, &["router-model"], 10);
-    let no_fallback_app = App::new(no_fallbacks).expect("test setup failed");
-    assert!(
-        !no_fallback_app
-            .step_matches_target(&Step::QuotaOpenaiFallback { model: "m".into() }, &target)
-    );
-    assert!(
-        !no_fallback_app.step_matches_target(&Step::QuotaFallback { model: "m".into() }, &target)
-    );
-}
-
-#[tokio::test]
-async fn router_ollama_startup_selection_and_empty_warmup_are_safe() {
-    let mut config = cfg();
-    let provider = provider_mut(&mut config, "ollama", BackendKind::Ollama, "");
-    provider.hosts = vec!["http://localhost:11434".into()];
-    provider.models = vec!["first:latest".into(), "second:latest".into()];
-    let app = App::new(config).expect("test setup failed");
-    let hosts = app.ollama_startup_hosts();
-    assert!(hosts.iter().any(|(host, models)| {
-        host == "http://localhost:11434" && models.iter().any(|model| model == "first:latest")
-    }));
-    app.warm_first_ollama_model("http://127.0.0.1:1", &[], &[])
-        .await;
-
-    let mut disabled = cfg();
-    provider_mut(&mut disabled, "ollama", BackendKind::Ollama, "").enabled = false;
-    let disabled_app = Arc::new(App::new(disabled).expect("test setup failed"));
-    assert!(disabled_app.ollama_startup_hosts().is_empty());
-    disabled_app.run_ollama_background().await;
-}
-
-#[tokio::test]
-async fn router_tier_and_target_constructors_cover_missing_and_legacy_endpoints() {
-    let mut config = cfg();
-    openrouter_def(&mut config, &["m"], 10);
-    config
-        .tiers
-        .retain(|tier| tier.name != Tier::Cloud && tier.name != Tier::Local);
-    config
-        .provider
-        .definition
-        .retain(|definition| definition.name != "ollama");
-    let app = App::new(config).expect("test setup failed");
-    assert!(
-        app.try_tier(
-            Tier::Cloud,
-            None,
-            &Conversation::default(),
-            &CallOpts::default(),
-            &HashSet::new(),
-            WalkPolicy::Standard,
-        )
-        .await
-        .is_empty()
-    );
-    assert!(app.endpoint(Tier::Cloud, false).is_none());
-    assert!(app.openrouter_target("m".into()).is_some());
-    assert!(app.openai_fallback_target("m".into()).is_some());
-    assert!(app.fallback_target("m".into()).is_some());
-    assert_eq!(app.quota_cooldown(), 300);
-
-    let mut no_cloud_config = cfg();
-    no_cloud_config.cloud = None;
-    no_cloud_config
-        .provider
-        .definition
-        .retain(|definition| definition.name != "openai");
-    let no_cloud_app = App::new(no_cloud_config).expect("test setup failed");
-    let (endpoint, label) = no_cloud_app
-        .profile_endpoint(ProfileProvider::Openai)
-        .expect("built-in OpenAI endpoint");
-    assert_eq!(endpoint.base_url, "https://api.openai.com/v1");
-    assert_eq!(label, "api.openai.com/v1");
-    assert!(
-        no_cloud_app
-            .profile_endpoint(ProfileProvider::Anthropic)
-            .is_none()
-    );
-    assert!(no_cloud_app.endpoint(Tier::Cloud, true).is_none());
-
-    let mut no_base_config = cfg();
-    let cloud = no_base_config
-        .tiers
-        .iter_mut()
-        .find(|tier| tier.name == Tier::Cloud)
-        .expect("cloud tier configured");
-    cloud.base_url = None;
-    let no_base_app = App::new(no_base_config).expect("test setup failed");
-    assert!(no_base_app.endpoint(Tier::Cloud, false).is_none());
-}
-
-#[test]
-fn cycle_order_and_fallback_keys_cover_missing_configuration() {
-    let mut config = cfg();
-    config.cloud = None;
-    config.tiers.clear();
-    config
-        .provider
-        .definition
-        .retain(|provider| provider.name != "ollama");
-    let app = App::new(config).expect("test setup failed");
-    assert_eq!(
-        app.cycle_provider_key(&Step::Tier {
-            tier: Tier::Local,
-            models: None
-        }),
-        "local"
-    );
-    assert_eq!(
-        app.cycle_provider_key(&Step::QuotaOpenaiFallback { model: "m".into() }),
-        "openai_fallback"
-    );
-    assert_eq!(
-        app.cycle_provider_key(&Step::QuotaFallback { model: "m".into() }),
-        "quota_fallback"
-    );
-    assert!(!app.cycle_ollama_enabled());
-    assert!(app.cycle_decision().is_err());
-
-    let preferred = vec![
-        Step::Provider {
-            name: "one".into(),
-            model: "a".into(),
-        },
-        Step::Provider {
-            name: "one".into(),
-            model: "a".into(),
-        },
-        Step::Provider {
-            name: "one".into(),
-            model: "b".into(),
-        },
-    ];
-    let fallback = vec![
-        Step::Provider {
-            name: "one".into(),
-            model: "a".into(),
-        },
-        Step::OpenRouter {
-            model: "third".into(),
-        },
-    ];
-    let ordered = app.order_cycle_steps(preferred, fallback);
-    assert_eq!(ordered.len(), 3);
-    assert!(matches!(ordered.first(), Some(Step::Provider { model, .. }) if model == "a"));
-}
-
-#[test]
-fn cycle_provider_keys_follow_configured_fallbacks_and_pinned_targets() {
-    let app = App::new(cfg()).expect("test setup failed");
-    assert_eq!(
-        app.cycle_provider_key(&Step::Tier {
-            tier: Tier::Cloud,
-            models: None
-        }),
-        "openai"
-    );
-    let mut compat = cfg();
-    compat.tiers[0].backend = BackendKind::OpenaiCompat;
-    compat.tiers[0].base_url = Some("https://gateway.example/v1/".into());
-    let compat_app = App::new(compat).expect("test setup failed");
-    assert_eq!(
-        compat_app.cycle_provider_key(&Step::Tier {
-            tier: Tier::Cloud,
-            models: None
-        }),
-        "gateway.example/v1"
-    );
-    let mut pinned_ollama = cfg();
-    pinned_ollama
-        .provider
-        .definition
-        .retain(|provider| provider.name != "ollama");
-    let pinned_ollama_app = App::new(pinned_ollama).expect("test setup failed");
-    let pinned_ollama_step = Step::Pinned(Target::Ollama {
-        tier: Tier::Local,
-        host: "http://127.0.0.1:11434".into(),
-        model: "m".into(),
-    });
-    assert_eq!(
-        pinned_ollama_app.cycle_provider_key(&pinned_ollama_step),
-        "ollama@127.0.0.1:11434"
-    );
-    assert_eq!(
-        app.cycle_provider_key(&Step::QuotaOpenaiFallback { model: "m".into() }),
-        "openrouter.ai/api/v1"
-    );
-    assert_eq!(
-        app.cycle_provider_key(&Step::QuotaFallback { model: "m".into() }),
-        "anthropic"
-    );
-    assert_eq!(
-        app.cycle_provider_key(&Step::ProfileProvider {
-            provider: ProfileProvider::Mistral,
-            model: "m".into(),
-        }),
-        "mistral"
-    );
-    let pinned = Step::Pinned(Target::Compat {
-        tier: Tier::Cloud,
-        quota_fallback: false,
-        provider: "pinned-provider".into(),
-        model: "m".into(),
-    });
-    assert_eq!(app.cycle_provider_key(&pinned), "pinned-provider");
-}
-
-#[tokio::test]
-async fn advance_chain_handles_missing_targets_and_local_model_chunks() {
-    let app = App::new(cfg()).expect("test setup failed");
-    let active = Target::Ollama {
-        tier: Tier::Local,
-        host: "http://127.0.0.1:11434".into(),
-        model: "active:latest".into(),
-    };
-    let steps = vec![
-        Step::Tier {
-            tier: Tier::Local,
-            models: Some(vec!["before".into(), "active".into(), "after".into()]),
-        },
-        Step::OpenRouter {
-            model: "later".into(),
-        },
-    ];
-    let advanced = app.advance_chain_after_target(steps, &active).await;
-    assert!(
-        matches!(advanced.first(), Some(Step::Tier { models: Some(models), .. }) if models == &["after"])
-    );
-    assert!(matches!(advanced.get(1), Some(Step::OpenRouter { model }) if model == "later"));
-    assert!(
-        matches!(advanced.get(2), Some(Step::Tier { models: Some(models), .. }) if models == &["before"])
-    );
-    assert!(
-        app.advance_chain_after_target(
-            vec![Step::OpenRouter {
-                model: "other".into()
-            }],
-            &active
-        )
-        .await
-        .is_empty()
-    );
-
-    let cloud_label = app
-        .cfg
-        .tier(Tier::Cloud)
-        .map(|config| {
-            provider_label(
-                config.backend,
-                config.dialect,
-                config.base_url.as_deref().unwrap_or(""),
-            )
-        })
-        .expect("cloud tier configured");
-    let compat = Target::Compat {
-        tier: Tier::Cloud,
-        quota_fallback: false,
-        provider: cloud_label,
-        model: "gpt-6-luna".into(),
-    };
-    let cloud_steps = vec![Step::Tier {
-        tier: Tier::Cloud,
-        models: Some(vec!["earlier".into(), "gpt-6-luna".into(), "later".into()]),
-    }];
-    assert!(app.advance_chain_after_target(cloud_steps, &compat).await.iter().any(|step| matches!(step, Step::Tier { models: Some(models), .. } if models == &["later"])));
-}
-
-#[tokio::test]
-async fn ollama_background_refresh_returns_on_no_hosts_and_handles_refresh_failure() {
-    let mut no_hosts = cfg();
-    no_hosts.tiers.clear();
-    no_hosts
-        .provider
-        .definition
-        .retain(|provider| provider.name != "ollama");
-    let app = Arc::new(App::new(no_hosts).expect("test setup failed"));
-    app.clone().run_ollama_background().await;
-
-    let (host, server) = mock_http(vec![(500, "application/json", "{}".into())]);
-    let mut config = ollama_config(&host, "[]", None, false);
-    let provider = provider_mut(&mut config, "ollama", BackendKind::Ollama, "");
-    provider.hosts = vec![host];
-    provider.models.clear();
-    config.router.ollama_catalog_refresh_seconds = 0;
-    let refresh_app = Arc::new(App::new(config).expect("test setup failed"));
-    refresh_app.clone().run_ollama_background().await;
-    assert!(server.join().expect("mock server thread").len() == 1);
-}
-
-#[test]
-fn provider_priority_defaults_and_all_target_endpoint_kinds_are_covered() {
-    let mut config = cfg();
-    config.tiers.clear();
-    config.cloud = None;
-    config.provider.definition.clear();
-    let fallback = step_provider_priority(
-        &config,
-        &Step::Tier {
-            tier: Tier::Remote,
-            models: None,
-        },
-    );
-    assert_eq!(fallback, config.provider_priority("ollama"));
-    assert_eq!(
-        step_provider_priority(&config, &Step::QuotaFallback { model: "m".into() }),
-        100
-    );
-    assert_eq!(
-        step_provider_priority(&config, &Step::QuotaOpenaiFallback { model: "m".into() }),
-        config.provider_priority("openai_compat")
-    );
-
-    let mut provider_config = cfg();
-    let app = App::new(provider_config.clone()).expect("test setup failed");
-    for (name, backend, base_url) in [
-        (
-            "anthropic",
-            BackendKind::Anthropic,
-            "https://api.anthropic.com/v1",
-        ),
-        (
-            "gemini",
-            BackendKind::Gemini,
-            "https://generativelanguage.googleapis.com/v1beta",
-        ),
-        ("openai", BackendKind::Openai, "https://api.openai.com/v1"),
-        ("mistral", BackendKind::Mistral, "https://api.mistral.ai/v1"),
-    ] {
-        let definition = provider_mut(&mut provider_config, name, backend, base_url);
-        definition.api_key_env = Some("TEST_KEY".into());
-        let (target, endpoint) = app.provider_target(definition, "model".into());
-        assert_eq!(target.model(), "model");
-        assert_eq!(endpoint.kind, backend);
-    }
-}
-
-#[tokio::test]
-async fn compat_image_gate_and_ollama_catalog_empty_candidates_are_covered() {
-    let app = App::new(cfg()).expect("test setup failed");
-    let mut image_conv = Conversation::default();
-    let mut message = Message::text(Role::User, "describe");
-    message.images.push(ai_router::ir::Image {
-        url: "https://example.test/image.png".into(),
-    });
-    image_conv.messages.push(message);
-    let target = Target::Compat {
-        tier: Tier::Cloud,
-        quota_fallback: false,
-        provider: "api.openai.com".into(),
-        model: "unsupported-image-model".into(),
-    };
-    let endpoint = Endpoint {
-        kind: BackendKind::OpenaiCompat,
-        base_url: "https://example.invalid/v1".into(),
-        key_lit: Some("test-key"),
-        key_env: None,
-        dialect: Dialect::Generic,
-        num_ctx: None,
-        image_models: &[],
-        effort: None,
-        thinking_level: None,
-        prompt_cache: PromptCache::Off,
-        max_tokens: None,
-    };
-    assert!(matches!(
-        app.call_target_impl(
-            &target,
-            &image_conv,
-            &CallOpts::default(),
-            true,
-            Some(&endpoint),
-            None
-        )
-        .await,
-        Try::Skip {
-            unavailable: false,
-            ..
-        }
-    ));
-
-    let (host, server) = mock_http(vec![(200, "application/json", r#"{"models":[]}"#.into())]);
-    let catalog_app = App::new(ollama_config(&host, "[]", None, false)).expect("test setup failed");
-    let result = catalog_app
-        .try_tier(
-            Tier::Local,
-            None,
-            &Conversation::default(),
-            &CallOpts::default(),
-            &HashSet::new(),
-            WalkPolicy::Standard,
-        )
-        .await;
-    assert!(
-        matches!(result.as_slice(), [(_, Try::Skip { why, unavailable: false })] if why.contains("no installed Ollama models"))
-    );
-    assert_eq!(server.join().expect("mock server thread").len(), 1);
-}
-
-#[test]
-fn chat_cache_key_uses_provider_context_when_local_tier_is_absent() {
-    let mut config = cfg();
-    config.tiers.retain(|tier| tier.name != Tier::Local);
-    config
-        .cache
-        .as_mut()
-        .expect("cache config present")
-        .path
-        .clear();
-    let provider = provider_mut(&mut config, "ollama", BackendKind::Ollama, "");
-    provider.num_ctx = Some(8192);
-    let app = App::new(config).expect("test setup failed");
-    let target = Target::Ollama {
-        tier: Tier::Local,
-        host: "http://localhost:11434".into(),
-        model: "model".into(),
-    };
-    assert!(
-        app.chat_key(
-            &target,
-            &Conversation::default(),
-            &CallOpts::default(),
-            None
-        )
-        .is_some()
-    );
-}
-
-#[test]
-fn profile_provider_step_matching_uses_legacy_and_builtin_endpoints() {
-    let mut config = cfg();
-    config
-        .provider
-        .definition
-        .retain(|provider| provider.name != "anthropic");
-    let app = App::new(config).expect("test setup failed");
-    let target = app
-        .profile_endpoint(ProfileProvider::Anthropic)
-        .map(|(_, label)| Target::Compat {
-            tier: Tier::Cloud,
-            quota_fallback: false,
-            provider: label,
-            model: "claude-haiku-5-5".into(),
-        })
-        .expect("legacy Anthropic fallback configured");
-    assert!(app.step_matches_target(
-        &Step::ProfileProvider {
-            provider: ProfileProvider::Anthropic,
-            model: "claude-haiku-5-5".into(),
-        },
-        &target
-    ));
-}
-
-#[tokio::test]
-async fn advance_chain_discovers_installed_models_and_tolerates_tag_errors() {
-    for (response, expect_advanced) in [
-        (
-            r#"{"models":[{"name":"before:latest"},{"name":"active:latest"},{"name":"after:latest"}]}"#,
-            true,
-        ),
-        (r#"{"error":"offline"}"#, false),
-    ] {
-        let status = if expect_advanced { 200 } else { 500 };
-        let (host, server) = mock_http(vec![(status, "application/json", response.into())]);
-        let config = ollama_config(&host, "[]", None, false);
-        let app = App::new(config).expect("test setup failed");
-        let active = Target::Ollama {
-            tier: Tier::Local,
-            host,
-            model: "active:latest".into(),
-        };
-        let result = app
-            .advance_chain_after_target(
-                vec![Step::Tier {
-                    tier: Tier::Local,
-                    models: None,
-                }],
-                &active,
-            )
-            .await;
-        assert_eq!(!result.is_empty(), expect_advanced);
-        assert_eq!(server.join().expect("mock server thread").len(), 1);
-    }
-
-    let (host, server) = mock_http(vec![(
-        200,
-        "application/json",
-        r#"{"models":[{"name":"other:latest"}]}"#.into(),
-    )]);
-    let app = App::new(ollama_config(&host, "[]", None, false)).expect("test setup failed");
-    let active = Target::Ollama {
-        tier: Tier::Local,
-        host,
-        model: "active:latest".into(),
-    };
-    let result = app
-        .advance_chain_after_target(
-            vec![Step::Tier {
-                tier: Tier::Local,
-                models: Some(Vec::new()),
-            }],
-            &active,
-        )
-        .await;
-    assert!(
-        result.is_empty(),
-        "an unmatched active model must not restart the chain"
-    );
-    assert_eq!(server.join().expect("mock server thread").len(), 1);
-}
-
-/// A real `reqwest::Error`: a relative URL cannot become a request.
-fn reqwest_builder_error() -> reqwest::Error {
-    reqwest::Client::new()
-        .get("not a url")
-        .build()
-        .expect_err("a relative URL should not build a request")
-}
-
-#[test]
-fn client_builder_propagates_lan_and_cloud_errors() {
-    let lan_error = build_clients(
-        || Err(reqwest_builder_error()),
-        || Ok(reqwest::Client::new()),
-    );
-    assert!(lan_error.is_err());
-
-    let cloud_error = build_clients(
-        || Ok(reqwest::Client::new()),
-        || Err(reqwest_builder_error()),
-    );
-    assert!(cloud_error.is_err());
-}
-
-#[test]
-fn cycle_selector_errors_and_coverage_ladder_choose_provider_paths() {
-    let mut config = cfg();
-    config.global.cycling_models_order = vec!["missing.alias".into()];
-    let app = App::new(config).expect("test setup failed");
-    assert!(app.chain_for("cycle", &Conversation::default()).is_err());
-
-    let mut ladder_config = cfg();
-    ladder_config.coverage.ladder = vec![
-        ai_router::config::LadderRung {
-            provider: ai_router::config::LadderProvider::Anthropic,
-            model: "claude-test".into(),
-        },
-        ai_router::config::LadderRung {
-            provider: ai_router::config::LadderProvider::Openai,
-            model: "gpt-test".into(),
-        },
-    ];
-    let ladder_app = App::new(ladder_config).expect("test setup failed");
-    let steps = ladder_app.coverage_decision(&Conversation::default()).steps;
-    assert!(matches!(
-        steps.first(),
-        Some(Step::ProfileProvider {
-            provider: ProfileProvider::Anthropic,
-            ..
-        })
-    ));
-    assert!(steps.iter().any(|step| matches!(
-        step,
-        Step::ProfileProvider {
-            provider: ProfileProvider::Openai,
-            ..
-        }
-    )));
-
-    let mut no_cloud_config = cfg();
-    no_cloud_config.cloud = None;
-    no_cloud_config.coverage.ladder = vec![ai_router::config::LadderRung {
-        provider: ai_router::config::LadderProvider::Anthropic,
-        model: "claude-test".into(),
-    }];
-    let no_cloud_app = App::new(no_cloud_config).expect("test setup failed");
-    assert!(matches!(
-        no_cloud_app
-            .coverage_decision(&Conversation::default())
-            .steps
-            .first(),
-        Some(Step::Tier {
-            tier: Tier::Cloud,
-            ..
-        })
-    ));
-}
-
-#[test]
-fn startup_host_selection_preserves_provider_fallback_and_distinct_hosts() {
-    let mut config = cfg();
-    let provider = provider_mut(&mut config, "ollama", BackendKind::Ollama, "");
-    provider.hosts = vec!["http://127.0.0.1:11434".into()];
-    provider.models.clear();
-    config.tiers = vec![ai_router::config::TierConfig {
-        name: Tier::Local,
-        backend: BackendKind::Ollama,
-        base_url: None,
-        api_key_env: None,
-        api_key: None,
-        hosts: vec![
-            "http://127.0.0.1:11434".into(),
-            "http://127.0.0.1:11435".into(),
-        ],
-        models: vec!["tier-model".into()],
-        image_models: Vec::new(),
-        num_ctx: None,
-        keep_alive: None,
-        think: None,
-        supports_tools: None,
-        effort: None,
-        thinking_level: None,
-        max_tokens: None,
-        dialect: Dialect::Generic,
-        prompt_cache: PromptCache::Off,
-    }];
-    let mut empty_remote = config.tiers[0].clone();
-    empty_remote.name = Tier::Remote;
-    empty_remote.hosts = vec!["http://127.0.0.1:11434".into()];
-    empty_remote.models.clear();
-    config.tiers.push(empty_remote);
-    let app = App::new(config).expect("test setup failed");
-    let hosts = app.ollama_startup_hosts();
-    assert_eq!(hosts.len(), 2);
-    assert!(
-        hosts
-            .iter()
-            .any(|(host, models)| host.ends_with(":11434") && models.as_ref() == ["tier-model"])
-    );
-    assert!(
-        hosts
-            .iter()
-            .any(|(host, models)| host.ends_with(":11435") && models.as_ref() == ["tier-model"])
-    );
-}
-
-#[tokio::test]
-async fn unchanged_catalog_skips_warmup_and_configured_warmup_loads_model() {
-    let model = "warm-model:latest";
-    let (host, server) = mock_http(vec![
-        (
-            200,
-            "application/json",
-            format!("{{\"models\":[{{\"name\":\"{model}\"}}]}}"),
-        ),
-        (200, "application/json", r#"{"models":[]}"#.into()),
-        (200, "application/json", r#"{"models":[]}"#.into()),
-        (
-            200,
-            "application/json",
-            r#"{"response":"","done":true}"#.into(),
-        ),
-    ]);
-    let mut config = ollama_config(&host, "[]", None, false);
-    let provider = provider_mut(&mut config, "ollama", BackendKind::Ollama, "");
-    provider.hosts = vec![host.clone()];
-    provider.models = vec![model.to_owned()];
-    config.router.ollama_catalog_refresh_seconds = 0;
-    let app = App::new(config).expect("test setup failed");
-    let host_config = vec![(
-        Cow::Borrowed(host.as_str()),
-        Arc::<[String]>::from(vec![model.to_owned()]),
-    )];
-    app.refresh_ollama_catalog(&host)
-        .await
-        .expect("initial refresh");
-    app.refresh_ollama_hosts(&host_config, false).await;
-    app.refresh_ollama_hosts(&host_config, true).await;
-    app.warm_first_ollama_model(&host, &[model.to_owned()], &[model.to_owned()])
-        .await;
-    app.warm_first_ollama_model(&host, &[], &[model.to_owned()])
-        .await;
-    let requests = server.join().expect("mock server thread");
-    assert_eq!(requests.len(), 4);
-}
-
-#[tokio::test]
-async fn walk_skips_unconfigured_steps_and_rejects_disabled_provider_tiers() {
-    let mut config = cfg();
-    config.cloud = None;
-    config.provider.definition.clear();
-    let app = App::new(config).expect("test setup failed");
-    let steps = vec![
-        Step::Provider {
-            name: "missing".into(),
-            model: "m".into(),
-        },
-        Step::OpenRouter { model: "m".into() },
-        Step::QuotaOpenaiFallback { model: "m".into() },
-        Step::QuotaFallback { model: "m".into() },
-        Step::ProfileProvider {
-            provider: ProfileProvider::Anthropic,
-            model: "m".into(),
-        },
-        Step::Tier {
-            tier: Tier::Cloud,
-            models: None,
-        },
-    ];
-    assert!(
-        app.walk(steps, &Conversation::default(), &CallOpts::default())
-            .await
-            .is_err()
-    );
-
-    let mut disabled_openai_config = cfg();
-    disabled_openai_config.provider.definition.clear();
-    provider_mut(
-        &mut disabled_openai_config,
-        "openai",
-        BackendKind::Openai,
-        "https://api.openai.com/v1",
-    )
-    .enabled = false;
-    let disabled_openai_app = App::new(disabled_openai_config).expect("test setup failed");
-    assert!(
-        disabled_openai_app
-            .try_tier(
-                Tier::Cloud,
-                None,
-                &Conversation::default(),
-                &CallOpts::default(),
-                &HashSet::new(),
-                WalkPolicy::Standard,
-            )
-            .await
-            .is_empty()
-    );
-
-    let mut blocked_config = cfg();
-    let cloud_tier = blocked_config
-        .tiers
-        .iter_mut()
-        .find(|tier| tier.name == Tier::Cloud)
-        .expect("cloud tier configured");
-    cloud_tier.backend = BackendKind::OpenaiCompat;
-    cloud_tier.base_url = Some("https://blocked.example/v1".into());
-    let blocked_provider = provider_mut(
-        &mut blocked_config,
-        "example",
-        BackendKind::OpenaiCompat,
-        "https://blocked.example/v1",
-    );
-    blocked_provider.enabled = false;
-    blocked_provider.models = vec!["m".into()];
-    let blocked_app = App::new(blocked_config).expect("test setup failed");
-    assert!(
-        blocked_app
-            .try_tier(
-                Tier::Cloud,
-                None,
-                &Conversation::default(),
-                &CallOpts::default(),
-                &HashSet::new(),
-                WalkPolicy::Standard,
-            )
-            .await
-            .is_empty()
-    );
-
-    let mut local_provider_config = cfg();
-    local_provider_config
-        .tiers
-        .retain(|tier| tier.name != Tier::Local);
-    let ollama_provider = provider_mut(
-        &mut local_provider_config,
-        "ollama",
-        BackendKind::Ollama,
-        "",
-    );
-    ollama_provider.models = vec!["provider-model".into()];
-    ollama_provider.hosts = vec!["http://127.0.0.1:1".into()];
-    let local_provider_app = App::new(local_provider_config).expect("test setup failed");
-    let outcome = local_provider_app
-        .try_tier(
-            Tier::Local,
-            None,
-            &Conversation::default(),
-            &CallOpts::default(),
-            &HashSet::new(),
-            WalkPolicy::Standard,
-        )
-        .await;
-    assert!(!outcome.is_empty());
-
-    let mut no_provider_config = cfg();
-    no_provider_config.provider.definition.clear();
-    no_provider_config
-        .tiers
-        .retain(|tier| tier.name != Tier::Local);
-    let no_provider_app = App::new(no_provider_config).expect("test setup failed");
-    let absent = Target::Ollama {
-        tier: Tier::Local,
-        host: "http://localhost:11434".into(),
-        model: "m".into(),
-    };
-    assert!(!no_provider_app.tier_matches_target(Tier::Local, &absent));
-
-    let mut no_cloud_config = cfg();
-    no_cloud_config.cloud = None;
-    no_cloud_config
-        .tiers
-        .retain(|tier| tier.name != Tier::Cloud);
-    let no_cloud_app = App::new(no_cloud_config).expect("test setup failed");
-    assert!(no_cloud_app.endpoint(Tier::Cloud, false).is_none());
-
-    let mut openai_config = cfg();
-    openai_config
-        .cloud
-        .as_mut()
-        .expect("cloud config")
-        .openai_fallback = None;
-    openai_config.provider.definition.clear();
-    let provider = provider_mut(
-        &mut openai_config,
-        "openai",
-        BackendKind::Openai,
-        "https://api.openai.com/v1",
-    );
-    provider.image_models = vec!["vision-model".into()];
-    let openai_app = App::new(openai_config).expect("test setup failed");
-    let (endpoint, _) = openai_app
-        .profile_endpoint(ProfileProvider::Openai)
-        .expect("OpenAI profile endpoint");
-    assert_eq!(endpoint.image_models, ["vision-model"]);
-}
-
-#[tokio::test]
-async fn background_catalog_refresh_ticks_and_uses_provider_hosts_for_empty_tiers() {
-    let (host, server) = mock_http(vec![
-        (200, "application/json", r#"{"models":[]}"#.into()),
-        (200, "application/json", r#"{"models":[]}"#.into()),
-    ]);
-    let mut config = ollama_config(&host, "[]", None, false);
-    let provider = provider_mut(&mut config, "ollama", BackendKind::Ollama, "");
-    provider.hosts = vec![host];
-    config.tiers[0].hosts.clear();
-    config.router.ollama_catalog_refresh_seconds = 1;
+    config.global.cycling_models_order = ["openrouter.first".into()].into();
     let app = Arc::new(App::new(config).expect("test setup failed"));
-    let task = tokio::spawn(Arc::clone(&app).run_ollama_background());
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    task.abort();
-    let aborted = task.await;
+
+    let response = chat(&app, "auto", user_message()).await;
+
+    assert_eq!(response.status, 200, "{}", response.body);
+    let body = response.json();
+    assert_eq!(body["model"], "first", "{}", response.body);
+    assert_eq!(body["choices"][0]["message"]["content"], "complete");
+    let reason = response.header("x-ai-router-reason");
     assert!(
-        matches!(aborted, Err(ref error) if error.is_cancelled()),
-        "the aborted refresh task should report cancellation"
+        reason.contains("response reached its output limit"),
+        "{reason}"
     );
-    assert_eq!(server.join().expect("mock server thread").len(), 2);
-}
-
-#[test]
-fn cycle_order_fallback_dedup_and_unconfigured_ollama_paths_are_covered() {
-    let mut config = cfg();
-    config.global.cycling_models_order.clear();
-    openrouter_def(&mut config, &["m"], 10);
-    let app = App::new(config).expect("test setup failed");
-    assert!(app.cycle_decision().is_ok());
-
-    let preferred = vec![Step::Provider {
-        name: "provider".into(),
-        model: "first".into(),
-    }];
-    let fallback = vec![
-        Step::Provider {
-            name: "provider".into(),
-            model: "first".into(),
-        },
-        Step::Provider {
-            name: "provider".into(),
-            model: "second".into(),
-        },
-        Step::OpenRouter {
-            model: "third".into(),
-        },
-    ];
-    let ordered = app.order_cycle_steps(preferred, fallback);
-    assert_eq!(ordered.len(), 3);
-
-    let mut provider_only_config = cfg();
-    provider_only_config
-        .tiers
-        .retain(|tier| tier.name != Tier::Local);
-    provider_only_config.provider.definition.clear();
-    provider_mut(&mut provider_only_config, "ollama", BackendKind::Ollama, "").hosts =
-        vec!["http://127.0.0.1:11434".into()];
-    let provider_only_app = App::new(provider_only_config).expect("test setup failed");
-    assert!(provider_only_app.cycle_decision().is_ok());
-}
-
-#[tokio::test]
-async fn advance_chain_uses_provider_models_when_the_local_tier_is_absent() {
-    let mut config = cfg();
-    config.tiers.retain(|tier| tier.name != Tier::Local);
-    let provider = provider_mut(&mut config, "ollama", BackendKind::Ollama, "");
-    provider.models = vec!["active:latest".into(), "later:latest".into()];
-    provider.hosts = vec!["http://127.0.0.1:11434".into()];
-    let app = App::new(config).expect("test setup failed");
-    let active = Target::Ollama {
-        tier: Tier::Local,
-        host: "http://127.0.0.1:11434".into(),
-        model: "active:latest".into(),
-    };
-    let chain = app
-        .advance_chain_after_target(
-            vec![Step::Tier {
-                tier: Tier::Local,
-                models: None,
-            }],
-            &active,
-        )
-        .await;
     assert!(
-        matches!(chain.first(), Some(Step::Tier { models: Some(models), .. }) if models == &["later:latest"])
+        reason.contains("cycle found") && reason.contains("first; restarting auto"),
+        "{reason}"
     );
-}
-
-#[test]
-fn coverage_ladder_checks_anthropic_dialect_and_provider_only_local_availability() {
-    let mut config = cfg();
-    if let Some(fallback) = config
-        .cloud
-        .as_mut()
-        .and_then(|cloud| cloud.quota_fallback.as_mut())
-    {
-        fallback.backend = BackendKind::OpenaiCompat;
-        fallback.dialect = Dialect::Anthropic;
-    }
-    config.coverage.ladder = vec![ai_router::config::LadderRung {
-        provider: ai_router::config::LadderProvider::Anthropic,
-        model: "claude-test".into(),
-    }];
-    let app = App::new(config).expect("test setup failed");
-    assert!(matches!(
-        app.coverage_decision(&Conversation::default())
-            .steps
-            .first(),
-        Some(Step::ProfileProvider {
-            provider: ProfileProvider::Anthropic,
-            ..
-        })
-    ));
-
-    let mut no_local_config = cfg();
-    no_local_config
-        .tiers
-        .retain(|tier| tier.name != Tier::Local);
-    let provider = provider_mut(&mut no_local_config, "ollama", BackendKind::Ollama, "");
-    provider.hosts = vec!["http://127.0.0.1:11434".into()];
-    let no_local_app = App::new(no_local_config).expect("test setup failed");
-    assert!(
-        no_local_app
-            .coverage_decision(&Conversation::default())
-            .steps
-            .iter()
-            .any(|step| matches!(
-                step,
-                Step::Tier {
-                    tier: Tier::Local,
-                    ..
-                }
-            ))
+    assert!(!reason.contains("retry failed"), "{reason}");
+    let requests = server.join().expect("test setup failed");
+    let models: Vec<&str> = requests
+        .iter()
+        .map(|(_, request)| request["model"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        models,
+        ["first", "first", "first"],
+        "auto (discarded), cycle, then the auto retry"
     );
 }
 
 #[tokio::test]
-async fn walk_continues_past_missing_fallbacks_and_disabled_provider_models() {
-    let mut config = cfg();
-    config.cloud.as_mut().expect("cloud config").openai_fallback = None;
-    config.cloud.as_mut().expect("cloud config").quota_fallback = None;
-    let cloud = config
-        .tiers
-        .iter_mut()
-        .find(|tier| tier.name == Tier::Cloud)
-        .expect("cloud tier configured");
-    cloud.models = vec!["missing-key-model".into()];
-    cloud.api_key = None;
-    cloud.api_key_env = Some("AI_ROUTER_TEST_UNSET_KEY".into());
-    let provider = provider_mut(
-        &mut config,
-        "disabled-provider",
-        BackendKind::OpenaiCompat,
-        "https://disabled.example/v1",
-    );
-    provider.enabled = false;
-    provider.models = vec!["blocked-model".into()];
-    let app = App::new(config).expect("test setup failed");
-    let steps = vec![
-        Step::Tier {
-            tier: Tier::Cloud,
-            models: Some(vec!["missing-key-model".into()]),
-        },
+async fn unconfigured_quota_steps_are_skipped_without_attempts() {
+    let app = App::new(ollama_config(
+        "http://127.0.0.1:1",
+        "[\"local\"]",
+        None,
+        false,
+    ))
+    .expect("local-only config should initialize");
+    for step in [
         Step::QuotaOpenaiFallback {
             model: "missing-openai-fallback".into(),
         },
         Step::QuotaFallback {
-            model: "missing-quota-fallback".into(),
+            model: "missing-provider-fallback".into(),
         },
-        Step::Provider {
-            name: "disabled-provider".into(),
-            model: "blocked-model".into(),
-        },
-    ];
-    assert!(
-        app.walk(steps, &Conversation::default(), &CallOpts::default())
-            .await
-            .is_err()
-    );
-}
-
-#[test]
-fn app_propagates_client_builder_failures() {
-    let result = App::with_client_builder(cfg(), |_, _| Err(reqwest_builder_error()));
-    assert!(
-        matches!(&result, Err(AppError::Client(_))),
-        "a client builder failure should surface as AppError::Client"
-    );
-    assert!(
-        matches!(result, Err(error) if error.to_string() == "building an HTTP client"),
-        "the client error should say what was being built"
-    );
-}
-
-#[test]
-fn cycle_decision_builds_an_ollama_tier_from_a_provider_alias() {
-    let mut config = cfg();
-    config.global.cycling_models_order = vec!["ollama.local".into()];
-    let provider = provider_mut(&mut config, "ollama", BackendKind::Ollama, "");
-    provider
-        .aliases
-        .insert("local".into(), "llama:latest".into());
-    provider.models = vec!["llama:latest".into()];
-    provider.hosts = vec!["http://127.0.0.1:11434".into()];
-    let app = App::new(config).expect("test setup failed");
-    let decision = app.cycle_decision().expect("Ollama cycle selector");
-    assert!(matches!(
-        decision.steps.first(),
-        Some(Step::Tier {
-            tier: Tier::Local,
-            models: Some(models)
-        }) if models == &["llama:latest"]
-    ));
-}
-
-#[tokio::test]
-async fn public_ollama_apis_cover_probe_failure_image_skip_and_discovered_cycle_models() {
-    let dead_host = "http://127.0.0.1:1";
-    let dead_app =
-        App::new(ollama_config(dead_host, "[]", None, false)).expect("test setup failed");
-    assert!(
-        !dead_app
-            .ollama_has_capability(dead_host, "missing-model", "vision")
-            .await,
-        "an unreachable capability probe should report unsupported"
-    );
-
-    let (host, server) = mock_http(vec![
-        (
-            200,
-            "application/json",
-            r#"{"models":[{"name":"visionless:latest"}]}"#.into(),
-        ),
-        (
-            200,
-            "application/json",
-            r#"{"capabilities":["completion"]}"#.into(),
-        ),
-    ]);
-    let app = App::new(ollama_config(&host, "[\"visionless:latest\"]", None, false))
-        .expect("test setup failed");
-    let mut conversation = Conversation::default();
-    let mut image_message = Message::text(Role::User, "describe this");
-    image_message.images.push(ai_router::ir::Image {
-        url: "https://example.test/image.png".into(),
-    });
-    conversation.messages.push(image_message);
-    let failure = match app
-        .walk(
-            vec![Step::Tier {
-                tier: Tier::Local,
-                models: None,
-            }],
-            &conversation,
-            &CallOpts::default(),
-        )
-        .await
-    {
-        Ok(_) => panic!("a model without vision support must be skipped"),
-        Err(failure) => failure,
-    };
-    assert!(
-        failure.message().contains("model does not support images"),
-        "the public route should explain why the image candidate was skipped"
-    );
-    assert_eq!(server.join().expect("mock server thread").len(), 2);
-
-    let model = "discovered:latest";
-    let (catalog_host, catalog_server) = mock_http(vec![(
-        200,
-        "application/json",
-        format!(r#"{{"models":[{{"name":"{model}"}}]}}"#),
-    )]);
-    let mut config = ollama_config(&catalog_host, "[]", None, false);
-    config.tiers[0].hosts = vec![catalog_host.clone(), catalog_host.clone()];
-    let catalog_app = App::new(config).expect("test setup failed");
-    let installed = catalog_app
-        .ollama_tags(&catalog_host)
-        .await
-        .expect("the catalog request should succeed");
-    assert_eq!(installed.as_ref(), [model]);
-    let decision = catalog_app
-        .chain_for("cycle", &Conversation::default())
-        .expect("the public cycle decision should include discovered models");
-    assert!(matches!(
-        decision.steps.as_slice(),
-        [Step::Tier {
-            tier: Tier::Local,
-            models: Some(models)
-        }] if models == &[model]
-    ));
-    assert_eq!(catalog_server.join().expect("mock server thread").len(), 1);
-}
-
-#[tokio::test]
-async fn public_walk_skips_ollama_model_when_context_limit_is_too_small() {
-    let (host, server) = mock_http(vec![(
-        200,
-        "application/json",
-        r#"{"models":[{"name":"small-context:latest"}]}"#.into(),
-    )]);
-    let app = App::new(ollama_config(
-        &host,
-        r#"["small-context:latest"]"#,
-        None,
-        false,
-    ))
-    .expect("test setup failed");
-    let mut conversation = Conversation::default();
-    conversation.messages.push(Message::text(
-        Role::User,
-        "This prompt is longer than one token.",
-    ));
-
-    let failure = match app
-        .walk(
-            vec![Step::Tier {
-                tier: Tier::Local,
-                models: None,
-            }],
-            &conversation,
-            &CallOpts {
-                num_ctx: Some(1),
-                ..CallOpts::default()
-            },
-        )
-        .await
-    {
-        Ok(_) => panic!("the model should be skipped when its context limit is too small"),
-        Err(failure) => failure,
-    };
-    assert!(failure.message().contains("exceed num_ctx 1"));
-    assert_eq!(server.join().expect("mock server thread").len(), 1);
-}
-
-#[tokio::test]
-async fn public_pinned_walk_resolves_ambiguous_and_missing_provider_endpoints() {
-    let response = concat!(
-        "data: ",
-        r#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#,
-        "\n\ndata: [DONE]\n\n"
-    );
-    for duplicate_definition in [false, true] {
-        let (host, server) = mock_http(vec![(200, "text/event-stream", response.into())]);
-        let base_url = format!("{host}/v1");
-        let mut config = cfg();
-        let provider = provider_mut(
-            &mut config,
-            "pinned-provider",
-            BackendKind::OpenaiCompat,
-            &base_url,
+    ] {
+        let failure = failed_walk(&app, vec![step]).await;
+        assert!(
+            failure.attempts.is_empty(),
+            "unconfigured fallback should not become a candidate: {failure:?}"
         );
-        provider.api_key = Some("test-key".into());
-        provider.models = vec!["pinned-model".into()];
-        if duplicate_definition {
-            let duplicate = provider_mut(
-                &mut config,
-                "duplicate-provider",
-                BackendKind::OpenaiCompat,
-                &base_url,
-            );
-            duplicate.api_key = Some("test-key".into());
-        }
-        let cloud = config
-            .tiers
-            .iter_mut()
-            .find(|tier| tier.name == Tier::Cloud)
-            .expect("cloud tier configured");
-        cloud.base_url = Some(base_url);
-        cloud.api_key = Some("test-key".into());
-        cloud.api_key_env = None;
-        let app = App::new(config).expect("test setup failed");
-        let target = Target::Compat {
-            tier: Tier::Cloud,
-            quota_fallback: false,
-            provider: host
-                .strip_prefix("http://")
-                .expect("mock server uses HTTP")
-                .to_owned()
-                + "/v1",
-            model: "pinned-model".into(),
-        };
-        let started = app
-            .walk(
-                vec![Step::Pinned(target)],
-                &Conversation::default(),
-                &CallOpts::default(),
-            )
-            .await
-            .expect("a pinned target should resolve through the configured endpoint");
-        assert_eq!(started.target.model(), "pinned-model");
-        let requests = server.join().expect("mock server thread");
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].0, "/v1/chat/completions");
+        assert!(failure.last_error.is_none());
     }
-
-    let mut config = cfg();
-    config.cloud = None;
-    config.tiers.retain(|tier| tier.name != Tier::Cloud);
-    config.provider.definition.clear();
-    let app = App::new(config).expect("test setup failed");
-    let target = Target::Compat {
-        tier: Tier::Cloud,
-        quota_fallback: false,
-        provider: "unconfigured.example/v1".into(),
-        model: "unavailable-model".into(),
-    };
-    let failure = match app
-        .walk(
-            vec![Step::Pinned(target)],
-            &Conversation::default(),
-            &CallOpts::default(),
-        )
-        .await
-    {
-        Ok(_) => panic!("a pinned target without an endpoint must fail"),
-        Err(failure) => failure,
-    };
-    assert!(
-        failure.message().contains("no endpoint is configured"),
-        "the failure should identify the missing pinned endpoint"
-    );
-}
-
-#[test]
-fn display_backend_labels_use_https_for_secure_endpoints() {
-    let mut config = cfg();
-    provider_mut(
-        &mut config,
-        "secure",
-        BackendKind::OpenaiCompat,
-        "https://api.example.com/v1",
-    );
-    let app = App::new(config).expect("test setup failed");
-    let definition = app
-        .cfg
-        .provider("secure")
-        .expect("provider definition is present");
-    let (target, _) = app.provider_target(definition, "model".into());
-
-    assert_eq!(
-        app.display_backend_label(&target),
-        "https://api.example.com/v1",
-        "an https endpoint should keep the https scheme in its display label"
-    );
-}
-
-#[test]
-fn display_backend_labels_presume_https_for_unknown_providers() {
-    let app = App::new(cfg()).expect("test setup failed");
-    let target = Target::Compat {
-        tier: Tier::Cloud,
-        quota_fallback: false,
-        provider: "gateway.internal:9000/v1".into(),
-        model: "model".into(),
-    };
-
-    assert_eq!(
-        app.display_backend_label(&target),
-        "https://gateway.internal:9000/v1",
-        "a provider without a configured endpoint should display as an https URL"
-    );
-}
-
-#[test]
-fn tier_model_lists_match_compat_targets_by_model_name() {
-    let app = App::new(cfg()).expect("test setup failed");
-    let step = Step::Tier {
-        tier: Tier::Cloud,
-        models: Some(vec!["gpt-6-luna".into()]),
-    };
-    let target = Target::Compat {
-        tier: Tier::Cloud,
-        quota_fallback: false,
-        provider: "openai".into(),
-        model: "gpt-6-luna".into(),
-    };
-
-    assert!(
-        app.step_matches_target(&step, &target),
-        "a tier step with a model list should match a compat target on the same model"
-    );
-}
-
-#[test]
-fn tier_model_lists_reject_compat_targets_with_other_models() {
-    let app = App::new(cfg()).expect("test setup failed");
-    let step = Step::Tier {
-        tier: Tier::Cloud,
-        models: Some(vec!["gpt-6-luna".into()]),
-    };
-    let target = Target::Compat {
-        tier: Tier::Cloud,
-        quota_fallback: false,
-        provider: "openai".into(),
-        model: "claude-haiku-5-5".into(),
-    };
-
-    assert!(
-        !app.step_matches_target(&step, &target),
-        "a tier step with a model list should not match a compat target on a different model"
-    );
 }
 
 #[tokio::test]
-async fn cycle_marks_remaining_models_skipped_for_a_provider_only_ollama_definition() {
-    let mut config = Config::from_toml_str(EXAMPLE).expect("test setup failed");
-    config
-        .cache
-        .as_mut()
-        .expect("the cycle example has a [cache]")
-        .path
-        .clear();
-    let ollama = config
-        .provider
-        .definition
-        .iter_mut()
-        .find(|provider| provider.name == "ollama")
-        .expect("test setup failed");
-    ollama.hosts = vec!["http://127.0.0.1:1".into()];
-    assert!(config.tier(Tier::Local).is_none());
-    let app = App::new(config).expect("test setup failed");
-
-    let Err(failure) = app
-        .walk_cycle(
-            vec![
-                Step::Tier {
-                    tier: Tier::Local,
-                    models: Some(vec!["lfm3:latest".into()]),
-                },
-                Step::Tier {
-                    tier: Tier::Local,
-                    models: Some(vec!["gemma4:26b".into()]),
-                },
-            ],
-            &Conversation::default(),
-            &CallOpts::default(),
-        )
-        .await
-    else {
-        panic!("the only Ollama host is unreachable, so the cycle must fail");
-    };
-
-    assert_eq!(failure.attempts.len(), 2, "{failure:?}");
-    assert!(
-        failure.attempts[0].contains("127.0.0.1:1") && failure.attempts[0].contains("lfm3:latest"),
-        "the first local step should try the provider's host: {failure:?}"
-    );
-    assert_eq!(
-        failure.attempts[1], "provider ollama: skipped after it was unavailable",
-        "the second local step should be skipped under the Ollama provider's name"
-    );
-}
-
-#[tokio::test]
-async fn auto_cycle_retries_host_after_auto_opens_breaker() {
-    let (host, server) = mock_http(vec![
-        (
-            503,
-            "application/json",
-            r#"{"error":"auto failure"}"#.into(),
-        ),
-        (
-            503,
-            "application/json",
-            r#"{"error":"cycle failure"}"#.into(),
-        ),
-    ]);
-    let app = App::new(ollama_config(&host, r#"["bad"]"#, None, false)).expect("test setup failed");
-    cache_ollama_state(&app, &host, &["bad:latest"]);
-
-    let Err(failure) = app
-        .walk_auto_with_cycle(
-            "auto:local",
-            vec![Step::Tier {
-                tier: Tier::Local,
-                models: Some(vec!["bad".into()]),
-            }],
-            &Conversation::default(),
-            &CallOpts::default(),
-        )
-        .await
-    else {
-        panic!("both auto and cycle should receive a 503");
-    };
-
-    assert_eq!(failure.attempts.len(), 2, "{failure:?}");
-    assert!(
-        failure.attempts[0].starts_with("auto exhausted all models"),
-        "{failure:?}"
-    );
-    assert!(
-        failure.attempts[1].contains("cycle failure"),
-        "cycle must retry the host despite auto's open circuit: {failure:?}"
-    );
-    assert!(
-        failure
-            .last_error
-            .as_ref()
-            .is_some_and(|error| error.to_string().contains("cycle failure")),
-        "the last error must come from the cycle's actual attempt: {failure:?}"
-    );
-    let requests = server.join().expect("mock server thread");
-    assert_eq!(
-        requests.len(),
-        2,
-        "auto and cycle must each attempt the host"
-    );
-}
-
-#[tokio::test]
-async fn auto_failure_without_backend_error_stays_error_when_cycle_has_none() {
-    let mut config = cfg();
-    config.tiers.retain(|tier| tier.name != Tier::Local);
-    let key_env = format!("AI_ROUTER_TEST_NO_KEY_{}", uuid::Uuid::new_v4());
-    config.global.cycling_models_order = vec!["cycle-only.model".into()];
-    let provider = provider_mut(
-        &mut config,
-        "cycle-only",
+async fn disabled_provider_and_gemini_backend_are_exercised_through_walk() {
+    let mut disabled_config = cfg();
+    let disabled = provider_mut(
+        &mut disabled_config,
+        "disabled-provider",
         BackendKind::OpenaiCompat,
         "http://127.0.0.1:1/v1",
     );
-    provider.api_key_env = Some(key_env);
-    provider.models = vec!["model".into()];
-    let app = App::new(config).expect("test setup failed");
-    let conv = Conversation::default();
-    let cycle_steps = app
-        .chain_for("cycle", &conv)
-        .expect("configured cycle selector")
-        .steps;
-    assert!(
-        matches!(
-            cycle_steps.as_slice(),
-            [Step::Provider { name, model }] if name == "cycle-only" && model == "model"
-        ),
-        "unexpected cycle decision: {cycle_steps:?}"
-    );
+    disabled.enabled = false;
+    disabled.models = vec![model_definition("blocked-model")];
+    let disabled_app = App::new(disabled_config).expect("disabled provider config should load");
+    let disabled_failure = failed_walk(
+        &disabled_app,
+        vec![Step::Provider {
+            name: "disabled-provider".into(),
+            model: "blocked-model".into(),
+        }],
+    )
+    .await;
+    assert!(disabled_failure.attempts.iter().any(|attempt| {
+        attempt.contains("provider/model `blocked-model` is disabled or not allowed")
+    }));
 
-    let Err(failure) = app
-        .walk_auto_with_cycle(
-            "auto:local",
-            vec![Step::Provider {
-                name: "cycle-only".into(),
-                model: "model".into(),
-            }],
-            &conv,
-            &CallOpts::default(),
-        )
-        .await
-    else {
-        panic!("both walks should skip the provider because no API key is configured");
-    };
-
+    let mut gemini_config = cfg();
+    let gemini = provider_mut(
+        &mut gemini_config,
+        "gemini",
+        BackendKind::Gemini,
+        "http://127.0.0.1:1/v1",
+    );
+    gemini.api_key = Some("test-key".into());
+    gemini.models = vec![model_definition("gemini-test")];
+    let gemini_app = App::new(gemini_config).expect("Gemini provider config should load");
+    let gemini_failure = failed_walk(
+        &gemini_app,
+        vec![Step::Provider {
+            name: "gemini".into(),
+            model: "gemini-test".into(),
+        }],
+    )
+    .await;
     assert!(
-        failure.last_error.is_none(),
-        "skipped candidates should not produce a backend error: {failure:?}"
+        gemini_failure.last_error.is_some(),
+        "Gemini request should reach the configured endpoint"
     );
     assert!(
-        failure.attempts[0].starts_with("auto exhausted all models"),
-        "the auto failure should be prepended to the cycle failure: {failure:?}"
-    );
-    assert!(
-        failure
+        gemini_failure
             .attempts
             .iter()
-            .any(|attempt| attempt.contains("no API key")),
-        "both routing attempts should report the missing key: {failure:?}"
-    );
-}
-
-#[tokio::test]
-async fn auto_keeps_the_cycle_response_when_the_restart_fails() {
-    let success = concat!(
-        r#"{"message":{"role":"assistant","content":"ok"},"done":false}"#,
-        "\n",
-        r#"{"done":true}"#,
-        "\n"
-    );
-    let (host, server) = mock_http(vec![
-        (
-            503,
-            "application/json",
-            r#"{"error":"temporary failure"}"#.into(),
-        ),
-        (200, "application/x-ndjson", success.into()),
-        (
-            503,
-            "application/json",
-            r#"{"error":"temporary failure"}"#.into(),
-        ),
-    ]);
-    let app = App::new(ollama_config(&host, r#"["m"]"#, None, false)).expect("test setup failed");
-    cache_ollama_state(&app, &host, &["m:latest"]);
-
-    let started = app
-        .walk_auto_with_cycle(
-            "auto:local",
-            vec![Step::Tier {
-                tier: Tier::Local,
-                models: Some(vec!["m".into()]),
-            }],
-            &Conversation::default(),
-            &CallOpts::default(),
-        )
-        .await
-        .expect("the cycle should succeed after auto fails and be kept when the restart fails");
-
-    assert_eq!(started.target.model(), "m:latest");
-    assert!(
-        started
-            .skipped
-            .iter()
-            .any(|entry| entry.contains("auto exhausted all models")
-                && entry.contains("restarting auto:local")),
-        "the cycle success should note the restart: {:?}",
-        started.skipped
-    );
-    assert!(
-        started
-            .skipped
-            .iter()
-            .any(|entry| entry.contains("auto:local retry failed; retaining cycle response")),
-        "a failed restart should keep the cycle response: {:?}",
-        started.skipped
-    );
-    let requests = server.join().expect("mock server thread");
-    assert_eq!(
-        requests.len(),
-        3,
-        "auto, cycle and the restart each call the host once"
+            .any(|attempt| attempt.contains("gemini-test"))
     );
 }

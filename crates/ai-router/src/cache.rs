@@ -19,7 +19,6 @@ use crate::config::{CacheConfig, expand_home};
 use crate::health::now_unix;
 use crate::sync::lock;
 use crate::warn;
-use lumen_flashkv::env::{Env, OsEnv};
 use lumen_flashkv::{Db, DbOptions, WriteBatch};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -205,25 +204,15 @@ impl Stored {
         b
     }
 
+    /// A row too short for its header, or whose body is not UTF-8, is corrupt, not an
+    /// error: `load` deletes it.
     fn decode(b: &[u8]) -> Option<Stored> {
-        let (head, raw_body) = b.split_at_checked(16)?;
-        // A body that is not UTF-8 is a corrupt row, not an error: `load` deletes it.
+        let (expires, rest) = b.split_first_chunk::<8>()?;
+        let (stamp, raw_body) = rest.split_first_chunk::<8>()?;
         let body = std::str::from_utf8(raw_body).ok()?;
-        Self::decode_parts(head, body)
-    }
-
-    /// The header words and the JSON body, split apart so a corrupt header is
-    /// testable: `head` may be short.
-    fn decode_parts(head: &[u8], body: &str) -> Option<Stored> {
-        let word = |at: usize| {
-            // `get` already checked the length, so the conversion to `[u8; 8]` cannot fail.
-            head.get(at..at + 8)
-                .and_then(|w| w.try_into().ok())
-                .map(u64::from_be_bytes)
-        };
         Some(Stored {
-            expires: word(0)?,
-            stamp: word(8)?,
+            expires: u64::from_be_bytes(*expires),
+            stamp: u64::from_be_bytes(*stamp),
             body: body.into(),
         })
     }
@@ -254,15 +243,10 @@ impl ResponseCache {
     /// store that cannot be opened (another router holds it, say) means memory only.
     #[must_use]
     pub fn open(cfg: CacheConfig) -> ResponseCache {
-        ResponseCache::open_in(cfg, Arc::new(OsEnv), now_unix())
-    }
-
-    fn open_in(cfg: CacheConfig, env: Arc<dyn Env>, now: u64) -> ResponseCache {
         let disk = (!cfg.path.trim().is_empty())
             .then(|| expand_home(&cfg.path))
             .and_then(|dir| {
                 let opts = DbOptions {
-                    env,
                     // a cache can lose its last writes in a power cut; no fsync per answer
                     sync: false,
                     ..DbOptions::default()
@@ -284,7 +268,7 @@ impl ResponseCache {
             next_stamp: AtomicU64::new(0),
             counters: Counters::default(),
         };
-        cache.load(now);
+        cache.load(now_unix());
         cache
     }
 
@@ -334,15 +318,7 @@ impl ResponseCache {
 
     /// Returns a live cached value that can be deserialized as `T`.
     pub fn get<T: DeserializeOwned>(&self, key: Key) -> Option<T> {
-        self.get_at(key, now_unix())
-    }
-
-    /// Stores a serialized value unless it exceeds the configured size limit.
-    pub fn put<T: Serialize>(&self, key: Key, value: &T) {
-        self.put_at(key, value, now_unix());
-    }
-
-    fn get_at<T: DeserializeOwned>(&self, key: Key, now: u64) -> Option<T> {
+        let now = now_unix();
         let found = self.lru.get(key);
         let value = found
             .as_ref()
@@ -368,7 +344,9 @@ impl ResponseCache {
         }
     }
 
-    fn put_at<T: Serialize>(&self, key: Key, value: &T, now: u64) {
+    /// Stores a serialized value unless it exceeds the configured size limit.
+    pub fn put<T: Serialize>(&self, key: Key, value: &T) {
+        let now = now_unix();
         let body = match serde_json::to_string(value) {
             Ok(body) => body,
             Err(e) => {
@@ -408,7 +386,3 @@ impl ResponseCache {
         })
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit_cache.rs"]
-mod tests;

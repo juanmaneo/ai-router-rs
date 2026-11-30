@@ -3,9 +3,6 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
-#[cfg(test)]
-extern crate self as ai_router;
-
 pub mod artifacts;
 pub mod backends;
 pub mod cache;

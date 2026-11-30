@@ -1,7 +1,10 @@
 #![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::health`, exercising the public API.
 
-use super::*;
+use ai_router::backends::BackendError;
+use ai_router::health::*;
+
+use std::time::Duration;
 
 fn h() -> Health {
     Health::new(
@@ -153,6 +156,13 @@ fn cached_answers_expire_with_their_ttl() {
     h.store_net("host", true);
     assert_eq!(h.cached_net("host"), Some(true));
     assert_eq!(h.cached_net("other"), None);
+    h.store_tags("host", Ok(std::sync::Arc::from(["m".into()])));
+    let tags = h
+        .cached_tags("host")
+        .expect("fresh tags are cached")
+        .expect("the stored probe succeeded");
+    assert_eq!(tags.as_ref(), ["m"]);
+    assert!(h.cached_tags("other").is_none());
 
     let no_cache = Health::new(Duration::from_secs(30), Duration::ZERO, Duration::ZERO);
     no_cache.store_net("host", true);

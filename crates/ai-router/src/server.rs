@@ -218,16 +218,9 @@ fn header_value(s: &str) -> HeaderValue {
         .map(|c| if (' '..='~').contains(&c) { c } else { '?' })
         .take(400)
         .collect();
-    // The filter above leaves printable ASCII only; if a future change violates that,
-    // omit the value rather than panicking while constructing a response.
-    header_value_or_empty(&clean, HeaderValue::from_str)
-}
-
-fn header_value_or_empty<E>(
-    clean: &str,
-    parse: impl FnOnce(&str) -> Result<HeaderValue, E>,
-) -> HeaderValue {
-    parse(clean).unwrap_or_else(|_| HeaderValue::from_static(""))
+    // The filter above leaves printable ASCII only, which `from_str` always accepts, so the
+    // error cannot happen; the empty value only keeps response building panic-free.
+    HeaderValue::from_str(&clean).unwrap_or(HeaderValue::from_static(""))
 }
 
 fn add_route_headers(
@@ -286,15 +279,13 @@ async fn models(State(app): State<Arc<App>>) -> Json<Value> {
     {
         ids.extend(
             provider
-                .aliases
-                .iter()
+                .model_aliases()
                 .filter(|(_, model)| app.cfg.model_allowed(&provider.name, model))
                 .map(|(alias, _)| format!("{}.{}", provider.name, alias)),
         );
         ids.extend(
             provider
-                .models
-                .iter()
+                .model_ids()
                 .filter(|model| app.cfg.model_allowed(&provider.name, model))
                 .map(|model| format!("{}.{}", provider.name, model)),
         );
@@ -1324,7 +1315,3 @@ async fn completions(State(app): State<Arc<App>>, body: Bytes) -> Result<Respons
     );
     Ok(response)
 }
-
-#[cfg(test)]
-#[path = "../tests/unit_server.rs"]
-mod tests;

@@ -1,9 +1,9 @@
 #![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::artifacts`, exercising the public API.
 
-use super::*;
+use ai_router::artifacts::*;
 
-use ai_router::ir::ToolCall;
+use ai_router::ir::{Conversation, Message, Role, ToolCall};
 use serde_json::json;
 
 fn assistant(text: &str, ids: &[&str]) -> Message {

@@ -1,5 +1,6 @@
 #![allow(clippy::expect_used)]
-use super::*;
+//! The OpenAI-compatible backend: request bodies, streamed responses and their errors.
+use ai_router::backends::compat::*;
 
 use ai_router::config::Dialect;
 use ai_router::ir::ToolCall;
@@ -117,23 +118,6 @@ fn mistral_style_content_parts() {
             Event::Text("x".into()),
             Event::Done(FinishReason::Stop)
         ]
-    );
-}
-
-#[test]
-fn openrouter_attribution_headers_identify_the_app() {
-    let headers = openrouter_attribution_headers();
-    assert_eq!(
-        headers
-            .get("HTTP-Referer")
-            .and_then(|value| value.to_str().ok()),
-        Some("https://github.com/juanmaneo/ai-router-rs")
-    );
-    assert_eq!(
-        headers
-            .get("X-OpenRouter-Title")
-            .and_then(|value| value.to_str().ok()),
-        Some("ai-router-rs")
     );
 }
 

@@ -1,6 +1,7 @@
 #![allow(clippy::expect_used)]
-use super::*;
+//! The Mistral backend: fill-in-the-middle requests and their streamed answers.
 use ai_router::backends::BackendError;
+use ai_router::backends::mistral::*;
 
 use ai_router::openai::Event;
 use serde_json::json;
@@ -88,7 +89,7 @@ async fn sends_authenticated_streaming_chat_to_mistral() {
             .iter()
             .any(|e| matches!(e, Event::Text(t) if t == "hello"))
     );
-    assert!(events.contains(&Event::Done(crate::openai::FinishReason::Stop)));
+    assert!(events.contains(&Event::Done(ai_router::openai::FinishReason::Stop)));
 }
 
 #[tokio::test]

@@ -69,6 +69,10 @@ name = "unit_profiles_integration"
 path = "tests/unit_profiles_integration.rs"
 
 [[test]]
+name = "unit_provider_models"
+path = "tests/unit_provider_models.rs"
+
+[[test]]
 name = "unit_routing"
 path = "tests/unit_routing.rs"
 
@@ -110,3 +114,112 @@ log.workspace = true
 # Match reqwest's TLS stack to exercise real client-builder failures without test hooks.
 rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 tempfile.workspace = true
+
+[[test]]
+name = "unit_artifacts"
+path = "tests/unit_artifacts.rs"
+
+[[test]]
+name = "unit_backend_anthropic"
+path = "tests/unit_backend_anthropic.rs"
+
+[[test]]
+name = "unit_backend_compat"
+path = "tests/unit_backend_compat.rs"
+
+[[test]]
+name = "unit_backend_gemini"
+path = "tests/unit_backend_gemini.rs"
+
+[[test]]
+name = "unit_backend_llama_cpp"
+path = "tests/unit_backend_llama_cpp.rs"
+
+[[test]]
+name = "unit_backend_mistral"
+path = "tests/unit_backend_mistral.rs"
+
+[[test]]
+name = "unit_backend_ollama"
+path = "tests/unit_backend_ollama.rs"
+
+[[test]]
+name = "unit_backend_openai"
+path = "tests/unit_backend_openai.rs"
+
+[[test]]
+name = "unit_backend_mod"
+path = "tests/unit_backend_mod.rs"
+
+[[test]]
+name = "unit_backend_think"
+path = "tests/unit_backend_think.rs"
+
+[[test]]
+name = "unit_cache"
+path = "tests/unit_cache.rs"
+
+[[test]]
+name = "unit_classify"
+path = "tests/unit_classify.rs"
+
+[[test]]
+name = "unit_completion"
+path = "tests/unit_completion.rs"
+
+[[test]]
+name = "unit_config"
+path = "tests/unit_config.rs"
+
+[[test]]
+name = "unit_decisions"
+path = "tests/unit_decisions.rs"
+
+[[test]]
+name = "unit_health"
+path = "tests/unit_health.rs"
+
+[[test]]
+name = "unit_ir"
+path = "tests/unit_ir.rs"
+
+[[test]]
+name = "unit_lang"
+path = "tests/unit_lang.rs"
+
+[[test]]
+name = "unit_log"
+path = "tests/unit_log.rs"
+
+[[test]]
+name = "unit_ollama_catalog"
+path = "tests/unit_ollama_catalog.rs"
+
+[[test]]
+name = "unit_openai"
+path = "tests/unit_openai.rs"
+
+[[test]]
+name = "unit_profiles"
+path = "tests/unit_profiles.rs"
+
+[[test]]
+name = "unit_prompts"
+path = "tests/unit_prompts.rs"
+
+[[test]]
+name = "unit_render"
+path = "tests/unit_render.rs"
+
+[[test]]
+name = "unit_router"
+path = "tests/unit_router.rs"
+
+[[test]]
+name = "unit_server"
+path = "tests/unit_server.rs"
+
+
+[[test]]
+name = "unit_router_walk"
+path = "tests/unit_router_walk.rs"

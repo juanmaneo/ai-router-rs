@@ -4,7 +4,7 @@
 //! is unsure it returns `None` and no profile fires.
 
 use regex::Regex;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 /// Canonical language names a profile may list in `languages`.
 pub const KNOWN: &[&str] = &[
@@ -58,42 +58,31 @@ pub fn canonical(name: &str) -> Option<&'static str> {
     Some(c)
 }
 
-fn fence_re() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?m)^\s*```([A-Za-z0-9_+#.-]+)\s*$").ok())
-        .as_ref()
-}
+// The patterns are literals, so compiling them cannot fail; every test run compiles them.
+#[allow(clippy::expect_used)]
+static FENCE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^\s*```([A-Za-z0-9_+#.-]+)\s*$").expect("the fence pattern is a valid regex")
+});
 
-fn path_re() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"[\w./-]+\.(rs|jsx?|mjs|cjs|tsx?|mts|cts|py|go|java|kts?|cpp|cc|cxx|hpp|cs|rb|php|swift|sh|sql|html?|scss|css|lua|zig|c|h)\b").ok()
-    })
-    .as_ref()
-}
+#[allow(clippy::expect_used)]
+static PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[\w./-]+\.(rs|jsx?|mjs|cjs|tsx?|mts|cts|py|go|java|kts?|cpp|cc|cxx|hpp|cs|rb|php|swift|sh|sql|html?|scss|css|lua|zig|c|h)\b")
+        .expect("the path pattern is a valid regex")
+});
 
-fn word_re() -> Option<&'static Regex> {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r"(?i)\b(rust|cargo|rustc|javascript|typescript|node\.?js|python|golang|kotlin|swift)\b").ok()
-    })
-    .as_ref()
-}
+#[allow(clippy::expect_used)]
+static WORD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)\b(rust|cargo|rustc|javascript|typescript|node\.?js|python|golang|kotlin|swift)\b",
+    )
+    .expect("the word pattern is a valid regex")
+});
 
 /// Detects the language a request is about, from (in order of strength) code
 /// fences, file paths, then plain keywords. Returns `None` when there is no
 /// signal or when strong signals disagree.
 #[must_use]
 pub fn detect(text: &str) -> Option<&'static str> {
-    detect_with_regexes(text, fence_re(), path_re(), word_re())
-}
-
-fn detect_with_regexes(
-    text: &str,
-    fences: Option<&Regex>,
-    paths: Option<&Regex>,
-    words: Option<&Regex>,
-) -> Option<&'static str> {
     let mut counts: Vec<(&'static str, usize)> = Vec::new();
     let mut bump = |lang: &'static str, by: usize| {
         if let Some(e) = counts.iter_mut().find(|(l, _)| *l == lang) {
@@ -102,27 +91,24 @@ fn detect_with_regexes(
             counts.push((lang, by));
         }
     };
-    if let Some(re) = fences {
-        for l in re.captures_iter(text).filter_map(|c| canonical(&c[1])) {
-            bump(l, 3);
-        }
+    for l in FENCE_RE
+        .captures_iter(text)
+        .filter_map(|c| canonical(&c[1]))
+    {
+        bump(l, 3);
     }
-    if let Some(re) = paths {
-        for l in re.captures_iter(text).filter_map(|c| canonical(&c[1])) {
-            bump(l, 2);
-        }
+    for l in PATH_RE.captures_iter(text).filter_map(|c| canonical(&c[1])) {
+        bump(l, 2);
     }
-    if let Some(re) = words {
-        let found = re
-            .captures_iter(text)
-            .map(|c| c[1].to_ascii_lowercase())
-            .map(|w| match w.as_str() {
-                "cargo" | "rustc" => "rust".to_owned(),
-                _ => w,
-            });
-        for l in found.filter_map(|w| canonical(&w)) {
-            bump(l, 1);
-        }
+    let words = WORD_RE
+        .captures_iter(text)
+        .map(|c| c[1].to_ascii_lowercase())
+        .map(|w| match w.as_str() {
+            "cargo" | "rustc" => "rust".to_owned(),
+            _ => w,
+        });
+    for l in words.filter_map(|w| canonical(&w)) {
+        bump(l, 1);
     }
     counts.sort_by_key(|c| std::cmp::Reverse(c.1));
     match counts.as_slice() {
@@ -132,7 +118,3 @@ fn detect_with_regexes(
         _ => None,
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit_lang.rs"]
-mod tests;

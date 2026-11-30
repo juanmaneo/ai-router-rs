@@ -8,7 +8,7 @@ use ai_router::{info, warn};
 use anyhow::{Context, Result};
 use clap::Parser;
 use router_shared::Tier;
-use std::borrow::Cow;
+
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -143,39 +143,29 @@ fn summary(cfg: &Config) {
 }
 
 /// Ctrl-C stops the server. Open connections are allowed to finish first.
+///
+/// A Ctrl-C handler that cannot be installed stops the server the same way:
+/// without one there is no clean way to stop later, so the server stops right
+/// away and the handler's error is the logged reason.
 async fn shutdown_signal() {
-    report_shutdown(tokio::signal::ctrl_c().await);
+    let signal = tokio::signal::ctrl_c().await;
+    let reason = signal
+        .as_ref()
+        .map_or_else(ToString::to_string, |&()| "Ctrl-C".to_owned());
+    info!("shutting down ({reason})");
 }
 
-/// Without a Ctrl-C handler the server cannot wait for the signal, so it stops
-/// right away rather than running without a way to shut it down cleanly.
-fn report_shutdown(signal: std::io::Result<()>) {
-    match signal {
-        Ok(()) => info!("shutting down"),
-        Err(error) => warn!("cannot listen for Ctrl-C ({error}); shutting down"),
-    }
+/// `model@provider`, or `model@tier` for a legacy stage. Validation rejects a
+/// stage with neither, so the label never falls back to the bare model name.
+fn profile_stage_label(stage: &config::StageConfig) -> String {
+    let target = stage.provider.as_deref().or(stage.tier.map(Tier::as_str));
+    format!("{}@{}", stage.model, target.unwrap_or("?"))
 }
 
-fn profile_stage_label(stage: &config::StageConfig) -> Cow<'_, str> {
-    match (stage.provider.as_deref(), stage.tier) {
-        (Some(provider), _) => Cow::Owned(format!("{}@{provider}", stage.model)),
-        (None, Some(tier)) => Cow::Owned(format!("{}@{}", stage.model, tier)),
-        (None, None) => Cow::Borrowed(&stage.model),
-    }
-}
-
-fn validate_api_keys_result(result: std::result::Result<(), config::ConfigError>) -> Result<()> {
-    result?;
-    Ok(())
-}
-
-async fn run(
-    cli: Cli,
-    validate_api_keys: impl FnOnce() -> std::result::Result<(), config::ConfigError>,
-) -> Result<()> {
+async fn run(cli: Cli) -> Result<()> {
     let path = config_path(cli.config)?;
     let mut cfg = Config::load(&path).with_context(|| format!("loading {}", path.display()))?;
-    validate_api_keys_result(validate_api_keys())?;
+    config::validate_api_keys_file()?;
     if let Some(listen) = cli.listen {
         cfg.server.listen = listen;
         cfg.validate()?;
@@ -202,71 +192,5 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-    run(cli, config::validate_api_keys_file).await
-}
-
-#[cfg(test)]
-mod tests {
-    // Test setup failures should abort the test with a message, which is what
-    // `expect` does.
-    #![allow(clippy::expect_used)]
-
-    use super::*;
-
-    #[test]
-    fn profile_stage_labels_cover_provider_tier_and_unqualified_stages() {
-        let mut stage = config::StageConfig {
-            name: "stage".into(),
-            tier: None,
-            model: "model-x".into(),
-            prompt: String::new(),
-            input: config::InputMode::default(),
-            tools: true,
-            effort: None,
-            temperature: None,
-            num_ctx: None,
-            keep_alive: None,
-            timeout_seconds: 1,
-            provider: None,
-            guard: None,
-        };
-        assert_eq!(profile_stage_label(&stage), "model-x");
-        stage.tier = Some(Tier::Local);
-        assert_eq!(profile_stage_label(&stage), "model-x@local");
-        stage.provider = Some("anthropic".into());
-        assert_eq!(profile_stage_label(&stage), "model-x@anthropic");
-    }
-
-    #[test]
-    fn api_key_validation_errors_propagate() {
-        let error = config::ConfigError::Invalid("bad key file".into());
-        assert!(validate_api_keys_result(Err(error)).is_err());
-        assert!(validate_api_keys_result(Ok(())).is_ok());
-    }
-
-    #[tokio::test]
-    async fn run_propagates_api_key_validation_errors() {
-        let cli = Cli {
-            config: Some(
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config.example.toml"),
-            ),
-            listen: None,
-            check: true,
-        };
-        let error = run(cli, || Err(config::ConfigError::Invalid("bad key".into()))).await;
-        assert!(error.is_err());
-    }
-
-    #[test]
-    fn shutdown_is_reported_whether_or_not_the_signal_handler_works() {
-        report_shutdown(Ok(()));
-        report_shutdown(Err(std::io::Error::other("no signal handler")));
-    }
-
-    #[test]
-    fn summary_formats_profiles_with_languages_tasks_and_stage_chains() {
-        let config = config::Config::from_toml_str(include_str!("../../../config.example.toml"))
-            .expect("example config is valid");
-        summary(&config);
-    }
+    run(cli).await
 }

@@ -45,7 +45,7 @@ min_stage_timeout_seconds = 15
 max_stage_timeout_seconds = 180
 
 [global]
-deny_models = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-fable-5-2"]
+deny_models = ["claude-sonnet-5-5", "claude-fable-5-2"]
 # Provider-qualified selectors set model order within providers. Duplicate entries
 # weight which provider starts successive requests; duplicates are removed per request.
 cycling_models_order = [
@@ -78,26 +78,23 @@ model = "claude-haiku-5-5"
 
 # Provider definitions own enablement, endpoints, credentials and model allowlists.
 # OpenAI-compatible entries with models can supply auto candidates; profiles can
-# select providers directly.
+# select providers directly. Models use inline tables with a required id,
+# an optional alias, and support_image (defaults to false).
 [[provider.definition]]
 name = "ollama"
 enabled = true
 priority = 10
 backend = "ollama"
 hosts = ["http://127.0.0.1:11434"]
-aliases = { lfm = "lfm3:latest", nemotron = "nemotron-3.5-lightning:latest", gemma = "gemma4:26b", granite = "granite4.2:latest" }
 models = [
-  "lfm3:latest",
-  "nemotron-3.5-lightning:latest",
-  "gemma4:26b",
-  "granite4.2:latest",
+  { id = "lfm3:latest", alias = "lfm" },
+  { id = "nemotron-3.5-lightning:latest", alias = "nemotron" },
+  { id = "gemma4:26b", alias = "gemma", support_image = true },
+  { id = "granite4.2:latest", alias = "granite" },
 ]
 keep_alive = "-1"
 num_ctx = 262144
 first_event_timeout_seconds = 180
-image_models = [
-  "gemma4:26b"
-]
 
 [[provider.definition]]
 name = "openrouter"
@@ -105,16 +102,14 @@ enabled = true
 priority = 50
 backend = "openai_compat"
 api_key_env = "OPENROUTER_API_KEY"
-aliases = { luna = "openai/gpt-6-luna", haiku = "anthropic/claude-haiku-5.5", free = "openrouter/free", hydrogen = "google/gemini-4-hydrogen", le-chonk = "mistralai/mistral-large-4-0", glm-flash = "~z-ai/glm-flash-latest", auto = "openrouter/auto-code" }
-image_models = ["openai/gpt-6-luna", "anthropic/claude-haiku-5.5"]
 models = [
-    "openrouter/free",
-    "openai/gpt-6-luna",
-    "anthropic/claude-haiku-5.5",
-    "google/gemini-4-hydrogen",
-    "mistralai/mistral-large-4-0",
-    "~z-ai/glm-flash-latest",
-    "openrouter/auto-code",
+    { id = "openrouter/free", alias = "free" },
+    { id = "openai/gpt-6-luna", alias = "luna", support_image = true },
+    { id = "anthropic/claude-haiku-5.5", alias = "haiku", support_image = true },
+    { id = "google/gemini-4-hydrogen", alias = "hydrogen" },
+    { id = "mistralai/mistral-large-4-0", alias = "le-chonk" },
+    { id = "~z-ai/glm-flash-latest", alias = "glm-flash" },
+    { id = "openrouter/auto-code", alias = "auto" },
 ]
 
 [[provider.definition]]
@@ -123,9 +118,7 @@ enabled = true
 priority = 100
 backend = "openai"
 api_key_env = "OPENAI_API_KEY"
-models = ["gpt-6-luna"]
-image_models = ["gpt-6-luna"]
-aliases = { luna = "gpt-6-luna" }
+models = [{ id = "gpt-6-luna", alias = "luna", support_image = true }]
 
 [[provider.definition]]
 name = "anthropic"
@@ -133,9 +126,11 @@ enabled = true
 priority = 200
 backend = "anthropic"
 api_key_env = "ANTHROPIC_API_KEY"
-models = ["claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5"]
-image_models = ["claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5"]
-aliases = { haiku = "claude-haiku-5-5", opus = "claude-opus-5-5", sonnet = "claude-sonnet-5-5" }
+models = [
+    { id = "claude-haiku-5-5", alias = "haiku", support_image = true },
+    { id = "claude-opus-5-5", alias = "opus", support_image = true },
+    { id = "claude-sonnet-5-5", alias = "sonnet", support_image = true },
+]
 
 [[provider.definition]]
 name = "gemini"
@@ -143,9 +138,7 @@ enabled = true
 priority = 300
 backend = "gemini"
 api_key_env = "GEMINI_API_KEY"
-models = ["gemini-4-hydrogen"]
-image_models = ["gemini-4-hydrogen"]
-aliases = { hydrogen = "gemini-4-hydrogen" }
+models = [{ id = "gemini-4-hydrogen", alias = "hydrogen", support_image = true }]
 
 
 # ------------------------------------------------------- profiles / pipelines
@@ -155,8 +148,8 @@ aliases = { hydrogen = "gemini-4-hydrogen" }
 # be selected explicitly with `profile/<name>`.
 #
 # Selection: explicit id > task "docs" > language + task > normal routing.
-# Earlier stages are internal text steps; if the final stage is skipped, the last
-# successful stage's output is returned instead.
+# Earlier stages are internal text steps; failed intermediate stages are skipped.
+# A failed final stage falls back to auto, then cycle if auto fails.
 # With tools in the request, the last stage must be tool-capable.
 #
 # input:    "request" | "previous" | "request+previous"

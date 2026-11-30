@@ -144,7 +144,3 @@ impl Artifacts {
         })
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit_artifacts.rs"]
-mod tests;

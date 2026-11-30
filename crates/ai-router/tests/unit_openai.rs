@@ -1,15 +1,16 @@
 #![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::openai`, exercising the public API.
 
-use super::*;
 use ai_router::config::ReasoningField;
+use ai_router::ir::{Conversation, Image, Message, Role, ToolCall};
+use ai_router::openai::*;
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// A history as a Zed thread might hold it after a cloud turn with
 /// thinking, a foreign tool id, an orphan tool result and an empty
-/// assistant turn. This fixture is shared with the render tests.
-pub fn messy_history() -> Vec<Value> {
+/// assistant turn.
+fn messy_history() -> Vec<Value> {
     vec![
         json!({"role": "system", "content": "You are Zed."}),
         json!({"role": "user", "content": [{"type": "text", "text": "read a.rs"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}]}),
@@ -438,41 +439,76 @@ fn edge_shapes_of_tool_calls_and_images_render_as_expected() {
     with_text["choices"][0]["message"]["tool_calls"][0]["id"].take();
 }
 
+fn reasoning_of(chunk: Option<Value>) -> (Value, Value) {
+    let delta = &chunk.expect("visible reasoning makes a chunk")["choices"][0]["delta"];
+    (
+        delta["reasoning"].clone(),
+        delta["reasoning_content"].clone(),
+    )
+}
+
 #[test]
 fn attribution_keeps_the_provider_url_scheme() {
     let mut writer = ChunkWriter::new("model", ReasoningField::Reasoning);
     writer.set_provider("https://api.anthropic.com/v1");
-
+    let attributed = json!("Provider: https://api.anthropic.com/v1\nModel: model\n\nhmm");
     assert_eq!(
-        writer.attribution().as_deref(),
-        Some("Provider: https://api.anthropic.com/v1\nModel: model\n\n")
+        reasoning_of(writer.chunk(&Event::Reasoning("hmm".into()))),
+        (attributed.clone(), attributed)
     );
 }
 
 #[test]
 fn attribution_and_reasoning_edge_cases_are_handled_once() {
     let mut no_provider = ChunkWriter::new("m", ReasoningField::Reasoning);
-    assert!(no_provider.take_attribution().is_none());
+    assert_eq!(
+        reasoning_of(no_provider.chunk(&Event::Reasoning("bare".into()))),
+        (json!("bare"), json!("bare")),
+        "without a provider there is nothing to attribute"
+    );
 
     let mut writer = ChunkWriter::new("m", ReasoningField::Reasoning);
     writer.set_provider("ollama");
-    let mut empty = json!({});
-    writer.prepend_attribution(&mut empty, &["reasoning"]);
-    assert!(writer.attribution_emitted);
-    assert!(writer.take_attribution().is_none());
+    let attributed = json!("Provider: ollama\nModel: m\n\nfirst");
+    assert_eq!(
+        reasoning_of(writer.chunk(&Event::Reasoning("first".into()))),
+        (attributed.clone(), attributed)
+    );
+    assert_eq!(
+        reasoning_of(writer.chunk(&Event::Reasoning("second".into()))),
+        (json!("second"), json!("second")),
+        "the attribution leads only the first reasoning"
+    );
+    assert_eq!(
+        reasoning_of(writer.chunk(&Event::Progress("thinking".into()))),
+        (json!("thinking"), json!("thinking")),
+        "progress after the attribution is shown as it is"
+    );
 
-    let progress = writer
-        .chunk(&Event::Progress("thinking".into()))
-        .expect("reasoning progress is visible");
-    assert!(
-        progress["choices"][0]["delta"]["reasoning"]
-            .as_str()
-            .is_some_and(|text| text.contains("thinking"))
+    let mut progress_first = ChunkWriter::new("m", ReasoningField::Reasoning);
+    progress_first.set_provider("ollama");
+    let attributed_progress = json!("Provider: ollama\nModel: m\n\nloading");
+    assert_eq!(
+        reasoning_of(progress_first.chunk(&Event::Progress("loading".into()))),
+        (attributed_progress.clone(), attributed_progress),
+        "progress before any reasoning carries the attribution"
     );
 
     let mut cited = ChunkWriter::new("m", ReasoningField::Citation);
-    cited.citation_emitted = true;
-    assert!(cited.chunk(&Event::Reasoning("hidden".into())).is_none());
+    let text = cited
+        .chunk(&Event::Text("answer".into()))
+        .expect("text is always sent");
+    let citation = text["choices"][0]["delta"]["reasoning_content"]
+        .as_str()
+        .expect("the first chunk carries the citation");
+    assert!(
+        !citation.starts_with("Provider:"),
+        "without a provider the citation stands alone: {citation}"
+    );
+    assert!(
+        cited.chunk(&Event::Reasoning("hidden".into())).is_none(),
+        "once cited, backend reasoning is hidden"
+    );
 
     let mut hidden = ChunkWriter::new("m", ReasoningField::None);
     assert!(hidden.chunk(&Event::Reasoning("hidden".into())).is_none());

@@ -333,7 +333,3 @@ pub fn parse_sse_line(line: &str, st: &mut SseState) -> Result<Vec<Event>, Backe
     }
     Ok(out)
 }
-
-#[cfg(test)]
-#[path = "../tests/unit_backend_compat.rs"]
-mod tests;

@@ -1,12 +1,15 @@
 #![allow(clippy::expect_used)]
-use super::*;
+//! The Ollama backend: request bodies, the streamed response and the model catalogue.
+use ai_router::backends::ollama::*;
 
+use ai_router::backends::BackendError;
 use ai_router::ir::{Conversation, Role, ToolCall};
 use ai_router::openai::{Event, FinishReason, Params};
+use futures_util::StreamExt;
 use serde_json::json;
 use std::time::Duration;
 
-use crate::ir::{Image, Message, ToolDef};
+use ai_router::ir::{Image, Message, ToolDef};
 
 #[test]
 fn model_name_and_keep_alive_normalization() {
@@ -110,23 +113,41 @@ fn chat_body_shape() {
     assert!(no_tools.get("tools").is_none());
 }
 
-fn parse_all(lines: &[&str]) -> Vec<Event> {
-    let mut st = StreamState::default();
-    let mut out = Vec::new();
-    for l in lines {
-        out.extend(parse_line(l, &mut st).expect("test setup failed"));
-    }
-    out.extend(st.finish());
-    out
+/// Streams `lines` as one NDJSON answer through [`Ollama::chat`] and collects the events.
+async fn parse_all(lines: &[&str]) -> Vec<Event> {
+    chat_items(&lines.join("\n"))
+        .await
+        .into_iter()
+        .map(|item| item.expect("every streamed line parses"))
+        .collect()
 }
 
-#[test]
-fn parses_thinking_text_and_done() {
+async fn chat_items(body: &str) -> Vec<Result<Event, BackendError>> {
+    let params = Params::default();
+    let opts = ChatOptions {
+        model: "m",
+        num_ctx: None,
+        keep_alive: None,
+        think: None,
+        params: &params,
+        with_tools: false,
+    };
+    host(&response("200 OK", body))
+        .chat(&Conversation::default(), &opts)
+        .await
+        .expect("a 200 answer opens a stream")
+        .collect()
+        .await
+}
+
+#[tokio::test]
+async fn parses_thinking_text_and_done() {
     let evs = parse_all(&[
         r#"{"message":{"role":"assistant","content":"","thinking":"hmm"},"done":false}"#,
         r#"{"message":{"role":"assistant","content":"Hi"},"done":false}"#,
         r#"{"message":{"role":"assistant","content":""},"done":true,"done_reason":"stop","prompt_eval_count":5,"eval_count":2}"#,
-    ]);
+    ])
+    .await;
     assert_eq!(
         evs,
         vec![
@@ -141,12 +162,13 @@ fn parses_thinking_text_and_done() {
     );
 }
 
-#[test]
-fn parses_tool_calls_with_router_ids() {
+#[tokio::test]
+async fn parses_tool_calls_with_router_ids() {
     let evs = parse_all(&[
         r#"{"message":{"role":"assistant","content":"","tool_calls":[{"function":{"name":"read_file","arguments":{"path":"a"}}}]},"done":false}"#,
         r#"{"done":true,"done_reason":"stop"}"#,
-    ]);
+    ])
+    .await;
     let calls: Vec<&ToolCall> = evs
         .iter()
         .filter_map(|e| match e {
@@ -160,12 +182,13 @@ fn parses_tool_calls_with_router_ids() {
     assert_eq!(evs.last(), Some(&Event::Done(FinishReason::ToolCalls)));
 }
 
-#[test]
-fn inline_think_tags_are_split_and_truncation_is_reported() {
+#[tokio::test]
+async fn inline_think_tags_are_split_and_truncation_is_reported() {
     let evs = parse_all(&[
         r#"{"message":{"content":"<think>a"},"done":false}"#,
         r#"{"message":{"content":"b</think>c"},"done":false}"#,
-    ]);
+    ])
+    .await;
     assert_eq!(
         evs,
         vec![
@@ -223,17 +246,50 @@ fn host(raw: &str) -> Ollama {
     Ollama::new(client, &one_shot(raw))
 }
 
-#[test]
-fn model_catalog_reads_identity_and_rejects_missing_models_array() {
-    let catalog = model_catalog(&json!({
-        "models": [{"name": "small:latest", "digest": "abc", "size": 123}]
-    }))
-    .expect("test setup failed");
-    assert_eq!(catalog.len(), 1);
+#[tokio::test]
+async fn model_catalog_reads_identity_and_rejects_missing_models_array() {
+    let listed = host(&response(
+        "200 OK",
+        r#"{"models":[{"name":"small:latest","digest":"abc","size":123},{"name":"bare"}]}"#,
+    ));
+    let catalog = listed
+        .model_catalog()
+        .await
+        .expect("a models array is a catalogue");
+    assert_eq!(catalog.len(), 2);
     assert_eq!(catalog[0].name, "small:latest");
     assert_eq!(catalog[0].digest, "abc");
     assert_eq!(catalog[0].size, 123);
-    assert!(model_catalog(&json!({})).is_err());
+    assert_eq!(
+        (catalog[1].digest.as_str(), catalog[1].size),
+        ("", 0),
+        "missing identity fields default to empty"
+    );
+    let error = host(&response("200 OK", "{}"))
+        .model_catalog()
+        .await
+        .expect_err("a response without a models array is not a catalogue");
+    assert_eq!(
+        error.to_string(),
+        "stream error: Ollama /api/tags response has no models array"
+    );
+}
+
+#[tokio::test]
+async fn an_empty_chat_answer_is_a_failure() {
+    let items = chat_items("").await;
+    assert_eq!(
+        items,
+        [Err(BackendError::Stream("empty response".into()))],
+        "nothing at all is a failure to fall back from"
+    );
+}
+
+#[tokio::test]
+async fn a_bad_chat_line_ends_the_stream_with_its_error() {
+    let items = chat_items("{nope").await;
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(items[0].as_ref().map_err(BackendError::kind), Err("stream"));
 }
 
 #[tokio::test]
@@ -447,15 +503,15 @@ async fn model_names_may_come_from_the_model_field() {
 fn history_with_unparseable_arguments_and_unknown_results_still_renders() {
     let mut conv = Conversation::default();
     conv.messages
-        .push(crate::ir::Message::text(Role::User, "q"));
-    let mut call_turn = crate::ir::Message::text(Role::Assistant, "");
+        .push(ai_router::ir::Message::text(Role::User, "q"));
+    let mut call_turn = ai_router::ir::Message::text(Role::Assistant, "");
     call_turn.tool_calls.push(ToolCall {
         id: "c1".into(),
         name: "ls".into(),
         arguments: "not json".into(),
     });
     conv.messages.push(call_turn);
-    conv.messages.push(crate::ir::Message {
+    conv.messages.push(ai_router::ir::Message {
         role: Role::Tool,
         text: "r".into(),
         images: vec![],
@@ -502,7 +558,13 @@ fn stream_parser_skips_malformed_calls_and_accepts_flat_calls() {
     assert_eq!(calls.len(), 1, "only the valid flat call should be emitted");
     assert_eq!(calls[0].name, "flat_call");
     assert_eq!(calls[0].arguments, "{}");
-    assert!(state.saw_tool_call);
+    let done = parse_line(r#"{"done":true,"done_reason":"stop"}"#, &mut state)
+        .expect("a done line parses");
+    assert_eq!(
+        done.last(),
+        Some(&Event::Done(FinishReason::ToolCalls)),
+        "a turn that called a tool finishes with tool calls"
+    );
 }
 
 #[test]

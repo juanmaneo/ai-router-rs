@@ -1,5 +1,6 @@
 #![allow(clippy::expect_used)]
-use super::*;
+//! Shared backend helpers: error classification, retry hints and line splitting.
+use ai_router::backends::*;
 
 use bytes::Bytes;
 use futures_util::StreamExt;

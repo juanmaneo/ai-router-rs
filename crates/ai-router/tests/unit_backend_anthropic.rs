@@ -1,31 +1,19 @@
 #![allow(clippy::expect_used)]
-use super::*;
+//! The native Anthropic backend: request bodies, the streamed response, and the turns it keeps.
+use ai_router::backends::anthropic::*;
 
+#[path = "unit_support.rs"]
+mod common;
+
+use ai_router::artifacts::Artifacts;
 use ai_router::backends::{BackendError, NativeOpts};
 use ai_router::config::PromptCache;
 use ai_router::ir::{Conversation, Image, Message, NativeTurn, Role, ToolCall, ToolDef};
 use ai_router::openai::{Event, FinishReason, Params};
+use common::{NativeMock, dead_url, spawn_native, sse};
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::sync::Arc;
-
-#[test]
-fn appends_content_blocks_to_matching_anthropic_turns() {
-    let mut messages =
-        vec![json!({"role": "user", "content": [{"type": "text", "text": "first"}]})];
-    append_content_blocks(
-        &mut messages,
-        "user",
-        vec![json!({"type": "text", "text": "second"})],
-    );
-    assert_eq!(messages[0]["content"].as_array().map(Vec::len), Some(2));
-
-    append_content_blocks(
-        &mut messages,
-        "assistant",
-        vec![json!({"type": "text", "text": "third"})],
-    );
-    assert_eq!(messages.len(), 2);
-}
 
 fn call(id: &str, args: &str) -> ToolCall {
     ToolCall {
@@ -287,28 +275,75 @@ fn run(lines: &[Value]) -> (Vec<Event>, State) {
     (out, st)
 }
 
-#[test]
-fn a_streamed_turn_with_thinking_text_and_a_tool_call() {
-    let (events, mut st) = run(&[
-        json!({"type": "message_start", "message": {"usage": {"input_tokens": 10, "cache_read_input_tokens": 500, "cache_creation_input_tokens": 40, "output_tokens": 1}}}),
-        json!({"type": "ping"}),
-        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
-        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "Let me "}}),
-        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": ""}}),
-        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "look."}}),
-        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "SIG"}}),
-        json!({"type": "content_block_stop", "index": 0}),
-        json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}),
-        json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Listing."}}),
-        json!({"type": "content_block_delta", "index": 1, "delta": {"type": "citations_delta"}}),
-        json!({"type": "content_block_stop", "index": 1}),
-        json!({"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "toolu_X", "name": "ls", "input": {}}}),
-        json!({"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": "{\"path\":"}}),
-        json!({"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": "\".\"}"}}),
-        json!({"type": "content_block_stop", "index": 2}),
-        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 42}}),
-        json!({"type": "message_stop"}),
-    ]);
+/// The backend under test, talking to `mock`, keeping its turns in `artifacts`.
+fn backend(mock: &NativeMock, opts: NativeOpts, artifacts: &Arc<Artifacts>) -> Anthropic {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("a plain client builds");
+    Anthropic::new(
+        client,
+        &format!("{}/v1/", mock.url),
+        "secret".into(),
+        opts,
+        Arc::clone(artifacts),
+    )
+}
+
+/// Streams one scripted answer to `conv` and collects every item of the stream.
+async fn stream_turn(
+    events: &[Value],
+    conv: &Conversation,
+    artifacts: &Arc<Artifacts>,
+) -> Vec<Result<Event, BackendError>> {
+    let mock = spawn_native().await;
+    mock.reply(200, sse(events));
+    backend(&mock, NativeOpts::default(), artifacts)
+        .chat("claude-haiku-5-5", conv, &Params::default())
+        .await
+        .expect("a 200 answer opens a stream")
+        .collect()
+        .await
+}
+
+fn ok_events(items: Vec<Result<Event, BackendError>>) -> Vec<Event> {
+    items
+        .into_iter()
+        .map(|item| item.expect("every streamed line parses"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_streamed_turn_with_thinking_text_and_a_tool_call() {
+    let artifacts = Arc::new(Artifacts::new(16));
+    let asked = conv(vec![Message::text(Role::User, "list")]);
+    let events = ok_events(
+        stream_turn(
+            &[
+                json!({"type": "message_start", "message": {"usage": {"input_tokens": 10, "cache_read_input_tokens": 500, "cache_creation_input_tokens": 40, "output_tokens": 1}}}),
+                json!({"type": "ping"}),
+                json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "Let me "}}),
+                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": ""}}),
+                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "look."}}),
+                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "SIG"}}),
+                json!({"type": "content_block_stop", "index": 0}),
+                json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}),
+                json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Listing."}}),
+                json!({"type": "content_block_delta", "index": 1, "delta": {"type": "citations_delta"}}),
+                json!({"type": "content_block_stop", "index": 1}),
+                json!({"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "toolu_X", "name": "ls", "input": {}}}),
+                json!({"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": "{\"path\":"}}),
+                json!({"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": "\".\"}"}}),
+                json!({"type": "content_block_stop", "index": 2}),
+                json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 42}}),
+                json!({"type": "message_stop"}),
+            ],
+            &asked,
+            &artifacts,
+        )
+        .await,
+    );
     let id = events
         .iter()
         .find_map(|event| match event {
@@ -316,18 +351,19 @@ fn a_streamed_turn_with_thinking_text_and_a_tool_call() {
             _ => None,
         })
         .expect("the streamed tool call has an id");
-    assert!(id.starts_with("rt_"));
+    assert!(id.starts_with("rt_"), "the router issues its own id: {id}");
+    let streamed_call = ToolCall {
+        id: id.clone(),
+        name: "ls".into(),
+        arguments: "{\"path\":\".\"}".into(),
+    };
     assert_eq!(
         events,
         [
             Event::Reasoning("Let me ".into()),
             Event::Reasoning("look.".into()),
             Event::Text("Listing.".into()),
-            Event::ToolCall(ToolCall {
-                id: id.clone(),
-                name: "ls".into(),
-                arguments: "{\"path\":\".\"}".into()
-            }),
+            Event::ToolCall(streamed_call.clone()),
             Event::Usage {
                 prompt_tokens: 550,
                 completion_tokens: 42
@@ -335,14 +371,26 @@ fn a_streamed_turn_with_thinking_text_and_a_tool_call() {
             Event::Done(FinishReason::ToolCalls),
         ]
     );
-    assert_eq!(events.last(), Some(&Event::Done(FinishReason::ToolCalls)));
-    let f = st.finished(Artifacts::prefix_key(&[]));
+    let stats = artifacts.stats();
+    assert_eq!(stats["turns_kept"], 1, "a turn that thought is kept");
     assert_eq!(
-        (f.text, f.cache_read, f.cache_written),
-        ("Listing.", 500, 40)
+        stats["prompt_cache_tokens"]["anthropic"],
+        json!({"read": 500, "written": 40}),
+        "the prompt-cache usage of the turn is counted"
     );
+
+    let mut turn = Message::text(Role::Assistant, "Listing.");
+    turn.tool_calls = vec![streamed_call];
+    let mut history = asked.messages.clone();
+    history.push(turn);
+    let next = conv(history);
+    let attached = artifacts.attach(PROVIDER, &next);
+    let kept = attached.messages[1]
+        .artifact
+        .as_ref()
+        .expect("the turn gets its blocks back");
     assert_eq!(
-        f.blocks.expect("test setup failed"),
+        kept.blocks,
         [
             json!({"type": "thinking", "thinking": "Let me look.", "signature": "SIG"}),
             json!({"type": "text", "text": "Listing."}),
@@ -352,16 +400,24 @@ fn a_streamed_turn_with_thinking_text_and_a_tool_call() {
     );
 }
 
-#[test]
-fn a_turn_without_thinking_keeps_nothing_and_odd_tool_input_is_tolerated() {
-    let (events, mut st) = run(&[
-        json!({"type": "content_block_start", "content_block": {"type": "tool_use", "id": "t", "name": "ls"}}),
-        json!({"type": "content_block_stop"}),
-        json!({"type": "content_block_start", "content_block": {"type": "tool_use", "id": "u", "name": "ls"}}),
-        json!({"type": "content_block_delta", "delta": {"type": "input_json_delta", "partial_json": "{oops"}}),
-        json!({"type": "content_block_stop"}),
-        json!({"type": "message_stop"}),
-    ]);
+#[tokio::test]
+async fn a_turn_without_thinking_keeps_nothing_and_odd_tool_input_is_tolerated() {
+    let artifacts = Arc::new(Artifacts::new(16));
+    let events = ok_events(
+        stream_turn(
+            &[
+                json!({"type": "content_block_start", "content_block": {"type": "tool_use", "id": "t", "name": "ls"}}),
+                json!({"type": "content_block_stop"}),
+                json!({"type": "content_block_start", "content_block": {"type": "tool_use", "id": "u", "name": "ls"}}),
+                json!({"type": "content_block_delta", "delta": {"type": "input_json_delta", "partial_json": "{oops"}}),
+                json!({"type": "content_block_stop"}),
+                json!({"type": "message_stop"}),
+            ],
+            &conv(vec![Message::text(Role::User, "list")]),
+            &artifacts,
+        )
+        .await,
+    );
     let args: Vec<String> = events
         .iter()
         .filter_map(|e| match e {
@@ -369,10 +425,173 @@ fn a_turn_without_thinking_keeps_nothing_and_odd_tool_input_is_tolerated() {
             _ => None,
         })
         .collect();
-    assert_eq!(args, ["{}", "{oops"]);
-    assert!(args.iter().any(|arg| arg == "{}"));
+    assert_eq!(args, ["{}", "{oops"], "arguments are passed on as streamed");
     assert_eq!(events.last(), Some(&Event::Done(FinishReason::Stop)));
-    assert!(st.finished(Artifacts::prefix_key(&[])).blocks.is_none());
+    assert_eq!(
+        artifacts.stats()["turns_kept"],
+        0,
+        "a turn without thinking blocks is not kept"
+    );
+}
+
+#[tokio::test]
+async fn the_request_goes_to_the_messages_endpoint_with_the_key_and_version() {
+    let mock = spawn_native().await;
+    mock.reply(200, sse(&[json!({"type": "message_stop"})]));
+    let artifacts = Arc::new(Artifacts::new(1));
+    let items: Vec<_> = backend(&mock, opts(), &artifacts)
+        .chat(
+            "claude-haiku-5-5",
+            &conv(vec![Message::text(Role::User, "hi")]),
+            &Params::default(),
+        )
+        .await
+        .expect("a 200 answer opens a stream")
+        .collect()
+        .await;
+    assert_eq!(
+        ok_events(items).last(),
+        Some(&Event::Done(FinishReason::Stop))
+    );
+    let calls = mock.calls("/v1/messages");
+    assert_eq!(calls.len(), 1, "one request to /v1/messages");
+    assert_eq!(calls[0].headers["x-api-key"], "secret");
+    assert_eq!(calls[0].headers["anthropic-version"], "2023-06-01");
+    assert_eq!(calls[0].body["model"], "claude-haiku-5-5");
+    assert_eq!(calls[0].body["output_config"], json!({"effort": "medium"}));
+}
+
+#[tokio::test]
+async fn an_http_error_is_classified_with_its_retry_hint_body() {
+    let mock = spawn_native().await;
+    mock.reply(
+        429,
+        json!({"type": "error", "error": {"type": "rate_limit_error", "message": "slow down"}})
+            .to_string(),
+    );
+    let Err(error) = backend(&mock, NativeOpts::default(), &Arc::new(Artifacts::new(1)))
+        .chat(
+            "m",
+            &conv(vec![Message::text(Role::User, "hi")]),
+            &Params::default(),
+        )
+        .await
+    else {
+        panic!("an HTTP 429 should fail the request");
+    };
+    assert_eq!(
+        error,
+        BackendError::Quota {
+            message: "slow down".into(),
+            retry_after: None
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_refused_connection_is_unreachable() {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("a plain client builds");
+    let url = dead_url().await;
+    let backend = Anthropic::new(
+        client,
+        &url,
+        "secret".into(),
+        NativeOpts::default(),
+        Arc::new(Artifacts::new(1)),
+    );
+    let Err(error) = backend
+        .chat(
+            "m",
+            &conv(vec![Message::text(Role::User, "hi")]),
+            &Params::default(),
+        )
+        .await
+    else {
+        panic!("a refused connection should fail the request");
+    };
+    assert_eq!(error.kind(), "unreachable", "{error:?}");
+}
+
+#[tokio::test]
+async fn a_stream_that_ends_before_message_stop_is_an_error() {
+    let artifacts = Arc::new(Artifacts::new(1));
+    let items = stream_turn(
+        &[
+            json!({"type": "content_block_start", "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "delta": {"type": "text_delta", "text": "par"}}),
+        ],
+        &conv(vec![Message::text(Role::User, "hi")]),
+        &artifacts,
+    )
+    .await;
+    assert_eq!(
+        items,
+        [
+            Ok(Event::Text("par".into())),
+            Err(BackendError::Stream(
+                "the stream ended before message_stop".into()
+            ))
+        ]
+    );
+    assert_eq!(
+        artifacts.stats()["prompt_cache_tokens"]["anthropic"],
+        json!({"read": 0, "written": 0}),
+        "an unfinished turn records nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_bad_line_ends_the_stream_with_its_error() {
+    let mock = spawn_native().await;
+    mock.reply(200, "data: {nope\n\n");
+    let items: Vec<_> = backend(&mock, NativeOpts::default(), &Arc::new(Artifacts::new(1)))
+        .chat(
+            "m",
+            &conv(vec![Message::text(Role::User, "hi")]),
+            &Params::default(),
+        )
+        .await
+        .expect("a 200 answer opens a stream")
+        .collect()
+        .await;
+    assert_eq!(
+        items.len(),
+        1,
+        "the stream stops at the bad line: {items:?}"
+    );
+    assert_eq!(items[0].as_ref().map_err(BackendError::kind), Err("stream"));
+}
+
+#[tokio::test]
+async fn lines_after_message_stop_are_not_read() {
+    let mock = spawn_native().await;
+    let mut body = sse(&[json!({"type": "message_stop"})]);
+    body.push_str("data: {nope\n\n");
+    mock.reply(200, body);
+    let items: Vec<_> = backend(&mock, NativeOpts::default(), &Arc::new(Artifacts::new(1)))
+        .chat(
+            "m",
+            &conv(vec![Message::text(Role::User, "hi")]),
+            &Params::default(),
+        )
+        .await
+        .expect("a 200 answer opens a stream")
+        .collect()
+        .await;
+    assert_eq!(
+        ok_events(items),
+        [
+            Event::Usage {
+                prompt_tokens: 0,
+                completion_tokens: 0
+            },
+            Event::Done(FinishReason::Stop)
+        ],
+        "message_stop ends the turn"
+    );
 }
 
 #[test]

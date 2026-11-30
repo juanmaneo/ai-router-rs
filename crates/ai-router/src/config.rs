@@ -510,6 +510,19 @@ impl ProfileProvider {
     }
 }
 
+/// One provider model, with its optional local alias and image capability.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelDefinition {
+    /// Non-blank model ID sent to the provider, unique within its definition.
+    pub id: String,
+    /// Optional provider-local name selected as `<provider>.<alias>`.
+    pub alias: Option<String>,
+    /// Whether this model accepts images; defaults to false.
+    #[serde(default)]
+    pub support_image: bool,
+}
+
 /// One `[[provider.definition]]` entry: the single place holding a provider's
 /// enable switch, priority, endpoint and model allowlist. Built-in providers
 /// (openai, anthropic, gemini, mistral, ollama, openrouter) may omit optional
@@ -539,13 +552,7 @@ pub struct ProviderDefinition {
     pub hosts: Vec<String>,
     /// Optional model allowlist; empty means every model the provider offers.
     #[serde(default)]
-    pub models: Vec<String>,
-    /// Provider-local model aliases, selected as `<provider>.<alias>`.
-    #[serde(default)]
-    pub aliases: BTreeMap<String, String>,
-    /// Provider model IDs that accept images.
-    #[serde(default)]
-    pub image_models: Vec<String>,
+    pub models: Vec<ModelDefinition>,
     /// Context-window size used by prompt-fit routing.
     pub num_ctx: Option<u32>,
     /// Ollama only: how long a loaded model stays in memory after a request (for example `30m`, or `-1` to keep it loaded).
@@ -590,18 +597,91 @@ impl ProviderDefinition {
         })
     }
 
-    /// Resolves an alias, or accepts a model ID directly when permitted.
+    /// Iterates over configured model IDs in declaration order.
+    pub fn model_ids(&self) -> impl Iterator<Item = &str> {
+        self.models.iter().map(|model| model.id.as_str())
+    }
+
+    /// Iterates over `(alias, model_id)` pairs in declaration order.
+    pub fn model_aliases(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.models.iter().filter_map(|model| {
+            model
+                .alias
+                .as_deref()
+                .map(|alias| (alias, model.id.as_str()))
+        })
+    }
+
+    /// The model ID behind `alias`, if a model declares that alias.
+    #[must_use]
+    pub fn alias_target(&self, alias: &str) -> Option<&str> {
+        self.model_aliases()
+            .find(|(candidate, _)| *candidate == alias)
+            .map(|(_, id)| id)
+    }
+
+    /// Reports the image flag for an exact model ID, without alias or Ollama normalization.
+    /// Unlisted model IDs do not support images.
+    #[must_use]
+    pub fn supports_images(&self, model: &str) -> bool {
+        self.models
+            .iter()
+            .any(|definition| definition.id == model && definition.support_image)
+    }
+
+    /// Resolves an inline alias, or accepts an exact model ID when permitted.
+    /// An empty allowlist accepts any model ID.
     #[must_use]
     pub fn resolve_model<'a>(&'a self, requested: &'a str) -> Option<std::borrow::Cow<'a, str>> {
-        if let Some(model) = self.aliases.get(requested) {
+        if let Some(model) = self.alias_target(requested) {
             return Some(std::borrow::Cow::Borrowed(model));
         }
-        (self.models.is_empty()
-            || self
-                .models
-                .iter()
-                .any(|allowed| model_matches(allowed, requested)))
-        .then_some(std::borrow::Cow::Borrowed(requested))
+        self.model_whitelisted(requested, model_matches)
+            .then_some(std::borrow::Cow::Borrowed(requested))
+    }
+
+    fn model_whitelisted(&self, model: &str, matches: fn(&str, &str) -> bool) -> bool {
+        self.models.is_empty() || self.model_ids().any(|allowed| matches(allowed, model))
+    }
+
+    fn validate_models(&self) -> Result<(), ConfigError> {
+        let mut ids = HashSet::new();
+        for id in self.model_ids() {
+            if id.trim().is_empty() {
+                return invalid(format!(
+                    "provider `{}`: model id must not be blank",
+                    self.name
+                ));
+            }
+            if !ids.insert(id) {
+                return invalid(format!(
+                    "provider `{}`: model id `{id}` is defined twice",
+                    self.name
+                ));
+            }
+        }
+        let mut aliases = HashSet::new();
+        for (alias, model) in self.model_aliases() {
+            if alias.trim().is_empty() || alias.contains('/') {
+                return invalid(format!(
+                    "provider `{}`: aliases must be non-empty names without `/`",
+                    self.name
+                ));
+            }
+            if !aliases.insert(alias) {
+                return invalid(format!(
+                    "provider `{}`: alias `{alias}` is defined twice",
+                    self.name
+                ));
+            }
+            if alias != model && ids.contains(alias) {
+                return invalid(format!(
+                    "provider `{}`: alias `{alias}` collides with another model id",
+                    self.name
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1075,7 +1155,7 @@ impl Config {
 
     /// The model allowlist of the provider named `name`; empty = no restriction.
     #[must_use]
-    pub fn provider_models(&self, name: &str) -> &[String] {
+    pub fn provider_models(&self, name: &str) -> &[ModelDefinition] {
         self.provider(name).map_or(&[], |d| d.models.as_slice())
     }
 
@@ -1094,12 +1174,6 @@ impl Config {
     pub fn compat_host_priority(&self, host: &str) -> u32 {
         self.compat_definition(host)
             .map_or_else(d_provider_priority, |d| d.priority)
-    }
-
-    /// Priority for a profile provider. Lower values are preferred.
-    #[must_use]
-    pub fn profile_provider_priority(&self, provider: ProfileProvider) -> u32 {
-        self.provider_priority(provider.as_str())
     }
 
     /// Check if an OpenAI-compatible host is enabled: true unless a definition
@@ -1193,25 +1267,19 @@ impl Config {
             || provider == BackendKind::Ollama.as_str(),
             |definition| definition.backend == BackendKind::Ollama,
         );
-        !self.global.deny_models.iter().any(|denied| {
-            if ollama {
-                ollama_model_matches(denied, model)
-            } else {
-                model_matches(denied, model)
-            }
-        }) && self.model_whitelisted(provider, model, ollama)
-    }
-
-    fn model_whitelisted(&self, provider: &str, model: &str, ollama: bool) -> bool {
-        let list = self.provider_models(provider);
-        list.is_empty()
-            || list.iter().any(|allowed| {
-                if ollama {
-                    ollama_model_matches(allowed, model)
-                } else {
-                    model_matches(allowed, model)
-                }
-            })
+        let matches = if ollama {
+            ollama_model_matches
+        } else {
+            model_matches
+        };
+        !self
+            .global
+            .deny_models
+            .iter()
+            .any(|denied| matches(denied, model))
+            && self
+                .provider(provider)
+                .is_none_or(|definition| definition.model_whitelisted(model, matches))
     }
 
     /// Whether `model` is allowed for a backend kind (uses the backend's name).
@@ -1303,28 +1371,7 @@ impl Config {
             if d.name == "openrouter" && d.models.is_empty() {
                 return invalid("provider `openrouter`: models must not be empty");
             }
-            for (alias, model) in &d.aliases {
-                if alias.trim().is_empty() || alias.contains('/') {
-                    return invalid(format!(
-                        "provider `{}`: aliases must be non-empty names without `/`",
-                        d.name
-                    ));
-                }
-                if model.trim().is_empty() {
-                    return invalid(format!(
-                        "provider `{}`: alias `{alias}` must point to a model",
-                        d.name
-                    ));
-                }
-                if !d.models.is_empty()
-                    && !d.models.iter().any(|allowed| model_matches(allowed, model))
-                {
-                    return invalid(format!(
-                        "provider `{}`: alias `{alias}` targets `{model}`, which is not in models",
-                        d.name
-                    ));
-                }
-            }
+            d.validate_models()?;
         }
         for selector in &self.global.cycling_models_order {
             if self.cycle_selector_provider_disabled(selector) {
@@ -1691,13 +1738,15 @@ fn validate_tier(
 /// API key precedence: endpoint `api_key`, then `keys.<api_key_env>` in
 /// `~/.ai-router-rs/apikeys.toml`, then the environment variable.
 pub fn resolve_secret(literal: Option<&str>, env_name: Option<&str>) -> Option<String> {
-    resolve_secret_with_sources(
-        literal,
-        env_name,
+    if let Some(key) = literal.map(str::trim).filter(|key| !key.is_empty()) {
+        return Some(key.to_owned());
+    }
+    let name = env_name?;
+    api_key_from_file(name)
         // An unset or non-UTF-8 variable cannot hold a usable key; it counts as absent.
-        |name| std::env::var(name).ok(),
-        api_key_from_file,
-    )
+        .or_else(|| std::env::var(name).ok())
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
 }
 
 /// Read and validate the host-local API key file. The result is cached for the
@@ -1706,30 +1755,11 @@ pub fn resolve_secret(literal: Option<&str>, env_name: Option<&str>) -> Option<S
 /// # Errors
 /// Returns an error if the file exists but cannot be read or parsed.
 pub fn validate_api_keys_file() -> Result<(), ConfigError> {
-    validate_api_keys_result(API_KEYS.get_or_init(load_api_keys_file))
-}
-
-fn validate_api_keys_result(
-    result: &Result<HashMap<String, String>, ConfigError>,
-) -> Result<(), ConfigError> {
-    result
+    API_KEYS
+        .get_or_init(load_api_keys_file)
         .as_ref()
         .map(|_| ())
-        .map_err(api_keys_error_for_startup)
-}
-
-fn api_keys_error_for_startup(error: &ConfigError) -> ConfigError {
-    match error {
-        ConfigError::ApiKeysRead(path, source) => ConfigError::Invalid(format!(
-            "cannot read API keys file {}: {source}",
-            path.display()
-        )),
-        ConfigError::ApiKeysParse(path, source) => ConfigError::Invalid(format!(
-            "invalid API keys file {}: {source}",
-            path.display()
-        )),
-        other => ConfigError::Invalid(other.to_string()),
-    }
+        .map_err(|error| ConfigError::Invalid(error.to_string()))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1767,16 +1797,14 @@ fn read_api_keys(path: &Path) -> Result<HashMap<String, String>, ConfigError> {
 }
 
 fn api_key_from_file(name: &str) -> Option<String> {
-    api_key_from_result(API_KEYS.get_or_init(load_api_keys_file), name)
-}
-
-fn api_key_from_result(
-    result: &Result<HashMap<String, String>, ConfigError>,
-    name: &str,
-) -> Option<String> {
     // A broken key file is reported once at startup by `validate_api_keys_file`;
     // lookups then fall through to the environment.
-    result.as_ref().ok()?.get(name).cloned()
+    API_KEYS
+        .get_or_init(load_api_keys_file)
+        .as_ref()
+        .ok()?
+        .get(name)
+        .cloned()
 }
 
 fn model_matches(allowed: &str, model: &str) -> bool {
@@ -1788,45 +1816,11 @@ fn ollama_model_matches(allowed: &str, model: &str) -> bool {
         == crate::backends::ollama::normalize_model(model)
 }
 
-/// Resolves a key using a caller-provided environment lookup.
-#[doc(hidden)]
-pub fn resolve_secret_with(
-    literal: Option<&str>,
-    env_name: Option<&str>,
-    lookup: impl FnOnce(&str) -> Option<String>,
-) -> Option<String> {
-    resolve_secret_with_sources(literal, env_name, lookup, |_| None)
-}
-
-/// Resolves a key using caller-provided environment and file lookups, in precedence order.
-#[doc(hidden)]
-pub fn resolve_secret_with_sources(
-    literal: Option<&str>,
-    env_name: Option<&str>,
-    lookup_env: impl FnOnce(&str) -> Option<String>,
-    lookup_file: impl FnOnce(&str) -> Option<String>,
-) -> Option<String> {
-    if let Some(key) = literal.map(str::trim).filter(|key| !key.is_empty()) {
-        return Some(key.to_owned());
-    }
-    let name = env_name?;
-    lookup_file(name)
-        .or_else(|| lookup_env(name))
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-}
-
-/// Expands a leading `~/` using `$HOME`.
-pub fn expand_home(path: &str) -> PathBuf {
-    expand_home_in(path, std::env::var_os("HOME").map(PathBuf::from).as_deref())
-}
-
-/// Expands a leading `~/` using the supplied home directory, when available.
-#[doc(hidden)]
+/// Expands a leading `~/` using `$HOME`; without a home directory the path is kept as is.
 #[must_use]
-pub fn expand_home_in(path: &str, home: Option<&Path>) -> PathBuf {
-    match (path.strip_prefix("~/"), home) {
-        (Some(rest), Some(home_dir)) => home_dir.join(rest),
+pub fn expand_home(path: &str) -> PathBuf {
+    match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
         _ => PathBuf::from(path),
     }
 }
@@ -1839,7 +1833,3 @@ pub(crate) fn url_host(url: &str) -> Option<String> {
         .ok()
         .and_then(|parsed| parsed.host_str().map(str::to_owned))
 }
-
-#[cfg(test)]
-#[path = "../tests/unit_config.rs"]
-mod tests;

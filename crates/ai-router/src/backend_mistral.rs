@@ -77,7 +77,3 @@ impl Mistral {
         }))
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit_backend_mistral.rs"]
-mod tests;

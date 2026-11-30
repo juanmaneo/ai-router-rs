@@ -119,10 +119,16 @@ fn append(
     write_line(file.insert(opened), rec)
 }
 
-fn write_line<T: serde::Serialize>(file: &mut std::fs::File, record: &T) -> std::io::Result<()> {
-    let mut line = serde_json::to_vec(record)?;
-    line.push(b'\n');
-    file.write_all(&line)
+/// Writes the record as one JSON line in a single `write_all`, so a line is never split.
+/// A `DecisionRecord` is plain data, so its serialization error only travels along as an
+/// `io::Error` with the write's.
+fn write_line(file: &mut std::fs::File, record: &DecisionRecord) -> std::io::Result<()> {
+    serde_json::to_vec(record)
+        .map_err(std::io::Error::from)
+        .and_then(|mut line| {
+            line.push(b'\n');
+            file.write_all(&line)
+        })
 }
 
 /// Opens the log for appending, readable by its owner only. A file that already exists with
@@ -154,7 +160,3 @@ fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
         opts.open(path)
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit_decisions.rs"]
-mod tests;

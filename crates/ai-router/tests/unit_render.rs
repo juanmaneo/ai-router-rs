@@ -1,10 +1,10 @@
 #![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::render`, exercising the public API.
 
-use super::*;
 use ai_router::config::Dialect;
 use ai_router::ir::{Conversation, Message, Role, ToolCall};
 use ai_router::openai;
+use ai_router::render::*;
 
 use serde_json::json;
 

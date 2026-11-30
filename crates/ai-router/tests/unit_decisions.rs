@@ -1,9 +1,12 @@
 #![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::decisions`, exercising the public API.
 
-use super::*;
+use ai_router::decisions::*;
 
-use router_shared::Tier;
+use router_shared::{DecisionRecord, Tier};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 fn rec(i: u64) -> DecisionRecord {
     DecisionRecord {
@@ -25,19 +28,19 @@ fn rec(i: u64) -> DecisionRecord {
 
 #[test]
 fn writes_jsonl_with_private_permissions() {
-    let dir =
-        std::env::temp_dir().join(format!("ai-router-test-{}", uuid::Uuid::new_v4().simple()));
-    let path = dir.join("sub/decisions.jsonl");
+    let dir = tempfile::tempdir().expect("a temp dir should be created");
+    let path = dir.path().join("sub/decisions.jsonl");
     let log = DecisionLog::new(Some(path.clone()));
+    assert_eq!(log.path(), Some(&path), "the log should report its path");
     log.record(rec(1));
     log.record(rec(2));
     assert_eq!(log.recent().len(), 2);
     // Dropping the log flushes the writer thread.
     drop(log);
-    let text = std::fs::read_to_string(&path).expect("test setup failed");
+    let text = std::fs::read_to_string(&path).expect("the log file should exist");
     let lines: Vec<DecisionRecord> = text
         .lines()
-        .map(|l| serde_json::from_str(l).expect("test setup failed"))
+        .map(|l| serde_json::from_str(l).expect("every line should be one record"))
         .collect();
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[1].prompt, "p2");
@@ -46,91 +49,49 @@ fn writes_jsonl_with_private_permissions() {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
             std::fs::metadata(&path)
-                .expect("test setup failed")
+                .expect("the log file should exist")
                 .permissions()
                 .mode()
                 & 0o777,
-            0o600
+            0o600,
+            "the log should be readable by its owner only"
         );
     }
-    std::fs::remove_dir_all(dir).expect("removing the test dir");
 }
 
 #[test]
 fn a_log_that_cannot_be_written_is_reported_and_requests_go_on() {
-    let dir =
-        std::env::temp_dir().join(format!("ai-router-test-{}", uuid::Uuid::new_v4().simple()));
-    std::fs::create_dir_all(&dir).expect("test setup failed");
+    let dir = tempfile::tempdir().expect("a temp dir should be created");
     // A directory cannot be created below a regular file.
-    let blocker = dir.join("blocker");
-    std::fs::write(&blocker, "not a directory").expect("test setup failed");
+    let blocker = dir.path().join("blocker");
+    std::fs::write(&blocker, "not a directory").expect("the blocker file should be written");
+    // An empty path has no parent directory to create and cannot be opened.
     for path in [blocker.join("sub/decisions.jsonl"), PathBuf::new()] {
         let log = DecisionLog::new(Some(path));
         log.record(rec(7));
-        assert_eq!(log.recent().len(), 1);
+        assert_eq!(log.recent().len(), 1, "the record should still be kept");
     }
-    std::fs::remove_dir_all(dir).expect("removing the test dir");
 }
 
 #[cfg(unix)]
 #[test]
 fn an_existing_log_with_wider_permissions_is_tightened() {
     use std::os::unix::fs::PermissionsExt;
-    let dir =
-        std::env::temp_dir().join(format!("ai-router-test-{}", uuid::Uuid::new_v4().simple()));
-    std::fs::create_dir_all(&dir).expect("test setup failed");
-    let path = dir.join("decisions.jsonl");
-    std::fs::write(&path, "").expect("test setup failed");
+    let dir = tempfile::tempdir().expect("a temp dir should be created");
+    let path = dir.path().join("decisions.jsonl");
+    std::fs::write(&path, "").expect("the log file should be created");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
-        .expect("test setup failed");
+        .expect("the log file mode should be set");
     DecisionLog::new(Some(path.clone())).record(rec(1));
     assert_eq!(
         std::fs::metadata(&path)
-            .expect("test setup failed")
+            .expect("the log file should exist")
             .permissions()
             .mode()
             & 0o777,
-        0o600
+        0o600,
+        "the existing log should be tightened to its owner"
     );
-    std::fs::remove_dir_all(dir).expect("removing the test dir");
-}
-
-#[test]
-fn write_line_reports_serialization_failures() {
-    struct FailsSerialization;
-    impl serde::Serialize for FailsSerialization {
-        fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
-        where
-            S: serde::Serializer,
-        {
-            Err(serde::ser::Error::custom("intentional test failure"))
-        }
-    }
-    let path = std::env::temp_dir().join(format!(
-        "ai-router-decision-serialize-{}.jsonl",
-        std::process::id()
-    ));
-    let mut file = std::fs::File::create(&path).expect("test setup failed");
-    assert!(write_line(&mut file, &FailsSerialization).is_err());
-    drop(file);
-    std::fs::remove_file(path).expect("test cleanup failed");
-}
-
-#[test]
-fn a_stopped_writer_is_reported_and_recent_decisions_are_still_kept() {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    drop(receiver);
-    let log = DecisionLog {
-        path: None,
-        recent: Mutex::new(VecDeque::new()),
-        sender: Some(sender),
-        writer: Some(std::thread::spawn(|| {
-            std::panic::panic_any("intentional writer failure");
-        })),
-    };
-    log.record(rec(3));
-    assert_eq!(log.recent().len(), 1);
-    drop(log);
 }
 
 #[cfg(unix)]
@@ -139,34 +100,107 @@ fn a_log_whose_permissions_cannot_be_tightened_is_still_written() {
     use std::os::unix::fs::MetadataExt;
     // A character device reports a wider mode, and only its owner (root) may change it.
     let device = Path::new("/dev/null");
-    let probe = std::env::temp_dir().join(format!(
-        "ai-router-decision-owner-{}",
-        uuid::Uuid::new_v4().simple()
-    ));
-    std::fs::write(&probe, "").expect("test setup failed");
-    let own_uid = std::fs::metadata(&probe).expect("test setup failed").uid();
-    std::fs::remove_file(&probe).expect("test cleanup failed");
-    let Ok(device_meta) = std::fs::metadata(device) else {
-        return;
-    };
+    let probe = tempfile::NamedTempFile::new().expect("a temp file should be created");
+    let own_uid = probe
+        .as_file()
+        .metadata()
+        .expect("the temp file should have metadata")
+        .uid();
+    let device_meta = std::fs::metadata(device).expect("/dev/null should exist");
     // Never run as the device owner: the tightening would then succeed on /dev/null.
     if device_meta.uid() == own_uid {
         return;
     }
-    let mut file = None;
-    let written = append(&mut file, device, &rec(4));
-    assert!(written.is_ok(), "{written:?}");
-    assert!(file.is_some());
+    let log = DecisionLog::new(Some(device.to_path_buf()));
+    log.record(rec(4));
+    drop(log);
+    assert_eq!(
+        std::fs::metadata(device)
+            .expect("/dev/null should still exist")
+            .uid(),
+        device_meta.uid(),
+        "the device should be left as it was"
+    );
 }
 
 #[test]
 fn ring_buffer_is_bounded_and_disabled_log_still_tracks_recent() {
     let log = DecisionLog::new(None);
-    let total = u64::try_from(RECENT).expect("RECENT fits in u64") + 5;
-    for i in 0..total {
+    assert_eq!(log.path(), None, "a disabled log has no path");
+    for i in 0..55 {
         log.record(rec(i));
     }
     let r = log.recent();
-    assert_eq!(r.len(), 50);
-    assert_eq!(r[0].ts, 5);
+    assert_eq!(
+        r.len(),
+        50,
+        "only the 50 most recent decisions should be kept"
+    );
+    assert_eq!(r[0].ts, 5, "the oldest decisions should be dropped first");
+}
+
+/// Marks the log path of the test whose writer thread must fail.
+const DOOMED: &str = "doomed-decision-log";
+
+/// Log lines written through the global subscriber of this test binary.
+static LOGGED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// A log sink that keeps every line, and panics on the writer thread's report about the
+/// doomed log: that stands in for a writer thread that dies.
+struct Tripwire;
+
+impl std::io::Write for Tripwire {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let line = String::from_utf8_lossy(buf).into_owned();
+        let doomed = line.contains(DOOMED) && line.contains("cannot write decision log");
+        LOGGED.lock().expect("the log lock").push(line);
+        assert!(!doomed, "the writer thread of the doomed log dies here");
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn logged(fragment: &str) -> bool {
+    LOGGED
+        .lock()
+        .expect("the log lock")
+        .iter()
+        .any(|line| line.contains(fragment))
+}
+
+#[test]
+fn a_dead_writer_thread_is_reported_and_recent_decisions_are_still_kept() {
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(|| Tripwire)
+        .with_ansi(false)
+        .finish();
+    tracing::subscriber::set_global_default(subscriber)
+        .expect("only this test installs a global subscriber");
+    let dir = tempfile::tempdir().expect("a temp dir should be created");
+    let blocker = dir.path().join("blocker");
+    std::fs::write(&blocker, "not a directory").expect("the blocker file should be written");
+    let log = DecisionLog::new(Some(blocker.join(DOOMED).join("decisions.jsonl")));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut sent = 0;
+    while !logged("decision log writer has stopped") {
+        assert!(
+            Instant::now() < deadline,
+            "a record sent after the writer died should be reported"
+        );
+        log.record(rec(sent));
+        sent += 1;
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !log.recent().is_empty(),
+        "recent decisions should still be kept"
+    );
+    drop(log);
+    assert!(
+        logged("decision log writer stopped after a panic"),
+        "dropping the log should report the writer's panic"
+    );
 }

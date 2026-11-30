@@ -87,18 +87,12 @@ pub fn parse_fim(prompt: &str, suffix_field: Option<&str>) -> Fim {
         let (Some(p), Some(s)) = (prompt.find(f.prefix), prompt.find(f.suffix)) else {
             continue;
         };
-        let mut marks = vec![(p, f.prefix.len(), true), (s, f.suffix.len(), false)];
-        if let Some(m) = f
-            .middle
-            .and_then(|m| prompt.rfind(m).map(|i| (i, m.len(), false)))
-        {
-            // the middle marker only delimits the segment before it
-            marks.push((m.0, m.1, false));
-        }
-        marks.sort_by_key(|m| m.0);
+        let mut marks = vec![p, s];
+        // the middle marker only delimits the segment before it
+        marks.extend(f.middle.and_then(|m| prompt.rfind(m)));
         return Fim {
-            prefix: segment(prompt, &marks, p, f.padded),
-            suffix: segment(prompt, &marks, s, f.padded),
+            prefix: segment(prompt, &marks, p + f.prefix.len(), f.padded),
+            suffix: segment(prompt, &marks, s + f.suffix.len(), f.padded),
         };
     }
     Fim {
@@ -107,17 +101,13 @@ pub fn parse_fim(prompt: &str, suffix_field: Option<&str>) -> Fim {
     }
 }
 
-/// The text between `start_pos`'s marker and the next marker (or the end of the
-/// prompt). A `start_pos` that is not a marker yields an empty segment.
-fn segment(prompt: &str, marks: &[(usize, usize, bool)], start_pos: usize, padded: bool) -> String {
-    let Some(&(pos, len, _)) = marks.iter().find(|m| m.0 == start_pos) else {
-        return String::new();
-    };
-    let begin = pos + len;
+/// The text from `begin` (just past a marker) to the next marker at or after it
+/// (or the end of the prompt). `marks` are the byte positions of the markers.
+fn segment(prompt: &str, marks: &[usize], begin: usize, padded: bool) -> String {
     let end = marks
         .iter()
-        .map(|m| m.0)
-        .filter(|e| *e > pos)
+        .copied()
+        .filter(|e| *e >= begin)
         .min()
         .unwrap_or(prompt.len());
     let mut seg = &prompt[begin..end];
@@ -431,7 +421,3 @@ pub fn response_json(model: &str, done: &Completed) -> Value {
         "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     })
 }
-
-#[cfg(test)]
-#[path = "../tests/unit_completion.rs"]
-mod tests;

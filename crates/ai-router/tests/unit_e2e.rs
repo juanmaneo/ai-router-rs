@@ -67,7 +67,7 @@ enabled = true
 backend = "openai_compat"
 base_url = "{}"
 api_key = "test-key"
-models = ["gpt-6-luna"]
+models = [{{ id = "gpt-6-luna" }}]
 
 [[provider.definition]]
 name = "haiku"
@@ -75,7 +75,7 @@ enabled = true
 backend = "openai_compat"
 base_url = "{}"
 api_key = "test-key"
-models = ["claude-haiku-5-5"]
+models = [{{ id = "claude-haiku-5-5" }}]
 {NO_OLLAMA_AUTO}
 "#,
         luna.url, haiku.url
@@ -160,8 +160,7 @@ cycling_models_order = ["ollama.first", "ollama.second", "ollama.third"]
 name = "ollama"
 backend = "ollama"
 hosts = ["{}"]
-models = ["first:latest", "second:latest", "third:latest"]
-aliases = {{ first = "first:latest", second = "second:latest", third = "third:latest" }}
+models = [{{ id = "first:latest", alias = "first" }}, {{ id = "second:latest", alias = "second" }}, {{ id = "third:latest", alias = "third" }}]
 "#,
         local.url
     );
@@ -1333,8 +1332,7 @@ async fn cycle_retry_world(profile: &str) -> (Mock, Mock, Harness) {
     let toml = format!(
         "{base_toml}\n[global]\ncycling_models_order = [\"ollama.cycle\"]\n\
          [[provider.definition]]\nname = \"ollama\"\nenabled = true\nbackend = \"ollama\"\n\
-         hosts = [\"{}\", \"{}\"]\nmodels = [\"auto-m:latest\", \"cycle-m:latest\"]\n\
-         aliases = {{ cycle = \"cycle-m:latest\" }}\n\
+         hosts = [\"{}\", \"{}\"]\nmodels = [{{ id = \"auto-m:latest\" }}, {{ id = \"cycle-m:latest\", alias = \"cycle\" }}]\n\
          [[provider.definition]]\nname = \"openai_compat\"\nbackend = \"openai_compat\"\n\
          base_url = \"https://api.openai.com/v1\"\nenabled = false\n",
         auto_host.url, cycle_host.url

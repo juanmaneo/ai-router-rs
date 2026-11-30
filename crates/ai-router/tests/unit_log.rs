@@ -1,8 +1,6 @@
 #![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::log`, exercising the public API.
 
-use super::*;
-
 use std::sync::Mutex;
 
 static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -31,9 +29,9 @@ fn without_a_subscriber_the_lines_reach_the_log_crate() {
     static LOGGER: Lines = Lines;
     log::set_logger(&LOGGER).expect("no other test in this binary installs a logger");
     log::set_max_level(log::LevelFilter::Trace);
-    __info(format_args!("info {}", 1));
-    __warn(format_args!("warn {}", 2));
-    __debug(format_args!("debug {}", 3));
+    ai_router::info!("info {}", 1);
+    ai_router::warn!("warn {}", 2);
+    ai_router::debug!("debug {}", 3);
     log::logger().flush();
     let lines = LINES.lock().expect("test setup failed").clone();
     for want in ["info 1", "warn 2", "debug 3"] {

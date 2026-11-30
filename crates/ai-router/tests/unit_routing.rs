@@ -89,7 +89,7 @@ backend = "openai_compat"
 base_url = "{}"
 api_key = "test-key"
 # Both mocks share 127.0.0.1, so this host whitelist also governs the fallback.
-models = ["first", "second", "third", "fallback"]
+models = [{{ id = "first" }}, {{ id = "second" }}, {{ id = "third" }}, {{ id = "fallback" }}]
 [cloud.openai_fallback]
 base_url = "{}"
 api_key = "test-key"
@@ -155,7 +155,7 @@ name = "ollama"
 enabled = true
 backend = "ollama"
 hosts = ["{}"]
-models = ["first:latest", "second:latest"]
+models = [{{ id = "first:latest" }}, {{ id = "second:latest" }}]
 "#,
         router_section(20),
         local.url
@@ -331,7 +331,7 @@ cycling_models_order = ["{provider}.slow", "{provider}.fast"]
 name = "{provider}"
 enabled = true
 {endpoint}
-models = ["slow", "fast"]
+models = [{{ id = "slow" }}, {{ id = "fast" }}]
 "#,
             router_section(1)
         ))
@@ -379,7 +379,7 @@ backend = "openai_compat"
 base_url = "{base}"
 api_key = "test-key"
 # Every endpoint below shares this host, so its whitelist covers each route's model.
-models = ["recovery", "legacy", "openai-fallback", "quota-fallback", "profile", "pinned"]
+models = [{{ id = "recovery" }}, {{ id = "legacy" }}, {{ id = "openai-fallback" }}, {{ id = "quota-fallback" }}, {{ id = "profile" }}, {{ id = "pinned" }}]
 [[tiers]]
 name = "cloud"
 backend = "openai_compat"
@@ -910,7 +910,7 @@ async fn a_provider_first_event_timeout_skips_a_slow_ollama_host() {
     local.set(|b| b.delay = Some(Duration::from_secs(3)));
     let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
     let toml = format!(
-        "{}\n[[provider.definition]]\nname = \"ollama\"\nenabled = true\npriority = 10\nbackend = \"ollama\"\nhosts = [\"{}\", \"{}\"]\nmodels = [\"{QWEN}\"]\nfirst_event_timeout_seconds = 1\n",
+        "{}\n[[provider.definition]]\nname = \"ollama\"\nenabled = true\npriority = 10\nbackend = \"ollama\"\nhosts = [\"{}\", \"{}\"]\nmodels = [{{ id = \"{QWEN}\" }}]\nfirst_event_timeout_seconds = 1\n",
         router_section(120),
         local.url,
         remote.url,

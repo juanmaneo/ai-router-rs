@@ -1,6 +1,7 @@
 #![allow(clippy::expect_used)]
-use super::*;
+//! The OpenAI backend: request bodies and streamed responses.
 use ai_router::backends::BackendError;
+use ai_router::backends::openai::*;
 
 use futures_util::StreamExt;
 use serde_json::json;
@@ -154,11 +155,11 @@ async fn uses_the_first_party_endpoint_and_streams_chat_events() {
     assert!(
         received
             .iter()
-            .any(|event| matches!(event, crate::openai::Event::Text(text) if text == "ok"))
+            .any(|event| matches!(event, ai_router::openai::Event::Text(text) if text == "ok"))
     );
     assert!(
         received
             .iter()
-            .any(|event| matches!(event, crate::openai::Event::Done(_)))
+            .any(|event| matches!(event, ai_router::openai::Event::Done(_)))
     );
 }

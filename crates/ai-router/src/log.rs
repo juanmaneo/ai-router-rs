@@ -44,7 +44,3 @@ macro_rules! warn {
 macro_rules! debug {
     ($($arg:tt)*) => { $crate::log::__debug(format_args!($($arg)*)) };
 }
-
-#[cfg(test)]
-#[path = "../tests/unit_log.rs"]
-mod tests;

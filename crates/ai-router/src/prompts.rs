@@ -33,77 +33,31 @@ pub struct Citation {
     pub source: String,
 }
 
-/// The bundled citation pool. The source and license of each entry are
-/// documented at the top of `data/citations.toml`.
-fn fallback_citation() -> &'static Citation {
-    static FALLBACK: std::sync::OnceLock<Citation> = std::sync::OnceLock::new();
-    FALLBACK.get_or_init(|| Citation {
-        text: String::new(),
-        source: String::new(),
-    })
-}
-
-fn fallback_pool() -> &'static [Citation] {
-    std::slice::from_ref(fallback_citation())
-}
-
-/// Why a bundled prompt pool cannot be used.
-#[derive(Debug, thiserror::Error)]
-enum PoolError {
-    #[error(transparent)]
-    Parse(#[from] toml::de::Error),
-    #[error("the bundled pool is empty")]
-    Empty,
-}
-
-type PoolResult = Result<Vec<Citation>, PoolError>;
-
+/// Parses a pool that is compiled into the binary.
+// Only the two valid embedded TOML constants reach this function; malformed source is
+// a build defect, not recoverable runtime input. Public pool tests check this invariant.
+#[allow(clippy::expect_used)]
 fn parse_pool<T: serde::de::DeserializeOwned>(
     source: &'static str,
     extract: fn(T) -> Vec<Citation>,
-) -> PoolResult {
-    let file = toml::from_str::<T>(source)?;
-    let entries = extract(file);
-    if entries.is_empty() {
-        return Err(PoolError::Empty);
-    }
-    Ok(entries)
-}
-
-fn cached_pool<T: serde::de::DeserializeOwned>(
-    pool: &'static std::sync::OnceLock<PoolResult>,
-    source: &'static str,
-    name: &'static str,
-    extract: fn(T) -> Vec<Citation>,
-) -> &'static [Citation] {
-    match pool.get_or_init(|| {
-        let parsed = parse_pool(source, extract);
-        if let Err(error) = &parsed {
-            crate::warn!("cannot load bundled {name} prompt pool: {error}");
-        }
-        parsed
-    }) {
-        Ok(entries) => entries,
-        // Already logged once when the pool was first parsed; prompts keep working
-        // with the empty fallback citation.
-        Err(_) => fallback_pool(),
-    }
+) -> Vec<Citation> {
+    extract(toml::from_str::<T>(source).expect("bundled citation pools must be valid TOML"))
 }
 
 /// The bundled citation pool. The source and license of each entry are
 /// documented at the top of `data/citations.toml`.
 #[must_use]
 pub fn citations() -> &'static [Citation] {
-    static POOL: std::sync::OnceLock<PoolResult> = std::sync::OnceLock::new();
-    cached_pool::<CitationFile>(&POOL, CITATIONS_TOML, "citation", |file| file.quote)
+    static POOL: std::sync::OnceLock<Vec<Citation>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| parse_pool::<CitationFile>(CITATIONS_TOML, |file| file.quote))
 }
 
 /// The bundled citation pool selected for Claude Haiku models. It contains
 /// Bashō haiku and a Zen proverb; sources are documented in `data/haiku.toml`.
 #[must_use]
 pub fn haiku() -> &'static [Citation] {
-    static POOL: std::sync::OnceLock<PoolResult> = std::sync::OnceLock::new();
-    cached_pool::<HaikuFile>(&POOL, HAIKU_TOML, "haiku", |file| file.haiku)
+    static POOL: std::sync::OnceLock<Vec<Citation>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| parse_pool::<HaikuFile>(HAIKU_TOML, |file| file.haiku))
 }
 
 /// Whether `model` names a Claude Haiku model, e.g. `claude-haiku-5-5` or
@@ -125,12 +79,14 @@ pub fn random_citation_for(model: &str) -> String {
     random_citation_from(pool)
 }
 
+// This private function only receives the fixed, non-empty bundled pools.
+#[allow(clippy::expect_used)]
 fn random_citation_from(pool: &[Citation]) -> String {
     use rand::seq::IndexedRandom;
 
     let citation = pool
         .choose(&mut rand::rng())
-        .unwrap_or_else(|| fallback_citation());
+        .expect("bundled citation pools must not be empty");
     format!("{} ({})", citation.text, citation.source)
 }
 
@@ -220,7 +176,3 @@ pub fn render(template: &str, request: &str, previous: &str, language: &str) -> 
     out.push_str(rest);
     out
 }
-
-#[cfg(test)]
-#[path = "../tests/unit_prompts.rs"]
-mod tests;

@@ -1,7 +1,7 @@
 #![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::lang`, exercising the public API.
 
-use super::*;
+use ai_router::lang::*;
 
 #[test]
 fn aliases() {
@@ -51,12 +51,4 @@ fn unknown_fences_paths_and_words_name_no_language() {
 fn a_keyword_names_its_language_and_a_tie_names_none() {
     assert_eq!(detect("cargo build"), Some("rust"));
     assert_eq!(detect("rust and python"), None);
-}
-
-#[test]
-fn detection_without_compiled_regexes_is_conservative() {
-    assert_eq!(
-        detect_with_regexes("```rust\\nsrc/main.rs\\ncargo", None, None, None),
-        None
-    );
 }

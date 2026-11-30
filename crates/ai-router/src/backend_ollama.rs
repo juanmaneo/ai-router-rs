@@ -509,7 +509,3 @@ pub fn parse_line(line: &str, st: &mut StreamState) -> Result<Vec<Event>, Backen
     }
     Ok(out)
 }
-
-#[cfg(test)]
-#[path = "../tests/unit_backend_ollama.rs"]
-mod tests;

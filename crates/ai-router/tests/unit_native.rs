@@ -194,7 +194,7 @@ enabled = true
 backend = "anthropic"
 base_url = "{}/v1"
 api_key = "anthropic-key"
-models = ["claude-haiku-5-5"]
+models = [{{ id = "claude-haiku-5-5" }}]
 
 [[profiles]]
 name = "code"

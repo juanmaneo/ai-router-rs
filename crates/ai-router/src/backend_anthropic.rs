@@ -418,7 +418,3 @@ pub fn parse_line(line: &str, st: &mut State) -> Result<Vec<Event>, BackendError
     }
     Ok(out)
 }
-
-#[cfg(test)]
-#[path = "../tests/unit_backend_anthropic.rs"]
-mod tests;

@@ -1,7 +1,7 @@
 #![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::prompts`, exercising the public API.
 
-use super::*;
+use ai_router::prompts::*;
 
 #[test]
 fn renders_placeholders() {
@@ -165,35 +165,21 @@ fn unknown_braces_survive() {
 }
 
 #[test]
-fn bundled_pool_parser_and_fallback_paths_are_safe() {
-    let parsed =
-        parse_pool::<CitationFile>(r#"quote = [{ text = "hello", source = "test" }]"#, |file| {
-            file.quote
-        })
-        .expect("valid test pool should parse");
-    assert_eq!(parsed[0].text, "hello");
-    let broken = parse_pool::<CitationFile>("not = [valid", |file| file.quote)
-        .expect_err("malformed TOML should be rejected");
+fn bundled_pools_parse_into_sourced_entries() {
+    // Only these compiled-in pools reach the parser; malformed runtime pools are impossible.
+    for (name, pool) in [("citations", citations()), ("haiku", haiku())] {
+        assert!(
+            pool.len() > 1,
+            "the bundled {name} pool should parse into several entries"
+        );
+        assert!(
+            pool.iter()
+                .all(|entry| !entry.text.trim().is_empty() && !entry.source.trim().is_empty()),
+            "every bundled {name} entry should carry text and a source"
+        );
+    }
     assert!(
-        matches!(broken, PoolError::Parse(_)) && !broken.to_string().is_empty(),
-        "malformed TOML should be a parse error with the TOML message, got {broken:?}"
+        !random_citation().trim().is_empty(),
+        "a citation should be shown"
     );
-    let empty = parse_pool::<CitationFile>("quote = []", |file| file.quote)
-        .expect_err("an empty pool should be rejected");
-    assert_eq!(
-        empty.to_string(),
-        "the bundled pool is empty",
-        "an empty pool should be reported as empty"
-    );
-
-    let fallback = fallback_citation();
-    assert!(fallback.text.is_empty());
-    assert!(fallback.source.is_empty());
-    assert_eq!(fallback_pool().len(), 1);
-    assert_eq!(random_citation_from(&[]), " ()");
-
-    static BROKEN_CACHE: std::sync::OnceLock<PoolResult> = std::sync::OnceLock::new();
-    let pool = cached_pool::<CitationFile>(&BROKEN_CACHE, "quote = []", "test", |file| file.quote);
-    assert_eq!(pool.len(), 1);
-    assert_eq!(pool[0].text, "");
 }

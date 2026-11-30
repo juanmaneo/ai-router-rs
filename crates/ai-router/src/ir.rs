@@ -288,7 +288,3 @@ impl Conversation {
 pub fn new_tool_call_id() -> String {
     format!("rt_{}", uuid::Uuid::new_v4().simple())
 }
-
-#[cfg(test)]
-#[path = "../tests/unit_ir.rs"]
-mod tests;

@@ -8,6 +8,81 @@ mod common;
 use common::process::*;
 use std::net::TcpListener;
 
+fn keyed_tier(api_key_line: &str) -> String {
+    format!(
+        r#"
+[router]
+log_decisions = ""
+
+[[tiers]]
+name = "cloud"
+backend = "openai_compat"
+base_url = "https://example.invalid/v1"
+api_key_env = "AI_ROUTER_TEST_KEY"
+{api_key_line}
+models = ["model"]
+"#
+    )
+}
+
+/// Runs the binary against a native mock and checks the key it actually sends.
+async fn assert_runtime_api_key(
+    native: &common::NativeMock,
+    key_file: Option<&str>,
+    literal_key: Option<&str>,
+    env_key: &str,
+    expected_key: &str,
+    name: &str,
+) {
+    let scratch = Scratch::new(name);
+    if let Some(contents) = key_file {
+        scratch.write(".ai-router-rs/apikeys.toml", contents);
+    }
+    let port = free_port();
+    let literal_line = literal_key.map_or_else(String::new, |key| format!("api_key = {key:?}\n"));
+    let config = scratch.write(
+        "config.toml",
+        &format!(
+            "[server]\nlisten = \"127.0.0.1:{port}\"\n\n\
+             [router]\nlog_decisions = \"\"\n\n\
+             [[tiers]]\nname = \"local\"\nbackend = \"ollama\"\n\
+             hosts = [\"http://127.0.0.1:9\"]\nmodels = [\"m\"]\n\n\
+             [[tiers]]\nname = \"cloud\"\nbackend = \"anthropic\"\n\
+             base_url = \"{}/v1\"\napi_key_env = \"AI_ROUTER_TEST_KEY\"\n\
+             {literal_line}models = [\"claude-haiku-5-5\"]\n",
+            native.url
+        ),
+    );
+    let mut command = ai_router(&scratch);
+    command
+        .arg("--config")
+        .arg(&config)
+        .env("AI_ROUTER_TEST_KEY", env_key)
+        .env("XDG_DATA_HOME", scratch.path("data"));
+    let server = Server::start(&mut command, &scratch);
+    wait_healthy(port);
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("HTTP client should build");
+    let response = client
+        .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "cloud/claude-haiku-5-5",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .expect("router should answer the chat request");
+    assert!(response.status().is_server_error());
+    let calls = native.calls("/v1/messages");
+    let sent_key = calls.last().and_then(|call| call.headers.get("x-api-key"));
+    assert_eq!(sent_key.map(String::as_str), Some(expected_key));
+    let (status, err) = server.stop();
+    assert!(status.success(), "{err}");
+}
+
 /// One local Ollama tier and the given `[server]` settings. The server never calls it.
 fn serve_toml(listen: &str, server_extra: &str) -> String {
     format!(
@@ -16,6 +91,38 @@ fn serve_toml(listen: &str, server_extra: &str) -> String {
          [[tiers]]\nname = \"local\"\nbackend = \"ollama\"\n\
          hosts = [\"http://127.0.0.1:9\"]\nmodels = [\"m\"]\n"
     )
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn runtime_api_key_precedence_is_file_then_environment_then_literal() {
+    let native = common::spawn_native().await;
+    assert_runtime_api_key(
+        &native,
+        Some("[keys]\nAI_ROUTER_TEST_KEY = \"  file-key  \"\n"),
+        None,
+        "env-key",
+        "file-key",
+        "runtime-key-file",
+    )
+    .await;
+    assert_runtime_api_key(
+        &native,
+        Some("[keys]\nOTHER = \"unused\"\n"),
+        None,
+        "  env-key  ",
+        "env-key",
+        "runtime-key-env",
+    )
+    .await;
+    assert_runtime_api_key(
+        &native,
+        Some("[keys]\nAI_ROUTER_TEST_KEY = \"file-key\"\n"),
+        Some(" literal-key "),
+        "env-key",
+        "literal-key",
+        "runtime-key-literal",
+    )
+    .await;
 }
 
 /// Every section the startup summary can print.
@@ -432,6 +539,203 @@ fn a_listen_address_that_is_taken_exits_1() {
     assert_eq!(status.code(), Some(1), "{err}");
     assert!(err.contains(&format!("cannot bind {addr}")), "{err}");
     drop(busy);
+}
+
+#[test]
+fn check_labels_provider_profile_stages() {
+    let scratch = Scratch::new("provider-stage-label");
+    let config_text = format!(
+        "{}\n\
+         [[provider.definition]]\nname = \"cloud-provider\"\nenabled = true\npriority = 10\n\
+         backend = \"openai_compat\"\nbase_url = \"https://example.invalid/v1\"\n\
+         api_key = \"key\"\nmodels = [{{ id = \"provider-model\" }}]\n\n\
+         [[profiles]]\nname = \"provider-profile\"\nlanguages = [\"rust\"]\n\
+         [[profiles.stages]]\nname = \"answer\"\nprovider = \"cloud-provider\"\n\
+         model = \"provider-model\"\nprompt = \"passthrough\"\n",
+        serve_toml("127.0.0.1:8787", "")
+    );
+    let config = scratch.write("config.toml", &config_text);
+    let (status, _, err) = run(
+        ai_router(&scratch)
+            .arg("--config")
+            .arg(&config)
+            .arg("--check"),
+        &scratch,
+    );
+    assert!(status.success(), "{err}");
+    assert!(
+        err.contains("stages provider-model@cloud-provider"),
+        "{err}"
+    );
+}
+
+/// The startup summary labels every stage `model@target`: a stage without a
+/// provider or a legacy tier never gets that far because loading rejects it.
+#[test]
+fn check_rejects_a_profile_stage_without_a_provider_or_tier() {
+    let scratch = Scratch::new("bare-stage");
+    let config_text = format!(
+        "{}\n\
+         [[profiles]]\nname = \"bare-profile\"\nlanguages = [\"rust\"]\n\
+         [[profiles.stages]]\nname = \"answer\"\nmodel = \"some-model\"\nprompt = \"passthrough\"\n",
+        serve_toml("127.0.0.1:8787", "")
+    );
+    let config = scratch.write("config.toml", &config_text);
+    let (status, out, err) = run(
+        ai_router(&scratch)
+            .arg("--config")
+            .arg(&config)
+            .arg("--check"),
+        &scratch,
+    );
+    assert!(!status.success(), "{out}{err}");
+    assert!(
+        err.contains("stage 1 (`answer`): define a provider (or a legacy tier)"),
+        "{err}"
+    );
+    assert!(!err.contains("stages some-model"), "{err}");
+}
+
+#[test]
+fn key_sources_are_trimmed_and_reported_through_the_startup_summary() {
+    let file_scratch = Scratch::new("key-from-file");
+    file_scratch.write(
+        ".ai-router-rs/apikeys.toml",
+        "[keys]\nAI_ROUTER_TEST_KEY = \"  file-key  \"\nBLANK = \"  \"\n",
+    );
+    let file_config = file_scratch.write("config.toml", &keyed_tier("api_key = \"  \""));
+    let (file_status, _, file_err) = run(
+        ai_router(&file_scratch)
+            .arg("--config")
+            .arg(&file_config)
+            .arg("--check")
+            .env("AI_ROUTER_TEST_KEY", "env-key"),
+        &file_scratch,
+    );
+    assert!(file_status.success(), "{file_err}");
+    assert!(file_err.contains("(API key: set)"), "{file_err}");
+
+    let env_scratch = Scratch::new("key-from-env");
+    env_scratch.write(".ai-router-rs/apikeys.toml", "[keys]\nOTHER = \"value\"\n");
+    let env_config = env_scratch.write("config.toml", &keyed_tier(""));
+    let (env_status, _, env_err) = run(
+        ai_router(&env_scratch)
+            .arg("--config")
+            .arg(&env_config)
+            .arg("--check")
+            .env("AI_ROUTER_TEST_KEY", "  env-key  "),
+        &env_scratch,
+    );
+    assert!(env_status.success(), "{env_err}");
+    assert!(env_err.contains("(API key: set)"), "{env_err}");
+
+    let literal_scratch = Scratch::new("key-from-literal");
+    let literal_config =
+        literal_scratch.write("config.toml", &keyed_tier("api_key = \" literal-key \""));
+    let (literal_status, _, literal_err) = run(
+        ai_router(&literal_scratch)
+            .arg("--config")
+            .arg(&literal_config)
+            .arg("--check")
+            .env("AI_ROUTER_TEST_KEY", "   "),
+        &literal_scratch,
+    );
+    assert!(literal_status.success(), "{literal_err}");
+    assert!(literal_err.contains("(API key: set)"), "{literal_err}");
+
+    let blank_scratch = Scratch::new("key-blank");
+    blank_scratch.write(
+        ".ai-router-rs/apikeys.toml",
+        "[keys]\nAI_ROUTER_TEST_KEY = \"   \"\n",
+    );
+    let blank_config = blank_scratch.write("config.toml", &keyed_tier("api_key = \"  \""));
+    let (blank_status, _, blank_err) = run(
+        ai_router(&blank_scratch)
+            .arg("--config")
+            .arg(&blank_config)
+            .arg("--check")
+            .env("AI_ROUTER_TEST_KEY", "  "),
+        &blank_scratch,
+    );
+    assert!(blank_status.success(), "{blank_err}");
+    assert!(blank_err.contains("API key: MISSING"), "{blank_err}");
+}
+
+#[test]
+fn invalid_and_unreadable_api_key_files_stop_startup() {
+    let parse_scratch = Scratch::new("key-file-parse-error");
+    let parse_config = parse_scratch.write("config.toml", &serve_toml("127.0.0.1:8787", ""));
+    parse_scratch.write(".ai-router-rs/apikeys.toml", "[keys\nK = 1");
+    let (parse_status, _, parse_err) = run(
+        ai_router(&parse_scratch)
+            .arg("--config")
+            .arg(&parse_config)
+            .arg("--check"),
+        &parse_scratch,
+    );
+    assert_eq!(parse_status.code(), Some(1), "{parse_err}");
+    assert!(parse_err.contains("invalid API keys file"), "{parse_err}");
+
+    let read_scratch = Scratch::new("key-file-read-error");
+    let read_config = read_scratch.write("config.toml", &serve_toml("127.0.0.1:8787", ""));
+    std::fs::create_dir_all(read_scratch.path(".ai-router-rs/apikeys.toml"))
+        .expect("test setup failed");
+    let (read_status, _, read_err) = run(
+        ai_router(&read_scratch)
+            .arg("--config")
+            .arg(&read_config)
+            .arg("--check"),
+        &read_scratch,
+    );
+    assert_eq!(read_status.code(), Some(1), "{read_err}");
+    assert!(read_err.contains("cannot read API keys file"), "{read_err}");
+}
+
+#[test]
+fn default_catalog_path_honors_xdg_data_home_and_falls_back_to_home() {
+    let xdg_scratch = Scratch::new("catalog-xdg");
+    let xdg_port = free_port();
+    let xdg_config = xdg_scratch.write(
+        "config.toml",
+        &serve_toml(&format!("127.0.0.1:{xdg_port}"), ""),
+    );
+    xdg_scratch.write("data/ai-router/ollama-models.json", "not json");
+    let xdg_server = Server::start(
+        ai_router(&xdg_scratch)
+            .arg("--config")
+            .arg(&xdg_config)
+            .env("XDG_DATA_HOME", xdg_scratch.path("data")),
+        &xdg_scratch,
+    );
+    wait_healthy(xdg_port);
+    let (xdg_status, xdg_err) = xdg_server.stop();
+    assert!(xdg_status.success(), "{xdg_err}");
+    assert!(
+        xdg_err.contains("ignoring malformed Ollama model catalog"),
+        "{xdg_err}"
+    );
+
+    let home_scratch = Scratch::new("catalog-home");
+    let home_port = free_port();
+    let home_config = home_scratch.write(
+        "config.toml",
+        &serve_toml(&format!("127.0.0.1:{home_port}"), ""),
+    );
+    home_scratch.write(".local/share/ai-router/ollama-models.json", "not json");
+    let home_server = Server::start(
+        ai_router(&home_scratch)
+            .arg("--config")
+            .arg(&home_config)
+            .env_remove("XDG_DATA_HOME"),
+        &home_scratch,
+    );
+    wait_healthy(home_port);
+    let (home_status, home_err) = home_server.stop();
+    assert!(home_status.success(), "{home_err}");
+    assert!(
+        home_err.contains("ignoring malformed Ollama model catalog"),
+        "{home_err}"
+    );
 }
 
 #[test]

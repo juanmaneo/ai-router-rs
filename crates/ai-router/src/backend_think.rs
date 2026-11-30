@@ -94,7 +94,3 @@ fn partial_suffix(text: &str, tag: &str) -> usize {
         })
         .unwrap_or(0)
 }
-
-#[cfg(test)]
-#[path = "../tests/unit_backend_think.rs"]
-mod tests;

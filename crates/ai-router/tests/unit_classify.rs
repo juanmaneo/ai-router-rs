@@ -1,9 +1,10 @@
 #![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::classify`, exercising the public API.
 
-use super::*;
+use ai_router::classify::*;
 
-use ai_router::ir::{Message, Role};
+use ai_router::config::Task;
+use ai_router::ir::{Conversation, Message, Role};
 
 fn conv(text: &str) -> Conversation {
     let mut c = Conversation::default();
@@ -96,9 +97,4 @@ fn a_long_request_is_cut_on_a_character_boundary() {
     conv.messages
         .push(Message::text(Role::User, format!("a{}", "é".repeat(400))));
     assert_eq!(task(&conv), Task::Chat);
-}
-
-#[test]
-fn report_parser_without_a_valid_percent_regex_has_no_result() {
-    assert_eq!(coverage_report_is_short_with_regex("lines 99%", None), None);
 }

@@ -224,7 +224,3 @@ fn gemini(conv: &Conversation) -> Conversation {
         tools: conv.tools.clone(),
     }
 }
-
-#[cfg(test)]
-#[path = "../tests/unit_render.rs"]
-mod tests;

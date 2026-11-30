@@ -256,7 +256,3 @@ pub fn now_unix() -> u64 {
         // A clock before 1970 is a misconfigured host; month 0 only resets the budget.
         .unwrap_or(0)
 }
-
-#[cfg(test)]
-#[path = "../tests/unit_health.rs"]
-mod tests;

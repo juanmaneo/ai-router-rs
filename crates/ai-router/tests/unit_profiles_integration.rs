@@ -109,14 +109,14 @@ name = "draft-cloud"
 backend = "openai_compat"
 base_url = "{}"
 api_key = "test-key"
-models = ["draft-model"]
+models = [{{ id = "draft-model" }}]
 
 [[provider.definition]]
 name = "final-cloud"
 backend = "openai_compat"
 base_url = "{}"
 api_key = "test-key"
-models = ["final-model"]
+models = [{{ id = "final-model" }}]
 
 [[profiles]]
 name = "rust"
@@ -194,7 +194,7 @@ enabled = true
 backend = "openai_compat"
 base_url = "{}"
 api_key = "test-key"
-models = ["stage-model"]
+models = [{{ id = "stage-model" }}]
 priority = 2
 
 [[provider.definition]]
@@ -202,7 +202,7 @@ name = "ollama"
 enabled = true
 backend = "ollama"
 hosts = ["{}"]
-models = ["auto-model:latest"]
+models = [{{ id = "auto-model:latest" }}]
 priority = 3
 
 [global]
@@ -286,7 +286,7 @@ num_ctx = 32768
 name = "ollama"
 backend = "ollama"
 hosts = ["{}"]
-models = ["draft-m:latest"]
+models = [{{ id = "draft-m:latest" }}]
 
 [global]
 cycling_models_order = ["ollama.draft-m:latest"]
@@ -354,7 +354,7 @@ num_ctx = 32768
 name = "ollama"
 backend = "ollama"
 hosts = ["{url}"]
-models = ["draft-m:latest"]
+models = [{{ id = "draft-m:latest" }}]
 
 [global]
 cycling_models_order = ["ollama.draft-m:latest"]
@@ -739,8 +739,7 @@ async fn a_named_ollama_stage_uses_its_provider_model_alias_for_tool_requests() 
 [[provider.definition]]
 name = "private-ollama"
 backend = "ollama"
-models = ["{QWEN}"]
-aliases = {{ draft = "{QWEN}" }}
+models = [{{ id = "{QWEN}", alias = "draft" }}]
 keep_alive = "45m"
 
 [[profiles]]
@@ -795,7 +794,7 @@ async fn named_ollama_profile_tool_support_uses_configured_hosts_without_aliases
 name = "private-ollama"
 backend = "ollama"
 hosts = ["{host}"]
-models = ["{QWEN}"]
+models = [{{ id = "{QWEN}" }}]
 
 [[profiles]]
 name = "rust"
@@ -881,7 +880,7 @@ models = ["draft-m"]
 name = "private-ollama"
 backend = "ollama"
 hosts = ["{}"]
-models = ["draft-m"]
+models = [{{ id = "draft-m" }}]
 
 [[profiles]]
 name = "rust"
@@ -936,8 +935,7 @@ models = ["draft-m"]
 [[provider.definition]]
 name = "private-ollama"
 backend = "ollama"
-models = ["draft-m"]
-aliases = {{ draft = "draft-m" }}
+models = [{{ id = "draft-m", alias = "draft" }}]
 
 [[profiles]]
 name = "rust"

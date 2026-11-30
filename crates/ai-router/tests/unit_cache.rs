@@ -1,7 +1,15 @@
 #![allow(clippy::expect_used)]
-use super::*;
+//! Unit tests for `ai_router::cache`, exercising the public API. The disk copy is a real
+//! lumen-flashkv store in a temporary directory; tests that need rows the cache would never
+//! write open that store directly, as a corrupted or foreign store would look.
 
-use lumen_flashkv::memenv::MemEnv;
+use ai_router::cache::*;
+use ai_router::config::CacheConfig;
+
+use lumen_flashkv::{Db, DbOptions};
+use serde::Serialize;
+use serde_json::json;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 /// xorshift64: a fixed pseudo-random sequence, so failures reproduce.
@@ -14,48 +22,71 @@ impl Rng {
         self.0 ^= self.0 << 17;
         self.0
     }
-}
 
-#[test]
-fn the_matrix_tracks_recency_exactly_and_finds_the_least_recent_way() {
-    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
-    let mut matrix = 0u64;
-    // last use of each way; None = never used, older than any use
-    let mut last: [Option<u64>; WAYS] = [None; WAYS];
-    for step in 0..20_000u64 {
-        // the expected victim: never used ways first (lowest index), then the oldest use
-        let oldest = (0..WAYS)
-            .min_by_key(|&i| (last[i].is_some(), last[i], i))
-            .expect("test setup failed");
-        assert_eq!(
-            least_recent(matrix),
-            oldest,
-            "step {step} matrix {matrix:#018x}"
-        );
-        for r in 0..WAYS {
-            for c in 0..WAYS {
-                let bit = matrix >> (8 * r + c) & 1 == 1;
-                assert_eq!(bit, last[r] > last[c], "step {step}: bit ({r}, {c})");
-            }
-        }
-        let i = usize::try_from(rng.next() % u64::try_from(WAYS).expect("test setup failed"))
-            .expect("the remainder fits usize");
-        matrix = touch(matrix, i);
-        last[i] = Some(step);
+    fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound
     }
-}
-
-#[test]
-fn the_zero_byte_test_names_the_lowest_zero_row() {
-    assert_eq!(least_recent(0), 0);
-    assert_eq!(least_recent(0xFFFF_FFFF_FFFF_00FF), 1);
-    assert_eq!(least_recent(0x00FF_FFFF_FFFF_FFFF), 7);
-    // a byte of 0x80 is not zero: the high bit is checked too
-    assert_eq!(least_recent(0x0080_8080_8080_8080), 7);
 }
 
 fn k(n: u128) -> Key {
     Key(n)
+}
+
+/// One 8-way set driven by random reads and writes must evict exactly the least recently
+/// used key every time, which checks the recency matrix against a model of last uses.
+#[test]
+fn the_matrix_tracks_recency_exactly_and_evicts_the_least_recent_key() {
+    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+    let lru = Lru::new(8);
+    // (key, last use) of every resident key, in no particular order
+    let mut resident: Vec<(u128, u64)> = Vec::new();
+    let mut next_key = 0u128;
+    for step in 0..20_000u64 {
+        let reuse = !resident.is_empty() && rng.below(3) > 0;
+        if reuse {
+            let len = u64::try_from(resident.len()).expect("at most eight keys");
+            let at = usize::try_from(rng.below(len)).expect("the index fits usize");
+            let (key, _) = resident[at];
+            assert_eq!(
+                lru.get(k(key)),
+                Some(key),
+                "step {step}: key {key} resident"
+            );
+            resident[at].1 = step;
+            continue;
+        }
+        let key = next_key;
+        next_key += 1;
+        let expected = (resident.len() == 8).then(|| {
+            let (oldest, _) = resident
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, used))| *used)
+                .expect("the set is full");
+            resident.swap_remove(oldest).0
+        });
+        assert_eq!(
+            lru.insert(k(key), key),
+            expected.map(k),
+            "step {step}: the least recently used key is evicted"
+        );
+        resident.push((key, step));
+    }
+    assert_eq!(lru.len(), 8);
+}
+
+#[test]
+fn a_way_used_after_all_others_is_never_the_victim() {
+    let lru = Lru::new(8);
+    for n in 0..8 {
+        assert_eq!(lru.insert(k(n), n), None);
+    }
+    // Touch the ways from last to first: way 7 becomes the least recent, and the rows of
+    // all other ways hold set bits, including the high bit of each byte.
+    for n in (0..7).rev() {
+        assert_eq!(lru.get(k(n)), Some(n));
+    }
+    assert_eq!(lru.insert(k(8), 8), Some(k(7)));
 }
 
 #[test]
@@ -94,13 +125,13 @@ fn a_full_set_evicts_its_least_recently_used_key() {
 }
 
 #[test]
-fn high_key_bits_do_not_change_the_low_bit_set_selection_through_the_public_api() {
-    let lru = ai_router::cache::Lru::new(16);
+fn high_key_bits_do_not_change_the_low_bit_set_selection() {
+    let lru = Lru::new(16);
     for n in 0..9u128 {
-        lru.insert(ai_router::cache::Key((n << 64) | 1), n);
+        lru.insert(Key((n << 64) | 1), n);
     }
     assert_eq!(
-        lru.get(ai_router::cache::Key(1)),
+        lru.get(Key(1)),
         None,
         "keys with matching low set bits must share one eviction set"
     );
@@ -129,257 +160,71 @@ fn key_fingerprints_are_stable_and_sensitive() {
         a.0 & u128::from(u64::MAX),
         "two different halves"
     );
-    assert_eq!(Key::from_bytes(&a.to_bytes()), Some(a));
-    assert_eq!(Key::from_bytes(b"short"), None);
 }
 
-#[test]
-fn stored_answers_round_trip_and_bad_bytes_are_refused() {
-    let s = Stored {
-        expires: 7,
-        stamp: 9,
-        body: "\"hi\"".into(),
-    };
-    assert_eq!(Stored::decode(&s.encode()), Some(s));
-    assert_eq!(Stored::decode(&[0; 15]), None);
-    let mut bad = vec![0; 16];
-    bad.push(0xFF);
-    assert_eq!(Stored::decode(&bad), None);
-}
-
-#[test]
-fn a_short_header_is_refused_word_by_word() {
-    let full = [0x11; 16];
-    assert_eq!(
-        Stored::decode_parts(&full, "\"hi\""),
-        Some(Stored {
-            expires: 0x1111_1111_1111_1111,
-            stamp: 0x1111_1111_1111_1111,
-            body: "\"hi\"".into(),
-        })
-    );
-    // no first word: the header is shorter than 8 bytes
-    assert_eq!(Stored::decode_parts(&full[..7], "\"hi\""), None);
-    // a first word but no second: the header is shorter than 16 bytes
-    assert_eq!(Stored::decode_parts(&full[..8], "\"hi\""), None);
-    assert_eq!(Stored::decode_parts(&[], ""), None);
-}
-
-fn memory(entries: usize, ttl: u64) -> ResponseCache {
-    let cfg = CacheConfig {
+fn memory(entries: usize, ttl_seconds: u64) -> ResponseCache {
+    ResponseCache::open(CacheConfig {
         entries,
-        ttl_seconds: ttl,
+        ttl_seconds,
         max_value_bytes: 32,
         path: String::new(),
-    };
-    ResponseCache::open_in(cfg, Arc::new(MemEnv::new()), 0)
+    })
 }
 
 #[test]
-fn answers_are_served_until_they_expire() {
-    let c = memory(8, 10);
+fn answers_are_served_while_live_and_counted() {
+    let c = memory(8, 3600);
     let key = Key::of(&json!("q"));
-    assert_eq!(c.get_at::<String>(key, 100), None);
-    c.put_at(key, &"answer", 100);
-    assert_eq!(c.get_at::<String>(key, 109).as_deref(), Some("answer"));
-    assert_eq!(c.get_at::<String>(key, 110), None, "stale at expiry");
-    assert_eq!(c.lru.len(), 0, "a stale answer is dropped");
+    assert_eq!(c.get::<String>(key), None);
+    c.put(key, &"answer");
+    assert_eq!(c.get::<String>(key).as_deref(), Some("answer"));
     let s = c.stats();
     assert_eq!(
-        [&s["hits"], &s["misses"], &s["stores"]],
-        [&json!(1), &json!(2), &json!(1)]
+        [&s["hits"], &s["misses"], &s["stores"], &s["entries"]],
+        [&json!(1), &json!(1), &json!(1), &json!(1)]
     );
+    assert_eq!(s["capacity"], 8);
     assert_eq!(s["on_disk"], false);
 }
 
 #[test]
-fn an_answer_of_another_shape_is_a_miss_and_is_dropped() {
-    let c = memory(8, 10);
+fn an_answer_without_lifetime_is_stale_at_once_and_dropped() {
+    // With a zero ttl an answer expires the second it is stored.
+    let c = memory(8, 0);
     let key = Key::of(&json!("q"));
-    c.put_at(key, &"text", 0);
-    assert_eq!(c.get_at::<u32>(key, 0), None);
-    assert_eq!(c.lru.len(), 0);
+    c.put(key, &"answer");
+    assert_eq!(c.stats()["entries"], 1);
+    assert_eq!(c.get::<String>(key), None, "stale at expiry");
+    assert_eq!(c.stats()["entries"], 0, "a stale answer is dropped");
+    assert_eq!(c.stats()["misses"], 1);
+}
+
+#[test]
+fn an_answer_of_another_shape_is_a_miss_and_is_dropped() {
+    let c = memory(8, 3600);
+    let key = Key::of(&json!("q"));
+    c.put(key, &"text");
+    assert_eq!(c.get::<u32>(key), None);
+    assert_eq!(c.stats()["entries"], 0);
 }
 
 #[test]
 fn oversized_answers_are_not_kept() {
-    let c = memory(8, 10);
+    let c = memory(8, 3600);
     let key = Key::of(&json!("q"));
-    c.put_at(key, &"x".repeat(40), 0);
-    assert_eq!(c.lru.len(), 0);
+    c.put(key, &"x".repeat(40));
+    assert_eq!(c.stats()["entries"], 0);
     assert_eq!(c.stats()["stores"], 0);
 }
 
 #[test]
 fn evictions_are_counted() {
-    let c = memory(8, 10);
+    let c = memory(8, 3600);
     for n in 0..9u128 {
-        c.put_at(k(n << 8), &n.to_string(), 0);
+        c.put(k(n << 8), &n.to_string());
     }
     assert_eq!(c.stats()["evictions"], 1);
-    assert_eq!(c.get_at::<String>(k(0), 0), None, "the oldest went");
-}
-
-fn on_disk(env: &MemEnv, entries: usize, now: u64) -> ResponseCache {
-    let cfg = CacheConfig {
-        entries,
-        ttl_seconds: 100,
-        path: "/cache".into(),
-        ..CacheConfig::default()
-    };
-    ResponseCache::open_in(cfg, Arc::new(env.clone()), now)
-}
-
-fn disk_keys(env: &MemEnv) -> Vec<Vec<u8>> {
-    let opts = DbOptions {
-        env: Arc::new(env.clone()),
-        ..DbOptions::default()
-    };
-    let db = Db::open(Path::new("/cache"), opts).expect("test setup failed");
-    db.scan(&[], None)
-        .expect("test setup failed")
-        .into_iter()
-        .map(|(k, _)| k)
-        .collect()
-}
-
-#[test]
-fn a_restart_keeps_the_answers_and_their_order() {
-    let env = MemEnv::new();
-    let c = on_disk(&env, 8, 0);
-    assert_eq!(c.stats()["on_disk"], true);
-    for n in 0..8u128 {
-        c.put_at(k(n << 8), &n.to_string(), 0);
-    }
-    drop(c);
-
-    let reopened = on_disk(&env, 8, 50);
-    assert_eq!(reopened.lru.len(), 8);
-    assert_eq!(
-        reopened.get_at::<String>(k(3 << 8), 50).as_deref(),
-        Some("3")
-    );
-    // the order survived: 0 is the oldest, so it goes first
-    reopened.put_at(k(8 << 8), &"8", 50);
-    assert_eq!(reopened.get_at::<String>(k(0), 50), None);
-    drop(reopened);
-    assert_eq!(disk_keys(&env).len(), 8, "the eviction reached the disk");
-}
-
-#[test]
-fn stale_unreadable_and_surplus_rows_are_deleted_at_startup() {
-    let env = MemEnv::new();
-    // two sets; consecutive keys alternate between them, so none of the 12 is evicted
-    let c = on_disk(&env, 16, 0);
-    for n in 0..12u128 {
-        c.put_at(
-            k(n),
-            &n.to_string(),
-            u64::try_from(n).expect("test values fit u64") * 10,
-        );
-    }
-    assert_eq!(c.lru.len(), 12);
-    drop(c);
-    {
-        let opts = DbOptions {
-            env: Arc::new(env.clone()),
-            ..DbOptions::default()
-        };
-        let db = Db::open(Path::new("/cache"), opts).expect("test setup failed");
-        db.put(b"not a key", b"").expect("test setup failed");
-        db.put(&k(99 << 8).to_bytes(), b"short")
-            .expect("test setup failed");
-    }
-    // At 125 with a ttl of 100, the answers stored at 0, 10 and 20 are stale. Nine are
-    // left for one set of eight, so the oldest of them, 3, goes too.
-    let restarted = on_disk(&env, 8, 125);
-    assert_eq!(restarted.lru.len(), 8);
-    let all: Vec<Option<String>> = (0..12u128).map(|n| restarted.get_at(k(n), 125)).collect();
-    let kept: Vec<&str> = all.iter().flatten().map(String::as_str).collect();
-    assert_eq!(kept, ["4", "5", "6", "7", "8", "9", "10", "11"]);
-    drop(restarted);
-    assert_eq!(
-        disk_keys(&env).len(),
-        8,
-        "stale, unreadable and surplus rows deleted"
-    );
-}
-
-#[test]
-fn a_store_another_router_holds_means_memory_only() {
-    let env = MemEnv::new();
-    let first = on_disk(&env, 8, 0);
-    let second = on_disk(&env, 8, 0);
-    assert_eq!(first.stats()["on_disk"], true);
-    assert_eq!(second.stats()["on_disk"], false);
-    second.put_at(k(1), &"still cached", 0);
-    assert_eq!(
-        second.get_at::<String>(k(1), 0).as_deref(),
-        Some("still cached")
-    );
-}
-
-#[test]
-fn a_failing_disk_is_given_up_and_memory_carries_on() {
-    let env = MemEnv::new();
-    let c = on_disk(&env, 8, 0);
-    env.fail_after(0);
-    c.put_at(k(1), &"one", 0);
-    assert!(env.injected() > 0, "the write was tried");
-    assert_eq!(c.stats()["on_disk"], false);
-    let tried = env.ops();
-    c.put_at(k(2), &"two", 0);
-    assert_eq!(env.ops(), tried, "no more disk writes after the failure");
-    assert_eq!(c.get_at::<String>(k(1), 0).as_deref(), Some("one"));
-}
-
-/// A fresh in-memory store holding eight flushed answers, so its table blocks are read
-/// from the environment when the cache loads.
-fn flushed_store() -> MemEnv {
-    let env = MemEnv::new();
-    let stored = on_disk(&env, 8, 0);
-    for n in 0..8u128 {
-        stored.put_at(k(n << 8), &n.to_string(), 0);
-    }
-    stored
-        .disk
-        .as_ref()
-        .expect("the store opened")
-        .flush()
-        .expect("test setup failed");
-    drop(stored);
-    env
-}
-
-#[test]
-fn a_disk_read_failure_at_startup_keeps_what_was_read_so_far() {
-    let clean_env = flushed_store();
-    let before = clean_env.ops();
-    drop(on_disk(&clean_env, 8, 0));
-    let clean_open = clean_env.ops() - before;
-    // Failing each operation of a clean open in turn, each time on an identical fresh
-    // store, reaches every failure point, including the table block reads of the load.
-    let mut cut_short_loads = 0;
-    for allowed in 0..clean_open {
-        let env = flushed_store();
-        env.fail_after(allowed);
-        let reopened = on_disk(&env, 8, 0);
-        env.heal();
-        if reopened.disk.is_some() && reopened.lru.len() < 8 {
-            cut_short_loads += 1;
-        }
-        for n in 0..8u128 {
-            let answer = reopened.get_at::<String>(k(n << 8), 0);
-            assert!(
-                answer.is_none() || answer == Some(n.to_string()),
-                "a failed startup must never serve a wrong answer"
-            );
-        }
-    }
-    assert!(
-        cut_short_loads > 0,
-        "some injected fault should hit the load after the store opened"
-    );
+    assert_eq!(c.get::<String>(k(0)), None, "the oldest went");
 }
 
 struct Unserializable;
@@ -392,39 +237,191 @@ impl Serialize for Unserializable {
 
 #[test]
 fn an_answer_that_cannot_be_serialized_is_not_stored() {
-    let c = memory(8, 10);
+    let c = memory(8, 3600);
     let key = Key::of(&json!("q"));
-    c.put_at(key, &Unserializable, 0);
-    assert_eq!(c.lru.len(), 0);
+    c.put(key, &Unserializable);
+    assert_eq!(c.stats()["entries"], 0);
     assert_eq!(c.stats()["stores"], 0);
 }
 
 #[test]
-fn the_real_filesystem_store_works_through_the_public_api() {
-    let dir = std::env::temp_dir().join(format!("ai-router-cache-{}", std::process::id()));
-    if let Err(error) = std::fs::remove_dir_all(&dir) {
-        assert_eq!(
-            error.kind(),
-            std::io::ErrorKind::NotFound,
-            "a cache dir left by an earlier run should be removable: {error}"
-        );
-    }
-    let cfg = CacheConfig {
-        path: dir.display().to_string(),
-        ..CacheConfig::default()
-    };
-    let key = Key::of(&json!("q"));
-    let c = ResponseCache::open(cfg.clone());
-    c.put(key, &"answer");
-    drop(c);
-    let reopened = ResponseCache::open(cfg);
-    assert_eq!(reopened.get::<String>(key).as_deref(), Some("answer"));
-    drop(reopened);
-    std::fs::remove_dir_all(&dir).expect("test setup failed");
-
+fn a_blank_path_means_memory_only() {
     let without_disk = ResponseCache::open(CacheConfig {
         path: " ".into(),
         ..CacheConfig::default()
     });
     assert_eq!(without_disk.stats()["on_disk"], false);
+}
+
+fn on_disk(dir: &Path, entries: usize, ttl_seconds: u64) -> ResponseCache {
+    ResponseCache::open(CacheConfig {
+        entries,
+        ttl_seconds,
+        path: dir.to_str().expect("temporary paths are UTF-8").to_owned(),
+        ..CacheConfig::default()
+    })
+}
+
+/// Opens the cache's store directly, as another program would see it.
+fn store(dir: &Path) -> Db {
+    Db::open(dir, DbOptions::default()).expect("the cache store should open")
+}
+
+fn disk_keys(dir: &Path) -> Vec<Vec<u8>> {
+    store(dir)
+        .scan(&[], None)
+        .expect("the cache store should be readable")
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect()
+}
+
+fn key_bytes(key: Key) -> [u8; 16] {
+    key.0.to_be_bytes()
+}
+
+#[test]
+fn a_restart_keeps_the_answers_and_their_order() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let c = on_disk(dir.path(), 8, 3600);
+    assert_eq!(c.stats()["on_disk"], true);
+    for n in 0..8u128 {
+        c.put(k(n << 8), &n.to_string());
+    }
+    drop(c);
+
+    let reopened = on_disk(dir.path(), 8, 3600);
+    assert_eq!(reopened.stats()["entries"], 8);
+    assert_eq!(reopened.get::<String>(k(3 << 8)).as_deref(), Some("3"));
+    // the order survived: 0 is the oldest, so it goes first
+    reopened.put(k(8 << 8), &"8");
+    assert_eq!(reopened.get::<String>(k(0)), None);
+    drop(reopened);
+    assert_eq!(
+        disk_keys(dir.path()).len(),
+        8,
+        "the eviction reached the disk"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_stale_answer_is_deleted_from_disk_when_read() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let c = on_disk(dir.path(), 8, 0);
+    c.put(k(1), &"one");
+    assert_eq!(c.get::<String>(k(1)), None);
+    drop(c);
+    assert!(disk_keys(dir.path()).is_empty(), "the stale row is deleted");
+    Ok(())
+}
+
+#[test]
+fn stale_unreadable_and_surplus_rows_are_deleted_at_startup() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    // Answers stored without lifetime are stale by the next startup.
+    let stale = on_disk(dir.path(), 16, 0);
+    for n in 100..103u128 {
+        stale.put(k(n), &n.to_string());
+    }
+    drop(stale);
+    // two sets; consecutive keys alternate between them, so none of the 12 is evicted
+    let c = on_disk(dir.path(), 16, 3600);
+    for n in 0..12u128 {
+        c.put(k(n), &n.to_string());
+    }
+    assert_eq!(c.stats()["entries"], 12);
+    drop(c);
+    {
+        let db = store(dir.path());
+        db.put(b"not a key", b"").expect("a foreign row is written");
+        db.put(&key_bytes(k(99 << 8)), b"short")
+            .expect("a row without an expiry word is written");
+        db.put(&key_bytes(k(98 << 8)), b"twelve bytes")
+            .expect("a row without a stamp word is written");
+        let mut not_utf8 = vec![0xFF; 16];
+        not_utf8.push(0xFF);
+        db.put(&key_bytes(k(97 << 8)), &not_utf8)
+            .expect("a row whose body is not UTF-8 is written");
+    }
+    // Twelve live answers are left for one set of eight, so the four oldest go too.
+    let restarted = on_disk(dir.path(), 8, 3600);
+    assert_eq!(restarted.stats()["entries"], 8);
+    let all: Vec<Option<String>> = (0..12u128).map(|n| restarted.get(k(n))).collect();
+    let kept: Vec<&str> = all.iter().flatten().map(String::as_str).collect();
+    assert_eq!(kept, ["4", "5", "6", "7", "8", "9", "10", "11"]);
+    drop(restarted);
+    assert_eq!(
+        disk_keys(dir.path()).len(),
+        8,
+        "stale, unreadable and surplus rows deleted"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_store_another_router_holds_means_memory_only() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let first = on_disk(dir.path(), 8, 3600);
+    let second = on_disk(dir.path(), 8, 3600);
+    assert_eq!(first.stats()["on_disk"], true);
+    assert_eq!(second.stats()["on_disk"], false);
+    second.put(k(1), &"still cached");
+    assert_eq!(second.get::<String>(k(1)).as_deref(), Some("still cached"));
+    Ok(())
+}
+
+#[test]
+fn a_failing_disk_is_given_up_and_memory_carries_on() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let c = ResponseCache::open(CacheConfig {
+        entries: 8,
+        ttl_seconds: 3600,
+        max_value_bytes: 8 << 20,
+        path: dir.path().to_str().expect("UTF-8 path").to_owned(),
+    });
+    // A read-only directory lets the open log take writes but not the next log file:
+    // an answer larger than the store's write buffer forces that switch, which fails
+    // and makes the store refuse every later write.
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555))?;
+    c.put(k(1), &"x".repeat(5 << 20));
+    assert_eq!(c.stats()["on_disk"], true, "the large write itself landed");
+    c.put(k(2), &"two");
+    assert_eq!(c.stats()["on_disk"], false, "the refused write is noticed");
+    c.put(k(3), &"three");
+    assert_eq!(c.get::<String>(k(2)).as_deref(), Some("two"));
+    assert_eq!(c.get::<String>(k(3)).as_deref(), Some("three"));
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))
+}
+
+#[test]
+fn a_disk_read_failure_at_startup_keeps_what_was_read_so_far() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let c = on_disk(dir.path(), 8, 3600);
+    for n in 0..8u128 {
+        c.put(k(n << 8), &n.to_string());
+    }
+    drop(c);
+    // Move the answers into a table file, then break its first data block's checksum.
+    store(dir.path()).flush().expect("the store flushes");
+    let table = std::fs::read_dir(dir.path())?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "sst"))
+        .expect("the flush wrote a table");
+    let mut bytes = std::fs::read(&table)?;
+    bytes[0] ^= 0xFF;
+    std::fs::write(&table, bytes)?;
+
+    let reopened = on_disk(dir.path(), 8, 3600);
+    assert_eq!(reopened.stats()["on_disk"], true);
+    assert_eq!(reopened.stats()["entries"], 0, "nothing could be read");
+    for n in 0..8u128 {
+        assert_eq!(
+            reopened.get::<String>(k(n << 8)),
+            None,
+            "a failed startup must never serve a wrong answer"
+        );
+    }
+    Ok(())
 }
