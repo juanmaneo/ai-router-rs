@@ -685,6 +685,26 @@ fn per_model(pairs: &[(&str, &str)]) -> Reply {
 
 const ASK: &str = "Write a function in Rust that adds two numbers";
 
+/// Every stage that starts reports its time, whether it succeeds, is skipped, or fails.
+#[tokio::test]
+async fn every_pipeline_stage_reports_its_time_even_when_skipped() {
+    let (local, h) = pipeline_world(RUST_PIPELINE).await;
+    local.set(|b| {
+        b.reply = per_model(&[
+            ("draft-m:latest", "DRAFT_CODE"),
+            ("opt-m:latest", "FINAL_CODE"),
+        ]);
+        b.model_errors
+            .insert("refine-m:latest".into(), (500, "{}".into()));
+    });
+    let r = h.chat("auto", user(ASK), true).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let progress = r.sse_text("reasoning_content");
+    assert_eq!(progress.matches("▸ stage").count(), 3, "{progress}");
+    assert_eq!(progress.matches("done in").count(), 3, "{progress}");
+    assert!(progress.contains("skipped:"), "{progress}");
+}
+
 #[tokio::test]
 async fn rust_pipeline_chains_stages_and_streams_only_the_last() {
     let (local, h) = pipeline_world(RUST_PIPELINE).await;

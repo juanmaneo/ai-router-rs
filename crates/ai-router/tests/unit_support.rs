@@ -181,6 +181,13 @@ async fn ollama_chat(State(s): State<Arc<MockState>>, Json(body): Json<Value>) -
         )
             .into_response();
     }
+    if let Some((code, text)) = body["model"].as_str().and_then(|m| b.model_errors.get(m)) {
+        return (
+            StatusCode::from_u16(*code).expect("test setup failed"),
+            text.clone(),
+        )
+            .into_response();
+    }
     if let Some(raw) = &b.raw {
         return (
             [(header::CONTENT_TYPE, "application/x-ndjson")],

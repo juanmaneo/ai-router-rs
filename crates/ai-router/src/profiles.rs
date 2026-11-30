@@ -401,6 +401,10 @@ fn fmt_secs(d: Duration) -> String {
     format!("{:.1}s", d.as_secs_f32())
 }
 
+fn done_line(begun: Instant) -> String {
+    format!("  done in {}\n", fmt_secs(begun.elapsed()))
+}
+
 fn target_attribution(target: &Target) -> String {
     format!(
         "Provider: {}\nModel: {}\n",
@@ -603,35 +607,30 @@ pub fn run(
                         *lock(&ft) = Some(target.clone());
                         yield Ok(s.first);
                         let mut rest = s.rest;
-                        let mut completed = true;
                         let mut finish = None;
-                        loop {
+                        let failure = loop {
                             match tokio::time::timeout_at(deadline, rest.next()).await {
                                 Ok(Some(Ok(Event::Done(reason)))) => finish = Some(reason),
                                 Ok(Some(Ok(event))) => yield Ok(event),
-                                Ok(Some(Err(error))) => {
-                                    completed = false;
-                                    yield Err(error);
-                                    break;
-                                }
-                                Ok(None) => break,
-                                Err(_) => {
-                                    completed = false;
-                                    yield Err(BackendError::Timeout(format!(
-                                        "{label} timed out after {}s",
-                                        stage_timeout.as_secs()
-                                    )));
-                                    break;
-                                }
+                                Ok(Some(Err(error))) => break Some(error),
+                                Ok(None) => break None,
+                                Err(_) => break Some(BackendError::Timeout(format!(
+                                    "{label} timed out after {}s",
+                                    stage_timeout.as_secs()
+                                ))),
                             }
-                        }
-                        if completed {
-                            yield Ok(Event::Progress(format!("  done in {}\n", fmt_secs(begun.elapsed()))));
-                            yield Ok(Event::Progress(target_attribution(&target)));
-                            yield Ok(Event::Done(finish.unwrap_or(FinishReason::Stop)));
+                        };
+                        yield Ok(Event::Progress(done_line(begun)));
+                        match failure {
+                            Some(error) => yield Err(error),
+                            None => {
+                                yield Ok(Event::Progress(target_attribution(&target)));
+                                yield Ok(Event::Done(finish.unwrap_or(FinishReason::Stop)));
+                            }
                         }
                     }
                     Err(f) if stage.on_error == OnError::Skip && !previous.trim().is_empty() => {
+                        yield Ok(Event::Progress(done_line(begun)));
                         lock(&sm).push(format!("{label}: unavailable; returning previous stage output ({f})"));
                         let target = previous_target.take();
                         let attribution = target.as_ref().map(target_attribution);
@@ -643,7 +642,10 @@ pub fn run(
                         yield Ok(Event::Text(std::mem::take(&mut previous)));
                         yield Ok(Event::Done(FinishReason::Stop));
                     }
-                    Err(f) => yield Err(BackendError::Stream(format!("{label} failed: {f}"))),
+                    Err(f) => {
+                        yield Ok(Event::Progress(done_line(begun)));
+                        yield Err(BackendError::Stream(format!("{label} failed: {f}")));
+                    }
                 }
                 break;
             }
@@ -668,12 +670,13 @@ pub fn run(
                 Ok((text, who, target)) => {
                     let note = format!("{label}: {who}, {}, {} chars", fmt_secs(begun.elapsed()), text.chars().count());
                     lock(&sm).push(note);
-                    yield Ok(Event::Progress(format!("  done in {}\n", fmt_secs(begun.elapsed()))));
+                    yield Ok(Event::Progress(done_line(begun)));
                     yield Ok(Event::Progress(target_attribution(&target)));
                     previous = text;
                     previous_target = Some(target);
                 }
                 Err(why) => {
+                    yield Ok(Event::Progress(done_line(begun)));
                     lock(&sm).push(format!("{label}: FAILED {why}"));
                     match stage.on_error {
                         OnError::Skip => {
