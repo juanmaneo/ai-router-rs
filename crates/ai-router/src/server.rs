@@ -735,6 +735,7 @@ async fn run_profile_fallback(
                 format!("profile {} failed; fallback to auto", profile.name),
             ));
         }
+
         Err(error) => {
             let failure = error.message.clone();
             history.push(progress_message(format!(
@@ -795,6 +796,7 @@ async fn run_profile_fallback(
                         ),
                     ));
                 }
+
                 Err(error) => history.push(progress_message(format!(
                     "auto restart failed ({}); retaining cycle response from {cycle_model}",
                     error.message

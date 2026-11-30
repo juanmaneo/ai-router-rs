@@ -398,11 +398,20 @@ fn weighted_shuffle_steps(cfg: &Config, steps: Vec<Step>) -> Vec<Step> {
     let mut source = rand::rng();
     let mut splitmix_state = source.random::<u64>();
     let mut borrow = 0u64;
+    let mut provider_counts = HashMap::new();
+    for step in &steps {
+        *provider_counts
+            .entry(step_provider_key(cfg, step))
+            .or_insert(0usize) += 1;
+    }
     let mut remaining: Vec<(Step, f64)> = steps
         .into_iter()
         .map(|step| {
+            let provider_key = step_provider_key(cfg, &step);
             let priority = step_provider_priority(cfg, &step).max(1);
-            (step, 1.0 / f64::from(priority))
+            let model_count = provider_counts.get(&provider_key).copied().unwrap_or(1);
+            let weight = 1.0 / f64::from(priority) / model_count as f64;
+            (step, weight)
         })
         .collect();
     let mut shuffled = Vec::with_capacity(remaining.len());
@@ -443,6 +452,44 @@ fn knuth_m_random(source: &mut impl rand::Rng, splitmix_state: &mut u64, borrow:
     let (mixed, second_borrow) = difference.overflowing_sub(*borrow);
     *borrow = u64::from(first_borrow || second_borrow);
     mixed
+}
+
+fn step_provider_key(cfg: &Config, step: &Step) -> String {
+    match step {
+        Step::Pinned(target) => match target {
+            Target::Ollama { .. } => "ollama".into(),
+            Target::Compat { provider, .. } => provider.clone(),
+        },
+        Step::Tier { tier, .. } => cfg.tier(*tier).map_or_else(
+            || "ollama".into(),
+            |tier_config| tier_config.backend.as_str().to_owned(),
+        ),
+        Step::OpenRouter { .. } => "openrouter".into(),
+        Step::Provider { name, .. } => name.clone(),
+        Step::QuotaOpenaiFallback { .. } => cfg
+            .cloud
+            .as_ref()
+            .and_then(|cloud| cloud.openai_fallback.as_ref())
+            .map_or_else(
+                || "openai_compat".into(),
+                |fallback| fallback.base_url.clone(),
+            ),
+        Step::QuotaFallback { .. } => cfg
+            .cloud
+            .as_ref()
+            .and_then(|cloud| cloud.quota_fallback.as_ref())
+            .map_or_else(
+                || "quota_fallback".into(),
+                |fallback| {
+                    if fallback.backend == BackendKind::OpenaiCompat {
+                        fallback.base_url.clone()
+                    } else {
+                        fallback.backend.as_str().to_owned()
+                    }
+                },
+            ),
+        Step::ProfileProvider { provider, .. } => format!("profile:{provider:?}"),
+    }
 }
 
 fn step_provider_priority(cfg: &Config, step: &Step) -> u32 {

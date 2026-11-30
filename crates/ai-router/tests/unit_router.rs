@@ -5,7 +5,6 @@ use super::*;
 use ai_router::ir::{Message, Role, ToolDef};
 
 const EXAMPLE: &str = include_str!("../../../config.example.toml");
-const CYCLE_EXAMPLE: &str = include_str!("../../../config.cycle.example.toml");
 
 /// Extend the provider-first example with legacy tiers and fallbacks for tests
 /// that exercise tier-based routing.
@@ -40,6 +39,7 @@ models = ["glm-4.7-flash:latest"]
     );
     let mut c = Config::from_toml_str(&text).expect("test setup failed");
     c.provider = Default::default();
+    c.global.cycling_models_order.clear();
     c.cache
         .as_mut()
         .expect("the example has a [cache]")
@@ -246,6 +246,12 @@ fn provider_priority_covers_profile_pinned_and_fallback_variants() {
         host: "http://127.0.0.1:11434".into(),
         model: "pinned".into(),
     };
+    let pinned_compat = Target::Compat {
+        tier: Tier::Cloud,
+        quota_fallback: false,
+        provider: "pinned-compat".into(),
+        model: "pinned".into(),
+    };
     let cases = [
         (
             Step::ProfileProvider {
@@ -269,6 +275,7 @@ fn provider_priority_covers_profile_pinned_and_fallback_variants() {
             13,
         ),
         (Step::Pinned(pinned), 100),
+        (Step::Pinned(pinned_compat), 100),
     ];
     for (step, expected) in cases {
         assert_eq!(step_provider_priority(&app.cfg, &step), expected);
@@ -1282,7 +1289,7 @@ fn automatic_candidates_include_enabled_providers_and_quota_fallbacks() {
 }
 
 #[test]
-fn weighted_random_candidates_favor_lower_numeric_priority() {
+fn weighted_random_candidates_favor_lower_numeric_priority_without_model_count_bias() {
     let mut c = cfg();
     provider_mut(&mut c, "openai", BackendKind::Openai, "").priority = 1;
     provider_mut(
@@ -1292,16 +1299,39 @@ fn weighted_random_candidates_favor_lower_numeric_priority() {
         "https://api.cortecs.invalid/v1",
     )
     .priority = 100;
-    let candidates = vec![
-        Step::Provider {
-            name: "openai".into(),
-            model: "preferred".into(),
+    c.cloud = None;
+    let candidates = std::iter::once(Step::Provider {
+        name: "openai".into(),
+        model: "preferred".into(),
+    })
+    .chain((0..20).map(|index| Step::Provider {
+        name: "cortecs".into(),
+        model: format!("secondary-{index}"),
+    }))
+    .chain([
+        Step::Pinned(Target::Ollama {
+            tier: Tier::Local,
+            host: "http://127.0.0.1:11434".into(),
+            model: "pinned-local".into(),
+        }),
+        Step::Pinned(Target::Compat {
+            tier: Tier::Cloud,
+            quota_fallback: false,
+            provider: "pinned-compat".into(),
+            model: "pinned-compat-model".into(),
+        }),
+        Step::QuotaOpenaiFallback {
+            model: "openai-fallback".into(),
         },
-        Step::Provider {
-            name: "cortecs".into(),
-            model: "secondary".into(),
+        Step::QuotaFallback {
+            model: "quota-fallback".into(),
         },
-    ];
+        Step::ProfileProvider {
+            provider: ProfileProvider::Mistral,
+            model: "profile-model".into(),
+        },
+    ])
+    .collect::<Vec<_>>();
     let openai_first = (0..256)
         .filter(|_| {
             matches!(
@@ -1312,7 +1342,7 @@ fn weighted_random_candidates_favor_lower_numeric_priority() {
         .count();
     assert!(
         openai_first > 230,
-        "priority 1 was first only {openai_first}/256 times"
+        "provider priority should dominate model count; OpenAI was first only {openai_first}/256 times"
     );
 }
 
@@ -1332,8 +1362,19 @@ fn coverage_goals_use_the_configured_ordered_ladder_and_escalate_from_reports() 
     assert!(first.reason.contains("rung 1 of 2 (gpt-6-luna)"));
     assert_eq!(first.min_tier, None);
 
-    conv.messages
-        .push(Message::text(Role::Tool, "lines 99.00%"));
+    for _ in 0..4 {
+        conv.messages
+            .push(Message::text(Role::Tool, "lines 99.00%"));
+    }
+    assert_eq!(
+        tiers(
+            &app.chain_for("auto", &conv)
+                .expect("test setup failed")
+                .steps
+        ),
+        ["openai", "anthropic", "remote", "local"],
+        "rung 1 holds until attempts_per_rung short reports"
+    );
     conv.messages
         .push(Message::text(Role::Tool, "regions 98.00%"));
     let escalated = app.chain_for("auto", &conv).expect("test setup failed");
@@ -1396,7 +1437,7 @@ fn unconfigured_tiers_are_left_out() {
 
 #[test]
 fn provider_only_ollama_definition_routes_hosts_and_models() {
-    let mut config = Config::from_toml_str(CYCLE_EXAMPLE).expect("test setup failed");
+    let mut config = Config::from_toml_str(EXAMPLE).expect("test setup failed");
     let ollama = config
         .provider
         .definition
@@ -1628,14 +1669,16 @@ fn the_openai_fallback_works_without_gemini() {
 
 #[test]
 fn configured_cycle_order_rotates_across_each_model_and_wraps() {
-    let config = Config::from_toml_str(CYCLE_EXAMPLE).expect("cycle example parses");
+    let config = Config::from_toml_str(EXAMPLE).expect("cycle example parses");
     let app = App::new(config).expect("test setup failed");
     let conv = Conversation::default();
     let circle = [
-        ("openrouter", "openrouter/free"),
         ("ollama", "lfm3:latest"),
-        ("ollama", "nemotron-3.5-lightning:30b-a3b"),
-        ("ollama", "gemma4:26b"),
+        ("openrouter", "openrouter/free"),
+        ("gemini", "gemini-4-hydrogen"),
+        ("openai", "gpt-6-luna"),
+        ("anthropic", "claude-haiku-5-5"),
+        ("openrouter", "~z-ai/glm-flash-latest"),
         ("openrouter", "openai/gpt-6-luna"),
         ("openrouter", "anthropic/claude-haiku-5.5"),
         ("openrouter", "google/gemini-4-hydrogen"),
@@ -1657,6 +1700,7 @@ fn configured_cycle_order_rotates_across_each_model_and_wraps() {
                     ("ollama", models[0].as_str())
                 }
                 Step::OpenRouter { model } => ("openrouter", model.as_str()),
+                Step::Provider { name, model } => (name.as_str(), model.as_str()),
                 other => panic!("unexpected cycle step: {other:?}"),
             })
             .collect();
@@ -1673,7 +1717,7 @@ fn configured_cycle_order_rotates_across_each_model_and_wraps() {
 
 #[test]
 fn configured_cycle_order_is_provider_agnostic_and_preserved_after_loops() {
-    let mut config = Config::from_toml_str(CYCLE_EXAMPLE).expect("test setup failed");
+    let mut config = Config::from_toml_str(EXAMPLE).expect("test setup failed");
     provider_mut(&mut config, "ollama", BackendKind::Ollama, "").enabled = false;
     provider_mut(&mut config, "openai", BackendKind::Openai, "").enabled = true;
     provider_mut(&mut config, "anthropic", BackendKind::Anthropic, "").enabled = true;
@@ -1719,7 +1763,7 @@ fn configured_cycle_order_is_provider_agnostic_and_preserved_after_loops() {
 
 #[test]
 fn disabled_cycle_provider_aliases_are_skipped() {
-    let mut config = Config::from_toml_str(CYCLE_EXAMPLE).expect("test setup failed");
+    let mut config = Config::from_toml_str(EXAMPLE).expect("test setup failed");
     provider_mut(&mut config, "ollama", BackendKind::Ollama, "").enabled = false;
     provider_mut(&mut config, "openrouter", BackendKind::OpenaiCompat, "").enabled = false;
     let openai = provider_mut(&mut config, "openai", BackendKind::Openai, "");
@@ -1728,6 +1772,7 @@ fn disabled_cycle_provider_aliases_are_skipped() {
     let anthropic = provider_mut(&mut config, "anthropic", BackendKind::Anthropic, "");
     anthropic.enabled = true;
     anthropic.models = vec!["claude-haiku-5-5".into()];
+    anthropic.aliases.clear();
     anthropic
         .aliases
         .insert("haiku".into(), "claude-haiku-5-5".into());
@@ -1761,7 +1806,7 @@ fn disabled_cycle_provider_aliases_are_skipped() {
 
 #[test]
 fn disabled_cycle_selectors_can_fall_back_to_enabled_ollama() {
-    let mut config = Config::from_toml_str(CYCLE_EXAMPLE).expect("test setup failed");
+    let mut config = Config::from_toml_str(EXAMPLE).expect("test setup failed");
     provider_mut(&mut config, "openrouter", BackendKind::OpenaiCompat, "").enabled = false;
     config.global.cycling_models_order = ["openrouter.free".into()].into();
     config
@@ -1786,8 +1831,9 @@ fn disabled_cycle_selectors_can_fall_back_to_enabled_ollama() {
         models,
         [
             "lfm3:latest",
-            "nemotron-3.5-lightning:30b-a3b",
+            "nemotron-3.5-lightning:latest",
             "gemma4:26b",
+            "granite4.2:latest",
         ]
     );
 }
@@ -1795,7 +1841,7 @@ fn disabled_cycle_selectors_can_fall_back_to_enabled_ollama() {
 #[test]
 fn ollama_startup_preload_uses_active_cycle_models_not_the_full_allowlist() {
     let text = format!(
-        "{CYCLE_EXAMPLE}\n[[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"http://127.0.0.1:11434\"]\nmodels = [\"gemma4:26b\"]\n"
+        "{EXAMPLE}\n[[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"http://127.0.0.1:11434\"]\nmodels = [\"gemma4:26b\"]\n"
     );
     let mut config = Config::from_toml_str(&text).expect("test setup failed");
     let ollama = provider_mut(&mut config, "ollama", BackendKind::Ollama, "");
@@ -1817,7 +1863,7 @@ fn ollama_startup_preload_uses_active_cycle_models_not_the_full_allowlist() {
 
 #[test]
 fn interleaved_cycle_selectors_keep_model_order() {
-    let mut config = Config::from_toml_str(CYCLE_EXAMPLE).expect("test setup failed");
+    let mut config = Config::from_toml_str(EXAMPLE).expect("test setup failed");
     provider_mut(&mut config, "ollama", BackendKind::Ollama, "").enabled = false;
     provider_mut(&mut config, "openai", BackendKind::Openai, "").enabled = true;
     config.global.cycling_models_order = [
@@ -1926,7 +1972,7 @@ fn cycle_expands_and_rotates_discovered_ollama_models_after_catalog_warmup() {
 
 #[tokio::test]
 async fn an_unreachable_cycle_provider_skips_its_remaining_models() {
-    let mut config = Config::from_toml_str(CYCLE_EXAMPLE).expect("test setup failed");
+    let mut config = Config::from_toml_str(EXAMPLE).expect("test setup failed");
     let openrouter = provider_mut(
         &mut config,
         "openrouter",
@@ -2035,7 +2081,7 @@ async fn cycle_403_and_404_fall_through_to_the_next_model_and_provider() {
         "application/json",
         r#"{"error":{"message":"No endpoints found matching your data policy (ZDR)"}}"#.into(),
     )]);
-    let mut config = Config::from_toml_str(CYCLE_EXAMPLE).expect("test setup failed");
+    let mut config = Config::from_toml_str(EXAMPLE).expect("test setup failed");
     let zenmux = provider_mut(
         &mut config,
         "zenmux",
@@ -3011,6 +3057,21 @@ fn cycle_provider_keys_follow_configured_fallbacks_and_pinned_targets() {
             models: None
         }),
         "gateway.example/v1"
+    );
+    let mut pinned_ollama = cfg();
+    pinned_ollama
+        .provider
+        .definition
+        .retain(|provider| provider.name != "ollama");
+    let pinned_ollama_app = App::new(pinned_ollama).expect("test setup failed");
+    let pinned_ollama_step = Step::Pinned(Target::Ollama {
+        tier: Tier::Local,
+        host: "http://127.0.0.1:11434".into(),
+        model: "m".into(),
+    });
+    assert_eq!(
+        pinned_ollama_app.cycle_provider_key(&pinned_ollama_step),
+        "ollama@127.0.0.1:11434"
     );
     assert_eq!(
         app.cycle_provider_key(&Step::QuotaOpenaiFallback { model: "m".into() }),
@@ -4117,7 +4178,7 @@ fn tier_model_lists_reject_compat_targets_with_other_models() {
 
 #[tokio::test]
 async fn cycle_marks_remaining_models_skipped_for_a_provider_only_ollama_definition() {
-    let mut config = Config::from_toml_str(CYCLE_EXAMPLE).expect("test setup failed");
+    let mut config = Config::from_toml_str(EXAMPLE).expect("test setup failed");
     config
         .cache
         .as_mut()

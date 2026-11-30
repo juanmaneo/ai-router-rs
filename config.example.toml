@@ -2,9 +2,9 @@
 # (or pass --config). Providers are defined once; profile stages select a
 # provider and model directly. No routing tiers are needed for this setup.
 #
-# `auto` uses the OpenRouter model list in order and falls back after errors.
-# `cycle` rotates enabled providers and tries each provider's models in order;
-# see config.cycle.example.toml for an Ollama + OpenRouter example.
+# `auto` scores the request and tries configured candidates by provider priority,
+# falling back after errors.
+# `cycle` rotates enabled providers and tries each provider's models in order.
 # OpenAI and Anthropic are also configured directly for profile stages.
 
 [server]
@@ -13,7 +13,7 @@ listen = "127.0.0.1:8787"
 # auth_token = "change-me"
 # Which JSON field carries backend reasoning to the client:
 # "citation" (default) | "reasoning" | "none" (hide it)
-reasoning_field = "none"
+reasoning_field = "citation"
 
 [router]
 # Scoring weights that pick the minimum tier for an `auto` request, in-process
@@ -29,7 +29,7 @@ network_probe_ttl_seconds = 30
 sticky_ttl_seconds = 1800
 connect_timeout_seconds = 3
 # Allow enough time for slow cloud API first responses.
-first_event_timeout_seconds = 120
+first_event_timeout_seconds = 180
 # Refresh the persistent Ollama model snapshot in the background; 3600 = hourly,
 # 86400 = daily, and 0 = only at startup.
 ollama_catalog_refresh_seconds = 86400
@@ -38,19 +38,40 @@ ollama_startup_keep_alive = "30m"
 
 [router.timeout_estimator]
 enabled = true
-model = "openrouter.luna" # or openrouter.haiku
+model = "claude-haiku-5-5" # or anthropic.haiku
 # This is a fixed hard deadline for the estimator itself, not a value it predicts.
 timeout_seconds = 10
 min_stage_timeout_seconds = 15
-max_stage_timeout_seconds = 120
+max_stage_timeout_seconds = 180
+
+[global]
+deny_models = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-fable-5-2"]
+# Provider-qualified selectors set model order within providers. Duplicate entries
+# weight which provider starts successive requests; duplicates are removed per request.
+cycling_models_order = [
+    "ollama.lfm",
+    "openrouter.free",
+    "gemini.hydrogen",
+    "openai.luna",
+    "anthropic.haiku",
+    "openrouter.glm-flash",
+    "openrouter.luna",
+    "openrouter.haiku",
+    "openrouter.hydrogen",
+    "openrouter.le-chonk",
+    "openrouter.auto",
+]
+
 
 # Coverage-goal requests advance through the configured providers in order.
 # After this many below-100 coverage reports in tool output, advance one rung.
 [coverage]
-attempts_per_rung = 2
+attempts_per_rung = 5
+
 [[coverage.ladder]]
 provider = "openai"
 model = "gpt-6-luna"
+
 [[coverage.ladder]]
 provider = "anthropic"
 model = "claude-haiku-5-5"
@@ -60,10 +81,41 @@ model = "claude-haiku-5-5"
 # select providers directly.
 [[provider.definition]]
 name = "ollama"
-enabled = false
+enabled = true
 priority = 10
 backend = "ollama"
 hosts = ["http://127.0.0.1:11434"]
+aliases = { lfm = "lfm3:latest", nemotron = "nemotron-3.5-lightning:latest", gemma = "gemma4:26b", granite = "granite4.2:latest" }
+models = [
+  "lfm3:latest",
+  "nemotron-3.5-lightning:latest",
+  "gemma4:26b",
+  "granite4.2:latest",
+]
+keep_alive = "-1"
+num_ctx = 262144
+first_event_timeout_seconds = 180
+image_models = [
+  "gemma4:26b"
+]
+
+[[provider.definition]]
+name = "openrouter"
+enabled = true
+priority = 50
+backend = "openai_compat"
+api_key_env = "OPENROUTER_API_KEY"
+aliases = { luna = "openai/gpt-6-luna", haiku = "anthropic/claude-haiku-5.5", free = "openrouter/free", hydrogen = "google/gemini-4-hydrogen", le-chonk = "mistralai/mistral-large-4-0", glm-flash = "~z-ai/glm-flash-latest", auto = "openrouter/auto-code" }
+image_models = ["openai/gpt-6-luna", "anthropic/claude-haiku-5.5"]
+models = [
+    "openrouter/free",
+    "openai/gpt-6-luna",
+    "anthropic/claude-haiku-5.5",
+    "google/gemini-4-hydrogen",
+    "mistralai/mistral-large-4-0",
+    "~z-ai/glm-flash-latest",
+    "openrouter/auto-code",
+]
 
 [[provider.definition]]
 name = "openai"
@@ -87,70 +139,14 @@ aliases = { haiku = "claude-haiku-5-5", opus = "claude-opus-5-5", sonnet = "clau
 
 [[provider.definition]]
 name = "gemini"
-enabled = false
+enabled = true
 priority = 300
 backend = "gemini"
-# Add exact model IDs once configured.
-models = []
+api_key_env = "GEMINI_API_KEY"
+models = ["gemini-4-hydrogen"]
+image_models = ["gemini-4-hydrogen"]
+aliases = { hydrogen = "gemini-4-hydrogen" }
 
-[[provider.definition]]
-name = "mistral"
-enabled = false
-priority = 400
-backend = "mistral"
-api_key_env = "MISTRAL_API_KEY"
-models = ["mistral-code-latest"]
-
-# OpenAI-compatible providers need their own URL definition.
-[[provider.definition]]
-name = "nebius"
-enabled = false
-priority = 500
-backend = "openai_compat"
-base_url = "https://api.studio.nebius.com/v1/"
-api_key_env = "NEBIUS_API_KEY"
-models = ["<model-id-from-Nebius-catalog>"]
-
-[[provider.definition]]
-name = "cortecs"
-enabled = false
-priority = 600
-backend = "openai_compat"
-base_url = "https://api.cortecs.ai/v1"
-api_key_env = "CORTECS_API_KEY"
-
-[[provider.definition]]
-name = "zenmux"
-enabled = false
-priority = 700
-backend = "openai_compat"
-base_url = "https://zenmux.ai/api/v1"
-api_key_env = "ZENMUX_API_KEY"
-
-[[provider.definition]]
-name = "tensorx"
-enabled = false
-priority = 800
-backend = "openai_compat"
-base_url = "https://api.tensorx.ai/v1"
-api_key_env = "TENSORX_API_KEY"
-
-# OpenRouter supplies the automatic model list and fallbacks in this example.
-# Reorder or remove models to change what `auto` can select.
-[[provider.definition]]
-name = "openrouter"
-enabled = true
-priority = 900
-backend = "openai_compat"
-api_key_env = "OPENROUTER_API_KEY"
-aliases = { luna = "openai/gpt-6-luna", haiku = "anthropic/claude-haiku-5.5", free = "openrouter/free", glm = "~z-ai/glm-flash-latest" }
-image_models = ["openai/gpt-6-luna", "anthropic/claude-haiku-5.5"]
-models = [
-  "openai/gpt-6-luna",
-  "anthropic/claude-haiku-5.5",
-  "openrouter/free",
-  "~z-ai/glm-flash-latest",
-]
 
 # ------------------------------------------------------- profiles / pipelines
 # A profile maps a kind of request (language and/or task) to one stage, configured
@@ -159,8 +155,8 @@ models = [
 # be selected explicitly with `profile/<name>`.
 #
 # Selection: explicit id > task "docs" > language + task > normal routing.
-# Earlier stages are internal text steps; a stage failure fails the profile and
-# triggers the configured routing recovery.
+# Earlier stages are internal text steps; if the final stage is skipped, the last
+# successful stage's output is returned instead.
 # With tools in the request, the last stage must be tool-capable.
 #
 # input:    "request" | "previous" | "request+previous"
@@ -175,35 +171,60 @@ name = "code"
 tasks = ["codegen"]
 
   [[profiles.stages]]
-  name = "gpt6-luna-openai"
-  provider = "openai"
-  model = "gpt-6-luna"
+  name = "local-draft"
+  provider = "ollama"
+  model = "nemotron-3.5-lightning:latest"
   prompt = "refine"
   input = "request"
   timeout_seconds = 120
 
   [[profiles.stages]]
-  name = "haiku-final-review"
+  name = "cloud-draft"
+  provider = "gemini"
+  model = "gemini-4-hydrogen"
+  prompt = "refine"
+  input = "request+previous"
+  timeout_seconds = 120
+
+  [[profiles.stages]]
+  name = "local-code-part1"
+  provider = "ollama"
+  model = "granite4.2:latest"
+  prompt = "refine"
+  input = "request+previous"
+  timeout_seconds = 120
+
+  [[profiles.stages]]
+  name = "local-code-part2"
+  provider = "ollama"
+  model = "lfm3:latest"
+  prompt = "refine"
+  input = "request+previous"
+  timeout_seconds = 120
+
+  [[profiles.stages]]
+  name = "cloud-code"
+  provider = "openai"
+  model = "gpt-6-luna"
+  prompt = "refine"
+  input = "request+previous"
+  timeout_seconds = 120
+
+  [[profiles.stages]]
+  name = "local-review"
+  provider = "ollama"
+  model = "gemma4:26b"
+  prompt = "refine"
+  input = "request+previous"
+  timeout_seconds = 120
+
+  [[profiles.stages]]
+  name = "cloud-final-review"
   provider = "anthropic"
   model = "claude-haiku-5-5"
   prompt = "refine"
   input = "request+previous"
   timeout_seconds = 120
-
-# Single-stage profiles put stage settings directly on the profile.
-[[profiles]]
-name = "chat"
-tasks = ["chat"]
-provider = "anthropic"
-model = "claude-haiku-5-5"
-prompt = "passthrough"
-
-[[profiles]]
-name = "docs"
-tasks = ["docs"]
-provider = "anthropic"
-model = "claude-haiku-5-5"
-prompt = "passthrough"
 
 # --------------------------------------------------------------- cache
 # Prompt/response cache in front of every model call. Remove this section to
@@ -213,35 +234,3 @@ entries = 1024
 ttl_seconds = 86400
 max_value_bytes = 65536
 path = "~/.local/share/ai-router/cache" # "" = memory only
-
-# Override or add stage prompts. Placeholders: {request} {previous} {language}
-# [prompts]
-# cleanup = "Only fix formatting and naming. Do not change behavior.\n\n{previous}"
-
-# Explicit-only planning model. It returns a plan and receives no tools.
-[[profiles]]
-name = "plan"
-provider = "anthropic"
-model = "claude-opus-5-5"
-effort = "high"
-tools = false
-prompt = "plan"
-timeout_seconds = 120
-
-# Explicit-only tests and security audit with Mistral. Enable the provider above
-# and set MISTRAL_API_KEY before using this profile.
-[[profiles]]
-name = "audit"
-provider = "mistral"
-model = "mistral-code-latest"
-prompt = "passthrough"
-timeout_seconds = 120
-
-# Explicit-only escalation for a narrowly scoped unfinished implementation.
-[[profiles]]
-name = "sonnet-xhigh"
-provider = "anthropic"
-model = "claude-sonnet-5-5"
-effort = "xhigh"
-prompt = "passthrough"
-timeout_seconds = 120

@@ -27,6 +27,18 @@ name = "remote"
 backend = "ollama"
 hosts = ["http://127.0.0.1:11434"]
 models = ["glm-4.7-flash:latest"]
+[[profiles]]
+name = "chat"
+tasks = ["chat"]
+provider = "anthropic"
+model = "claude-haiku-5-5"
+prompt = "passthrough"
+[[profiles]]
+name = "docs"
+tasks = ["docs"]
+provider = "anthropic"
+model = "claude-haiku-5-5"
+prompt = "passthrough"
 "#
     );
     let mut config = Config::from_toml_str(&text).expect("test setup failed");
@@ -70,12 +82,20 @@ fn codegen_goes_to_the_code_pipeline() {
             .iter()
             .map(|stage| stage.model.as_str())
             .collect::<Vec<_>>(),
-        ["gpt-6-luna", "claude-haiku-5-5"]
+        [
+            "nemotron-3.5-lightning:latest",
+            "gemini-4-hydrogen",
+            "granite4.2:latest",
+            "lfm3:latest",
+            "gpt-6-luna",
+            "gemma4:26b",
+            "claude-haiku-5-5"
+        ]
     );
 
-    assert_eq!(code.stages[0].provider.as_deref(), Some("openai"));
+    assert_eq!(code.stages[0].provider.as_deref(), Some("ollama"));
     assert_eq!(code.stages[1].tier, None);
-    assert_eq!(code.stages[1].provider.as_deref(), Some("anthropic"));
+    assert_eq!(code.stages[1].provider.as_deref(), Some("gemini"));
     assert_eq!(code.stages[1].input, InputMode::RequestAndPrevious);
 }
 
@@ -449,7 +469,7 @@ fn a_provider_stage_goes_straight_to_that_provider() {
         .find(|p| p.name == "code")
         .expect("test setup failed");
     assert_eq!(
-        stage_steps(&code.stages[0]),
+        stage_steps(&code.stages[4]),
         [Step::ProfileProvider {
             provider: ai_router::config::ProfileProvider::Openai,
             model: "gpt-6-luna".into(),

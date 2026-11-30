@@ -92,6 +92,96 @@ tasks = ["codegen"]
 }
 
 #[tokio::test]
+async fn auto_stream_failure_falls_back_to_cycle() {
+    let stage_cloud = spawn_compat().await;
+    let auto_local = spawn_ollama(&["auto-model:latest"], &["auto-model:latest"]).await;
+    let stage_url = stage_cloud.url.clone();
+    let auto_url = auto_local.url.clone();
+    let toml = format!(
+        r#"
+[router]
+log_decisions = ""
+breaker_failures = 5
+first_event_timeout_seconds = 20
+
+[router.timeout_estimator]
+enabled = false
+
+[[provider.definition]]
+name = "stage-cloud"
+enabled = true
+backend = "openai_compat"
+base_url = "{}"
+api_key = "test-key"
+models = ["stage-model"]
+priority = 2
+
+[[provider.definition]]
+name = "ollama"
+enabled = true
+backend = "ollama"
+hosts = ["{}"]
+models = ["auto-model:latest"]
+priority = 3
+
+[global]
+cycling_models_order = ["ollama.auto-model:latest"]
+
+[[profiles]]
+name = "rust"
+languages = ["rust"]
+tasks = ["codegen"]
+
+  [[profiles.stages]]
+  name = "draft"
+  provider = "stage-cloud"
+  model = "stage-model"
+  prompt = "draft"
+"#,
+        stage_url, auto_url
+    );
+    let harness = start(&toml).await;
+    stage_cloud.set(|behavior| {
+        behavior
+            .model_errors
+            .insert("stage-model".into(), (500, "stage failed".into()));
+    });
+    auto_local.set(|behavior| {
+        behavior.model_stream_sequences.insert(
+            "auto-model:latest".into(),
+            vec![Some("auto stream broke".into()), None],
+        );
+    });
+
+    let response = harness.chat("auto", user(ASK), false).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(
+        response.json()["choices"][0]["message"]["content"],
+        "reply from auto-model:latest",
+        "cycle should retry the candidate whose auto stream failed: {}",
+        response.body
+    );
+    assert!(
+        response.body.contains("auto could not start")
+            && response.body.contains("auto stream broke"),
+        "the auto stream failure should be reported before the cycle answer: {}",
+        response.body
+    );
+    assert!(
+        response
+            .header("x-ai-router-reason")
+            .contains("cycle found ollama@"),
+        "cycle should find the candidate and restart auto: {}",
+        response.header("x-ai-router-reason")
+    );
+    assert_eq!(
+        auto_local.count("/api/chat"),
+        3,
+        "auto stream, cycle retry, and auto restart: {:?}",
+        auto_local.seen("/api/chat")
+    );
+}
+#[tokio::test]
 async fn auto_failure_falls_back_to_cycle_and_retries_the_matching_profile() {
     let local = spawn_ollama(&["draft-m:latest"], &["draft-m:latest"]).await;
     let toml = format!(

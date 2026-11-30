@@ -87,13 +87,9 @@ Declare aliases and optional model allowlists inside each `[[provider.definition
 
 Profiles in `config.example.toml`:
 
-- **Code:** OpenAI GPT-6 Luna followed by an Anthropic Haiku review for code-generation requests.
-- **Chat / Docs:** Anthropic Haiku for requests classified as chat or documentation.
-- **Plan:** select `profile/plan` explicitly. Anthropic Opus 5.5 at high effort produces a plan only and receives no tools; `auto` does not select it.
-- **Audit:** `profile/audit` is an explicit Mistral profile. Enable Mistral and configure `MISTRAL_API_KEY` before using it; its fallback uses the configured OpenRouter models.
-- **Sonnet escalation:** `profile/sonnet-xhigh` is an explicit Anthropic Sonnet 5.5 profile at xhigh effort, not an automatic fallback.
+- **Code:** a seven-stage `codegen` pipeline combining local Ollama (`nemotron-3.5-lightning:latest`, `granite4.2:latest`, `lfm3:latest`, `gemma4:26b`) and cloud (`gemini-4-hydrogen`, `gpt-6-luna`, `claude-haiku-5-5`) stages.
 
-`config.example.toml` enables OpenRouter, which needs `OPENROUTER_API_KEY`, and disables Ollama by default; `config.cycle.example.toml` enables Ollama as a cycle provider. Enable Ollama in the main example for LAN routing. When its `models` list is omitted, installed models are ranked by local size; the persistent catalog refreshes at `router.ollama_catalog_refresh_seconds` (daily by default), and the first eligible model is preloaded using `router.ollama_startup_keep_alive` (`30m` by default). A slow Ollama model times out after its provider's `first_event_timeout_seconds` (30s by default, capped by `router.first_event_timeout_seconds`); in cycle mode, remaining Ollama candidates are marked skipped after a provider timeout, and the rest of the model ring is still checked.
+`config.example.toml` enables Ollama, OpenRouter (`OPENROUTER_API_KEY`), OpenAI (`OPENAI_API_KEY`), Anthropic (`ANTHROPIC_API_KEY`), and Gemini (`GEMINI_API_KEY`) and configures `[global].cycling_models_order` across local and cloud selectors. When Ollama's `models` list is omitted, installed models are ranked by local size; the persistent catalog refreshes at `router.ollama_catalog_refresh_seconds` (daily by default), and the first eligible model is preloaded using `router.ollama_startup_keep_alive` (`30m` by default). A slow Ollama model times out after its provider's `first_event_timeout_seconds` (30s by default, capped by `router.first_event_timeout_seconds`); in cycle mode, remaining Ollama candidates are marked skipped after a provider timeout, and the rest of the model ring is still checked.
 
 Single-stage profiles put `provider`, `model`, and stage settings directly on `[[profiles]]`; multi-stage pipelines use `[[profiles.stages]]` and run in order, passing successful output forward. A stage's `provider` can name any `[[provider.definition]]`, including a custom provider or Ollama definition. Ollama stages use that definition's hosts, aliases, and settings, falling back to the local Ollama tier's hosts only when its provider hosts are omitted. Only the final stage streams to the client. Anthropic stages can set `effort`; use `tools = false` when a stage must not call tools.
 
@@ -105,7 +101,7 @@ Single-stage profiles put `provider`, `model`, and stage settings directly on `[
 
 ## Configuration and privacy
 
-Start with `config.example.toml`; `config.cycle.example.toml` demonstrates cycling between Ollama and cloud providers. Provider definitions configure backends, credentials, model allowlists, and aliases. Profiles select a provider and model; `[global].deny_models` and `[global].cycling_models_order` control model eligibility and cycle order.
+Start with `config.example.toml`, which demonstrates cycling between Ollama and cloud providers alongside profile stages. Provider definitions configure backends, credentials, model allowlists, and aliases. Profiles select a provider and model; `[global].deny_models` and `[global].cycling_models_order` control model eligibility and cycle order.
 
 - The router listens on `127.0.0.1:8787` by default. Set `[server].auth_token` before binding to a non-local interface; without it, requests are unauthenticated.
 - Keep upstream keys out of shared config. Keys resolve in this order: `api_key` in config, `keys.<ENV_NAME>` in `~/.ai-router-rs/apikeys.toml`, then the environment variable.

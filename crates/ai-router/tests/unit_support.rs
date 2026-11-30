@@ -48,6 +48,10 @@ pub struct Behavior {
     pub raw: Option<String>,
     /// Emits a valid answer event followed by an Ollama stream error event.
     pub stream_error_after_answer: Option<String>,
+    /// Per-model stream outcomes on successive requests: `Some(message)` answers then fails
+    /// mid-stream, `None` replies normally.
+    pub model_stream_sequences: HashMap<String, Vec<Option<String>>>,
+
     pub error_body: String,
     pub reply: Reply,
     pub thinking: Option<String>,
@@ -67,6 +71,8 @@ impl Default for Behavior {
             delay: None,
             raw: None,
             stream_error_after_answer: None,
+            model_stream_sequences: HashMap::new(),
+
             error_body: "{}".into(),
             reply: Reply::Echo,
             thinking: None,
@@ -130,6 +136,15 @@ fn model_error(s: &MockState, behavior: &Behavior, model: &str) -> Option<(u16, 
         return error;
     }
     behavior.model_errors.get(model).cloned()
+}
+
+fn model_stream_error(s: &MockState, behavior: &Behavior, model: &str) -> Option<String> {
+    let sequence = behavior.model_stream_sequences.get(model)?;
+    let mut calls = s.model_calls.lock().expect("test setup failed");
+    let index = calls.entry(format!("stream:{model}")).or_insert(0);
+    let outcome = sequence.get(*index).cloned().flatten();
+    *index += 1;
+    outcome
 }
 
 fn reply_text(b: &Behavior, model: &str) -> String {
@@ -223,7 +238,11 @@ async fn ollama_chat(State(s): State<Arc<MockState>>, Json(body): Json<Value>) -
         )
             .into_response();
     }
-    if let Some(message) = b.stream_error_after_answer.clone() {
+    let stream_error = body["model"]
+        .as_str()
+        .and_then(|model| model_stream_error(&s, &b, model))
+        .or_else(|| b.stream_error_after_answer.clone());
+    if let Some(message) = stream_error {
         let body = Body::from_stream(async_stream::stream! {
             let answer = json!({
                 "message": {"role": "assistant", "content": "partial"},

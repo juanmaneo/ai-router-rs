@@ -11,8 +11,7 @@ fn invalid_header_parser_falls_back_to_empty_header() {
 
 #[tokio::test]
 async fn cycle_chat_skips_remaining_models_after_provider_unavailable() {
-    let mut config = match Config::from_toml_str(include_str!("../../../config.cycle.example.toml"))
-    {
+    let mut config = match Config::from_toml_str(include_str!("../../../config.example.toml")) {
         Ok(config) => config,
         Err(error) => panic!("cycle example must parse: {error}"),
     };
@@ -84,10 +83,9 @@ async fn cycle_chat_skips_remaining_models_after_provider_unavailable() {
 
 #[tokio::test]
 async fn model_listing_includes_enabled_provider_aliases() {
-    let config = ai_router::config::Config::from_toml_str(include_str!(
-        "../../../config.cycle.example.toml"
-    ))
-    .expect("cycle example parses");
+    let config =
+        ai_router::config::Config::from_toml_str(include_str!("../../../config.example.toml"))
+            .expect("cycle example parses");
     let Json(response) = models(State(Arc::new(App::new(config).expect("app builds")))).await;
     let ids: Vec<&str> = response["data"]
         .as_array()
@@ -98,7 +96,7 @@ async fn model_listing_includes_enabled_provider_aliases() {
 
     assert!(ids.contains(&"openrouter.le-chonk"));
     assert!(ids.contains(&"openrouter.hydrogen"));
-    assert!(!ids.iter().any(|id| id.starts_with("openai.")));
+    assert!(ids.contains(&"openai.luna"));
 }
 
 #[test]
