@@ -72,11 +72,7 @@ fn codegen_goes_to_the_code_pipeline() {
             .collect::<Vec<_>>(),
         ["gpt-6-luna", "claude-haiku-5-5"]
     );
-    assert!(
-        code.stages
-            .iter()
-            .all(|stage| stage.on_error == OnError::Skip)
-    );
+
     assert_eq!(
         code.stages[0].provider,
         Some(ai_router::config::ProfileProvider::Openai)
@@ -382,47 +378,22 @@ fn only_the_last_stage_gets_tools_and_passthrough_keeps_the_conversation() {
 }
 
 #[test]
-fn fallback_tries_other_models_before_higher_tiers() {
+fn a_tier_stage_uses_only_its_configured_model() {
     let c = cfg();
     let mut stage = c.profiles[0].stages[0].clone();
     stage.provider = None;
     stage.tier = Some(Tier::Local);
     stage.model = "nemotron-3.5-lightning:latest".into();
-    assert_eq!(stage_steps(&stage, &c).len(), 1);
-    stage.on_error = OnError::Fallback;
-    let steps = stage_steps(&stage, &c);
-    assert_eq!(steps.len(), 3);
-    assert!(matches!(
-        &steps[0],
-        Step::Tier { models: Some(models), .. }
-            if models[0] == stage.model
-                && models.contains(&"local-secondary".to_owned())
-    ));
-
-    stage.tier = Some(Tier::Remote);
-    stage.model = "glm-4.7-flash:latest".into();
-    stage.provider = None;
-    let remote_steps = stage_steps(&stage, &c);
-    assert!(matches!(
-        remote_steps.as_slice(),
-        [
-            Step::Tier {
-                tier: Tier::Remote,
-                ..
-            },
-            Step::Tier {
-                tier: Tier::Local,
-                models: None
-            },
-            Step::Tier {
-                tier: Tier::Cloud,
-                models: None
-            },
-        ]
-    ));
+    assert_eq!(
+        stage_steps(&stage),
+        [Step::Tier {
+            tier: Tier::Local,
+            models: Some(vec!["nemotron-3.5-lightning:latest".into()]),
+        }]
+    );
 
     stage.tier = None;
-    assert!(stage_steps(&stage, &c).is_empty());
+    assert!(stage_steps(&stage).is_empty());
 }
 
 #[tokio::test]
@@ -452,7 +423,6 @@ async fn tools_and_completion_rewarm_handle_missing_stage_configuration() {
         num_ctx: None,
         keep_alive: None,
         timeout_seconds: 1,
-        on_error: OnError::default(),
         provider: None,
         guard: None,
     });
@@ -485,7 +455,7 @@ fn a_provider_stage_goes_straight_to_that_provider() {
         .find(|p| p.name == "code")
         .expect("test setup failed");
     assert_eq!(
-        stage_steps(&code.stages[0], &c),
+        stage_steps(&code.stages[0]),
         [Step::ProfileProvider {
             provider: ai_router::config::ProfileProvider::Openai,
             model: "gpt-6-luna".into(),
@@ -494,122 +464,25 @@ fn a_provider_stage_goes_straight_to_that_provider() {
 }
 
 #[test]
-fn provider_stage_fallback_tries_the_configured_quota_fallback() {
+fn provider_stages_use_only_their_configured_provider_and_model() {
     let c = cfg();
-    let mut stage = c.profiles[0].stages[0].clone();
-    stage.tier = Some(Tier::Cloud);
-    stage.provider = Some(ai_router::config::ProfileProvider::Openai);
-    stage.model = "gpt-6-luna".into();
-    stage.on_error = OnError::Fallback;
-    assert_eq!(
-        stage_steps(&stage, &c),
-        [
-            Step::ProfileProvider {
-                provider: ai_router::config::ProfileProvider::Openai,
-                model: "gpt-6-luna".into(),
-            },
-            Step::QuotaFallback {
-                model: c
-                    .cloud
-                    .as_ref()
-                    .expect("test setup failed")
-                    .quota_fallback
-                    .as_ref()
-                    .expect("test setup failed")
-                    .models[0]
-                    .clone(),
-            },
-        ]
-    );
-}
-
-#[test]
-fn mistral_provider_stage_falls_back_to_the_openrouter_models() {
-    let c = cfg();
-    let mut stage = c.profiles[0].stages[0].clone();
-    stage.tier = Some(Tier::Cloud);
-    stage.provider = Some(ai_router::config::ProfileProvider::Mistral);
-    stage.model = "mistral-code-latest".into();
-    stage.on_error = OnError::Fallback;
-
-    let mut with_or = c.clone();
-    let openrouter = with_or
-        .provider
-        .definition
-        .iter_mut()
-        .find(|definition| definition.name == "openrouter")
-        .expect("the example defines OpenRouter");
-    openrouter.enabled = true;
-    openrouter.models = vec!["openrouter/free".into(), "~z-ai/glm-flash-latest".into()];
-    assert_eq!(
-        stage_steps(&stage, &with_or),
-        [
-            Step::ProfileProvider {
-                provider: ai_router::config::ProfileProvider::Mistral,
-                model: "mistral-code-latest".into(),
-            },
-            Step::OpenRouter {
-                model: "openrouter/free".into(),
-            },
-            Step::OpenRouter {
-                model: "~z-ai/glm-flash-latest".into(),
-            },
-        ]
-    );
-
-    // Without an OpenRouter provider definition there is nothing to fall back to.
-    assert_eq!(
-        stage_steps(&stage, &c),
-        [Step::ProfileProvider {
-            provider: ai_router::config::ProfileProvider::Mistral,
-            model: "mistral-code-latest".into(),
-        }]
-    );
-}
-
-#[test]
-fn openai_provider_stage_without_a_quota_fallback_has_no_fallback_steps() {
-    let mut c = cfg();
-    c.cloud.as_mut().expect("test setup failed").quota_fallback = None;
-    let mut stage = c.profiles[0].stages[0].clone();
-    stage.tier = Some(Tier::Cloud);
-    stage.provider = Some(ai_router::config::ProfileProvider::Openai);
-    stage.on_error = OnError::Fallback;
-    assert_eq!(
-        stage_steps(&stage, &c),
-        [Step::ProfileProvider {
-            provider: ai_router::config::ProfileProvider::Openai,
-            model: stage.model.clone(),
-        }]
-    );
-}
-
-#[test]
-fn anthropic_provider_stage_falls_back_to_the_primary_cloud_tier() {
-    let c = cfg();
-    let mut stage = c.profiles[0].stages[0].clone();
-    stage.tier = Some(Tier::Cloud);
-    stage.provider = Some(ai_router::config::ProfileProvider::Anthropic);
-    stage.model = "claude-haiku-5-5".into();
-    stage.on_error = OnError::Fallback;
-    assert_eq!(
-        stage_steps(&stage, &c),
-        [
-            Step::ProfileProvider {
-                provider: ai_router::config::ProfileProvider::Anthropic,
-                model: "claude-haiku-5-5".into(),
-            },
-            Step::Tier {
-                tier: Tier::Cloud,
-                models: Some(
-                    c.tier(Tier::Cloud)
-                        .expect("test setup failed")
-                        .models
-                        .clone()
-                ),
-            },
-        ]
-    );
+    for provider in [
+        ai_router::config::ProfileProvider::Openai,
+        ai_router::config::ProfileProvider::Anthropic,
+        ai_router::config::ProfileProvider::Mistral,
+    ] {
+        let mut stage = c.profiles[0].stages[0].clone();
+        stage.tier = Some(Tier::Cloud);
+        stage.provider = Some(provider);
+        stage.model = "configured-model".into();
+        assert_eq!(
+            stage_steps(&stage),
+            [Step::ProfileProvider {
+                provider,
+                model: "configured-model".into(),
+            }]
+        );
+    }
 }
 
 #[test]

@@ -668,7 +668,6 @@ tasks = ["codegen"]
   model = "refine-m"
   prompt = "refine"
   input = "request+previous"
-  on_error = "skip"
 
   [[profiles.stages]]
   name = "optimize"
@@ -676,7 +675,6 @@ tasks = ["codegen"]
   model = "opt-m"
   prompt = "optimize"
   input = "previous"
-  on_error = "skip"
 "#;
 
 async fn pipeline_world(extra: &str) -> (Mock, Harness) {
@@ -715,9 +713,9 @@ fn per_model(pairs: &[(&str, &str)]) -> Reply {
 
 const ASK: &str = "Write a function in Rust that adds two numbers";
 
-/// Every stage that starts reports its time, whether it succeeds, is skipped, or fails.
+/// A stage failure reports its time and stops the profile before later stages.
 #[tokio::test]
-async fn every_pipeline_stage_reports_its_time_even_when_skipped() {
+async fn every_attempted_pipeline_stage_reports_its_time_when_the_profile_fails() {
     let (local, h) = pipeline_world(RUST_PIPELINE).await;
     local.set(|b| {
         b.reply = per_model(&[
@@ -730,11 +728,11 @@ async fn every_pipeline_stage_reports_its_time_even_when_skipped() {
     let r = h.chat("auto", user(ASK), true).await;
     assert_eq!(r.status, 200, "{}", r.body);
     let progress = r.sse_text("reasoning_content");
-    assert_eq!(progress.matches("▸ stage").count(), 3, "{progress}");
-    assert_eq!(progress.matches("done in").count(), 3, "{progress}");
-    assert!(progress.contains("skipped:"), "{progress}");
-    assert!(!progress.contains("Provider:"), "{progress}");
-    assert!(progress.contains("\n\n▸ stage 3/3"), "{progress}");
+    assert_eq!(progress.matches("▸ stage").count(), 2, "{progress}");
+    assert_eq!(progress.matches("done in").count(), 2, "{progress}");
+    assert!(progress.contains("profile rust failed"), "{progress}");
+    assert!(progress.contains("switching to auto"), "{progress}");
+    assert!(!progress.contains("stage 3/3"), "{progress}");
 }
 
 #[tokio::test]
@@ -838,7 +836,7 @@ async fn a_chat_question_about_rust_does_not_start_the_pipeline() {
 }
 
 #[tokio::test]
-async fn the_cleanup_guard_rejects_a_mangled_stage_and_the_chain_continues() {
+async fn a_cleanup_guard_failure_fails_the_profile_and_falls_back_to_auto() {
     let extra = r#"
 [[profiles]]
 name = "rust"
@@ -856,7 +854,6 @@ tasks = ["codegen"]
   prompt = "cleanup"
   input = "previous"
   guard = "code_preserving"
-  on_error = "skip"
   [[profiles.stages]]
   name = "optimize"
   tier = "local"
@@ -874,25 +871,15 @@ tasks = ["codegen"]
         ])
     });
     let r = h.chat("auto", user(ASK), true).await;
-    assert_eq!(r.sse_text("content"), "DONE");
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains("guard rejected the output"), "{}", r.body);
+    assert!(r.body.contains("switching to auto"), "{}", r.body);
     assert!(
-        r.sse_text("reasoning_content")
-            .contains("skipped: guard rejected"),
-        "{}",
-        r.sse_text("reasoning_content")
-    );
-    let sent = local.seen("/api/chat");
-    let last = sent.last().expect("test setup failed")["messages"]
-        .as_array()
-        .expect("test setup failed")
-        .last()
-        .expect("test setup failed")["content"]
-        .as_str()
-        .expect("test setup failed")
-        .to_owned();
-    assert!(
-        last.contains("fn add"),
-        "the optimize stage must receive the un-mangled draft: {last}"
+        local
+            .seen("/api/chat")
+            .iter()
+            .all(|call| call["model"] != "opt-m"),
+        "the profile must stop before its optimize stage"
     );
 }
 
@@ -1226,7 +1213,6 @@ name = "plan"
   provider = "openai"
   model = "gpt-6-luna"
   prompt = "plan"
-  on_error = "fallback"
 "#;
     let w = world(&format!("{JS_PROFILE}{COMPLETION}{plan_profile}")).await;
     let ids: Vec<String> = w.h.get("/v1/models").await.json()["data"]

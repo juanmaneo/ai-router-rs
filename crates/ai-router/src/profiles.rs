@@ -5,8 +5,7 @@
 use crate::backends::{BackendError, EventStream};
 use crate::classify;
 use crate::config::{
-    BackendKind, Config, Guard, InputMode, OnError, ProfileConfig, StageConfig, Task,
-    TimeoutEstimatorModel,
+    BackendKind, Config, Guard, InputMode, ProfileConfig, StageConfig, Task, TimeoutEstimatorModel,
 };
 use crate::ir::{Conversation, Message, Role};
 use crate::lang;
@@ -303,82 +302,21 @@ fn stage_conversation(
     c
 }
 
-/// A stage starts with its configured provider or legacy tier. With
-/// `on_error = "fallback"`, it may continue through configured provider alternatives;
-/// tier-only stages also try the remaining models and configured tiers.
-pub(crate) fn stage_steps(stage: &StageConfig, cfg: &Config) -> Vec<Step> {
+/// A stage starts with its configured provider or legacy tier.
+pub(crate) fn stage_steps(stage: &StageConfig) -> Vec<Step> {
     if let Some(provider) = stage.provider {
-        let mut steps = vec![Step::ProfileProvider {
+        return vec![Step::ProfileProvider {
             provider,
             model: stage.model.clone(),
         }];
-        if stage.on_error == OnError::Fallback {
-            if provider == crate::config::ProfileProvider::Openai
-                && let Some(fallback) = cfg.cloud.as_ref().and_then(|c| c.quota_fallback.as_ref())
-            {
-                steps.extend(
-                    fallback
-                        .models
-                        .iter()
-                        .cloned()
-                        .map(|model| Step::QuotaFallback { model }),
-                );
-            }
-            if provider == crate::config::ProfileProvider::Anthropic
-                && let Some(tier) = stage.tier.and_then(|tier| cfg.tier(tier))
-            {
-                steps.push(Step::Tier {
-                    tier: stage.tier.unwrap_or(Tier::Cloud),
-                    models: Some(tier.models.clone()),
-                });
-            }
-            if let Some(or) = cfg.openrouter() {
-                steps.extend(
-                    or.models
-                        .iter()
-                        .filter(|model| {
-                            !or.resolve_model(model)
-                                .is_some_and(|resolved| resolved == stage.model)
-                        })
-                        .cloned()
-                        .map(|model| Step::OpenRouter { model }),
-                );
-            }
-        }
-        return steps;
-    }
-    let mut models = vec![stage.model.clone()];
-    if stage.on_error == OnError::Fallback
-        && let Some(tier) = stage.tier.and_then(|tier| cfg.tier(tier))
-    {
-        models.extend(
-            tier.models
-                .iter()
-                .filter(|model| *model != &stage.model)
-                .cloned(),
-        );
     }
     let Some(tier) = stage.tier else {
         return vec![];
     };
-    let mut steps = vec![Step::Tier {
+    vec![Step::Tier {
         tier,
-        models: Some(models),
-    }];
-    if stage.on_error == OnError::Fallback && tier != Tier::Cloud {
-        let fallback_order = if tier == Tier::Local {
-            [Tier::Remote, Tier::Cloud]
-        } else {
-            [Tier::Local, Tier::Cloud]
-        };
-        for t in fallback_order {
-            steps.push(Step::Tier {
-                tier: t,
-                models: None,
-            });
-        }
-    }
-    steps
+        models: Some(vec![stage.model.clone()]),
+    }]
 }
 
 async fn collect_text(mut stream: EventStream, first: Event) -> Result<String, BackendError> {
@@ -540,7 +478,7 @@ async fn estimated_stage_timeout(app: &App, stage: &StageConfig, conv: &Conversa
 /// stage as normal content.
 pub(crate) fn matches_target(app: &App, profile: &ProfileConfig, target: &Target) -> bool {
     profile.stages.iter().any(|stage| {
-        stage_steps(stage, &app.cfg)
+        stage_steps(stage)
             .iter()
             .any(|step| app.step_matches_target(step, target))
     })
@@ -562,7 +500,6 @@ pub fn run(
         let n = profile.stages.len();
         let lang_name = language.unwrap_or("the language of the request");
         let mut previous = String::new();
-        let mut previous_target = None;
         for (i, stage) in profile.stages.iter().enumerate() {
             let last = i + 1 == n;
             let label = format!("stage {}/{n} {} ({})", i + 1, stage.name, stage.model);
@@ -590,7 +527,7 @@ pub fn run(
                 let deadline = tokio::time::Instant::now() + stage_timeout;
                 let attempt = tokio::time::timeout_at(
                     deadline,
-                    app.walk(stage_steps(stage, &app.cfg), &sconv, &opts),
+                    app.walk(stage_steps(stage), &sconv, &opts),
                 )
                 .await;
                 let started = match attempt {
@@ -626,14 +563,6 @@ pub fn run(
                             None => yield Ok(Event::Done(finish.unwrap_or(FinishReason::Stop))),
                         }
                     }
-                    Err(f) if stage.on_error == OnError::Skip && !previous.trim().is_empty() => {
-                        yield Ok(Event::Progress(done_line(begun)));
-                        lock(&sm).push(format!("{label}: unavailable; returning previous stage output ({f})"));
-                        *lock(&ft) = previous_target.take();
-                        yield Ok(Event::Progress("  unavailable; returning previous stage output\n".into()));
-                        yield Ok(Event::Text(std::mem::take(&mut previous)));
-                        yield Ok(Event::Done(FinishReason::Stop));
-                    }
                     Err(f) => {
                         yield Ok(Event::Progress(done_line(begun)));
                         yield Err(BackendError::Stream(format!("{label} failed: {f}")));
@@ -643,42 +572,32 @@ pub fn run(
             }
             // intermediate stage: run to completion, keep the text
             let attempt = tokio::time::timeout(stage_timeout, async {
-                let s = app.walk(stage_steps(stage, &app.cfg), &sconv, &opts).await.map_err(|f| BackendError::Stream(f.message()))?;
+                let s = app.walk(stage_steps(stage), &sconv, &opts).await.map_err(|f| BackendError::Stream(f.message()))?;
                 let who = s.who();
-                let target = s.target;
-                collect_text(s.rest, s.first).await.map(|t| (t, who, target))
+                collect_text(s.rest, s.first).await.map(|text| (text, who))
             })
             .await;
             let result = match attempt {
-                Ok(Ok((text, who, _))) if text.trim().is_empty() => Err(format!("{who} returned no text")),
-                Ok(Ok((text, who, target))) => match stage.guard.and_then(|g| guard_rejects(g, &previous, &text)) {
+                Ok(Ok((text, who))) if text.trim().is_empty() => Err(format!("{who} returned no text")),
+                Ok(Ok((text, who))) => match stage.guard.and_then(|g| guard_rejects(g, &previous, &text)) {
                     Some(why) if i > 0 => Err(format!("guard rejected the output: {why}")),
-                    _ => Ok((text, who, target)),
+                    _ => Ok((text, who)),
                 },
                 Ok(Err(e)) => Err(e.to_string()),
                 Err(_) => Err(format!("timed out after {}s", stage_timeout.as_secs())),
             };
             match result {
-                Ok((text, who, target)) => {
+                Ok((text, who)) => {
                     let note = format!("{label}: {who}, {}, {} chars", fmt_secs(begun.elapsed()), text.chars().count());
                     lock(&sm).push(note);
                     yield Ok(Event::Progress(done_line(begun)));
                     previous = text;
-                    previous_target = Some(target);
                 }
                 Err(why) => {
                     yield Ok(Event::Progress(done_line(begun)));
                     lock(&sm).push(format!("{label}: FAILED {why}"));
-                    match stage.on_error {
-                        OnError::Skip => {
-                            warn!("stage skipped: stage={} why={why}", stage.name);
-                            yield Ok(Event::Progress(format!("  skipped: {why}\n")));
-                        }
-                        _ => {
-                            yield Err(BackendError::Stream(format!("{label} failed: {why}")));
-                            break;
-                        }
-                    }
+                    yield Err(BackendError::Stream(format!("{label} failed: {why}")));
+                    break;
                 }
             }
         }

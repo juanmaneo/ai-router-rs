@@ -159,12 +159,11 @@ models = [
 # be selected explicitly with `profile/<name>`.
 #
 # Selection: explicit id > task "docs" > language + task > normal routing.
-# Earlier stages are internal text steps; if the final stage is skipped, the last
-# successful stage's output is returned instead.
+# Earlier stages are internal text steps; a stage failure fails the profile and
+# triggers the configured routing recovery.
 # With tools in the request, the last stage must be tool-capable.
 #
 # input:    "request" | "previous" | "request+previous"
-# on_error: "fail" | "skip" (pass previous output on) | "fallback" (try configured alternatives)
 # guard:    "code_preserving" rejects output that loses code fences, changes size
 #           by more than 2x or unbalances brackets (use it on small cleanup models)
 # prompt:   "passthrough" (forward conversation as is; first stage only), a
@@ -182,7 +181,6 @@ tasks = ["codegen"]
   prompt = "refine"
   input = "request"
   timeout_seconds = 120
-  on_error = "skip"
 
   [[profiles.stages]]
   name = "haiku-final-review"
@@ -191,7 +189,6 @@ tasks = ["codegen"]
   prompt = "refine"
   input = "request+previous"
   timeout_seconds = 120
-  on_error = "skip"
 
 # Single-stage profiles put stage settings directly on the profile.
 [[profiles]]
@@ -230,7 +227,6 @@ effort = "high"
 tools = false
 prompt = "plan"
 timeout_seconds = 120
-on_error = "fail"
 
 # Explicit-only tests and security audit with Mistral. Enable the provider above
 # and set MISTRAL_API_KEY before using this profile.
@@ -240,7 +236,6 @@ provider = "mistral"
 model = "mistral-code-latest"
 prompt = "passthrough"
 timeout_seconds = 120
-on_error = "fallback"
 
 # Explicit-only escalation for a narrowly scoped unfinished implementation.
 [[profiles]]
@@ -250,4 +245,3 @@ model = "claude-sonnet-5-5"
 effort = "xhigh"
 prompt = "passthrough"
 timeout_seconds = 120
-on_error = "fail"

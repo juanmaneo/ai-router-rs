@@ -580,14 +580,18 @@ fn unknown_prompt_and_first_stage_input_are_validated() {
         "[[profiles.stages]]\nname=\"a\"\ntier=\"local\"\nmodel=\"m\"\nprompt=\"nope\"\n",
     ));
     assert!(e.contains("unknown prompt"), "{e}");
-    let can_skip_first = profile(
+    let valid_first_stage =
+        profile("[[profiles.stages]]\nname=\"a\"\ntier=\"local\"\nmodel=\"m\"\n");
+    assert!(Config::from_toml_str(&valid_first_stage).is_ok());
+    let removed_on_error_setting = profile(
         "[[profiles.stages]]\nname=\"a\"\ntier=\"local\"\nmodel=\"m\"\non_error=\"skip\"\n",
     );
-    assert!(Config::from_toml_str(&can_skip_first).is_ok());
-    let cannot_skip_without_request = profile(
-        "[[profiles.stages]]\nname=\"a\"\ntier=\"local\"\nmodel=\"m\"\non_error=\"skip\"\ninput=\"previous\"\n",
+    let e = err(&removed_on_error_setting);
+    assert!(e.contains("unknown field `on_error`"), "{e}");
+    let cannot_use_previous_without_request = profile(
+        "[[profiles.stages]]\nname=\"a\"\ntier=\"local\"\nmodel=\"m\"\ninput=\"previous\"\n",
     );
-    let e = err(&cannot_skip_without_request);
+    let e = err(&cannot_use_previous_without_request);
     assert!(e.contains("first stage has no previous output"), "{e}");
 }
 

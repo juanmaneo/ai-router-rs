@@ -394,15 +394,6 @@ impl InputMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum OnError {
-    #[default]
-    Fail,
-    Skip,
-    Fallback,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProfileProvider {
@@ -566,8 +557,6 @@ pub struct StageConfig {
     pub keep_alive: Option<String>,
     #[serde(default = "d_stage_timeout")]
     pub timeout_seconds: u64,
-    #[serde(default)]
-    pub on_error: OnError,
     pub provider: Option<ProfileProvider>,
     pub guard: Option<Guard>,
 }
@@ -595,7 +584,6 @@ pub struct ProfileConfig {
     pub num_ctx: Option<u32>,
     pub keep_alive: Option<String>,
     pub timeout_seconds: Option<u64>,
-    pub on_error: Option<OnError>,
     pub provider: Option<ProfileProvider>,
     pub guard: Option<Guard>,
 }
@@ -612,7 +600,6 @@ impl ProfileConfig {
             || self.num_ctx.is_some()
             || self.keep_alive.is_some()
             || self.timeout_seconds.is_some()
-            || self.on_error.is_some()
             || self.provider.is_some()
             || self.guard.is_some()
     }
@@ -892,7 +879,6 @@ impl Config {
                     .timeout_seconds
                     .take()
                     .unwrap_or_else(d_stage_timeout),
-                on_error: profile.on_error.take().unwrap_or_default(),
                 provider: profile.provider.take(),
                 guard: profile.guard.take(),
             });

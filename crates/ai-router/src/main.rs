@@ -213,7 +213,6 @@ mod tests {
             num_ctx: None,
             keep_alive: None,
             timeout_seconds: 1,
-            on_error: config::OnError::default(),
             provider: None,
             guard: None,
         };
