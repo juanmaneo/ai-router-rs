@@ -48,6 +48,42 @@ models = ["glm-4.7-flash:latest"]
     c
 }
 
+#[test]
+fn display_backend_labels_include_the_endpoint_scheme() {
+    let mut config = cfg();
+    provider_mut(
+        &mut config,
+        "custom-http",
+        BackendKind::OpenaiCompat,
+        "http://127.0.0.1:8080/v1",
+    );
+    let app = App::new(config).expect("test setup failed");
+    let definition = app
+        .cfg
+        .provider("custom-http")
+        .expect("provider definition is present");
+    let (target, _) = app.provider_target(definition, "model".into());
+
+    assert_eq!(
+        app.display_backend_label(&target),
+        "http://127.0.0.1:8080/v1"
+    );
+
+    let ollama = Target::Ollama {
+        tier: Tier::Local,
+        host: "127.0.0.1:11434".into(),
+        model: "model".into(),
+    };
+    assert_eq!(
+        app.display_backend_label(&ollama),
+        "ollama@http://127.0.0.1:11434"
+    );
+    assert_eq!(
+        with_http_scheme("https://api.example.com/v1", "http"),
+        "https://api.example.com/v1"
+    );
+}
+
 /// Find or create a `[[provider.definition]]` entry, for tests that flip
 /// enable switches, priorities or whitelists.
 fn provider_mut<'a>(

@@ -541,8 +541,9 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         failed: false,
     };
 
-    let (stream, backend, tier, reason, profile_name, model_name): (
+    let (stream, backend, attribution_backend, tier, reason, profile_name, model_name): (
         EventStream,
+        String,
         String,
         String,
         String,
@@ -571,6 +572,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         (
             stream,
             backend,
+            String::new(),
             "profile".into(),
             sel.reason,
             Some(name),
@@ -658,7 +660,8 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
                     }
                 };
                 let mut writer = ChunkWriter::new(started.target.model(), stream_app.cfg.server.reasoning_field);
-                writer.set_provider(&started.target.backend_label());
+                let attribution_backend = stream_app.display_backend_label(&started.target);
+                writer.set_provider(&attribution_backend);
                 *target_cell
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(started.target);
@@ -710,8 +713,9 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         if started.cached {
             reason = format!("{reason}; cache hit");
         }
-        let (backend, tier, model) = (
+        let (backend, attribution_backend, tier, model) = (
             started.target.backend_label(),
+            app.display_backend_label(&started.target),
             started.target.tier_label().to_owned(),
             started.target.model().to_owned(),
         );
@@ -724,6 +728,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         (
             tap(events, mk_fin(None, reason.clone(), min_tier, target_cell)),
             backend,
+            attribution_backend,
             tier,
             reason,
             None,
@@ -733,7 +738,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
 
     let mut writer = ChunkWriter::new(&model_name, app.cfg.server.reasoning_field);
     if profile_name.is_none() {
-        writer.set_provider(&backend);
+        writer.set_provider(&attribution_backend);
     }
     let mut response = if req.stream {
         let sse = async_stream::stream! {

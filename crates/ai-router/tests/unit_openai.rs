@@ -433,6 +433,17 @@ fn edge_shapes_of_tool_calls_and_images_render_as_expected() {
 }
 
 #[test]
+fn attribution_keeps_the_provider_url_scheme() {
+    let mut writer = ChunkWriter::new("model", ReasoningField::Reasoning);
+    writer.set_provider("https://api.anthropic.com/v1");
+
+    assert_eq!(
+        writer.attribution().as_deref(),
+        Some("Provider: https://api.anthropic.com/v1\nModel: model\n\n")
+    );
+}
+
+#[test]
 fn attribution_and_reasoning_edge_cases_are_handled_once() {
     let mut no_provider = ChunkWriter::new("m", ReasoningField::Reasoning);
     assert!(no_provider.take_attribution().is_none());

@@ -119,6 +119,22 @@ pub(crate) fn strip_scheme(url: &str) -> &str {
         .trim_end_matches('/')
 }
 
+fn endpoint_scheme(url: &str) -> &'static str {
+    match url.split_once("://") {
+        Some((scheme, _)) if scheme.eq_ignore_ascii_case("http") => "http",
+        _ => "https",
+    }
+}
+
+fn with_http_scheme(url: &str, default_scheme: &str) -> String {
+    if let Some((scheme, rest)) = url.split_once("://")
+        && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+    {
+        return format!("{}://{rest}", scheme.to_ascii_lowercase());
+    }
+    format!("{default_scheme}://{}", strip_scheme(url))
+}
+
 /// The chain for one request and why it was chosen.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Decision {
@@ -2002,6 +2018,32 @@ impl App {
                     quota_fallback_endpoint(fallback),
                     provider_label(fallback.backend, fallback.dialect, &fallback.base_url),
                 ))
+            }
+        }
+    }
+
+    pub(crate) fn display_backend_label(&self, target: &Target) -> String {
+        match target {
+            Target::Ollama { host, .. } => {
+                format!("ollama@{}", with_http_scheme(host, "http"))
+            }
+            Target::Compat { provider, .. } => {
+                if provider.is_empty()
+                    || matches!(
+                        provider.as_str(),
+                        "anthropic" | "gemini" | "mistral" | "openai"
+                    )
+                {
+                    return provider.clone();
+                }
+                let Some(endpoint) = self.endpoint_for_target(target) else {
+                    return with_http_scheme(provider, "https");
+                };
+                if provider == strip_scheme(endpoint.base_url.as_ref()) {
+                    with_http_scheme(provider, endpoint_scheme(endpoint.base_url.as_ref()))
+                } else {
+                    provider.clone()
+                }
             }
         }
     }
