@@ -35,8 +35,19 @@ const ASK: &str = "Write a function in Rust that adds two numbers";
 
 struct World {
     local: Mock,
+    remote: Mock,
     cloud: Mock,
+    gem: Mock,
     h: Harness,
+}
+
+impl World {
+    fn chat_calls(&self) -> usize {
+        self.local.count("/api/chat")
+            + self.remote.count("/api/chat")
+            + self.cloud.count("/v1/chat/completions")
+            + self.gem.count("/v1/chat/completions")
+    }
 }
 
 async fn world(extra: &str) -> World {
@@ -55,7 +66,13 @@ async fn world(extra: &str) -> World {
         &format!("{COMPLETION}{PIPELINE}{extra}"),
     ))
     .await;
-    World { local, cloud, h }
+    World {
+        local,
+        remote,
+        cloud,
+        gem,
+        h,
+    }
 }
 
 fn fim(suffix: &str) -> Value {
@@ -120,23 +137,19 @@ async fn a_repeated_chat_is_replayed_with_its_reasoning_whatever_the_sampling() 
     let ask = |stream: bool| {
         w.h.post(
             "/v1/chat/completions",
-            json!({"model": "auto", "messages": user("hi"), "stream": stream, "temperature": 0.7}),
+            json!({"model": format!("local/{QWEN}"), "messages": user("hi"), "stream": stream, "temperature": 0.7}),
         )
     };
     let first = ask(true).await;
     let second = ask(true).await;
-    assert_eq!(w.local.count("/api/chat"), 1);
+    assert_eq!(w.chat_calls(), 1);
     assert_eq!(second.sse_text("content"), first.sse_text("content"));
     let citation = second.sse_text("reasoning_content");
     assert!(citation.contains(" ("), "{citation}");
     assert!(!citation.contains("pondering"));
     // Streaming headers are flushed before the router can inspect the cache or
     // choose a backend; the single backend call above confirms this was a cache hit.
-    assert!(
-        second
-            .header("x-ai-router-reason")
-            .contains("auto: scorer: local")
-    );
+    assert!(second.header("x-ai-router-reason").contains("local"));
     assert_eq!(second.header("x-ai-router-backend"), "routing");
     assert_eq!(second.header("x-ai-router-tier"), "pending");
 
@@ -146,11 +159,11 @@ async fn a_repeated_chat_is_replayed_with_its_reasoning_whatever_the_sampling() 
         third.json()["choices"][0]["message"]["content"],
         format!("reply from {QWEN}")
     );
-    assert_eq!(w.local.count("/api/chat"), 1);
+    assert_eq!(w.chat_calls(), 1);
 
     // other sampling is another call
-    w.h.chat("auto", user("hi"), false).await;
-    assert_eq!(w.local.count("/api/chat"), 2);
+    w.h.chat(&format!("local/{QWEN}"), user("hi"), false).await;
+    assert_eq!(w.chat_calls(), 2);
 }
 
 #[tokio::test]
@@ -166,14 +179,14 @@ async fn every_stage_of_a_pipeline_goes_through_the_cache() {
 #[tokio::test]
 async fn a_cached_answer_is_served_while_its_backend_is_down() {
     let w = world(CACHE).await;
-    w.h.chat("auto", user("hi"), false).await;
+    w.h.chat(&format!("local/{QWEN}"), user("hi"), false).await;
     // another question fails and opens the local breaker (one failure in the tests)
     w.local.set(|b| b.status = Some(500));
-    w.h.chat("local/qwen3.6:35b-a3b", user("other"), false)
+    w.h.chat(&format!("local/{QWEN}"), user("other"), false)
         .await;
     let calls = w.local.count("/api/chat");
 
-    let r = w.h.chat("auto", user("hi"), false).await;
+    let r = w.h.chat(&format!("local/{QWEN}"), user("hi"), false).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(
         r.json()["choices"][0]["message"]["content"],
@@ -234,7 +247,7 @@ async fn a_replayed_tool_call_gets_a_fresh_id() {
     let ask = || {
         w.h.post(
             "/v1/chat/completions",
-            json!({"model": "auto", "messages": user("list"), "tools": tools()}),
+            json!({"model": format!("local/{QWEN}"), "messages": user("list"), "tools": tools()}),
         )
     };
     let first = ask().await.json();
@@ -254,16 +267,18 @@ async fn broken_and_empty_answers_are_not_cached() {
                 .into(),
         )
     });
-    w.h.chat("auto", user("hi"), true).await;
-    w.h.chat("auto", user("hi"), true).await;
+    w.h.chat(&format!("local/{QWEN}"), user("hi"), true).await;
+    w.h.chat(&format!("local/{QWEN}"), user("hi"), true).await;
     assert_eq!(w.local.count("/api/chat"), 2);
 
     w.local.set(|b| {
         b.raw = None;
         b.reply = Reply::Text(String::new());
     });
-    w.h.chat("auto", user("hello"), true).await;
-    w.h.chat("auto", user("hello"), true).await;
+    w.h.chat(&format!("local/{QWEN}"), user("hello"), true)
+        .await;
+    w.h.chat(&format!("local/{QWEN}"), user("hello"), true)
+        .await;
     assert_eq!(w.local.count("/api/chat"), 4);
 }
 
@@ -272,8 +287,8 @@ async fn without_a_cache_section_nothing_is_cached() {
     let w = world("").await;
     w.h.post("/v1/completions", fim("}")).await;
     w.h.post("/v1/completions", fim("}")).await;
-    w.h.chat("auto", user("hi"), false).await;
-    w.h.chat("auto", user("hi"), false).await;
+    w.h.chat(&format!("local/{QWEN}"), user("hi"), false).await;
+    w.h.chat(&format!("local/{QWEN}"), user("hi"), false).await;
     assert_eq!(generated(&w.local), 2);
     assert_eq!(w.local.count("/api/chat"), 2);
     assert_eq!(

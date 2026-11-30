@@ -756,6 +756,76 @@ async fn run_profile_fallback(
     let cycle = run_mode_attempt(Arc::clone(&app), "cycle", &auto_conv, &opts, finalizers).await;
     match cycle {
         Ok(cycle) => {
+            let cycle_model = cycle
+                .collected
+                .target
+                .as_ref()
+                .map(|target| format!("{} {}", target.backend_label(), target.model()))
+                .unwrap_or_else(|| "unknown model".into());
+            match run_mode_attempt(Arc::clone(&app), "auto", &auto_conv, &opts, finalizers).await {
+                Ok(auto_retry) if auto_retry.collected.error.is_none() => {
+                    if auto_retry
+                        .collected
+                        .target
+                        .as_ref()
+                        .is_some_and(|target| profiles::matches_target(&app, &profile, target))
+                    {
+                        let retry = run_profile_attempt(
+                            Arc::clone(&app),
+                            &profile,
+                            language,
+                            conv.clone(),
+                            params.clone(),
+                            format!(
+                                "{}; retried after auto restarted following cycle success",
+                                profile_reason
+                            ),
+                            finalizers,
+                        )
+                        .await;
+                        if retry.error.is_none() {
+                            return Ok(profile_outcome(
+                                &profile,
+                                history,
+                                retry,
+                                format!(
+                                    "{}; recovered after auto restarted following cycle success",
+                                    profile_reason
+                                ),
+                            ));
+                        }
+                        let retry_failure = attempt_error(&retry);
+                        history.extend(keep_progress(retry.events));
+                        history.push(progress_message(format!(
+                            "profile retry failed ({retry_failure}); retaining the restarted auto response"
+                        )));
+                    }
+                    return Ok(mode_outcome(
+                        history,
+                        auto_retry,
+                        format!(
+                            "profile and auto failed; cycle found {cycle_model}; restarted auto"
+                        ),
+                    ));
+                }
+                Ok(auto_retry) => {
+                    let retry_failure = auto_retry
+                        .collected
+                        .error
+                        .as_ref()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| "auto retry failed".into());
+                    history.extend(keep_progress(auto_retry.collected.events));
+                    history.push(progress_message(format!(
+                        "auto restart failed ({retry_failure}); retaining cycle response from {cycle_model}"
+                    )));
+                }
+                Err(error) => history.push(progress_message(format!(
+                    "auto restart failed ({}); retaining cycle response from {cycle_model}",
+                    error.message
+                ))),
+            }
+
             if cycle
                 .collected
                 .target
@@ -1097,6 +1167,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         let stream_min_tier = min_tier;
         let stream_cycle_mode = cycle_mode;
         let stream_retry_on_output_limit = retry_on_output_limit;
+        let stream_auto_mode = fallback_model.to_owned();
         let stream_target_cell = Arc::clone(&target_cell);
         let stream_finalizers = finalizers;
         let mut response = Sse::new(async_stream::stream! {
@@ -1104,7 +1175,9 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
             let started = match if stream_cycle_mode {
                 stream_app.walk_cycle(steps, &stream_conv, &stream_opts).await
             } else if stream_retry_on_output_limit {
-                stream_app.walk_auto(steps, &stream_conv, &stream_opts).await
+                stream_app
+                    .walk_auto_with_cycle(&stream_auto_mode, steps, &stream_conv, &stream_opts)
+                    .await
             } else {
                 stream_app.walk(steps, &stream_conv, &stream_opts).await
             } {
@@ -1164,7 +1237,8 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     let started = if cycle_mode {
         app.walk_cycle(steps, &conv, &opts).await
     } else if retry_on_output_limit {
-        app.walk_auto(steps, &conv, &opts).await
+        app.walk_auto_with_cycle(fallback_model, steps, &conv, &opts)
+            .await
     } else {
         app.walk(steps, &conv, &opts).await
     }

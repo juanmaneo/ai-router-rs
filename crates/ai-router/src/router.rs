@@ -27,6 +27,7 @@ use crate::render;
 use crate::sync::lock;
 use crate::{debug, info};
 use futures_util::StreamExt;
+use rand::RngExt;
 use router_shared::Tier;
 use router_shared::scorer::Scorer;
 use serde_json::Value;
@@ -178,9 +179,8 @@ pub enum Restrict {
     CloudFirst,
 }
 
-/// Builds the `auto` chain from the scorer's minimum internal tier. Cloud provider
-/// candidates and configured tiers are ordered by provider priority; lower tiers
-/// follow as degradation candidates.
+/// Builds an auto chain by taking a priority-weighted random permutation of each
+/// eligible tier group. Lower tiers remain degradation candidates.
 pub fn auto_chain(cfg: &Config, min: Tier, restrict: Restrict) -> Vec<Step> {
     let configured = |t: Tier| {
         cfg.tier(t)
@@ -239,8 +239,10 @@ pub fn auto_chain(cfg: &Config, min: Tier, restrict: Restrict) -> Vec<Step> {
             if min == Tier::Remote && configured(Tier::Local) {
                 candidates.push(tier(Tier::Local));
             }
-            sort_by_provider_priority(cfg, &mut candidates);
-            steps.extend(candidates);
+            steps.extend(weighted_shuffle_steps(
+                cfg,
+                individualize_tier_models(candidates),
+            ));
         }
         Restrict::CloudFirst | Restrict::None => {
             let min = if restrict == Restrict::CloudFirst {
@@ -272,7 +274,7 @@ pub fn auto_chain(cfg: &Config, min: Tier, restrict: Restrict) -> Vec<Step> {
                             .iter()
                             .filter(|d| {
                                 d.enabled
-                                    && d.backend == BackendKind::OpenaiCompat
+                                    && d.backend != BackendKind::Ollama
                                     && d.name != "openrouter"
                                     && !d.models.is_empty()
                             })
@@ -325,19 +327,84 @@ pub fn auto_chain(cfg: &Config, min: Tier, restrict: Restrict) -> Vec<Step> {
                     degraded.push(tier(t));
                 }
             }
-            sort_by_provider_priority(cfg, &mut preferred);
-            sort_by_provider_priority(cfg, &mut quota_fallbacks);
-            sort_by_provider_priority(cfg, &mut degraded);
-            steps.extend(preferred);
-            steps.extend(quota_fallbacks);
-            steps.extend(degraded);
+            preferred.extend(degraded);
+            steps.extend(weighted_shuffle_steps(
+                cfg,
+                individualize_tier_models(preferred),
+            ));
+            steps.extend(weighted_shuffle_steps(cfg, quota_fallbacks));
         }
     }
     steps
 }
 
-fn sort_by_provider_priority(cfg: &Config, steps: &mut [Step]) {
-    steps.sort_by_key(|step| step_provider_priority(cfg, step));
+fn individualize_tier_models(steps: Vec<Step>) -> Vec<Step> {
+    steps
+        .into_iter()
+        .flat_map(|step| match step {
+            Step::Tier {
+                tier,
+                models: Some(models),
+            } => models
+                .into_iter()
+                .map(|model| Step::Tier {
+                    tier,
+                    models: Some(vec![model]),
+                })
+                .collect(),
+            step => vec![step],
+        })
+        .collect()
+}
+
+fn weighted_shuffle_steps(cfg: &Config, steps: Vec<Step>) -> Vec<Step> {
+    let mut source = rand::rng();
+    let mut splitmix_state = source.random::<u64>();
+    let mut borrow = 0u64;
+    let mut remaining: Vec<(Step, f64)> = steps
+        .into_iter()
+        .map(|step| {
+            let priority = step_provider_priority(cfg, &step).max(1);
+            (step, 1.0 / f64::from(priority))
+        })
+        .collect();
+    let mut shuffled = Vec::with_capacity(remaining.len());
+
+    while !remaining.is_empty() {
+        let total_weight: f64 = remaining.iter().map(|(_, weight)| weight).sum();
+        let mixed = knuth_m_random(&mut source, &mut splitmix_state, &mut borrow);
+        let unit = (mixed >> 11) as f64 / ((1u64 << 53) as f64);
+        let mut selected_weight = unit * total_weight;
+        let selected = remaining
+            .iter()
+            .position(|(_, weight)| {
+                if selected_weight < *weight {
+                    true
+                } else {
+                    selected_weight -= *weight;
+                    false
+                }
+            })
+            .unwrap_or(remaining.len() - 1);
+        shuffled.push(remaining.swap_remove(selected).0);
+    }
+    shuffled
+}
+
+/// Combines ChaCha output from the OS-seeded thread RNG with an independent
+/// SplitMix64 stream using Knuth's subtract-with-borrow M recurrence.
+fn knuth_m_random(source: &mut impl rand::Rng, splitmix_state: &mut u64, borrow: &mut u64) -> u64 {
+    let first = source.random::<u64>();
+    *splitmix_state = splitmix_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut second = *splitmix_state;
+    second = (second ^ (second >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    second = (second ^ (second >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    second ^= second >> 31;
+
+    let (difference, first_borrow) = first.overflowing_sub(second);
+    let (mixed, second_borrow) = difference.overflowing_sub(*borrow);
+    *borrow = u64::from(first_borrow || second_borrow);
+    mixed
 }
 
 fn step_provider_priority(cfg: &Config, step: &Step) -> u32 {
@@ -921,6 +988,60 @@ impl App {
             .await
     }
 
+    pub(crate) async fn walk_auto_with_cycle(
+        &self,
+        mode: &str,
+        steps: Vec<Step>,
+        conv: &Conversation,
+        opts: &CallOpts,
+    ) -> Result<Started, RouteFailure> {
+        match self.walk_auto(steps, conv, opts).await {
+            Ok(started) => Ok(started),
+            Err(auto_failure) => {
+                let auto_summary = auto_failure.message();
+                let auto_last_error = auto_failure.last_error;
+                let cycle_decision = match self.chain_for("cycle", conv) {
+                    Ok(decision) => decision,
+                    Err(message) => {
+                        return Err(RouteFailure {
+                            attempts: vec![format!("auto failed ({auto_summary})"), message],
+                            last_error: auto_last_error,
+                            cycle_exhausted: false,
+                        });
+                    }
+                };
+                let mut cycle = match self.walk_cycle(cycle_decision.steps, conv, opts).await {
+                    Ok(started) => started,
+                    Err(mut failure) => {
+                        failure
+                            .attempts
+                            .insert(0, format!("auto exhausted all models ({auto_summary})"));
+                        if failure.last_error.is_none() {
+                            failure.last_error = auto_last_error;
+                        }
+                        return Err(failure);
+                    }
+                };
+
+                let cycle_model =
+                    format!("{} {}", cycle.target.backend_label(), cycle.target.model());
+                cycle.skipped.push(format!(
+                    "auto exhausted all models ({auto_summary}); cycle found {cycle_model}; restarting {mode}"
+                ));
+                if let Ok(retry_decision) = self.chain_for(mode, conv)
+                    && let Ok(mut retry) = self.walk_auto(retry_decision.steps, conv, opts).await
+                {
+                    retry.skipped.extend(cycle.skipped);
+                    return Ok(retry);
+                }
+                cycle.skipped.push(format!(
+                    "{mode} retry failed; retaining cycle response from {cycle_model}"
+                ));
+                Ok(cycle)
+            }
+        }
+    }
+
     async fn walk_with_provider_skip(
         &self,
         steps: Vec<Step>,
@@ -1168,26 +1289,33 @@ impl App {
                             cached: response.cached,
                         };
                         if skip_unavailable_provider || retry_on_output_limit {
-                            let output_limited = matches!(
-                                &started.first,
-                                Event::Done(crate::openai::FinishReason::Length)
-                            );
-                            let first = started.first;
-                            let rest = started.rest.collect::<Vec<_>>().await;
-                            let output_limited = output_limited
-                                || rest.iter().any(|event| {
-                                    matches!(
-                                        event,
-                                        Ok(Event::Done(crate::openai::FinishReason::Length))
-                                    )
-                                });
-                            if output_limited {
+                            let mut events = vec![started.first];
+                            let mut stream_failure = None;
+                            while let Some(event) = started.rest.next().await {
+                                match event {
+                                    Ok(event) => events.push(event),
+                                    Err(error) => {
+                                        stream_failure = Some(error);
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(error) = stream_failure {
+                                attempts.push(format!("{label}: {error}"));
+                                last_error = Some(error);
+                                continue;
+                            }
+                            if events.iter().any(|event| {
+                                matches!(event, Event::Done(crate::openai::FinishReason::Length))
+                            }) {
                                 attempts
                                     .push(format!("{label}: response reached its output limit"));
                                 continue;
                             }
-                            started.first = first;
-                            started.rest = Box::pin(futures_util::stream::iter(rest));
+                            started.first = events.remove(0);
+                            started.rest = Box::pin(futures_util::stream::iter(
+                                events.into_iter().map(Ok::<_, BackendError>),
+                            ));
                         }
                         started.skipped = attempts;
                         return Ok(started);

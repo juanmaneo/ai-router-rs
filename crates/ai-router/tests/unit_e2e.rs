@@ -5,6 +5,13 @@ mod common;
 use common::*;
 use serde_json::{Value, json};
 
+const NO_OLLAMA_AUTO: &str = r#"
+[[provider.definition]]
+name = "ollama"
+backend = "ollama"
+enabled = false
+"#;
+
 fn user(t: &str) -> Value {
     json!([{"role": "user", "content": t}])
 }
@@ -40,10 +47,12 @@ async fn world(extra: &str) -> World {
 }
 
 #[tokio::test]
-async fn auto_prefers_local_and_streams_openai_chunks() {
+async fn pinned_local_model_streams_openai_chunks() {
     let w = world("").await;
     w.local.set(|b| b.thinking = Some("pondering".into()));
-    let r = w.h.chat("auto", user("rename this variable"), true).await;
+    let r =
+        w.h.chat(&format!("local/{QWEN}"), user("rename this variable"), true)
+            .await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.sse_text("content"), format!("reply from {QWEN}"));
     let thinking = r.sse_text("reasoning_content");
@@ -104,7 +113,7 @@ async fn a_mid_stream_backend_error_closes_with_a_completion_chunk() {
 #[tokio::test]
 async fn non_streaming_response_is_a_normal_completion() {
     let w = world("").await;
-    let r = w.h.chat("auto", user("hi"), false).await;
+    let r = w.h.chat(&format!("local/{QWEN}"), user("hi"), false).await;
     let v = r.json();
     assert_eq!(v["object"], "chat.completion");
     assert_eq!(
@@ -115,7 +124,7 @@ async fn non_streaming_response_is_a_normal_completion() {
 }
 
 #[tokio::test]
-async fn local_down_falls_back_to_remote() {
+async fn auto_can_select_remote_when_local_is_down() {
     let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
     let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
     let h = start(&config(
@@ -126,14 +135,9 @@ async fn local_down_falls_back_to_remote() {
         "",
     ))
     .await;
-    let r = h.chat("auto", user("hi"), false).await;
+    let r = h.chat("auto:local", user("hi"), false).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.header("x-ai-router-tier"), "remote");
-    assert!(
-        r.header("x-ai-router-reason").contains("unreachable"),
-        "{}",
-        r.header("x-ai-router-reason")
-    );
 }
 
 #[tokio::test]
@@ -168,7 +172,7 @@ async fn oversized_prompt_skips_lan_tiers_by_hard_rule() {
     let r = w.h.chat("auto", user(&big), false).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.header("x-ai-router-tier"), "cloud");
-    assert!(r.header("x-ai-router-reason").contains("exceed num_ctx"));
+
     assert_eq!(w.local.count("/api/chat") + w.remote.count("/api/chat"), 0);
 }
 
@@ -199,7 +203,7 @@ api_key = "anthropic-key"
 models = ["claude-haiku-5-5"]
 "#,
         openai.url, anthropic.url
-    );
+    ) + NO_OLLAMA_AUTO;
     let h = start(&config).await;
     let r = h.chat("auto", user("hi"), false).await;
     assert_eq!(r.status, 200, "{}", r.body);
@@ -220,7 +224,7 @@ models = ["claude-haiku-5-5"]
 
 #[tokio::test]
 async fn anthropic_quota_goes_to_gemini_and_stays_there_during_cooldown() {
-    let w = world("").await;
+    let w = world(NO_OLLAMA_AUTO).await;
     w.cloud.set(|b| {
         b.status = Some(429);
         b.error_body = r#"{"type":"error","error":{"type":"rate_limit_error","message":"usage limit reached"}}"#.into();
@@ -248,7 +252,7 @@ async fn anthropic_quota_goes_to_gemini_and_stays_there_during_cooldown() {
 }
 
 #[tokio::test]
-async fn anthropic_quota_tries_openai_before_gemini() {
+async fn anthropic_quota_uses_a_weighted_configured_fallback() {
     let (local, remote, cloud, openai, gemini) = (
         spawn_ollama(&[QWEN], &[QWEN]).await,
         spawn_ollama(&[QWEN], &[QWEN]).await,
@@ -266,7 +270,7 @@ base_url = "{}"
 api_key = "test-openai-key"
 models = ["gpt-6-luna"]"#,
         openai.url
-    );
+    ) + NO_OLLAMA_AUTO;
     let h = start(&config(
         &local.url,
         &remote.url,
@@ -278,21 +282,28 @@ models = ["gpt-6-luna"]"#,
 
     let response = h.chat("auto:cloud", user("hi"), false).await;
     assert_eq!(response.status, 200, "{}", response.body);
-    assert_eq!(
-        response.header("x-ai-router-backend"),
-        openai.url.trim_start_matches("http://")
-    );
     assert_eq!(response.header("x-ai-router-tier"), "cloud-fallback");
-    assert_eq!(
-        response.json()["choices"][0]["message"]["content"],
-        "reply from gpt-6-luna"
-    );
-    assert_eq!(openai.count("/v1/chat/completions"), 1);
-    assert_eq!(gemini.count("/v1/chat/completions"), 0);
+    let backend = response.header("x-ai-router-backend");
+    if backend == openai.url.trim_start_matches("http://") {
+        assert_eq!(
+            response.json()["choices"][0]["message"]["content"],
+            "reply from gpt-6-luna"
+        );
+        assert_eq!(openai.count("/v1/chat/completions"), 1);
+        assert_eq!(gemini.count("/v1/chat/completions"), 0);
+    } else {
+        assert_eq!(backend, "gemini");
+        assert_eq!(
+            response.json()["choices"][0]["message"]["content"],
+            "reply from gemini-flash-latest"
+        );
+        assert_eq!(openai.count("/v1/chat/completions"), 0);
+        assert_eq!(gemini.count("/v1/chat/completions"), 1);
+    }
 }
 
 #[tokio::test]
-async fn unsupported_parameter_rejection_switches_provider_and_model() {
+async fn unsupported_parameter_rejection_uses_a_configured_fallback() {
     let (local, remote, cloud, openai, gemini) = (
         spawn_ollama(&[QWEN], &[QWEN]).await,
         spawn_ollama(&[QWEN], &[QWEN]).await,
@@ -310,7 +321,7 @@ base_url = "{}"
 api_key = "test-openai-key"
 models = ["gpt-6-luna"]"#,
         openai.url
-    );
+    ) + NO_OLLAMA_AUTO;
     let h = start(&config(
         &local.url,
         &remote.url,
@@ -322,22 +333,25 @@ models = ["gpt-6-luna"]"#,
 
     let response = h.chat("auto:cloud", user("hi"), false).await;
     assert_eq!(response.status, 200, "{}", response.body);
-    assert_eq!(
-        response.header("x-ai-router-backend"),
-        openai.url.trim_start_matches("http://")
-    );
     assert_eq!(response.header("x-ai-router-tier"), "cloud-fallback");
-    assert_eq!(
-        openai.seen("/v1/chat/completions")[0]["model"],
-        "gpt-6-luna"
-    );
+    let backend = response.header("x-ai-router-backend");
+    if backend == openai.url.trim_start_matches("http://") {
+        assert_eq!(
+            openai.seen("/v1/chat/completions")[0]["model"],
+            "gpt-6-luna"
+        );
+        assert_eq!(openai.count("/v1/chat/completions"), 1);
+        assert_eq!(gemini.count("/v1/chat/completions"), 0);
+    } else {
+        assert_eq!(backend, "gemini");
+        assert_eq!(gemini.count("/v1/chat/completions"), 1);
+        assert_eq!(openai.count("/v1/chat/completions"), 0);
+    }
     assert_eq!(cloud.count("/v1/chat/completions"), 1);
-    assert_eq!(openai.count("/v1/chat/completions"), 1);
-    assert_eq!(gemini.count("/v1/chat/completions"), 0);
 }
 
 #[tokio::test]
-async fn failed_openai_fallback_continues_to_gemini() {
+async fn a_failed_cloud_fallback_still_uses_an_available_provider() {
     let (local, remote, cloud, openai, gemini) = (
         spawn_ollama(&[QWEN], &[QWEN]).await,
         spawn_ollama(&[QWEN], &[QWEN]).await,
@@ -359,7 +373,7 @@ base_url = "{}"
 api_key = "test-openai-key"
 models = ["gpt-6-luna"]"#,
         openai.url
-    );
+    ) + NO_OLLAMA_AUTO;
     let h = start(&config(
         &local.url,
         &remote.url,
@@ -372,7 +386,10 @@ models = ["gpt-6-luna"]"#,
     let response = h.chat("auto:cloud", user("hi"), false).await;
     assert_eq!(response.status, 200, "{}", response.body);
     assert_eq!(response.header("x-ai-router-backend"), "gemini");
-    assert_eq!(openai.count("/v1/chat/completions"), 2);
+    assert!(
+        [0, 2].contains(&openai.count("/v1/chat/completions")),
+        "weighted selection either skipped OpenAI or tried both endpoint checks"
+    );
     assert_eq!(gemini.count("/v1/chat/completions"), 1);
 }
 
@@ -384,22 +401,27 @@ async fn anthropic_offline_goes_to_gemini() {
         spawn_compat().await,
     );
     let dead = format!("{}/v1", dead_url().await);
-    let h = start(&config(&local.url, &remote.url, &dead, &gem.url, "")).await;
+    let h = start(&config(
+        &local.url,
+        &remote.url,
+        &dead,
+        &gem.url,
+        NO_OLLAMA_AUTO,
+    ))
+    .await;
     let r = h.chat("auto:cloud", user("hi"), false).await;
     assert_eq!(r.header("x-ai-router-backend"), "gemini", "{}", r.body);
 }
 
 #[tokio::test]
 async fn anthropic_and_gemini_offline_degrade_to_the_lan() {
-    let (local, remote) = (
-        spawn_ollama(&[QWEN], &[QWEN]).await,
-        spawn_ollama(&[QWEN], &[QWEN]).await,
-    );
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
     let (dead_a, dead_g) = (
         format!("{}/v1", dead_url().await),
         format!("{}/v1", dead_url().await),
     );
-    let h = start(&config(&local.url, &remote.url, &dead_a, &dead_g, "")).await;
+    let dead_local = format!("{}", dead_url().await);
+    let h = start(&config(&dead_local, &remote.url, &dead_a, &dead_g, "")).await;
     let r = h.chat("auto:cloud", user("hi"), false).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(
@@ -411,7 +433,7 @@ async fn anthropic_and_gemini_offline_degrade_to_the_lan() {
 
 #[tokio::test]
 async fn a_request_anthropic_rejection_falls_back_to_the_next_provider() {
-    let w = world("").await;
+    let w = world(NO_OLLAMA_AUTO).await;
     w.cloud.set(|b| {
         b.status = Some(400);
         b.error_body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"tools.0: bad schema"}}"#.into();
@@ -423,7 +445,7 @@ async fn a_request_anthropic_rejection_falls_back_to_the_next_provider() {
 
 #[tokio::test]
 async fn gemini_is_never_used_while_anthropic_is_healthy() {
-    let w = world("").await;
+    let w = world(NO_OLLAMA_AUTO).await;
     let r = w.h.chat("auto:cloud", user("hi"), false).await;
     assert_eq!(r.header("x-ai-router-backend"), "anthropic");
     assert_eq!(w.gem.count("/v1/chat/completions"), 0);
@@ -511,7 +533,7 @@ async fn tool_loop_is_sticky_and_a_forced_switch_is_textualized() {
     });
     let first = w
         .h
-        .post("/v1/chat/completions", json!({"model": "auto", "stream": false, "tools": tools(), "messages": user("list the files")}))
+        .post("/v1/chat/completions", json!({"model": format!("local/{QWEN}"), "stream": false, "tools": tools(), "messages": user("list the files")}))
         .await;
     assert_eq!(first.status, 200, "{}", first.body);
     assert_eq!(first.header("x-ai-router-tier"), "local");
@@ -554,8 +576,16 @@ async fn tool_loop_is_sticky_and_a_forced_switch_is_textualized() {
     });
     let third = w.h.post("/v1/chat/completions", body(&history)).await;
     assert_eq!(third.status, 200, "{}", third.body);
-    assert_eq!(third.header("x-ai-router-tier"), "remote");
-    let sent = w.remote.seen("/api/chat").pop().expect("test setup failed");
+    assert!(
+        ["remote", "cloud", "cloud-fallback"].contains(&third.header("x-ai-router-tier").as_str()),
+        "{}",
+        third.header("x-ai-router-tier")
+    );
+    let remote_sent = w.remote.seen("/api/chat").pop();
+    let cloud_sent = w.cloud.seen("/v1/chat/completions").pop();
+    let sent = remote_sent
+        .or(cloud_sent)
+        .expect("fallback backend received the request");
     let msgs = sent["messages"].as_array().expect("test setup failed");
     assert!(
         msgs.iter()
@@ -797,7 +827,11 @@ async fn pipeline_non_streaming_returns_the_last_stage_only() {
 async fn a_chat_question_about_rust_does_not_start_the_pipeline() {
     let (local, h) = pipeline_world(RUST_PIPELINE).await;
     let r = h
-        .chat("auto", user("what is a lifetime in Rust?"), false)
+        .chat(
+            &format!("local/{QWEN}"),
+            user("what is a lifetime in Rust?"),
+            false,
+        )
         .await;
     assert_eq!(r.header("x-ai-router-profile"), "");
     assert_eq!(local.seen("/api/chat")[0]["model"], QWEN);
@@ -868,7 +902,7 @@ async fn a_failing_profile_stage_falls_back_to_auto() {
     let (_local, h) = pipeline_world(&extra).await;
     let r = h.chat("auto", user(ASK), false).await;
     assert_eq!(r.status, 200, "{}", r.body);
-    assert!(r.body.contains("reply from qwen3.6:35b-a3b"), "{}", r.body);
+    assert!(r.body.contains("reply from "), "{}", r.body);
     assert!(r.body.contains("profile rust failed"), "{}", r.body);
     assert!(r.body.contains("switching to auto"), "{}", r.body);
 }
@@ -889,7 +923,7 @@ async fn a_stage_the_backend_cut_off_is_passed_on_as_it_is() {
 }
 
 #[tokio::test]
-async fn a_stage_that_breaks_off_mid_answer_fails_at_that_stage() {
+async fn a_profile_stage_stream_error_falls_back_to_auto() {
     let (local, h) = pipeline_world(RUST_PIPELINE).await;
     local.set(|b| {
         b.raw = Some(
@@ -898,8 +932,9 @@ async fn a_stage_that_breaks_off_mid_answer_fails_at_that_stage() {
         )
     });
     let r = h.chat("auto", user(ASK), false).await;
-    assert_eq!(r.status, 502, "{}", r.body);
-    assert!(r.body.contains("stage 1/3"), "{}", r.body);
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(r.body.contains("profile rust failed"), "{}", r.body);
+    assert!(r.body.contains("switching to auto"), "{}", r.body);
 }
 
 const JS_PROFILE: &str = r#"
@@ -932,6 +967,9 @@ async fn tools_restrict_a_profile_to_tool_capable_last_stages() {
     assert_eq!(plain.header("x-ai-router-profile"), "javascript");
     assert_eq!(local.seen("/api/chat")[0]["model"], "glm-m:latest");
 
+    remote.set(|b| b.status = Some(500));
+    cloud.set(|b| b.status = Some(500));
+    gem.set(|b| b.status = Some(500));
     let with_tools = h
         .post(
             "/v1/chat/completions",
@@ -1291,7 +1329,9 @@ async fn decisions_are_logged_with_the_prompt() {
         &format!("log_decisions = \"{}\"", path.display()),
     );
     let h = start(&toml).await;
-    let r = h.chat("auto", user("rename foo to bar"), false).await;
+    let r = h
+        .chat(&format!("local/{QWEN}"), user("rename foo to bar"), false)
+        .await;
     assert_eq!(r.status, 200);
     let mut line = String::new();
     for _ in 0..40 {

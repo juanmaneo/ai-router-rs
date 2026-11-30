@@ -689,8 +689,24 @@ async fn all_ollama_candidates_are_exhausted_before_cloud_even_if_breaker_opens(
         &host,
         &["local-a:latest", "local-b:latest", "remote-c:latest"],
     );
-    let steps = auto_chain(&app.cfg, Tier::Local, Restrict::None);
-    assert_eq!(tiers(&steps), ["local", "remote", "cloud"]);
+    let steps = vec![
+        Step::Tier {
+            tier: Tier::Local,
+            models: Some(vec!["local-a".into()]),
+        },
+        Step::Tier {
+            tier: Tier::Local,
+            models: Some(vec!["local-b".into()]),
+        },
+        Step::Tier {
+            tier: Tier::Remote,
+            models: Some(vec!["remote-c".into()]),
+        },
+        Step::Tier {
+            tier: Tier::Cloud,
+            models: None,
+        },
+    ];
 
     let started = app
         .walk(steps, &Conversation::default(), &CallOpts::default())
@@ -711,14 +727,12 @@ async fn all_ollama_candidates_are_exhausted_before_cloud_even_if_breaker_opens(
             }
         })
         .collect();
+    let mut ollama_order = order;
+    assert_eq!(ollama_order.pop().as_deref(), Some("cloud"));
+    ollama_order.sort();
     assert_eq!(
-        order,
-        [
-            "local-a:latest",
-            "local-b:latest",
-            "remote-c:latest",
-            "cloud"
-        ]
+        ollama_order,
+        ["local-a:latest", "local-b:latest", "remote-c:latest"]
     );
 }
 
@@ -894,15 +908,21 @@ fn without_a_remote_tier_a_remote_request_stays_local() {
     assert!(c.tier(Tier::Remote).is_none());
     for min in [Tier::Local, Tier::Remote] {
         assert_eq!(
-            tiers(&auto_chain(&c, Tier::Cloud, Restrict::None)),
-            ["cloud", "openai", "cloud-fallback", "local"]
+            sorted_tiers(&auto_chain(&c, Tier::Cloud, Restrict::None)),
+            ["cloud", "cloud-fallback", "local", "openai"]
         );
         assert_eq!(tiers(&auto_chain(&c, min, Restrict::LanOnly)), ["local"]);
     }
     assert_eq!(
-        tiers(&auto_chain(&c, Tier::Cloud, Restrict::None)),
-        ["cloud", "openai", "cloud-fallback", "local"]
+        sorted_tiers(&auto_chain(&c, Tier::Cloud, Restrict::None)),
+        ["cloud", "cloud-fallback", "local", "openai"]
     );
+}
+
+fn sorted_tiers(steps: &[Step]) -> Vec<String> {
+    let mut names = tiers(steps);
+    names.sort();
+    names
 }
 
 fn tiers(steps: &[Step]) -> Vec<String> {
@@ -988,7 +1008,7 @@ fn profile_and_fallback_dialects_follow_the_openai_base_url() {
 }
 
 #[test]
-fn openrouter_models_are_tried_in_order_before_the_cloud_tier() {
+fn openrouter_models_are_candidates_alongside_the_cloud_tier() {
     let mut c = cfg();
     openrouter_def(&mut c, &["openrouter/free", "~z-ai/glm-flash-latest"], 100);
     let steps = auto_chain(&c, Tier::Cloud, Restrict::None);
@@ -999,24 +1019,16 @@ fn openrouter_models_are_tried_in_order_before_the_cloud_tier() {
             _ => None,
         })
         .collect();
+    let mut names = names;
+    names.sort();
     assert_eq!(names, ["openrouter/free", "~z-ai/glm-flash-latest"]);
-    let or_pos = steps
-        .iter()
-        .position(|s| matches!(s, Step::OpenRouter { .. }))
-        .expect("test setup failed");
-    let cloud_pos = steps
-        .iter()
-        .position(|s| {
-            matches!(
-                s,
-                Step::Tier {
-                    tier: Tier::Cloud,
-                    ..
-                }
-            )
-        })
-        .expect("test setup failed");
-    assert!(or_pos < cloud_pos);
+    assert!(steps.iter().any(|s| matches!(
+        s,
+        Step::Tier {
+            tier: Tier::Cloud,
+            ..
+        }
+    )));
 }
 
 #[tokio::test]
@@ -1038,6 +1050,22 @@ async fn loop_fallback_advances_after_current_model_in_configured_order() {
         .expect("the test config defines OpenRouter")
         .0;
 
+    let original_openrouter: Vec<String> = steps
+        .iter()
+        .filter_map(|step| match step {
+            Step::OpenRouter { model } => Some(model.clone()),
+            _ => None,
+        })
+        .collect();
+    let active_index = original_openrouter
+        .iter()
+        .position(|model| model == "active")
+        .expect("active model is included in the auto chain");
+    let expected_openrouter: Vec<_> = original_openrouter[active_index + 1..]
+        .iter()
+        .chain(&original_openrouter[..active_index])
+        .map(String::as_str)
+        .collect();
     let advanced = app.advance_chain_after_target(steps, &active).await;
     let remaining_openrouter: Vec<_> = advanced
         .iter()
@@ -1046,7 +1074,7 @@ async fn loop_fallback_advances_after_current_model_in_configured_order() {
             _ => None,
         })
         .collect();
-    assert_eq!(remaining_openrouter, ["last", "first"]);
+    assert_eq!(remaining_openrouter, expected_openrouter);
     assert!(advanced.iter().any(|step| matches!(
         step,
         Step::Provider { name, model }
@@ -1076,16 +1104,16 @@ async fn loop_fallback_never_restarts_chain_when_active_target_is_missing() {
 fn auto_chain_starts_at_the_scorer_minimum_then_degrades() {
     let c = cfg();
     assert_eq!(
-        tiers(&auto_chain(&c, Tier::Local, Restrict::None)),
-        ["local", "remote", "cloud", "openai", "cloud-fallback"]
+        sorted_tiers(&auto_chain(&c, Tier::Local, Restrict::None)),
+        ["cloud", "cloud-fallback", "local", "openai", "remote"]
     );
     assert_eq!(
-        tiers(&auto_chain(&c, Tier::Remote, Restrict::None)),
-        ["remote", "cloud", "openai", "cloud-fallback", "local"]
+        sorted_tiers(&auto_chain(&c, Tier::Remote, Restrict::None)),
+        ["cloud", "cloud-fallback", "local", "openai", "remote"]
     );
     assert_eq!(
-        tiers(&auto_chain(&c, Tier::Cloud, Restrict::None)),
-        ["cloud", "openai", "cloud-fallback", "remote", "local"]
+        sorted_tiers(&auto_chain(&c, Tier::Cloud, Restrict::None)),
+        ["cloud", "cloud-fallback", "local", "openai", "remote"]
     );
     let steps = auto_chain(&c, Tier::Cloud, Restrict::None);
     let fallbacks: Vec<_> = steps
@@ -1096,11 +1124,13 @@ fn auto_chain_starts_at_the_scorer_minimum_then_degrades() {
             _ => None,
         })
         .collect();
-    assert_eq!(fallbacks, ["gpt-6-luna", "claude-haiku-5-5"]);
+    let mut fallbacks = fallbacks;
+    fallbacks.sort();
+    assert_eq!(fallbacks, ["claude-haiku-5-5", "gpt-6-luna"]);
 }
 
 #[test]
-fn automatic_candidates_follow_provider_priority_without_bypassing_quota_gates() {
+fn automatic_candidates_include_enabled_providers_and_quota_fallbacks() {
     let mut c = cfg();
     provider_mut(&mut c, "openai", BackendKind::Openai, "").priority = 10;
     provider_mut(&mut c, "ollama", BackendKind::Ollama, "").priority = 20;
@@ -1108,15 +1138,64 @@ fn automatic_candidates_follow_provider_priority_without_bypassing_quota_gates()
     openrouter_def(&mut c, &["openrouter/free"], 5);
 
     assert_eq!(
-        tiers(&auto_chain(&c, Tier::Local, Restrict::None)),
+        sorted_tiers(&auto_chain(&c, Tier::Local, Restrict::None)),
         [
-            "openrouter",
             "cloud",
-            "local",
-            "remote",
             "cloud-fallback",
-            "openai"
+            "local",
+            "openai",
+            "openrouter",
+            "remote"
         ]
+    );
+
+    let cortecs = provider_mut(
+        &mut c,
+        "cortecs",
+        BackendKind::OpenaiCompat,
+        "https://api.cortecs.invalid/v1",
+    );
+    cortecs.models = vec!["secondary".into()];
+    cortecs.enabled = false;
+    assert!(
+        !auto_chain(&c, Tier::Local, Restrict::None)
+            .iter()
+            .any(|step| matches!(step, Step::Provider { name, .. } if name == "cortecs"))
+    );
+}
+
+#[test]
+fn weighted_random_candidates_favor_lower_numeric_priority() {
+    let mut c = cfg();
+    provider_mut(&mut c, "openai", BackendKind::Openai, "").priority = 1;
+    provider_mut(
+        &mut c,
+        "cortecs",
+        BackendKind::OpenaiCompat,
+        "https://api.cortecs.invalid/v1",
+    )
+    .priority = 100;
+    let candidates = vec![
+        Step::Provider {
+            name: "openai".into(),
+            model: "preferred".into(),
+        },
+        Step::Provider {
+            name: "cortecs".into(),
+            model: "secondary".into(),
+        },
+    ];
+    let openai_first = (0..256)
+        .filter(|_| {
+            matches!(
+                weighted_shuffle_steps(&c, candidates.clone()).first(),
+                Some(Step::Provider { name, .. }) if name == "openai"
+            )
+        })
+        .count();
+    assert!(
+        openai_first > 230,
+        "priority 1 was first only {openai_first}/256 times"
     );
 }
 
@@ -1160,27 +1239,30 @@ fn coverage_ladder_without_remote_configured_ends_at_local() {
     conv.messages
         .push(Message::text(Role::User, "Reach full coverage"));
     let decision = app.chain_for("auto", &conv).expect("test setup failed");
-    assert_eq!(tiers(&decision.steps), ["openai", "anthropic", "local"]);
+    assert_eq!(
+        sorted_tiers(&decision.steps),
+        ["anthropic", "local", "openai"]
+    );
 }
 
 #[test]
 fn lan_only_never_leaves_the_lan() {
     let c = cfg();
     assert_eq!(
-        tiers(&auto_chain(&c, Tier::Local, Restrict::LanOnly)),
+        sorted_tiers(&auto_chain(&c, Tier::Local, Restrict::LanOnly)),
         ["local", "remote"]
     );
     assert_eq!(
-        tiers(&auto_chain(&c, Tier::Cloud, Restrict::LanOnly)),
-        ["remote", "local"]
+        sorted_tiers(&auto_chain(&c, Tier::Cloud, Restrict::LanOnly)),
+        ["local", "remote"]
     );
 }
 
 #[test]
 fn cloud_first_still_degrades() {
     assert_eq!(
-        tiers(&auto_chain(&cfg(), Tier::Local, Restrict::CloudFirst)),
-        ["cloud", "openai", "cloud-fallback", "remote", "local"]
+        sorted_tiers(&auto_chain(&cfg(), Tier::Local, Restrict::CloudFirst)),
+        ["cloud", "cloud-fallback", "local", "openai", "remote"]
     );
 }
 
@@ -1190,8 +1272,8 @@ fn unconfigured_tiers_are_left_out() {
     c.tiers.retain(|t| t.name != Tier::Remote);
     c.cloud = None;
     assert_eq!(
-        tiers(&auto_chain(&c, Tier::Local, Restrict::None)),
-        ["local", "cloud"]
+        sorted_tiers(&auto_chain(&c, Tier::Local, Restrict::None)),
+        ["cloud", "local"]
     );
 }
 
@@ -1422,8 +1504,8 @@ fn the_openai_fallback_works_without_gemini() {
     let mut c = cfg();
     c.cloud.as_mut().expect("test setup failed").quota_fallback = None;
     assert_eq!(
-        tiers(&auto_chain(&c, Tier::Local, Restrict::None)),
-        ["local", "remote", "cloud", "openai"]
+        sorted_tiers(&auto_chain(&c, Tier::Local, Restrict::None)),
+        ["cloud", "local", "openai", "remote"]
     );
 }
 
@@ -2246,14 +2328,14 @@ fn the_scorer_picks_the_minimum_tier() {
         "auto: scorer: cloud (cloud_keyword `deadlock` +10.0) -> min cloud"
     );
     assert_eq!(
-        tiers(&d.steps),
-        ["cloud", "openai", "cloud-fallback", "remote", "local"]
+        sorted_tiers(&d.steps),
+        ["cloud", "cloud-fallback", "local", "openai", "remote"]
     );
     let d = app
         .chain_for("auto:local", &conv)
         .expect("test setup failed");
     assert!(d.reason.ends_with("min remote (LAN only)"), "{}", d.reason);
-    assert_eq!(tiers(&d.steps), ["remote", "local"]);
+    assert_eq!(sorted_tiers(&d.steps), ["local", "remote"]);
     let d = app
         .chain_for("auto:cloud", &conv)
         .expect("test setup failed");

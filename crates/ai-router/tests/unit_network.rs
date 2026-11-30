@@ -27,7 +27,7 @@ async fn start_child(
         &format!(
             "[server]\nlisten = \"127.0.0.1:{port}\"\n\n\
              [router]\nlog_decisions = \"\"\n\n\
-             [[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"{local}\"]\nmodels = [\"{QWEN}\"]\n\n\
+             [[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"{local}\"]\nmodels = [\"not-pulled\"]\n\n\
              [[tiers]]\nname = \"cloud\"\nbackend = \"openai_compat\"\ndialect = \"anthropic\"\n\
              base_url = \"{UNRESOLVABLE_CLOUD}\"\napi_key = \"anthropic-key\"\nmodels = [\"claude-haiku-5-5\"]\n\n\
              [cloud.quota_fallback]\nbackend = \"openai_compat\"\ndialect = \"gemini\"\n\
@@ -61,6 +61,26 @@ async fn ask_cloud(port: u16) -> reqwest::Response {
         .expect("test setup failed")
 }
 
+async fn ask_cloud_until_fallback(port: u16) -> reqwest::Response {
+    for _ in 0..64 {
+        let response = ask_cloud(port).await;
+        assert_eq!(
+            response.status(),
+            200,
+            "auto:cloud should find a working candidate"
+        );
+        if response
+            .headers()
+            .get("x-ai-router-tier")
+            .is_some_and(|tier| tier == "cloud-fallback")
+        {
+            return response;
+        }
+        response.bytes().await.expect("test setup failed");
+    }
+    panic!("auto:cloud should eventually select the configured cloud fallback");
+}
+
 const PROXY_VARS: [&str; 4] = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"];
 
 #[tokio::test]
@@ -68,8 +88,7 @@ async fn without_a_proxy_a_direct_probe_finds_the_internet_down() {
     let scratch = Scratch::new("net-direct");
     let (server, port, gem) = start_child(&scratch, &[], &PROXY_VARS).await;
 
-    let r = ask_cloud(port).await;
-    assert_eq!(r.status(), 200);
+    let r = ask_cloud_until_fallback(port).await;
     assert_eq!(r.headers()["x-ai-router-tier"], "cloud-fallback");
     let reason = r.headers()["x-ai-router-reason"]
         .to_str()
@@ -78,7 +97,7 @@ async fn without_a_proxy_a_direct_probe_finds_the_internet_down() {
     assert!(reason.contains("offline"), "{reason}");
 
     // The second request reuses the cached probe result.
-    let again = ask_cloud(port).await;
+    let again = ask_cloud_until_fallback(port).await;
     assert_eq!(again.headers()["x-ai-router-tier"], "cloud-fallback");
     assert_eq!(gem.count("/v1/chat/completions"), 2);
 
@@ -97,8 +116,7 @@ async fn a_proxy_in_the_environment_replaces_the_direct_probe() {
     )
     .await;
 
-    let r = ask_cloud(port).await;
-    assert_eq!(r.status(), 200);
+    let r = ask_cloud_until_fallback(port).await;
     assert_eq!(r.headers()["x-ai-router-tier"], "cloud-fallback");
     let reason = r.headers()["x-ai-router-reason"]
         .to_str()
