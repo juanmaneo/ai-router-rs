@@ -14,9 +14,8 @@ workspace = true
 [[bin]]
 name = "router-model"
 path = "src/main.rs"
-# Unit tests in the binary cover the error paths the CLI cannot reach (the TOML
-# serializer cannot fail on valid weights). main() itself is covered by the CLI
-# integration tests, and the coverage gate merges the copies.
+# The binary is covered by the CLI integration tests in tests/unit_cli.rs, which
+# run it as a child process.
 
 [dependencies]
 anyhow.workspace = true

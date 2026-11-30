@@ -1,4 +1,3 @@
-#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Labelled examples for the fit: read from the decision log and from
 //! hand-labelled JSONL files.
 
@@ -28,11 +27,13 @@ pub struct Example {
 
 impl Example {
     /// Returns provided measurements or measures the example text.
+    #[must_use]
     pub fn stats(&self) -> Measures {
         self.stats.unwrap_or_else(|| Measures::of(&self.text))
     }
 
     /// Returns the conversation token count, estimating it from text when absent.
+    #[must_use]
     pub fn context_tokens(&self) -> usize {
         self.context_tokens
             .unwrap_or_else(|| self.text.chars().count().div_ceil(4))
@@ -42,6 +43,7 @@ impl Example {
 /// The tier a user chose by hand, which is the label of a logged request.
 /// Requests the router decided itself (`auto`, `auto:local`) carry no label:
 /// learning from them would only teach the scorer its own past answers.
+#[must_use]
 pub fn chosen_tier(requested_model: &str) -> Option<Tier> {
     if requested_model == "auto:cloud" {
         return Some(Tier::Cloud);
@@ -57,6 +59,7 @@ pub fn chosen_tier(requested_model: &str) -> Option<Tier> {
 
 /// A decision-log record as a labelled example, when it is one: answered
 /// successfully, not a pipeline, and on a tier the user chose.
+#[must_use]
 pub fn from_record(r: &DecisionRecord) -> Option<Example> {
     if !r.ok || r.profile.is_some() || r.prompt.trim().is_empty() {
         return None;
@@ -104,22 +107,15 @@ pub fn load(paths: &[impl AsRef<Path>]) -> Result<(Vec<Example>, LoadStats)> {
                 continue;
             }
             stats.lines += 1;
-            let location = format!("{}:{}", input_path.display(), i + 1);
-            let v: serde_json::Value =
-                serde_json::from_str(line).map_err(|source| Error::Json {
-                    location: location.clone(),
-                    source,
-                })?;
+            let invalid_at = |source| Error::Json {
+                location: format!("{}:{}", input_path.display(), i + 1),
+                source,
+            };
+            let v: serde_json::Value = serde_json::from_str(line).map_err(invalid_at)?;
             let example = if v.get("label").is_some() {
-                Some(
-                    serde_json::from_value::<Example>(v)
-                        .map_err(|source| Error::Json { location, source })?,
-                )
+                Some(serde_json::from_value::<Example>(v).map_err(invalid_at)?)
             } else {
-                from_record(
-                    &serde_json::from_value::<DecisionRecord>(v)
-                        .map_err(|source| Error::Json { location, source })?,
-                )
+                from_record(&serde_json::from_value::<DecisionRecord>(v).map_err(invalid_at)?)
             };
             let Some(e) = example else {
                 stats.unlabelled += 1;
@@ -144,6 +140,7 @@ pub fn load(paths: &[impl AsRef<Path>]) -> Result<(Vec<Example>, LoadStats)> {
 /// Writes the router's own decisions as editable labelled examples: the
 /// `label` is what the scorer chose, and fixing the wrong ones by hand is the
 /// cheapest source of good labels.
+#[must_use]
 pub fn review_lines(records: &[DecisionRecord]) -> Vec<Example> {
     records
         .iter()
@@ -193,6 +190,7 @@ fn fnv1a(text: &str) -> u64 {
 }
 
 /// About one example in five is held out, chosen by a hash of its text.
+#[must_use]
 pub fn is_holdout(e: &Example) -> bool {
     fnv1a(&e.text).is_multiple_of(5)
 }

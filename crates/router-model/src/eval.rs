@@ -1,12 +1,14 @@
-#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Metrics of a scorer on labelled examples.
 
+use crate::count_as_f64;
 use crate::data::Example;
 use router_shared::Tier;
 use router_shared::scorer::Scorer;
 use std::fmt;
 
-fn idx(t: Tier) -> usize {
+/// Position of a tier in [`Tier::ALL`] order, shared by the confusion matrix
+/// and the fitted weight columns.
+pub(crate) fn tier_index(t: Tier) -> usize {
     match t {
         Tier::Local => 0,
         Tier::Remote => 1,
@@ -23,18 +25,20 @@ pub struct Metrics {
 
 impl Metrics {
     /// Evaluates predictions and builds a label-by-prediction confusion matrix.
+    #[must_use]
     pub fn of(scorer: &Scorer, examples: &[&Example]) -> Metrics {
         let mut m = Metrics::default();
         for e in examples {
             let got = scorer
                 .decide_with(&e.text, &e.stats(), e.context_tokens())
                 .tier;
-            m.confusion[idx(e.label)][idx(got)] += 1;
+            m.confusion[tier_index(e.label)][tier_index(got)] += 1;
         }
         m
     }
 
     /// Returns the number of evaluated examples.
+    #[must_use]
     pub fn total(&self) -> usize {
         self.confusion.iter().flatten().sum()
     }
@@ -43,17 +47,18 @@ impl Metrics {
         if d == 0 {
             0.0
         } else {
-            // Metrics intentionally use floating-point ratios; counts above 2^53 are approximate.
-            n as f64 / d as f64
+            count_as_f64(n) / count_as_f64(d)
         }
     }
 
     /// Returns the fraction of examples assigned the expected tier.
+    #[must_use]
     pub fn accuracy(&self) -> f64 {
         Self::ratio((0..3).map(|i| self.confusion[i][i]).sum(), self.total())
     }
 
     /// Sent to a cheaper tier than needed: risks a poor answer.
+    #[must_use]
     pub fn under_routed(&self) -> f64 {
         let n = (0..3)
             .flat_map(|l| (0..l).map(move |p| (l, p)))
@@ -63,6 +68,7 @@ impl Metrics {
     }
 
     /// Sent to a dearer tier than needed: costs time or money.
+    #[must_use]
     pub fn over_routed(&self) -> f64 {
         let n = (0..3)
             .flat_map(|l| (l + 1..3).map(move |p| (l, p)))
@@ -72,8 +78,9 @@ impl Metrics {
     }
 
     /// Returns the fraction of predictions for `t` whose label was `t`.
+    #[must_use]
     pub fn precision(&self, t: Tier) -> f64 {
-        let i = idx(t);
+        let i = tier_index(t);
         Self::ratio(
             self.confusion[i][i],
             (0..3).map(|l| self.confusion[l][i]).sum(),
@@ -81,8 +88,9 @@ impl Metrics {
     }
 
     /// Returns the fraction of examples labelled `t` that were predicted as `t`.
+    #[must_use]
     pub fn recall(&self, t: Tier) -> f64 {
-        let i = idx(t);
+        let i = tier_index(t);
         Self::ratio(self.confusion[i][i], self.confusion[i].iter().sum())
     }
 }
@@ -99,7 +107,7 @@ impl fmt::Display for Metrics {
         );
         text.push_str("  label \\ predicted   local  remote   cloud   precision  recall\n");
         for t in Tier::ALL {
-            let row = self.confusion[idx(t)];
+            let row = self.confusion[tier_index(t)];
             text.push_str(&format!(
                 "  {:<18} {:>6} {:>7} {:>7}   {:>8.1}% {:>6.1}%\n",
                 t.as_str(),

@@ -1,4 +1,8 @@
+//! Fitting the tier weights and exporting them as a safetensors linear layer.
+
+// WHY: in tests `expect("what should have happened")` is the assertion.
 #![allow(clippy::expect_used)]
+
 use router_model::data::Example;
 use router_model::eval::Metrics;
 use router_model::fit::*;
@@ -121,7 +125,12 @@ fn an_unwritable_export_path_is_an_error() {
     let nowhere = std::env::temp_dir()
         .join(format!("router-model-missing-{}", std::process::id()))
         .join("weights.safetensors");
-    assert!(save_safetensors(&Weights::default(), &nowhere).is_err());
+    let err = save_safetensors(&Weights::default(), &nowhere)
+        .expect_err("exporting into a missing directory should fail");
+    assert!(
+        err.to_string().contains("cannot write safetensors file"),
+        "the failure should name the export it could not write, got: {err}"
+    );
 }
 
 #[test]
@@ -135,23 +144,23 @@ fn safetensors_export_has_linear_layer_shapes() {
     let weight = tensors.tensor("weight").expect("test setup failed");
     assert_eq!(weight.shape(), [3, N_FEATURES]);
     assert_eq!(weight.dtype(), Dtype::F32);
-    let values: Vec<f32> = weight
+    let weight_values: Vec<f32> = weight
         .data()
         .as_chunks::<4>()
         .0
         .iter()
         .map(|chunk| f32::from_le_bytes(*chunk))
         .collect();
-    assert_eq!(values[2 * N_FEATURES], 10.0); // cloud row, cloud_keyword column
+    assert_eq!(weight_values[2 * N_FEATURES], 10.0); // cloud row, cloud_keyword column
     let bias = tensors.tensor("bias").expect("test setup failed");
-    let values: Vec<f32> = bias
+    let bias_values: Vec<f32> = bias
         .data()
         .as_chunks::<4>()
         .0
         .iter()
         .map(|chunk| f32::from_le_bytes(*chunk))
         .collect();
-    assert_eq!(values, [1.5, 0.0, 0.0]);
+    assert_eq!(bias_values, [1.5, 0.0, 0.0]);
     // Scratch cleanup must not mask the test result.
     std::fs::remove_dir_all(&dir).ok();
 }

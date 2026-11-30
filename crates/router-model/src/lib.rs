@@ -1,7 +1,5 @@
 //! Fits, evaluates and exports the ai-router scoring weights.
 
-#![deny(clippy::unwrap_used, clippy::expect_used)]
-
 pub mod command;
 pub mod data;
 pub mod eval;
@@ -12,6 +10,7 @@ use std::path::PathBuf;
 
 /// Errors returned by the router-model library.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     /// A filesystem operation failed at the given path.
     #[error("{context} {path}: {source}")]
@@ -53,11 +52,13 @@ pub enum Error {
 
 impl Error {
     /// Returns the I/O error kind in the cause chain, if this error came from I/O.
+    #[must_use]
     pub fn kind(&self) -> Option<io::ErrorKind> {
         self.io_source().map(io::Error::kind)
     }
 
     /// Returns the raw operating-system error in the cause chain, if available.
+    #[must_use]
     pub fn raw_os_error(&self) -> Option<i32> {
         self.io_source().and_then(io::Error::raw_os_error)
     }
@@ -72,4 +73,12 @@ impl Error {
         }
         None
     }
+}
+
+/// A count as a float, for averages and ratios.
+// WHY: f64 is exact up to 2^53; no example set or confusion matrix held in
+// memory comes near that, and above it the ratio is still the right magnitude.
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn count_as_f64(n: usize) -> f64 {
+    n as f64
 }

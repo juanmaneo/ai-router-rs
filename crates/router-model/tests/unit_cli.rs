@@ -1,5 +1,7 @@
-#![allow(clippy::expect_used)]
 //! The `router-model` commands, run as the real binary.
+
+// WHY: in tests `expect("what should have happened")` is the assertion.
+#![allow(clippy::expect_used)]
 
 use router_model::data::{Example, is_holdout};
 use router_shared::scorer::Weights;
@@ -204,10 +206,10 @@ fn review_labels_the_log_with_the_scorers_choice_and_the_result_can_be_evaluated
     ok(&["review", "--log", &log, "--out", &labels]);
     let text = std::fs::read_to_string(d.file("labels.jsonl")).expect("test setup failed");
     assert_eq!(text.lines().count(), 1, "{text}");
-    let e: Example = serde_json::from_str(text.lines().next().expect("test setup failed"))
+    let reviewed: Example = serde_json::from_str(text.lines().next().expect("test setup failed"))
         .expect("test setup failed");
     assert_eq!(
-        (e.text.as_str(), e.label),
+        (reviewed.text.as_str(), reviewed.label),
         ("implement a parser", Tier::Remote)
     );
 
@@ -281,10 +283,10 @@ fn fit_then_eval_improves_on_the_built_in_weights() {
     let header = std::fs::read(d.file("w.safetensors")).expect("test setup failed");
     assert!(header.len() > 96, "safetensors file is too small");
 
-    let shown = ok(&["eval", "--data", &d.arg("labels.jsonl"), "--weights", &w]);
-    let (built_in, fitted_part) = shown.split_once("w.toml").expect("both reports");
-    assert!(built_in.contains("accuracy 50.0%"), "{shown}");
-    assert!(fitted_part.contains("accuracy 100.0%"), "{shown}");
+    let evaluated = ok(&["eval", "--data", &d.arg("labels.jsonl"), "--weights", &w]);
+    let (built_in, fitted_part) = evaluated.split_once("w.toml").expect("both reports");
+    assert!(built_in.contains("accuracy 50.0%"), "{evaluated}");
+    assert!(fitted_part.contains("accuracy 100.0%"), "{evaluated}");
 
     // Existing outputs are protected.
     let e = fails(&["fit", "--data", &d.arg("labels.jsonl"), "--out", &w]);
@@ -413,17 +415,17 @@ fn unusable_inputs_are_reported_by_name() {
     let labels = many_files_labels(&d, 25);
     let (missing, w) = (d.arg("nope.toml"), d.arg("w.toml"));
 
-    let e = fails(&["review", "--log", &d.arg("nope.jsonl"), "--out", &w]);
-    assert!(e.contains("nope.jsonl"), "{e}");
+    let review = fails(&["review", "--log", &d.arg("nope.jsonl"), "--out", &w]);
+    assert!(review.contains("nope.jsonl"), "{review}");
 
-    let e = fails(&["eval", "--data", &labels, "--weights", &missing]);
-    assert!(e.contains("nope.toml"), "{e}");
+    let eval = fails(&["eval", "--data", &labels, "--weights", &missing]);
+    assert!(eval.contains("nope.toml"), "{eval}");
 
-    let e = fails(&["fit", "--data", &labels, "--weights", &missing, "--out", &w]);
-    assert!(e.contains("nope.toml"), "{e}");
+    let fit_weights = fails(&["fit", "--data", &labels, "--weights", &missing, "--out", &w]);
+    assert!(fit_weights.contains("nope.toml"), "{fit_weights}");
 
-    let e = fails(&["fit", "--data", &d.arg("nope.jsonl"), "--out", &w]);
-    assert!(e.contains("nope.jsonl"), "{e}");
+    let fit_data = fails(&["fit", "--data", &d.arg("nope.jsonl"), "--out", &w]);
+    assert!(fit_data.contains("nope.jsonl"), "{fit_data}");
     assert!(!d.file("w.toml").exists());
 }
 

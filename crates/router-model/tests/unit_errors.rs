@@ -1,9 +1,11 @@
-#![allow(clippy::expect_used)]
 //! The typed `router_model::Error`: the I/O kinds and OS codes it reports, and the
 //! public calls that produce each failure.
 
+// WHY: in tests `expect("what should have happened")` is the assertion.
+#![allow(clippy::expect_used)]
+
 use router_model::Error;
-use router_model::command::{init_cmd, write_new};
+use router_model::command::{init_cmd, write_new, write_safetensors};
 use router_model::data::{load, read_records};
 use router_model::fit::{FitOptions, fit, save_safetensors};
 use router_shared::scorer::{Scorer, Weights};
@@ -124,7 +126,7 @@ fn a_parent_directory_that_cannot_be_created_is_reported() {
     let d = Dir::new("uncreatable-dir");
     let link = d.file("link");
     std::os::unix::fs::symlink(d.file("missing-target"), &link).expect("test setup failed");
-    let err = init_cmd(Some(link.join("weights.toml")), false)
+    let err = init_cmd(Some(&link.join("weights.toml")), false)
         .expect_err("a directory that cannot be created should fail");
     assert!(
         err.to_string().contains("cannot create directory for"),
@@ -150,5 +152,58 @@ fn a_destination_below_a_regular_file_cannot_be_inspected() {
     assert!(
         err.kind().is_some(),
         "the failure should carry the I/O error kind, got: {err}"
+    );
+}
+
+#[test]
+fn an_existing_safetensors_export_is_kept_without_force() {
+    let d = Dir::new("st-exists");
+    let path = d.file("w.safetensors");
+    std::fs::write(&path, "mine").expect("test setup failed");
+    let err = write_safetensors(&path, &Weights::default(), false)
+        .expect_err("an existing export should be refused without force");
+    assert!(
+        matches!(&err, Error::ExistingOutput(p) if *p == path),
+        "the refusal should name the existing export, got: {err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("test setup failed"),
+        "mine",
+        "the existing export should be left untouched"
+    );
+}
+
+#[test]
+fn a_safetensors_export_below_a_regular_file_cannot_be_inspected() {
+    let d = Dir::new("st-inspect");
+    std::fs::write(d.file("plain"), "x").expect("test setup failed");
+    let err = write_safetensors(&d.file("plain/w.safetensors"), &Weights::default(), true)
+        .expect_err("an export below a regular file should fail");
+    assert!(
+        matches!(
+            err,
+            Error::Io {
+                context: "cannot inspect",
+                ..
+            }
+        ),
+        "the failure should say the destination could not be inspected, got: {err}"
+    );
+}
+
+#[test]
+fn a_forced_safetensors_export_replaces_the_existing_file() {
+    let d = Dir::new("st-force");
+    let path = d.file("w.safetensors");
+    std::fs::write(&path, "mine").expect("test setup failed");
+    write_safetensors(&path, &Weights::default(), true)
+        .expect("a forced export should replace the existing file");
+    let bytes = std::fs::read(&path).expect("test setup failed");
+    let tensors = safetensors::SafeTensors::deserialize(&bytes)
+        .expect("the replaced file should be a valid safetensors file");
+    assert_eq!(
+        tensors.names().len(),
+        2,
+        "the replaced file should hold the weight and bias tensors"
     );
 }

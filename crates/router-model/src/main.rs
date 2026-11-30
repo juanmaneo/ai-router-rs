@@ -1,8 +1,9 @@
-#![deny(clippy::unwrap_used, clippy::expect_used)]
+//! `router-model`: the command line that fits, evaluates and explains the
+//! ai-router scoring weights. Errors become text here, and only here.
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use router_model::command::{init_cmd, write_fitted, write_new};
+use router_model::command::{init_cmd, write_fitted, write_new, write_safetensors};
 use router_model::data::{self, Example};
 use router_model::eval::Metrics;
 use router_model::fit::{self, FitOptions};
@@ -75,7 +76,7 @@ enum Cmd {
         #[arg(long)]
         safetensors: Option<PathBuf>,
         #[arg(long, default_value_t = FitOptions::default().steps)]
-        steps: usize,
+        steps: u32,
         #[arg(long, default_value_t = FitOptions::default().learning_rate)]
         lr: f64,
         /// Pull towards the starting weights; higher = more conservative.
@@ -106,7 +107,7 @@ fn load_scorer(path: Option<&Path>) -> Result<Scorer> {
         Some(p) => {
             let text = std::fs::read_to_string(p)
                 .with_context(|| format!("cannot read {}", p.display()))?;
-            Scorer::from_toml_str(&text).map_err(|e| anyhow::anyhow!("{}: {e}", p.display()))
+            Scorer::from_toml_str(&text).with_context(|| p.display().to_string())
         }
     }
 }
@@ -161,10 +162,11 @@ fn load_examples(paths: &[PathBuf]) -> Result<Vec<Example>> {
     Ok(examples)
 }
 
-// The review lines are strings, enums and numbers: their serialization cannot
-// fail, so the error path does not exist and is not tested.
+// WHY: an `Example` is strings, an enum, numbers and options of them, with no
+// map keys or custom serializers: serde_json cannot fail on it, so there is
+// no error path to propagate or test.
 #[allow(clippy::expect_used)]
-fn review_jsonl<T: serde::Serialize>(lines: &[T]) -> String {
+fn review_jsonl(lines: &[Example]) -> String {
     let mut text = String::new();
     for line in lines {
         text.push_str(&serde_json::to_string(line).expect("review line serializes to JSON"));
@@ -173,12 +175,7 @@ fn review_jsonl<T: serde::Serialize>(lines: &[T]) -> String {
     text
 }
 
-fn review_output<T: serde::Serialize>(
-    lines: &[T],
-    record_count: usize,
-    out: &Path,
-    force: bool,
-) -> Result<()> {
+fn review_output(lines: &[Example], record_count: usize, out: &Path, force: bool) -> Result<()> {
     let text = review_jsonl(lines);
     write_new(out, &text, force)?;
     eprintln!(
@@ -193,18 +190,20 @@ fn review_output<T: serde::Serialize>(
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Init { out, force } => init_cmd(out, force)?,
+        Cmd::Init { out, force } => init_cmd(out.as_deref(), force)?,
         Cmd::Explain {
             weights,
             context_tokens,
-            text,
+            text: argument,
         } => {
             let scorer = load_scorer(weights.as_deref())?;
-            let text = match text {
+            let text = match argument {
                 Some(t) => t,
                 None => {
                     let mut s = String::new();
-                    std::io::stdin().read_to_string(&mut s)?;
+                    std::io::stdin()
+                        .read_to_string(&mut s)
+                        .context("cannot read the request from stdin")?;
                     s
                 }
             };
@@ -215,8 +214,11 @@ fn main() -> Result<()> {
             let lines = data::review_lines(&records);
             return review_output(&lines, records.len(), &out, force);
         }
-        Cmd::Eval { data, weights } => {
-            let examples = load_examples(&data)?;
+        Cmd::Eval {
+            data: data_files,
+            weights,
+        } => {
+            let examples = load_examples(&data_files)?;
             let refs: Vec<&Example> = examples.iter().collect();
             println!(
                 "built-in weights:\n{}",
@@ -228,7 +230,7 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Fit {
-            data,
+            data: data_files,
             weights,
             out,
             safetensors,
@@ -240,7 +242,7 @@ fn main() -> Result<()> {
             force,
         } => {
             let start = load_scorer(weights.as_deref())?;
-            let examples = load_examples(&data)?;
+            let examples = load_examples(&data_files)?;
             if examples.len() < min_examples {
                 bail!(
                     "{} labelled examples, at least {min_examples} needed (--min-examples). \
@@ -264,8 +266,10 @@ fn main() -> Result<()> {
                 learning_rate: lr,
                 prior,
             };
-            let (fitted, report) = fit::fit(&start, &train, &opts)?;
-            let fitted_scorer = Scorer::new(fitted.clone()).map_err(anyhow::Error::msg)?;
+            let (fitted_weights, report) = fit::fit(&start, &train, &opts)?;
+            let fitted_scorer =
+                Scorer::new(fitted_weights).context("the fitted weights are unusable")?;
+            let fitted = fitted_scorer.weights();
             println!("loss {:.4} -> {:.4}", report.loss_before, report.loss_after);
             println!("training set, before:\n{}", Metrics::of(&start, &train));
             println!(
@@ -283,13 +287,10 @@ fn main() -> Result<()> {
                     );
                 }
             }
-            write_fitted(&out, &fitted, force)?;
+            write_fitted(&out, fitted, force)?;
             eprintln!("wrote {}", out.display());
             if let Some(p) = safetensors {
-                if p.exists() && !force {
-                    bail!("{} exists (use --force to overwrite)", p.display());
-                }
-                fit::save_safetensors(&fitted, &p)?;
+                write_safetensors(&p, fitted, force)?;
                 eprintln!("wrote {}", p.display());
             }
             eprintln!(

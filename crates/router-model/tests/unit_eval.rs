@@ -1,4 +1,5 @@
-#![allow(clippy::expect_used)]
+//! Routing metrics of a scorer: rates from a confusion matrix and the report text.
+
 use router_model::data::Example;
 use router_model::eval::Metrics;
 use router_shared::Tier;

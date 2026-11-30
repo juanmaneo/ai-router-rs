@@ -1,11 +1,24 @@
-#![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Command operations used by the `router-model` CLI.
 
 use crate::Error;
+use crate::fit::save_safetensors;
 use router_shared::scorer::Weights;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 type Result<T> = std::result::Result<T, Error>;
+
+/// Fails with [`Error::ExistingOutput`] when `path` exists and `force` is not set.
+fn refuse_existing(path: &Path, force: bool) -> Result<()> {
+    let exists = path.try_exists().map_err(|source| Error::Io {
+        context: "cannot inspect",
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if exists && !force {
+        return Err(Error::ExistingOutput(path.to_path_buf()));
+    }
+    Ok(())
+}
 
 /// Writes text to a new file, unless `force` permits replacing an existing file.
 ///
@@ -14,14 +27,7 @@ type Result<T> = std::result::Result<T, Error>;
 /// Returns an error if the destination exists without `force`, its parent cannot be created,
 /// or the file cannot be written.
 pub fn write_new(path: &Path, text: &str, force: bool) -> Result<()> {
-    if path.try_exists().map_err(|source| Error::Io {
-        context: "cannot inspect",
-        path: path.to_path_buf(),
-        source,
-    })? && !force
-    {
-        return Err(Error::ExistingOutput(path.to_path_buf()));
-    }
+    refuse_existing(path, force)?;
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir).map_err(|source| Error::Io {
             context: "cannot create directory for",
@@ -37,6 +43,7 @@ pub fn write_new(path: &Path, text: &str, force: bool) -> Result<()> {
 }
 
 /// Serializes weights as the editable TOML document used by the CLI.
+#[must_use]
 pub fn weights_toml(weights: &Weights) -> String {
     weights.to_toml_string()
 }
@@ -45,13 +52,13 @@ pub fn weights_toml(weights: &Weights) -> String {
 ///
 /// # Errors
 ///
-/// Returns an error if serialization or file output fails.
-pub fn init_cmd(out: Option<PathBuf>, force: bool) -> Result<()> {
+/// Returns an error if file output fails.
+pub fn init_cmd(out: Option<&Path>, force: bool) -> Result<()> {
     let text = weights_toml(&Weights::default());
     match out {
         None => print!("{text}"),
         Some(path) => {
-            write_new(&path, &text, force)?;
+            write_new(path, &text, force)?;
             eprintln!("wrote {}", path.display());
         }
     }
@@ -62,7 +69,19 @@ pub fn init_cmd(out: Option<PathBuf>, force: bool) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Returns an error if serialization or file output fails.
+/// Returns an error if file output fails.
 pub fn write_fitted(out: &Path, fitted: &Weights, force: bool) -> Result<()> {
     write_new(out, &weights_toml(fitted), force)
+}
+
+/// Writes fitted weights as a safetensors linear layer (see [`save_safetensors`]),
+/// unless the destination exists and `force` is not set.
+///
+/// # Errors
+///
+/// Returns [`Error::ExistingOutput`] if the destination exists without `force`,
+/// [`Error::Io`] if it cannot be inspected, or [`Error::TensorFile`] if it cannot be written.
+pub fn write_safetensors(out: &Path, fitted: &Weights, force: bool) -> Result<()> {
+    refuse_existing(out, force)?;
+    save_safetensors(fitted, out)
 }
