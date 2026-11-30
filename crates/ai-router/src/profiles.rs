@@ -118,8 +118,32 @@ pub async fn tools_ok(app: &App, p: &ProfileConfig, conv: &Conversation) -> bool
     let Some(last) = p.stages.last() else {
         return false;
     };
-    if last.provider.is_some() {
-        return true;
+    if let Some(provider_name) = &last.provider {
+        let Some(provider) = app.cfg.provider(provider_name) else {
+            return !matches!(provider_name.as_str(), "ollama");
+        };
+        if provider.backend != BackendKind::Ollama {
+            return true;
+        }
+        let resolved_model = provider
+            .aliases
+            .get(&last.model)
+            .map_or(last.model.as_str(), String::as_str);
+        let model = crate::backends::ollama::normalize_model(resolved_model);
+        let tier = app.cfg.tier(router_shared::Tier::Local);
+        let hosts = if provider.hosts.is_empty() {
+            tier.filter(|config| config.backend == BackendKind::Ollama)
+                .map(|config| config.hosts.as_slice())
+                .unwrap_or_default()
+        } else {
+            provider.hosts.as_slice()
+        };
+        for host in hosts {
+            if app.ollama_supports_tools(tier, host, &model).await {
+                return true;
+            }
+        }
+        return false;
     }
     let Some(tc) = last.tier.and_then(|tier| app.cfg.tier(tier)) else {
         return false;
@@ -315,11 +339,23 @@ fn stage_conversation(
 
 /// A stage starts with its configured provider or legacy tier.
 pub(crate) fn stage_steps(stage: &StageConfig) -> Vec<Step> {
-    if let Some(provider) = stage.provider {
-        return vec![Step::ProfileProvider {
-            provider,
-            model: stage.model.clone(),
-        }];
+    if let Some(provider_name) = &stage.provider {
+        let provider = match provider_name.as_str() {
+            "openai" => Some(crate::config::ProfileProvider::Openai),
+            "anthropic" => Some(crate::config::ProfileProvider::Anthropic),
+            "mistral" => Some(crate::config::ProfileProvider::Mistral),
+            _ => None,
+        };
+        return match provider {
+            Some(provider) => vec![Step::ProfileProvider {
+                provider,
+                model: stage.model.clone(),
+            }],
+            None => vec![Step::Provider {
+                name: provider_name.clone(),
+                model: stage.model.clone(),
+            }],
+        };
     }
     let Some(tier) = stage.tier else {
         return vec![];

@@ -635,6 +635,7 @@ pub struct App {
 /// How to reach a cloud target.
 struct OllamaHostTry<'a> {
     tier: Tier,
+    provider: Option<&'a str>,
     host: &'a str,
     wanted: &'a [&'a str],
     discover_all: bool,
@@ -1126,14 +1127,16 @@ impl App {
     ) -> Result<Started, RouteFailure> {
         let mut attempts: Vec<String> = Vec::new();
         let mut last_error = None;
-        let has_cloud_step = steps.iter().any(|s| {
-            matches!(
-                s,
-                Step::Tier {
-                    tier: Tier::Cloud,
-                    ..
-                } | Step::ProfileProvider { .. }
-            )
+        let has_cloud_step = steps.iter().any(|step| match step {
+            Step::Tier {
+                tier: Tier::Cloud, ..
+            }
+            | Step::ProfileProvider { .. } => true,
+            Step::Provider { name, .. } => self
+                .cfg
+                .provider(name)
+                .is_some_and(|provider| provider.backend != BackendKind::Ollama),
+            _ => false,
         });
         let mut fallback_allowed = !has_cloud_step;
         // A breaker already open before this request still suppresses that host.
@@ -1147,8 +1150,10 @@ impl App {
             .flat_map(|tc| tc.hosts.iter())
             .chain(
                 self.cfg
-                    .provider("ollama")
-                    .into_iter()
+                    .provider
+                    .definition
+                    .iter()
+                    .filter(|provider| provider.backend == BackendKind::Ollama)
                     .flat_map(|provider| provider.hosts.iter()),
             );
         let initially_open_ollama: HashSet<String> = ollama_hosts
@@ -1259,21 +1264,80 @@ impl App {
                     let Some(definition) = self.cfg.provider(&name) else {
                         continue;
                     };
-                    let allowed = definition.enabled && self.cfg.model_allowed(&name, &model);
-                    let (target, endpoint) = self.provider_target(definition, model);
-                    let result = if allowed {
-                        self.try_target_with_endpoint(&target, use_conv, opts, &endpoint)
-                            .await
-                    } else {
-                        Try::Skip {
-                            why: format!(
-                                "provider/model `{}` is disabled or not allowed",
-                                target.model()
-                            ),
-                            unavailable: true,
+                    let resolved_model = definition
+                        .resolve_model(&model)
+                        .map_or_else(|| model.clone(), |resolved| resolved.into_owned());
+                    if definition.backend == BackendKind::Ollama {
+                        let hosts = if definition.hosts.is_empty() {
+                            self.cfg
+                                .tier(Tier::Local)
+                                .filter(|tier| tier.backend == BackendKind::Ollama)
+                                .map(|tier| tier.hosts.as_slice())
+                                .unwrap_or_default()
+                        } else {
+                            definition.hosts.as_slice()
+                        };
+                        if !definition.enabled {
+                            let target = Target::Ollama {
+                                tier: Tier::Local,
+                                host: hosts.first().map_or_else(String::new, Clone::clone),
+                                model: resolved_model,
+                            };
+                            vec![(
+                                target,
+                                Try::Skip {
+                                    why: format!("provider `{name}` is disabled"),
+                                    unavailable: true,
+                                },
+                            )]
+                        } else {
+                            let wanted = [resolved_model.as_str()];
+                            let mut outcomes = Vec::new();
+                            for host in hosts {
+                                let breaker_key = format!("ollama@{}", strip_scheme(host));
+                                let host_outcomes = self
+                                    .try_ollama_host(
+                                        OllamaHostTry {
+                                            tier: Tier::Local,
+                                            provider: Some(&name),
+                                            host,
+                                            wanted: &wanted,
+                                            discover_all: false,
+                                            breaker_was_open: initially_open_ollama
+                                                .contains(&breaker_key),
+                                        },
+                                        use_conv,
+                                        opts,
+                                    )
+                                    .await;
+                                let started = host_outcomes
+                                    .iter()
+                                    .any(|(_, result)| matches!(result, Try::Started(_)));
+                                outcomes.extend(host_outcomes);
+                                if started {
+                                    break;
+                                }
+                            }
+                            outcomes
                         }
-                    };
-                    vec![(target, result)]
+                    } else {
+                        let allowed =
+                            definition.enabled && self.cfg.model_allowed(&name, &resolved_model);
+                        let (target, endpoint) = self.provider_target(definition, resolved_model);
+                        let result = if allowed {
+                            self.try_target_with_endpoint(&target, use_conv, opts, &endpoint)
+                                .await
+                        } else {
+                            Try::Skip {
+                                why: format!(
+                                    "provider/model `{}` is disabled or not allowed",
+                                    target.model()
+                                ),
+                                unavailable: true,
+                            }
+                        };
+                        vec![(target, result)]
+                    }
                 }
                 Step::QuotaFallback { model } => {
                     if !fallback_allowed {
@@ -1491,6 +1555,7 @@ impl App {
                         .try_ollama_host(
                             OllamaHostTry {
                                 tier,
+                                provider: provider.map(|definition| definition.name.as_str()),
                                 host,
                                 wanted: &wanted,
                                 discover_all: discover_all_ollama,
@@ -1658,6 +1723,7 @@ impl App {
     ) -> Vec<(Target, Try)> {
         let OllamaHostTry {
             tier,
+            provider,
             host,
             wanted,
             discover_all,
@@ -1670,7 +1736,7 @@ impl App {
                 host: host.into(),
                 model: ollama::normalize_model(m),
             };
-            if let Some(hit) = self.cached_try(&t, conv, opts) {
+            if let Some(hit) = self.cached_try(&t, conv, opts, provider) {
                 return vec![(t, hit)];
             }
         }
@@ -1728,7 +1794,10 @@ impl App {
             .into_iter()
             .filter(|model| {
                 installed_set.contains(model)
-                    && self.cfg.model_allowed_for(BackendKind::Ollama, model)
+                    && provider.map_or_else(
+                        || self.cfg.model_allowed_for(BackendKind::Ollama, model),
+                        |name| self.cfg.model_allowed(name, model),
+                    )
             })
             .collect();
         if installed.is_empty() {
@@ -1757,7 +1826,9 @@ impl App {
                 host: host.into(),
                 model,
             };
-            let r = self.call_target_impl(&t, conv, opts, false, None).await;
+            let r = self
+                .call_target_impl(&t, conv, opts, false, None, provider)
+                .await;
             let stop_host = matches!(
                 &r,
                 Try::Started(_)
@@ -1782,14 +1853,22 @@ impl App {
         t: &Target,
         conv: &Conversation,
         opts: &CallOpts,
+        ollama_provider: Option<&str>,
     ) -> Option<(&Arc<ResponseCache>, Key)> {
         let cache = self.cache.as_ref()?;
         let needs_tools = opts.with_tools && !conv.tools.is_empty();
         let tools: &[ToolDef] = if needs_tools { &conv.tools } else { &[] };
         let (backend, num_ctx, think) = match t {
-            Target::Ollama { tier, .. } => {
+            Target::Ollama { tier, host, .. } => {
                 let tc = self.cfg.tier(*tier);
-                let provider = self.cfg.provider("ollama");
+                let provider = ollama_provider
+                    .and_then(|name| self.cfg.provider(name))
+                    .or_else(|| {
+                        self.cfg.provider.definition.iter().find(|definition| {
+                            definition.backend == BackendKind::Ollama
+                                && definition.hosts.iter().any(|configured| configured == host)
+                        })
+                    });
                 let num_ctx = opts
                     .num_ctx
                     .or(tc.and_then(|config| config.num_ctx))
@@ -1820,14 +1899,20 @@ impl App {
 
     /// The stored answer of this exact call, replayed as if `t` had just started it. No
     /// health check runs first: a cached answer is served even when `t` is down.
-    fn cached_try(&self, t: &Target, conv: &Conversation, opts: &CallOpts) -> Option<Try> {
-        let (cache, key) = self.chat_key(t, conv, opts)?;
+    fn cached_try(
+        &self,
+        t: &Target,
+        conv: &Conversation,
+        opts: &CallOpts,
+        ollama_provider: Option<&str>,
+    ) -> Option<Try> {
+        let (cache, key) = self.chat_key(t, conv, opts, ollama_provider)?;
         replay(cache.get(key)?)
     }
 
     /// The cache first, then the target itself.
     async fn try_target(&self, t: &Target, conv: &Conversation, opts: &CallOpts) -> Try {
-        match self.cached_try(t, conv, opts) {
+        match self.cached_try(t, conv, opts, None) {
             Some(hit) => hit,
             None => self.call_target(t, conv, opts).await,
         }
@@ -1840,10 +1925,10 @@ impl App {
         opts: &CallOpts,
         endpoint: &Endpoint<'_>,
     ) -> Try {
-        match self.cached_try(t, conv, opts) {
+        match self.cached_try(t, conv, opts, None) {
             Some(hit) => hit,
             None => {
-                self.call_target_impl(t, conv, opts, true, Some(endpoint))
+                self.call_target_impl(t, conv, opts, true, Some(endpoint), None)
                     .await
             }
         }
@@ -1852,7 +1937,7 @@ impl App {
     /// Applies the hard rules and calls the target, pulling the first event. A call that
     /// starts is recorded into the cache as it streams.
     async fn call_target(&self, t: &Target, conv: &Conversation, opts: &CallOpts) -> Try {
-        self.call_target_impl(t, conv, opts, true, None).await
+        self.call_target_impl(t, conv, opts, true, None, None).await
     }
 
     async fn call_target_impl(
@@ -1862,8 +1947,9 @@ impl App {
         opts: &CallOpts,
         check_breaker: bool,
         endpoint_override: Option<&Endpoint<'_>>,
+        ollama_provider: Option<&str>,
     ) -> Try {
-        let record = self.chat_key(t, conv, opts);
+        let record = self.chat_key(t, conv, opts, ollama_provider);
         let key = t.breaker_key();
         if check_breaker && let Some(left) = self.health.open_for(&key) {
             return Try::Skip {
@@ -1877,7 +1963,14 @@ impl App {
         match t {
             Target::Ollama { tier, host, model } => {
                 let tc = self.cfg.tier(*tier);
-                let provider = self.cfg.provider("ollama");
+                let provider = ollama_provider
+                    .and_then(|name| self.cfg.provider(name))
+                    .or_else(|| {
+                        self.cfg.provider.definition.iter().find(|definition| {
+                            definition.backend == BackendKind::Ollama
+                                && definition.hosts.iter().any(|configured| configured == host)
+                        })
+                    });
                 let num_ctx = opts
                     .num_ctx
                     .or(tc.and_then(|config| config.num_ctx))
@@ -2427,12 +2520,32 @@ impl App {
                 })
             }
             Step::Provider { name, model } => self.cfg.provider(name).is_some_and(|definition| {
-                Self::compat_matches_target(
-                    target,
-                    Tier::Cloud,
-                    strip_scheme(definition.endpoint_url()),
-                    model,
-                )
+                let resolved_model = definition
+                    .aliases
+                    .get(model)
+                    .map_or(model.as_str(), String::as_str);
+                if definition.backend == BackendKind::Ollama {
+                    let hosts = if definition.hosts.is_empty() {
+                        self.cfg
+                            .tier(Tier::Local)
+                            .filter(|tier| tier.backend == BackendKind::Ollama)
+                            .map(|tier| tier.hosts.as_slice())
+                            .unwrap_or_default()
+                    } else {
+                        definition.hosts.as_slice()
+                    };
+                    matches!(target, Target::Ollama { model: target_model, host, .. }
+                        if hosts.iter().any(|candidate| candidate == host)
+                            && ollama::normalize_model(resolved_model)
+                                == ollama::normalize_model(target_model))
+                } else {
+                    Self::compat_matches_target(
+                        target,
+                        Tier::Cloud,
+                        strip_scheme(definition.endpoint_url()),
+                        resolved_model,
+                    )
+                }
             }),
             Step::QuotaOpenaiFallback { model } => self
                 .cfg

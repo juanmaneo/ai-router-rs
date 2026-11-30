@@ -346,7 +346,7 @@ async fn status(State(app): State<Arc<App>>) -> Json<Value> {
             "stages": p.stages.iter().map(|s| json!({
                 "name": s.name,
                 "tier": s.tier.map(Tier::as_str),
-                "provider": s.provider.map(crate::config::ProfileProvider::as_str),
+                "provider": s.provider.as_deref(),
                 "model": s.model
             })).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),

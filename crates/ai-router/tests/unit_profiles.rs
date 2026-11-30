@@ -73,15 +73,9 @@ fn codegen_goes_to_the_code_pipeline() {
         ["gpt-6-luna", "claude-haiku-5-5"]
     );
 
-    assert_eq!(
-        code.stages[0].provider,
-        Some(ai_router::config::ProfileProvider::Openai)
-    );
+    assert_eq!(code.stages[0].provider.as_deref(), Some("openai"));
     assert_eq!(code.stages[1].tier, None);
-    assert_eq!(
-        code.stages[1].provider,
-        Some(ai_router::config::ProfileProvider::Anthropic)
-    );
+    assert_eq!(code.stages[1].provider.as_deref(), Some("anthropic"));
     assert_eq!(code.stages[1].input, InputMode::RequestAndPrevious);
 }
 
@@ -473,7 +467,7 @@ fn provider_stages_use_only_their_configured_provider_and_model() {
     ] {
         let mut stage = c.profiles[0].stages[0].clone();
         stage.tier = Some(Tier::Cloud);
-        stage.provider = Some(provider);
+        stage.provider = Some(provider.as_str().into());
         stage.model = "configured-model".into();
         assert_eq!(
             stage_steps(&stage),

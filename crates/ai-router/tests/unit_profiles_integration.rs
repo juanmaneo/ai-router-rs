@@ -4,6 +4,7 @@
 #[path = "unit_support.rs"]
 mod common;
 
+use ai_router::ir::{Conversation, ToolDef};
 use common::*;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -439,6 +440,245 @@ async fn the_autocomplete_model_is_reloaded_on_the_cpu_after_a_pipeline() {
     assert_eq!(warm["options"]["num_gpu"], 0);
     assert_eq!(warm["prompt"], "", "a warm-up uses an empty prompt");
     assert_eq!(warm["stream"], false);
+}
+
+#[tokio::test]
+async fn a_named_ollama_stage_uses_its_provider_model_alias_for_tool_requests() {
+    let local = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let extra = format!(
+        r#"
+[[provider.definition]]
+name = "private-ollama"
+backend = "ollama"
+models = ["{QWEN}"]
+aliases = {{ draft = "{QWEN}" }}
+keep_alive = "45m"
+
+[[profiles]]
+name = "rust"
+languages = ["rust"]
+tasks = ["codegen"]
+
+  [[profiles.stages]]
+  name = "local-draft"
+  provider = "private-ollama"
+  model = "draft"
+  prompt = "passthrough"
+"#
+    );
+    let h = start(&config(
+        &local.url,
+        &local.url,
+        "http://127.0.0.1:1",
+        "http://127.0.0.1:1",
+        &extra,
+    ))
+    .await;
+    let response = h
+        .post(
+            "/v1/chat/completions",
+            json!({
+                "model": "auto",
+                "stream": false,
+                "tools": tools(),
+                "messages": [{"role": "user", "content": ASK}]
+            }),
+        )
+        .await;
+
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.header("x-ai-router-profile"), "rust");
+    let requests = local.seen("/api/chat");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["model"], QWEN);
+    assert_eq!(requests[0]["keep_alive"], "45m");
+    assert_eq!(requests[0]["tools"].as_array().map(Vec::len), Some(1));
+}
+
+#[tokio::test]
+async fn named_ollama_profile_tool_support_uses_configured_hosts_without_aliases() {
+    let capable = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let incapable = spawn_ollama(&[QWEN], &[]).await;
+    let extra = |host: &str| {
+        format!(
+            r#"
+[[provider.definition]]
+name = "private-ollama"
+backend = "ollama"
+hosts = ["{host}"]
+models = ["{QWEN}"]
+
+[[profiles]]
+name = "rust"
+languages = ["rust"]
+tasks = ["codegen"]
+
+  [[profiles.stages]]
+  name = "local-draft"
+  provider = "private-ollama"
+  model = "{QWEN}"
+  prompt = "passthrough"
+"#
+        )
+    };
+    let capable_harness = start(&config(
+        &capable.url,
+        &capable.url,
+        "http://127.0.0.1:1",
+        "http://127.0.0.1:1",
+        &extra(&capable.url),
+    ))
+    .await;
+    let incapable_harness = start(&config(
+        &incapable.url,
+        &incapable.url,
+        "http://127.0.0.1:1",
+        "http://127.0.0.1:1",
+        &extra(&incapable.url),
+    ))
+    .await;
+    let capable_profile = capable_harness
+        .app
+        .cfg
+        .profiles
+        .iter()
+        .find(|profile| profile.name == "rust")
+        .expect("configured profile should be present");
+    let incapable_profile = incapable_harness
+        .app
+        .cfg
+        .profiles
+        .iter()
+        .find(|profile| profile.name == "rust")
+        .expect("configured profile should be present");
+    let mut conversation = Conversation::default();
+    conversation.tools.push(ToolDef {
+        name: "list_files".into(),
+        description: None,
+        parameters: None,
+    });
+
+    assert!(
+        ai_router::profiles::tools_ok(&capable_harness.app, capable_profile, &conversation).await,
+        "a configured Ollama host with tool support should allow the profile"
+    );
+    assert!(
+        !ai_router::profiles::tools_ok(&incapable_harness.app, incapable_profile, &conversation)
+            .await,
+        "a configured Ollama host without tool support should reject the profile"
+    );
+}
+
+#[tokio::test]
+async fn a_named_ollama_profile_is_retried_when_auto_recovers_on_its_stage_model() {
+    let local = spawn_ollama(&["draft-m"], &["draft-m"]).await;
+    let extra = format!(
+        r#"
+[router]
+log_decisions = ""
+breaker_failures = 5
+first_event_timeout_seconds = 20
+
+[router.timeout_estimator]
+enabled = false
+
+[[tiers]]
+name = "local"
+backend = "ollama"
+hosts = ["{}"]
+models = ["draft-m"]
+
+[[provider.definition]]
+name = "private-ollama"
+backend = "ollama"
+hosts = ["{}"]
+models = ["draft-m"]
+
+[[profiles]]
+name = "rust"
+languages = ["rust"]
+tasks = ["codegen"]
+
+  [[profiles.stages]]
+  name = "draft"
+  provider = "private-ollama"
+  model = "draft-m"
+  prompt = "passthrough"
+"#,
+        local.url, local.url
+    );
+    let harness = start(&extra).await;
+    local.set(|behavior| {
+        behavior.model_error_sequences.insert(
+            "draft-m:latest".into(),
+            vec![(500, "temporary model error".into())],
+        );
+    });
+
+    let response = harness.chat("auto", user(ASK), false).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.header("x-ai-router-profile"), "rust");
+    assert_eq!(
+        local.count("/api/chat"),
+        3,
+        "the named provider profile should fail, auto should recover, then the profile should retry"
+    );
+}
+
+#[tokio::test]
+async fn a_named_ollama_profile_uses_local_tier_hosts_when_retried() {
+    let local = spawn_ollama(&["draft-m"], &["draft-m"]).await;
+    let extra = format!(
+        r#"
+[router]
+log_decisions = ""
+breaker_failures = 5
+first_event_timeout_seconds = 20
+
+[router.timeout_estimator]
+enabled = false
+
+[[tiers]]
+name = "local"
+backend = "ollama"
+hosts = ["{}"]
+models = ["draft-m"]
+
+[[provider.definition]]
+name = "private-ollama"
+backend = "ollama"
+models = ["draft-m"]
+aliases = {{ draft = "draft-m" }}
+
+[[profiles]]
+name = "rust"
+languages = ["rust"]
+tasks = ["codegen"]
+
+  [[profiles.stages]]
+  name = "draft"
+  provider = "private-ollama"
+  model = "draft"
+  prompt = "passthrough"
+"#,
+        local.url
+    );
+    let harness = start(&extra).await;
+    local.set(|behavior| {
+        behavior.model_error_sequences.insert(
+            "draft-m:latest".into(),
+            vec![(500, "temporary model error".into())],
+        );
+    });
+
+    let response = harness.chat("auto", user(ASK), false).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.header("x-ai-router-profile"), "rust");
+    assert_eq!(
+        local.count("/api/chat"),
+        3,
+        "the aliased provider profile should fail, auto should recover, then the profile should retry"
+    );
 }
 
 #[tokio::test]

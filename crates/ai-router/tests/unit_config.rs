@@ -167,7 +167,7 @@ fn example_config_parses_and_matches_the_decisions() {
     assert_eq!(models, ["gpt-6-luna", "claude-haiku-5-5"]);
     assert_eq!(code.languages, Vec::<String>::new());
     assert_eq!(code.stages[1].model, "claude-haiku-5-5");
-    assert_eq!(code.stages[1].provider, Some(ProfileProvider::Anthropic));
+    assert_eq!(code.stages[1].provider.as_deref(), Some("anthropic"));
     assert!(!c.profiles.iter().any(|p| p.name == "javascript"));
     let chat = c
         .profiles
@@ -175,14 +175,14 @@ fn example_config_parses_and_matches_the_decisions() {
         .find(|p| p.name == "chat")
         .expect("test setup failed");
     assert_eq!(chat.stages[0].model, "claude-haiku-5-5");
-    assert_eq!(chat.stages[0].provider, Some(ProfileProvider::Anthropic));
+    assert_eq!(chat.stages[0].provider.as_deref(), Some("anthropic"));
     let docs = c
         .profiles
         .iter()
         .find(|p| p.name == "docs")
         .expect("test setup failed");
     assert_eq!(docs.stages[0].model, "claude-haiku-5-5");
-    assert_eq!(docs.stages[0].provider, Some(ProfileProvider::Anthropic));
+    assert_eq!(docs.stages[0].provider.as_deref(), Some("anthropic"));
     let plan = c
         .profiles
         .iter()
@@ -851,10 +851,95 @@ fn a_profile_stage_can_select_a_provider_without_a_tier() {
     ))
     .expect("test setup failed");
     assert_eq!(
-        config.profiles[0].stages[0].provider,
-        Some(ProfileProvider::Openai)
+        config.profiles[0].stages[0].provider.as_deref(),
+        Some("openai")
     );
     assert_eq!(config.profiles[0].stages[0].tier, None);
+}
+
+#[test]
+fn ollama_provider_allowlists_and_denials_match_implicit_latest_tags() {
+    let config = Config::from_toml_str(&format!(
+        r#"{MIN}
+[global]
+deny_models = ["blocked-model"]
+
+[[provider.definition]]
+name = "private-ollama"
+backend = "ollama"
+hosts = ["http://127.0.0.1:11434"]
+models = ["stage-model"]
+"#
+    ))
+    .expect("test setup failed");
+
+    assert!(config.model_allowed("private-ollama", "stage-model:latest"));
+    assert!(
+        !config.model_allowed("private-ollama", "blocked-model:latest"),
+        "global denials should match Ollama's implicit latest tag"
+    );
+    assert!(
+        !config.model_allowed("private-ollama", "other-model:latest"),
+        "the provider allowlist should reject unlisted Ollama models"
+    );
+}
+
+#[test]
+fn profile_stages_accept_every_declared_provider_and_reject_undefined_names() {
+    let definitions = r#"
+[[provider.definition]]
+name = "ollama"
+backend = "ollama"
+hosts = ["http://127.0.0.1:11434"]
+models = ["local-model"]
+
+[[provider.definition]]
+name = "gemini"
+backend = "gemini"
+models = ["gemini-model"]
+
+[[provider.definition]]
+name = "private-gateway"
+backend = "openai_compat"
+base_url = "https://gateway.example/v1"
+api_key_env = "GATEWAY_KEY"
+models = ["gateway-model"]
+"#;
+    let stages = r#"
+[[profiles.stages]]
+name = "local"
+provider = "ollama"
+model = "local-model"
+
+[[profiles.stages]]
+name = "native-cloud"
+provider = "gemini"
+model = "gemini-model"
+prompt = "refine"
+input = "request+previous"
+
+[[profiles.stages]]
+name = "custom-cloud"
+provider = "private-gateway"
+model = "gateway-model"
+prompt = "refine"
+input = "request+previous"
+"#;
+    let config = Config::from_toml_str(&format!(
+        "{MIN}{definitions}\n[[profiles]]\nname = \"providers\"\nlanguages = [\"rust\"]\n{stages}"
+    ))
+    .expect("every provider definition should be selectable from a profile stage");
+    assert_eq!(
+        config.profiles[0]
+            .stages
+            .iter()
+            .map(|stage| stage.provider.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("ollama"), Some("gemini"), Some("private-gateway")]
+    );
+
+    let undefined = profile("[[profiles.stages]]\nname=\"a\"\nprovider=\"missing\"\nmodel=\"m\"\n");
+    assert!(err(&undefined).contains("provider `missing` is not defined"));
 }
 
 #[test]

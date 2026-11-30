@@ -95,7 +95,7 @@ Profiles in `config.example.toml`:
 
 `config.example.toml` enables OpenRouter, which needs `OPENROUTER_API_KEY`, and disables Ollama by default; `config.cycle.example.toml` enables Ollama as a cycle provider. Enable Ollama in the main example for LAN routing. When its `models` list is omitted, installed models are ranked by local size; the persistent catalog refreshes at `router.ollama_catalog_refresh_seconds` (daily by default), and the first eligible model is preloaded using `router.ollama_startup_keep_alive` (`30m` by default). A slow Ollama model times out after its provider's `first_event_timeout_seconds` (30s by default, capped by `router.first_event_timeout_seconds`); in cycle mode, remaining Ollama candidates are marked skipped after a provider timeout, and the rest of the model ring is still checked.
 
-Single-stage profiles put `provider`, `model`, and stage settings directly on `[[profiles]]`; multi-stage pipelines use `[[profiles.stages]]` and run in order, passing successful output forward. Only the final stage streams to the client. Anthropic stages can set `effort`; use `tools = false` when a stage must not call tools.
+Single-stage profiles put `provider`, `model`, and stage settings directly on `[[profiles]]`; multi-stage pipelines use `[[profiles.stages]]` and run in order, passing successful output forward. A stage's `provider` can name any `[[provider.definition]]`, including a custom provider or Ollama definition. Ollama stages use that definition's hosts, aliases, and settings, falling back to the local Ollama tier's hosts only when its provider hosts are omitted. Only the final stage streams to the client. Anthropic stages can set `effort`; use `tools = false` when a stage must not call tools.
 
 ## Routing behavior
 

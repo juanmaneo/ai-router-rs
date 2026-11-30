@@ -613,6 +613,123 @@ fn cycle_mode_rejects_a_configuration_with_no_allowed_candidates() {
 }
 
 #[tokio::test]
+async fn named_ollama_provider_profile_stage_uses_its_configured_host() {
+    let success = concat!(
+        r#"{"message":{"role":"assistant","content":"ok"},"done":false}"#,
+        "\n",
+        r#"{"done":true}"#,
+        "\n"
+    );
+    let (host, server) = mock_http(vec![(200, "application/x-ndjson", success.into())]);
+    let mut config = ollama_config(&host, r#"["stage-model"]"#, None, false);
+    let provider = provider_mut(&mut config, "private-ollama", BackendKind::Ollama, "");
+    provider.hosts = vec![host.clone()];
+    provider.models = vec!["stage-model".into()];
+    let app = App::new(config).expect("test setup failed");
+    cache_ollama_state(&app, &host, &["stage-model:latest"]);
+
+    let started = app
+        .walk(
+            vec![Step::Provider {
+                name: "private-ollama".into(),
+                model: "stage-model".into(),
+            }],
+            &Conversation::default(),
+            &CallOpts::default(),
+        )
+        .await
+        .expect("the named Ollama provider should route to its configured host");
+    assert!(matches!(
+        started.target,
+        Target::Ollama { host: ref target_host, .. } if target_host == &host
+    ));
+    let requests = server.join().expect("mock server should finish");
+    assert_eq!(
+        requests.len(),
+        1,
+        "the provider stage should call Ollama once"
+    );
+    assert_eq!(requests[0].0, "/api/chat");
+    assert_eq!(requests[0].1["model"], "stage-model:latest");
+}
+
+#[tokio::test]
+async fn disabled_named_ollama_provider_is_skipped_without_calling_its_host() {
+    let (host, server) = mock_http(vec![]);
+    let mut config = ollama_config(&host, r#"["local-model"]"#, None, false);
+    let provider = provider_mut(&mut config, "private-ollama", BackendKind::Ollama, "");
+    provider.enabled = false;
+    provider.hosts = vec![host];
+    provider.models = vec!["allowed-model".into()];
+    let app = App::new(config).expect("test setup failed");
+
+    let error = match app
+        .walk(
+            vec![Step::Provider {
+                name: "private-ollama".into(),
+                model: "unlisted-model".into(),
+            }],
+            &Conversation::default(),
+            &CallOpts::default(),
+        )
+        .await
+    {
+        Ok(_) => panic!("a disabled provider should not start a request"),
+        Err(error) => error,
+    };
+
+    assert!(
+        error
+            .attempts
+            .join(" ")
+            .contains("provider `private-ollama` is disabled")
+    );
+    assert!(server.join().expect("mock server should finish").is_empty());
+}
+
+#[tokio::test]
+async fn ollama_tier_uses_custom_provider_settings_when_the_host_matches() {
+    let success = concat!(
+        r#"{"message":{"role":"assistant","content":"ok"},"done":false}"#,
+        "\n",
+        r#"{"done":true}"#,
+        "\n"
+    );
+    let (host, server) = mock_http(vec![(200, "application/x-ndjson", success.into())]);
+    let mut config = cfg();
+    config.provider.definition.clear();
+    config
+        .tiers
+        .iter_mut()
+        .find(|tier| tier.name == Tier::Local)
+        .expect("local tier should exist")
+        .hosts = vec![host.clone()];
+    let provider = provider_mut(&mut config, "private-ollama", BackendKind::Ollama, "");
+    provider.hosts = vec![host.clone()];
+    provider.models = vec!["stage-model".into()];
+    provider.keep_alive = Some("45m".into());
+    provider.num_ctx = Some(8192);
+    let app = App::new(config).expect("test setup failed");
+    cache_ollama_state(&app, &host, &["stage-model:latest"]);
+
+    app.walk(
+        vec![Step::Tier {
+            tier: Tier::Local,
+            models: Some(vec!["stage-model".into()]),
+        }],
+        &Conversation::default(),
+        &CallOpts::default(),
+    )
+    .await
+    .expect("the tier should use the Ollama provider configured for its host");
+
+    let requests = server.join().expect("mock server should finish");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].1["keep_alive"], "45m");
+    assert_eq!(requests[0].1["options"]["num_ctx"], 8192);
+}
+
+#[tokio::test]
 async fn installed_models_are_attempted_in_order_until_one_starts() {
     let success = concat!(
         r#"{"message":{"role":"assistant","content":"ok"},"done":false}"#,
@@ -3082,7 +3199,8 @@ async fn compat_image_gate_and_ollama_catalog_empty_candidates_are_covered() {
             &image_conv,
             &CallOpts::default(),
             true,
-            Some(&endpoint)
+            Some(&endpoint),
+            None
         )
         .await,
         Try::Skip {
@@ -3127,8 +3245,13 @@ fn chat_cache_key_uses_provider_context_when_local_tier_is_absent() {
         model: "model".into(),
     };
     assert!(
-        app.chat_key(&target, &Conversation::default(), &CallOpts::default())
-            .is_some()
+        app.chat_key(
+            &target,
+            &Conversation::default(),
+            &CallOpts::default(),
+            None
+        )
+        .is_some()
     );
 }
 

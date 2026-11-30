@@ -670,8 +670,8 @@ pub struct StageConfig {
     #[serde(default = "d_stage_timeout")]
     /// Maximum seconds allowed for this stage call.
     pub timeout_seconds: u64,
-    /// Cloud provider family used by this stage.
-    pub provider: Option<ProfileProvider>,
+    /// Name of the provider definition used by this stage.
+    pub provider: Option<String>,
     /// Optional output validation applied before accepting this stage result.
     pub guard: Option<Guard>,
 }
@@ -711,8 +711,8 @@ pub struct ProfileConfig {
     pub keep_alive: Option<String>,
     /// Maximum seconds for a single inline stage.
     pub timeout_seconds: Option<u64>,
-    /// Cloud provider family for a single inline stage.
-    pub provider: Option<ProfileProvider>,
+    /// Provider definition name for a single inline stage.
+    pub provider: Option<String>,
     /// Output validation for a single inline stage.
     pub guard: Option<Guard>,
 }
@@ -1172,17 +1172,29 @@ impl Config {
     /// Whether `model` is allowed for the provider named `provider`.
     /// Global denials take precedence over per-provider whitelists.
     pub fn model_allowed(&self, provider: &str, model: &str) -> bool {
-        !self
-            .global
-            .deny_models
-            .iter()
-            .any(|denied| model_matches(denied, model))
-            && self.model_whitelisted(provider, model)
+        let ollama = self.provider(provider).map_or_else(
+            || provider == BackendKind::Ollama.as_str(),
+            |definition| definition.backend == BackendKind::Ollama,
+        );
+        !self.global.deny_models.iter().any(|denied| {
+            if ollama {
+                ollama_model_matches(denied, model)
+            } else {
+                model_matches(denied, model)
+            }
+        }) && self.model_whitelisted(provider, model, ollama)
     }
 
-    fn model_whitelisted(&self, provider: &str, model: &str) -> bool {
+    fn model_whitelisted(&self, provider: &str, model: &str, ollama: bool) -> bool {
         let list = self.provider_models(provider);
-        list.is_empty() || list.iter().any(|allowed| model_matches(allowed, model))
+        list.is_empty()
+            || list.iter().any(|allowed| {
+                if ollama {
+                    ollama_model_matches(allowed, model)
+                } else {
+                    model_matches(allowed, model)
+                }
+            })
     }
 
     /// Whether `model` is allowed for a backend kind (uses the backend's name).
@@ -1541,7 +1553,7 @@ impl Config {
             return invalid(format!("{at}: model must not be empty"));
         }
         if let Some(effort) = &s.effort {
-            if s.provider != Some(ProfileProvider::Anthropic) {
+            if s.provider.as_deref() != Some("anthropic") {
                 return invalid(format!("{at}: effort requires provider = \"anthropic\""));
             }
             if !matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
@@ -1572,13 +1584,19 @@ impl Config {
             ));
         }
 
-        if let Some(provider) = s.provider {
-            let provider_name = match provider {
-                ProfileProvider::Openai => "openai",
-                ProfileProvider::Anthropic => "anthropic",
-                ProfileProvider::Mistral => "mistral",
-            };
-            if !self.model_whitelisted(provider_name, &s.model) {
+        if let Some(provider_name) = &s.provider {
+            let definition = self.provider(provider_name);
+            if definition.is_none()
+                && !matches!(provider_name.as_str(), "openai" | "anthropic" | "mistral")
+            {
+                return invalid(format!(
+                    "{at}: provider `{provider_name}` is not defined under [[provider.definition]]"
+                ));
+            }
+            let resolved_model = definition
+                .and_then(|provider| provider.resolve_model(&s.model))
+                .map_or_else(|| s.model.clone(), |model| model.into_owned());
+            if !self.model_allowed(provider_name, &resolved_model) {
                 return invalid(format!(
                     "{at}: model `{}` is not allowed by provider whitelist `{provider_name}`",
                     s.model
@@ -1740,6 +1758,11 @@ fn api_key_from_result(
 
 fn model_matches(allowed: &str, model: &str) -> bool {
     allowed == model
+}
+
+fn ollama_model_matches(allowed: &str, model: &str) -> bool {
+    crate::backends::ollama::normalize_model(allowed)
+        == crate::backends::ollama::normalize_model(model)
 }
 
 /// Resolves a key using a caller-provided environment lookup.

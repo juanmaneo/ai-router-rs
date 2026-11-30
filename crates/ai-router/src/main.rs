@@ -147,8 +147,8 @@ async fn shutdown_signal() {
 }
 
 fn profile_stage_label(stage: &config::StageConfig) -> Cow<'_, str> {
-    match (stage.provider, stage.tier) {
-        (Some(provider), _) => Cow::Owned(format!("{}@{}", stage.model, provider.as_str())),
+    match (stage.provider.as_deref(), stage.tier) {
+        (Some(provider), _) => Cow::Owned(format!("{}@{provider}", stage.model)),
         (None, Some(tier)) => Cow::Owned(format!("{}@{}", stage.model, tier)),
         (None, None) => Cow::Borrowed(&stage.model),
     }
@@ -219,7 +219,7 @@ mod tests {
         assert_eq!(profile_stage_label(&stage), "model-x");
         stage.tier = Some(Tier::Local);
         assert_eq!(profile_stage_label(&stage), "model-x@local");
-        stage.provider = Some(config::ProfileProvider::Anthropic);
+        stage.provider = Some("anthropic".into());
         assert_eq!(profile_stage_label(&stage), "model-x@anthropic");
     }
 
