@@ -405,14 +405,6 @@ fn done_line(begun: Instant) -> String {
     format!("  done in {}\n", fmt_secs(begun.elapsed()))
 }
 
-fn target_attribution(target: &Target) -> String {
-    format!(
-        "Provider: {}\nModel: {}\n",
-        target.backend_label(),
-        target.model()
-    )
-}
-
 /// Resolve the estimator to a configured provider or legacy tier. If its walk still
 /// fails, the timeout estimator falls back to the fixed hard cap.
 fn timeout_estimator_steps(cfg: &Config) -> Vec<Step> {
@@ -567,7 +559,8 @@ pub fn run(
             let last = i + 1 == n;
             let label = format!("stage {}/{n} {} ({})", i + 1, stage.name, stage.model);
             if n > 1 || !last {
-                yield Ok(Event::Progress(format!("▸ {label}\n")));
+                let gap = if i > 0 { "\n" } else { "" };
+                yield Ok(Event::Progress(format!("{gap}▸ {label}\n")));
             }
             let sconv = stage_conversation(&app.cfg, stage, &mut conv, &previous, lang_name, last);
             let mut stage_params = if last {
@@ -603,8 +596,7 @@ pub fn run(
                 match started {
                     Ok(s) => {
                         lock(&sm).push(format!("{label}: {}", s.who()));
-                        let target = s.target;
-                        *lock(&ft) = Some(target.clone());
+                        *lock(&ft) = Some(s.target);
                         yield Ok(s.first);
                         let mut rest = s.rest;
                         let mut finish = None;
@@ -623,21 +615,13 @@ pub fn run(
                         yield Ok(Event::Progress(done_line(begun)));
                         match failure {
                             Some(error) => yield Err(error),
-                            None => {
-                                yield Ok(Event::Progress(target_attribution(&target)));
-                                yield Ok(Event::Done(finish.unwrap_or(FinishReason::Stop)));
-                            }
+                            None => yield Ok(Event::Done(finish.unwrap_or(FinishReason::Stop))),
                         }
                     }
                     Err(f) if stage.on_error == OnError::Skip && !previous.trim().is_empty() => {
                         yield Ok(Event::Progress(done_line(begun)));
                         lock(&sm).push(format!("{label}: unavailable; returning previous stage output ({f})"));
-                        let target = previous_target.take();
-                        let attribution = target.as_ref().map(target_attribution);
-                        *lock(&ft) = target;
-                        if let Some(attribution) = attribution {
-                            yield Ok(Event::Progress(attribution));
-                        }
+                        *lock(&ft) = previous_target.take();
                         yield Ok(Event::Progress("  unavailable; returning previous stage output\n".into()));
                         yield Ok(Event::Text(std::mem::take(&mut previous)));
                         yield Ok(Event::Done(FinishReason::Stop));
@@ -671,7 +655,6 @@ pub fn run(
                     let note = format!("{label}: {who}, {}, {} chars", fmt_secs(begun.elapsed()), text.chars().count());
                     lock(&sm).push(note);
                     yield Ok(Event::Progress(done_line(begun)));
-                    yield Ok(Event::Progress(target_attribution(&target)));
                     previous = text;
                     previous_target = Some(target);
                 }

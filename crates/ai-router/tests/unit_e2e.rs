@@ -703,6 +703,8 @@ async fn every_pipeline_stage_reports_its_time_even_when_skipped() {
     assert_eq!(progress.matches("▸ stage").count(), 3, "{progress}");
     assert_eq!(progress.matches("done in").count(), 3, "{progress}");
     assert!(progress.contains("skipped:"), "{progress}");
+    assert!(!progress.contains("Provider:"), "{progress}");
+    assert!(progress.contains("\n\n▸ stage 3/3"), "{progress}");
 }
 
 #[tokio::test]
@@ -732,9 +734,10 @@ async fn rust_pipeline_chains_stages_and_streams_only_the_last() {
             && progress.contains("stage 3/3 optimize (opt-m)"),
         "{progress}"
     );
-    assert!(progress.contains("Provider: ollama@"), "{progress}");
-    assert!(progress.contains("Model: draft-m:latest"), "{progress}");
-    assert!(progress.contains("Model: opt-m:latest"), "{progress}");
+    assert!(!progress.contains("Provider:"), "{progress}");
+    assert!(!progress.contains("Model:"), "{progress}");
+    assert!(progress.contains("\n\n▸ stage 2/3 refine"), "{progress}");
+    assert!(progress.contains("\n\n▸ stage 3/3 optimize"), "{progress}");
     assert_eq!(progress.matches("done in").count(), 3, "{progress}");
     let chunks = r.sse();
     let finish_chunks: Vec<_> = chunks
@@ -745,15 +748,6 @@ async fn rust_pipeline_chains_stages_and_streams_only_the_last() {
     assert_eq!(finish_chunks.len(), 1, "{chunks:?}");
     assert_eq!(finish_chunks[0].0, chunks.len() - 1, "{chunks:?}");
     assert_eq!(finish_chunks[0].1["choices"][0]["finish_reason"], "stop");
-    let first_stage = progress
-        .find("stage 1/3 draft (draft-m)")
-        .expect("test setup failed");
-    let first_stage_text = &progress[first_stage..];
-    let done = first_stage_text.find("done in").expect("test setup failed");
-    let provider = first_stage_text
-        .find("Model: draft-m:latest")
-        .expect("test setup failed");
-    assert!(done < provider, "{progress}");
     assert_eq!(r.header("x-ai-router-profile"), "rust");
     assert_eq!(r.header("x-ai-router-backend"), "pipeline:rust");
 
