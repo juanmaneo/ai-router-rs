@@ -1,7 +1,8 @@
-# Cycle-mode configuration. Provider groups rotate between requests; configured
-# selectors set model order within each provider and weight the starting provider.
-# An unreachable provider is skipped with its remaining models. `[[provider.definition]]`
-# is the common format; aliases are selected as `<provider>.<alias>`.
+# Cycle-mode configuration. Each request starts with the next model selector and wraps
+# around at the end, trying one full circle of candidates before reporting exhaustion.
+# An unreachable provider's remaining candidates are marked skipped as the circle continues.
+# Duplicate selectors weight how often that model starts; retries are deduplicated per request.
+# `[[provider.definition]]` is the common format; aliases use `<provider>.<alias>`.
 
 [server]
 listen = "127.0.0.1:8787"
@@ -35,8 +36,8 @@ max_stage_timeout_seconds = 120
 
 [global]
 deny_models = ["claude-opus-5-5", "claude-sonnet-5-5"]
-# Provider-qualified selectors set model order within providers. Duplicate entries
-# weight which provider starts successive requests; duplicates are removed per request.
+# Provider-qualified selectors define the model candidate ring. Each request starts at
+# the next selector; duplicate entries weight starting positions but are retried once.
 cycling_models_order = [
     "openrouter.free",
     "ollama.lfm",

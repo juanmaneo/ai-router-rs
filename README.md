@@ -76,14 +76,14 @@ For edit predictions, Zed can use the router's `/v1/completions` endpoint with m
 | Model ID | Use |
 |---|---|
 | `auto` | Score the request and try configured candidates from its minimum route tier. |
-| `cycle` | Round-robin across providers; models are tried in order within each provider before moving on. Unreachable providers are skipped, and output-limit responses move to the next candidate. |
+| `cycle` | Round-robin across individual model candidates. Each request starts at the next model, wraps to the beginning at the end, and tries the remaining candidates once if needed. It stops only after a full circle fails; unreachable providers' remaining models are marked skipped. Output-limit responses also move to the next candidate. |
 | `auto:local` | Restrict routing to LAN candidates, such as Ollama. |
 | `auto:cloud` | Start with configured cloud candidates. |
 | `profile/<name>` | Run a configured profile. |
 | `local/<model>`, `remote/<model>` | Force routing through the local or remote route. |
 | `<provider>.<model-or-alias>` | Pin a configured provider explicitly, e.g. `openai.luna`, `openrouter.luna`, or `anthropic.haiku`. |
 
-Declare aliases and optional model allowlists inside each `[[provider.definition]]`; the provider prefix disambiguates identical aliases. Enabled providers' qualified aliases and configured models are listed by `/v1/models`. `[global].cycling_models_order` accepts `<provider>.<model-or-alias>` selectors; bare model IDs select OpenRouter models. Selector order controls provider/model fallback order, and duplicate selectors weight which provider starts successive requests. A provider outage skips its remaining models. For image requests, cloud providers use their `image_models` allowlist, while Ollama vision support is discovered per model.
+Declare aliases and optional model allowlists inside each `[[provider.definition]]`; the provider prefix disambiguates identical aliases. Enabled providers' qualified aliases and configured models are listed by `/v1/models`. `[global].cycling_models_order` accepts `<provider>.<model-or-alias>` selectors; bare model IDs select OpenRouter models. Selector order is the model-candidate ring: each request starts with the next model and attempts the rest once, wrapping around, until one succeeds or a full circle fails. Duplicate selectors weight which model starts successive requests without retrying duplicates in the same request. When a provider is unavailable, its remaining model candidates are marked skipped while the cycle continues; exhaustion reports that a full circle was completed and no candidate could serve the request. For image requests, cloud providers use their `image_models` allowlist, while Ollama vision support is discovered per model.
 
 Profiles in `config.example.toml`:
 
@@ -93,7 +93,7 @@ Profiles in `config.example.toml`:
 - **Audit:** `profile/audit` is an explicit Mistral profile. Enable Mistral and configure `MISTRAL_API_KEY` before using it; its fallback uses the configured OpenRouter models.
 - **Sonnet escalation:** `profile/sonnet-xhigh` is an explicit Anthropic Sonnet 5.5 profile at xhigh effort, not an automatic fallback.
 
-`config.example.toml` enables OpenRouter, which needs `OPENROUTER_API_KEY`, and disables Ollama by default; `config.cycle.example.toml` enables Ollama as a cycle provider. Enable Ollama in the main example for LAN routing. When its `models` list is omitted, installed models are ranked by local size; the persistent catalog refreshes at `router.ollama_catalog_refresh_seconds` (daily by default), and the first eligible model is preloaded using `router.ollama_startup_keep_alive` (`30m` by default). A slow Ollama model times out after its provider's `first_event_timeout_seconds` (30s by default, capped by `router.first_event_timeout_seconds`); in cycle mode, the remaining Ollama models are skipped after a timeout.
+`config.example.toml` enables OpenRouter, which needs `OPENROUTER_API_KEY`, and disables Ollama by default; `config.cycle.example.toml` enables Ollama as a cycle provider. Enable Ollama in the main example for LAN routing. When its `models` list is omitted, installed models are ranked by local size; the persistent catalog refreshes at `router.ollama_catalog_refresh_seconds` (daily by default), and the first eligible model is preloaded using `router.ollama_startup_keep_alive` (`30m` by default). A slow Ollama model times out after its provider's `first_event_timeout_seconds` (30s by default, capped by `router.first_event_timeout_seconds`); in cycle mode, remaining Ollama candidates are marked skipped after a provider timeout, and the rest of the model ring is still checked.
 
 Single-stage profiles put `provider`, `model`, and stage settings directly on `[[profiles]]`; multi-stage pipelines use `[[profiles.stages]]` and run in order, passing successful output forward. Only the final stage streams to the client. Anthropic stages can set `effort`; use `tools = false` when a stage must not call tools.
 

@@ -410,7 +410,7 @@ async fn tier_provider_host_and_whitelist_gates_return_no_candidates() {
         .await;
     assert!(matches!(
         outcomes.as_slice(),
-        [(_, Try::Skip { why, unavailable: true })] if why.contains("none of [\"blocked\"]")
+        [(_, Try::Skip { why, unavailable: false })] if why.contains("none of [\"blocked\"]")
     ));
 }
 
@@ -1392,39 +1392,23 @@ fn the_openai_fallback_works_without_gemini() {
 }
 
 #[test]
-fn configured_cycle_order_resolves_aliases_and_weights_provider_start() {
+fn configured_cycle_order_rotates_across_each_model_and_wraps() {
     let config = Config::from_toml_str(CYCLE_EXAMPLE).expect("cycle example parses");
     let app = App::new(config).expect("test setup failed");
     let conv = Conversation::default();
-
-    let expected_ollama_first = [
+    let circle = [
+        ("openrouter", "openrouter/free"),
         ("ollama", "lfm3:latest"),
         ("ollama", "nemotron-3.5-lightning:30b-a3b"),
         ("ollama", "gemma4:26b"),
-        ("openrouter", "openrouter/free"),
         ("openrouter", "openai/gpt-6-luna"),
         ("openrouter", "anthropic/claude-haiku-5.5"),
         ("openrouter", "google/gemini-4-hydrogen"),
         ("openrouter", "mistralai/mistral-large-4-0"),
         ("openrouter", "openrouter/auto-code"),
     ];
-    let expected_openrouter_first = [
-        ("openrouter", "openrouter/free"),
-        ("openrouter", "openai/gpt-6-luna"),
-        ("openrouter", "anthropic/claude-haiku-5.5"),
-        ("openrouter", "google/gemini-4-hydrogen"),
-        ("openrouter", "mistralai/mistral-large-4-0"),
-        ("openrouter", "openrouter/auto-code"),
-        ("ollama", "lfm3:latest"),
-        ("ollama", "nemotron-3.5-lightning:30b-a3b"),
-        ("ollama", "gemma4:26b"),
-    ];
 
-    for expected_order in [
-        expected_openrouter_first,
-        expected_ollama_first,
-        expected_openrouter_first,
-    ] {
+    for start in 0..circle.len() * 2 {
         let decision = app.chain_for("cycle", &conv).expect("test setup failed");
         let models: Vec<(&str, &str)> = decision
             .steps
@@ -1434,18 +1418,21 @@ fn configured_cycle_order_resolves_aliases_and_weights_provider_start() {
                     tier: Tier::Local,
                     models: Some(models),
                 } => {
-                    assert_eq!(
-                        models.len(),
-                        1,
-                        "each configured Ollama selector is a single-model step"
-                    );
+                    assert_eq!(models.len(), 1, "each Ollama model has its own step");
                     ("ollama", models[0].as_str())
                 }
                 Step::OpenRouter { model } => ("openrouter", model.as_str()),
                 other => panic!("unexpected cycle step: {other:?}"),
             })
             .collect();
-        assert_eq!(models, expected_order);
+        let expected: Vec<_> = circle
+            .iter()
+            .cycle()
+            .skip(start % circle.len())
+            .take(circle.len())
+            .copied()
+            .collect();
+        assert_eq!(models, expected, "wrong cycle at request {start}");
     }
 }
 
@@ -1549,13 +1536,25 @@ fn disabled_cycle_selectors_can_fall_back_to_enabled_ollama() {
     let app = App::new(config).expect("disabled provider selectors should be ignored");
     let decision = app.cycle_decision(false).expect("test setup failed");
 
-    assert!(matches!(
-        decision.steps.as_slice(),
-        [Step::Tier {
-            tier: Tier::Local,
-            models: None,
-        }]
-    ));
+    let models: Vec<&str> = decision
+        .steps
+        .iter()
+        .map(|step| match step {
+            Step::Tier {
+                tier: Tier::Local,
+                models: Some(models),
+            } => models[0].as_str(),
+            other => panic!("unexpected fallback step: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        models,
+        [
+            "lfm3:latest",
+            "nemotron-3.5-lightning:30b-a3b",
+            "gemma4:26b",
+        ]
+    );
 }
 
 #[test]
@@ -1582,7 +1581,7 @@ fn ollama_startup_preload_uses_active_cycle_models_not_the_full_allowlist() {
 }
 
 #[test]
-fn interleaved_cycle_selectors_are_grouped_by_provider() {
+fn interleaved_cycle_selectors_keep_model_order() {
     let mut config = Config::from_toml_str(CYCLE_EXAMPLE).expect("test setup failed");
     provider_mut(&mut config, "ollama", BackendKind::Ollama, "").enabled = false;
     provider_mut(&mut config, "openai", BackendKind::Openai, "").enabled = true;
@@ -1609,14 +1608,14 @@ fn interleaved_cycle_selectors_are_grouped_by_provider() {
         providers,
         [
             ("openrouter", "openai/gpt-6-luna"),
-            ("openrouter", "anthropic/claude-haiku-5.5"),
             ("openai", "gpt-6-luna"),
+            ("openrouter", "anthropic/claude-haiku-5.5"),
         ]
     );
 }
 
 #[test]
-fn cycle_mode_round_robins_across_ollama_and_openrouter_provider_groups() {
+fn cycle_mode_round_robins_across_each_model() {
     let mut c = cfg();
     openrouter_def(
         &mut c,
@@ -1631,37 +1630,63 @@ fn cycle_mode_round_robins_across_ollama_and_openrouter_provider_groups() {
     let app = App::new(c).expect("test setup failed");
     let conv = Conversation::default();
 
-    let local_first = [
-        ("local", "all-installed"),
+    let circle = [
+        ("local", "nemotron-3.5-lightning:latest"),
         ("openrouter", "openrouter/free"),
         ("openrouter", "~z-ai/glm-flash-latest"),
         ("openrouter", "openai/gpt-6-luna"),
         ("openrouter", "anthropic/claude-haiku-5.5"),
     ];
-    let openrouter_first = [
-        ("openrouter", "openrouter/free"),
-        ("openrouter", "~z-ai/glm-flash-latest"),
-        ("openrouter", "openai/gpt-6-luna"),
-        ("openrouter", "anthropic/claude-haiku-5.5"),
-        ("local", "all-installed"),
-    ];
-    for expected in [local_first, openrouter_first, local_first, openrouter_first] {
+    for start in 0..circle.len() * 2 {
         let d = app.chain_for("cycle", &conv).expect("test setup failed");
         let got: Vec<(&str, &str)> = d
             .steps
             .iter()
             .map(|s| match s {
-                Step::Tier { tier, models } => (
-                    tier.as_str(),
-                    models.as_deref().map_or("all-installed", |m| m[0].as_str()),
-                ),
+                Step::Tier {
+                    tier: Tier::Local,
+                    models: Some(models),
+                } => ("local", models[0].as_str()),
                 Step::OpenRouter { model } => ("openrouter", model.as_str()),
-                Step::Provider { name, model } => (name.as_str(), model.as_str()),
                 other => panic!("unexpected step in cycle mode: {other:?}"),
             })
             .collect();
-        assert_eq!(got, expected);
+        let expected: Vec<_> = circle
+            .iter()
+            .cycle()
+            .skip(start % circle.len())
+            .take(circle.len())
+            .copied()
+            .collect();
+        assert_eq!(got, expected, "wrong cycle at request {start}");
     }
+}
+
+#[test]
+fn cycle_expands_and_rotates_discovered_ollama_models_after_catalog_warmup() {
+    let host = "http://127.0.0.1:11434";
+    let app = App::new(ollama_config(host, "[]", None, false)).expect("test setup failed");
+
+    let initial = app.cycle_decision(false).expect("test setup failed");
+    assert!(matches!(
+        initial.steps.as_slice(),
+        [Step::Tier { models: None, .. }]
+    ));
+
+    cache_ollama_state(&app, host, &["alpha:latest", "beta:latest"]);
+    let next = app.cycle_decision(false).expect("test setup failed");
+    let models: Vec<&str> = next
+        .steps
+        .iter()
+        .map(|step| match step {
+            Step::Tier {
+                tier: Tier::Local,
+                models: Some(models),
+            } => models[0].as_str(),
+            other => panic!("unexpected cycle step: {other:?}"),
+        })
+        .collect();
+    assert_eq!(models, ["beta:latest", "alpha:latest"]);
 }
 
 #[tokio::test]
@@ -1708,6 +1733,52 @@ async fn an_unreachable_cycle_provider_skips_its_remaining_models() {
         "{failure:?}"
     );
     assert!(failure.attempts[2].contains("no API key"), "{failure:?}");
+    assert!(
+        failure
+            .message()
+            .contains("cycle exhausted after one full circle"),
+        "{}",
+        failure.message()
+    );
+}
+
+#[tokio::test]
+async fn cycle_continues_to_installed_ollama_model_after_an_unpulled_candidate() {
+    let success = concat!(
+        r#"{"message":{"role":"assistant","content":"ok"},"done":false}"#,
+        "\n",
+        r#"{"done":true}"#,
+        "\n"
+    );
+    let (host, server) = mock_http(vec![(200, "application/x-ndjson", success.into())]);
+    let app = App::new(ollama_config(
+        &host,
+        r#"["not-installed", "good"]"#,
+        None,
+        false,
+    ))
+    .expect("test setup failed");
+    cache_ollama_state(&app, &host, &["good:latest"]);
+
+    let steps = app
+        .cycle_decision(false)
+        .expect("cycle should include configured Ollama models")
+        .steps;
+    let started = app
+        .walk_cycle(steps, &Conversation::default(), &CallOpts::default())
+        .await
+        .expect("cycle should try the installed model after an unpulled one");
+
+    assert_eq!(started.target.model(), "good:latest");
+    assert!(
+        started
+            .skipped
+            .iter()
+            .any(|attempt| attempt.contains("not-installed"))
+    );
+    let requests = server.join().expect("mock server thread");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].1["model"], "good:latest");
 }
 
 #[tokio::test]
@@ -2914,7 +2985,7 @@ async fn compat_image_gate_and_ollama_catalog_empty_candidates_are_covered() {
         )
         .await;
     assert!(
-        matches!(result.as_slice(), [(_, Try::Skip { why, unavailable: true })] if why.contains("no installed Ollama models"))
+        matches!(result.as_slice(), [(_, Try::Skip { why, unavailable: false })] if why.contains("no installed Ollama models"))
     );
     assert_eq!(server.join().expect("mock server thread").len(), 1);
 }

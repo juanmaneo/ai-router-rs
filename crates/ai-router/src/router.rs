@@ -402,11 +402,17 @@ pub struct RouteFailure {
     pub attempts: Vec<String>,
     /// The last real backend error, if any (decides the HTTP status).
     pub last_error: Option<BackendError>,
+    cycle_exhausted: bool,
 }
 
 impl RouteFailure {
     pub fn message(&self) -> String {
-        if self.attempts.is_empty() {
+        if self.cycle_exhausted && !self.attempts.is_empty() {
+            format!(
+                "cycle exhausted after one full circle: all model candidates failed or were unavailable: {}",
+                self.attempts.join("; ")
+            )
+        } else if self.attempts.is_empty() {
             "no backend is configured for this request".into()
         } else {
             format!(
@@ -872,7 +878,7 @@ impl App {
         conv: &Conversation,
         opts: &CallOpts,
     ) -> Result<Started, RouteFailure> {
-        self.walk_with_provider_skip(steps, conv, opts, false, false)
+        self.walk_with_provider_skip(steps, conv, opts, false, false, false)
             .await
     }
 
@@ -883,18 +889,19 @@ impl App {
         conv: &Conversation,
         opts: &CallOpts,
     ) -> Result<Started, RouteFailure> {
-        self.walk_with_provider_skip(steps, conv, opts, false, true)
+        self.walk_with_provider_skip(steps, conv, opts, false, true, false)
             .await
     }
 
-    /// Cycle routing skips remaining steps from a provider after it is unavailable.
+    /// Cycle routing visits every model candidate once, marking remaining candidates from an
+    /// unavailable provider skipped while continuing around the rest of the cycle.
     pub(crate) async fn walk_cycle(
         &self,
         steps: Vec<Step>,
         conv: &Conversation,
         opts: &CallOpts,
     ) -> Result<Started, RouteFailure> {
-        self.walk_with_provider_skip(steps, conv, opts, true, true)
+        self.walk_with_provider_skip(steps, conv, opts, true, true, true)
             .await
     }
 
@@ -905,6 +912,7 @@ impl App {
         opts: &CallOpts,
         skip_unavailable_provider: bool,
         retry_on_output_limit: bool,
+        cycle_exhausted: bool,
     ) -> Result<Started, RouteFailure> {
         let mut attempts: Vec<String> = Vec::new();
         let mut last_error = None;
@@ -946,19 +954,18 @@ impl App {
             c
         });
 
-        let mut unavailable_provider: Option<String> = None;
+        let mut unavailable_providers: HashSet<String> = HashSet::new();
         for (i, step) in steps.into_iter().enumerate() {
             // Only cycle mode tracks provider availability; the key must be owned
             // because `step` is consumed below. Auto walks never allocate it.
             let provider_key =
                 skip_unavailable_provider.then(|| self.cycle_provider_key(&step).into_owned());
             if let Some(key) = provider_key.as_deref()
-                && unavailable_provider.as_deref() == Some(key)
+                && unavailable_providers.contains(key)
             {
                 attempts.push(format!("provider {key}: skipped after it was unavailable"));
                 continue;
             }
-            unavailable_provider = None;
             // A forced switch inside a tool loop: the new model gets the pending
             // exchange as text.
             let use_conv = match (&textualized, i) {
@@ -1193,13 +1200,14 @@ impl App {
                     }
                 }
             }
-            if mark_provider_unavailable {
-                unavailable_provider = provider_key;
+            if mark_provider_unavailable && let Some(provider) = provider_key {
+                unavailable_providers.insert(provider);
             }
         }
         Err(RouteFailure {
             attempts,
             last_error,
+            cycle_exhausted,
         })
     }
 
@@ -1529,7 +1537,7 @@ impl App {
                 t,
                 Try::Skip {
                     why,
-                    unavailable: true,
+                    unavailable: false,
                 },
             )];
         }
@@ -2530,65 +2538,100 @@ impl App {
         fallback: Vec<Step>,
         loop_detected: bool,
     ) -> Vec<Step> {
-        let mut groups: Vec<(String, Vec<Step>)> = Vec::new();
-        let mut weighted_provider_order = Vec::new();
+        let mut steps = Vec::new();
+        let mut weighted_start_order = Vec::new();
 
         for step in preferred {
-            let provider = self.cycle_provider_key(&step);
-            let group = groups
-                .iter()
-                .position(|(key, _)| key.as_str() == provider.as_ref());
-            if let Some(index) = group
-                && groups[index].1.contains(&step)
-            {
-                weighted_provider_order.push(index);
-                continue;
-            }
-            let index = match group {
-                Some(index) => {
-                    groups[index].1.push(step);
-                    index
-                }
+            let index = match steps.iter().position(|existing| existing == &step) {
+                Some(index) => index,
                 None => {
-                    groups.push((provider.into_owned(), vec![step]));
-                    groups.len() - 1
+                    steps.push(step);
+                    steps.len() - 1
                 }
             };
-            if !weighted_provider_order.contains(&index) {
-                weighted_provider_order.push(index);
-            }
+            weighted_start_order.push(index);
         }
 
         for step in fallback {
-            if groups.iter().any(|(_, models)| models.contains(&step)) {
+            if steps.contains(&step) {
                 continue;
             }
-            let provider = self.cycle_provider_key(&step);
-            let group = groups
-                .iter()
-                .position(|(key, _)| key.as_str() == provider.as_ref());
-            match group {
-                Some(index) => groups[index].1.push(step),
-                None => {
-                    groups.push((provider.into_owned(), vec![step]));
-                    weighted_provider_order.push(groups.len() - 1);
+            weighted_start_order.push(steps.len());
+            steps.push(step);
+        }
+
+        if !loop_detected && !weighted_start_order.is_empty() {
+            let ticket = self
+                .cycle_cursor
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                % weighted_start_order.len();
+            steps.rotate_left(weighted_start_order[ticket]);
+        }
+
+        steps
+    }
+
+    fn cycle_tier_steps(&self, tier: Tier) -> Vec<Step> {
+        let config = self.cfg.tier(tier);
+        let provider = (tier == Tier::Local)
+            .then(|| self.cfg.provider("ollama"))
+            .flatten()
+            .filter(|definition| definition.backend == BackendKind::Ollama);
+        let configured_models = config
+            .map(|config| config.models.as_slice())
+            .filter(|models| !models.is_empty())
+            .or_else(|| provider.map(|definition| definition.models.as_slice()))
+            .unwrap_or_default();
+        let backend = config
+            .map(|config| config.backend)
+            .or_else(|| provider.map(|definition| definition.backend));
+        let mut discovered_models = Vec::new();
+        if configured_models.is_empty() && backend == Some(BackendKind::Ollama) {
+            let hosts = config
+                .filter(|config| config.backend == BackendKind::Ollama)
+                .map(|config| config.hosts.as_slice())
+                .filter(|hosts| !hosts.is_empty())
+                .or_else(|| provider.map(|definition| definition.hosts.as_slice()))
+                .unwrap_or_default();
+            for host in hosts {
+                let names = self
+                    .health
+                    .cached_tags(host)
+                    .and_then(Result::ok)
+                    .or_else(|| self.ollama_catalog.cached_names(host));
+                if let Some(names) = names {
+                    for model in names.iter() {
+                        if !discovered_models.contains(model) {
+                            discovered_models.push(model.clone());
+                        }
+                    }
                 }
             }
         }
+        let models = if configured_models.is_empty() {
+            discovered_models.as_slice()
+        } else {
+            configured_models
+        };
 
-        if !loop_detected && !weighted_provider_order.is_empty() {
-            let start = self
-                .cycle_cursor
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                % weighted_provider_order.len();
-            groups.rotate_left(weighted_provider_order[start]);
+        if models.is_empty() {
+            return vec![Step::Tier { tier, models: None }];
         }
-
-        groups.into_iter().flat_map(|(_, models)| models).collect()
+        models
+            .iter()
+            .filter(|model| {
+                backend.is_none_or(|backend| self.cfg.model_allowed_for(backend, model))
+            })
+            .map(|model| Step::Tier {
+                tier,
+                models: Some(vec![model.clone()]),
+            })
+            .collect()
     }
 
-    /// A cycle rotates provider groups while preserving each provider's model order.
-    /// Repeated tool-call loops retain the configured base order for chain advancement.
+    /// A cycle rotates individual model candidates and preserves selector order.
+    /// Duplicate selectors weight starting positions; repeated tool-call loops retain the
+    /// configured base order for chain advancement.
     fn cycle_decision(&self, loop_detected: bool) -> Result<Decision, String> {
         let configured = !self.cfg.global.cycling_models_order.is_empty();
         let preferred = if configured {
@@ -2630,10 +2673,7 @@ impl App {
         } else {
             let mut steps = Vec::new();
             if self.cycle_ollama_enabled() {
-                steps.push(Step::Tier {
-                    tier: Tier::Local,
-                    models: None,
-                });
+                steps.extend(self.cycle_tier_steps(Tier::Local));
             }
             if let Some(openrouter) = self.cfg.openrouter() {
                 steps.extend(
@@ -2659,10 +2699,7 @@ impl App {
                     }
                 )
             }) {
-            vec![Step::Tier {
-                tier: Tier::Local,
-                models: None,
-            }]
+            self.cycle_tier_steps(Tier::Local)
         } else {
             Vec::new()
         };
@@ -2675,7 +2712,7 @@ impl App {
             reason: if loop_detected {
                 "cycle: configured base order after repeated tool-call loop".into()
             } else if configured {
-                "cycle: configured provider order".into()
+                "cycle: configured model order".into()
             } else {
                 "cycle: round-robin".into()
             },
