@@ -42,8 +42,8 @@ async fn the_model_list_offers_gemini_only_when_it_is_configured() {
         cloud_tier(&cloud.url),
         gem.url
     );
-    let h = start(&with).await;
-    let body = h.get("/v1/models").await.body;
+    let with_quota_fallback = start(&with).await;
+    let body = with_quota_fallback.get("/v1/models").await.body;
     assert!(body.contains("gemini/gemini-flash-latest"), "{body}");
 }
 
@@ -61,7 +61,14 @@ async fn the_status_page_names_the_decision_log_when_there_is_one() {
     let h = start(&toml).await;
     let status = h.get("/v1/router/status").await.json();
     assert_eq!(status["decision_log"], log.display().to_string());
-    std::fs::remove_dir_all(&scratch).ok();
+    if let Err(error) = std::fs::remove_dir_all(&scratch) {
+        // The log file is only created by the first decision, so there may be nothing to remove.
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::NotFound,
+            "the scratch dir should be removable: {error}"
+        );
+    }
 }
 
 #[tokio::test]

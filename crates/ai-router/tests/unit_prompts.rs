@@ -172,8 +172,19 @@ fn bundled_pool_parser_and_fallback_paths_are_safe() {
         })
         .expect("valid test pool should parse");
     assert_eq!(parsed[0].text, "hello");
-    assert!(parse_pool::<CitationFile>("not = [valid", |file| file.quote).is_err());
-    assert!(parse_pool::<CitationFile>("quote = []", |file| file.quote).is_err());
+    let broken = parse_pool::<CitationFile>("not = [valid", |file| file.quote)
+        .expect_err("malformed TOML should be rejected");
+    assert!(
+        matches!(broken, PoolError::Parse(_)) && !broken.to_string().is_empty(),
+        "malformed TOML should be a parse error with the TOML message, got {broken:?}"
+    );
+    let empty = parse_pool::<CitationFile>("quote = []", |file| file.quote)
+        .expect_err("an empty pool should be rejected");
+    assert_eq!(
+        empty.to_string(),
+        "the bundled pool is empty",
+        "an empty pool should be reported as empty"
+    );
 
     let fallback = fallback_citation();
     assert!(fallback.text.is_empty());
@@ -181,8 +192,7 @@ fn bundled_pool_parser_and_fallback_paths_are_safe() {
     assert_eq!(fallback_pool().len(), 1);
     assert_eq!(random_citation_from(&[]), " ()");
 
-    static BROKEN_CACHE: std::sync::OnceLock<Result<Vec<Citation>, String>> =
-        std::sync::OnceLock::new();
+    static BROKEN_CACHE: std::sync::OnceLock<PoolResult> = std::sync::OnceLock::new();
     let pool = cached_pool::<CitationFile>(&BROKEN_CACHE, "quote = []", "test", |file| file.quote);
     assert_eq!(pool.len(), 1);
     assert_eq!(pool[0].text, "");

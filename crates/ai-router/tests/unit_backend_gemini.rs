@@ -252,18 +252,18 @@ fn run(lines: &[Value]) -> (Vec<Event>, State) {
     (out, st)
 }
 
-fn chunk(parts: Value) -> Value {
+fn chunk(parts: &Value) -> Value {
     json!({"candidates": [{"content": {"role": "model", "parts": parts}}]})
 }
 
 #[test]
 fn a_streamed_turn_with_thoughts_text_and_a_signed_call() {
     let (events, mut st) = run(&[
-        chunk(json!([{"text": "Thinking ", "thought": true}])),
-        chunk(json!([{"text": "hard.", "thought": true}])),
-        chunk(json!([{"text": "Let me "}, {"text": "list."}])),
-        chunk(json!([{"text": "", "thoughtSignature": "S1"}])),
-        chunk(json!([
+        chunk(&json!([{"text": "Thinking ", "thought": true}])),
+        chunk(&json!([{"text": "hard.", "thought": true}])),
+        chunk(&json!([{"text": "Let me "}, {"text": "list."}])),
+        chunk(&json!([{"text": "", "thoughtSignature": "S1"}])),
+        chunk(&json!([
             {"functionCall": {"name": "ls", "args": {"path": "."}}, "thoughtSignature": "S2"},
             {"functionCall": {"name": "pwd"}}
         ])),
@@ -319,7 +319,7 @@ fn a_streamed_turn_with_thoughts_text_and_a_signed_call() {
 
 #[test]
 fn an_unsigned_turn_keeps_nothing_and_finish_reasons_map() {
-    let (_, mut st) = run(&[chunk(json!([{"text": "hi"}]))]);
+    let (_, mut st) = run(&[chunk(&json!([{"text": "hi"}]))]);
     assert!(st.finished(Artifacts::prefix_key(&[])).blocks.is_none());
     for reason in [
         "STOP",

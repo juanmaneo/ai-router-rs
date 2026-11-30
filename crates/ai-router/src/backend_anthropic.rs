@@ -77,7 +77,7 @@ impl Anthropic {
             .json(&body)
             .send()
             .await
-            .map_err(|e| from_reqwest(e, &what))?;
+            .map_err(|e| from_reqwest(&e, &what))?;
         let status = r.status().as_u16();
         if status >= 400 {
             let ra = retry_after(r.headers());
@@ -207,16 +207,14 @@ fn tool_choice(v: &Value) -> Option<Value> {
 }
 
 fn append_content_blocks(messages: &mut Vec<Value>, role: &str, blocks: Vec<Value>) {
-    let Some(last) = messages
+    match messages
         .last_mut()
-        .filter(|last| last["role"] == role && last["content"].is_array())
-    else {
-        messages.push(json!({"role": role, "content": blocks}));
-        return;
-    };
-    let _ = last["content"]
-        .as_array_mut()
-        .map(|content| content.extend(blocks));
+        .filter(|last| last["role"] == role)
+        .and_then(|last| last["content"].as_array_mut())
+    {
+        Some(content) => content.extend(blocks),
+        None => messages.push(json!({"role": role, "content": blocks})),
+    }
 }
 
 fn image_block(i: &Image) -> Value {
@@ -254,6 +252,8 @@ fn assistant_blocks(m: &Message) -> Vec<Value> {
         blocks.push(json!({"type": "text", "text": m.text}));
     }
     for c in &m.tool_calls {
+        // Model-written arguments may be malformed; Anthropic requires an object, so
+        // an unparsable or non-object value is replayed as `{}`.
         let input: Value = serde_json::from_str(&c.arguments)
             .ok()
             .filter(Value::is_object)

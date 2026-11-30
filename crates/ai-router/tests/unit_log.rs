@@ -29,7 +29,7 @@ impl log::Log for Lines {
 #[test]
 fn without_a_subscriber_the_lines_reach_the_log_crate() {
     static LOGGER: Lines = Lines;
-    let _ = log::set_logger(&LOGGER);
+    log::set_logger(&LOGGER).expect("no other test in this binary installs a logger");
     log::set_max_level(log::LevelFilter::Trace);
     __info(format_args!("info {}", 1));
     __warn(format_args!("warn {}", 2));

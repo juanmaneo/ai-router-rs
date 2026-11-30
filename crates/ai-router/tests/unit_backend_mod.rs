@@ -181,7 +181,7 @@ async fn a_silent_server_is_a_timeout() {
         .send()
         .await
         .expect_err("silence times out");
-    assert_eq!(from_reqwest(error, "probe").kind(), "timeout");
+    assert_eq!(from_reqwest(&error, "probe").kind(), "timeout");
 }
 
 #[tokio::test]
@@ -200,7 +200,7 @@ async fn a_refused_connection_is_unreachable() {
         .send()
         .await
         .expect_err("nothing listens there");
-    assert_eq!(from_reqwest(error, "probe").kind(), "unreachable");
+    assert_eq!(from_reqwest(&error, "probe").kind(), "unreachable");
 }
 
 #[tokio::test]
@@ -214,7 +214,7 @@ async fn a_body_cut_short_is_a_stream_error() {
         use std::io::{Read, Write};
         let (mut socket, _) = listener.accept().expect("test setup failed");
         let mut request = [0u8; 1024];
-        let _ = socket.read(&mut request);
+        let _request_len = socket.read(&mut request).expect("test setup failed");
         // promises 1000 bytes, sends 7, then closes
         socket
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\npartial")

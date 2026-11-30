@@ -1,3 +1,5 @@
+//! `ai-router` binary: parses the command line, loads and validates the config,
+//! then serves the OpenAI-compatible router until Ctrl-C.
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
 use ai_router::config::{self, BackendKind, Config};
@@ -142,8 +144,16 @@ fn summary(cfg: &Config) {
 
 /// Ctrl-C stops the server. Open connections are allowed to finish first.
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
-    info!("shutting down");
+    report_shutdown(tokio::signal::ctrl_c().await);
+}
+
+/// Without a Ctrl-C handler the server cannot wait for the signal, so it stops
+/// right away rather than running without a way to shut it down cleanly.
+fn report_shutdown(signal: std::io::Result<()>) {
+    match signal {
+        Ok(()) => info!("shutting down"),
+        Err(error) => warn!("cannot listen for Ctrl-C ({error}); shutting down"),
+    }
 }
 
 fn profile_stage_label(stage: &config::StageConfig) -> Cow<'_, str> {
@@ -176,13 +186,15 @@ async fn run(
         println!("config OK: {}", path.display());
         return Ok(());
     }
-    server::run(cfg, shutdown_signal()).await
+    server::run(cfg, shutdown_signal()).await?;
+    Ok(())
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
+            // An unset or malformed RUST_LOG is not fatal: use the documented default.
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "ai_router=info".into()),
         )
@@ -195,6 +207,8 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    // Test setup failures should abort the test with a message, which is what
+    // `expect` does.
     #![allow(clippy::expect_used)]
 
     use super::*;
@@ -241,6 +255,12 @@ mod tests {
         };
         let error = run(cli, || Err(config::ConfigError::Invalid("bad key".into()))).await;
         assert!(error.is_err());
+    }
+
+    #[test]
+    fn shutdown_is_reported_whether_or_not_the_signal_handler_works() {
+        report_shutdown(Ok(()));
+        report_shutdown(Err(std::io::Error::other("no signal handler")));
     }
 
     #[test]

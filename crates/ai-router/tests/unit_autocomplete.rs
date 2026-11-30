@@ -12,7 +12,7 @@ const COMPLETION: &str =
 
 const FIM: &str = "<fim_prefix>fn a() {<fim_suffix>}<fim_middle>";
 
-fn request(prompt: Value) -> Value {
+fn request(prompt: &Value) -> Value {
     json!({"model": "autocomplete", "prompt": prompt})
 }
 
@@ -29,7 +29,7 @@ async fn a_host_without_the_model_is_passed_over() {
         COMPLETION,
     ))
     .await;
-    let r = h.post("/v1/completions", request(json!(FIM))).await;
+    let r = h.post("/v1/completions", request(&json!(FIM))).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.header("x-ai-router-tier"), "remote");
     assert_eq!(local.count("/api/generate"), 0);
@@ -49,11 +49,11 @@ async fn a_dead_host_is_skipped_and_its_circuit_stays_open_for_the_next_request(
     ))
     .await;
 
-    let first = h.post("/v1/completions", request(json!(FIM))).await;
+    let first = h.post("/v1/completions", request(&json!(FIM))).await;
     assert_eq!(first.status, 200, "{}", first.body);
     assert_eq!(first.header("x-ai-router-tier"), "remote");
 
-    let second = h.post("/v1/completions", request(json!(FIM))).await;
+    let second = h.post("/v1/completions", request(&json!(FIM))).await;
     assert_eq!(second.status, 200, "{}", second.body);
     assert_eq!(second.header("x-ai-router-tier"), "remote");
 }
@@ -72,7 +72,7 @@ async fn a_failing_generate_call_moves_on_to_the_next_host() {
         COMPLETION,
     ))
     .await;
-    let r = h.post("/v1/completions", request(json!(FIM))).await;
+    let r = h.post("/v1/completions", request(&json!(FIM))).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.header("x-ai-router-tier"), "remote");
     assert_eq!(local.count("/api/generate"), 1, "the failure was real");
@@ -91,7 +91,7 @@ async fn when_no_host_answers_the_reasons_are_listed() {
         COMPLETION,
     ))
     .await;
-    let r = h.post("/v1/completions", request(json!(FIM))).await;
+    let r = h.post("/v1/completions", request(&json!(FIM))).await;
     assert_eq!(r.status, 503, "{}", r.body);
     assert!(
         r.body.contains("no autocomplete backend answered: ollama@")
@@ -135,7 +135,7 @@ async fn prompts_as_lists_and_stops_as_one_string_are_understood() {
     assert!((top_p - 0.9).abs() < 1e-6, "{top_p}");
 
     // a prompt that is neither text nor a list is an empty prompt
-    let r = h.post("/v1/completions", request(json!(42))).await;
-    assert_eq!(r.status, 200, "{}", r.body);
+    let non_text = h.post("/v1/completions", request(&json!(42))).await;
+    assert_eq!(non_text.status, 200, "{}", non_text.body);
     assert_eq!(local.seen("/api/generate")[1]["prompt"], "");
 }

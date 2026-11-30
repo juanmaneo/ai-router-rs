@@ -46,6 +46,7 @@ pub struct Finished<'a> {
 
 impl Artifacts {
     /// Creates an artifact cache with room for at least `entries` turns.
+    #[must_use]
     pub fn new(entries: usize) -> Artifacts {
         Artifacts {
             lru: Lru::new(entries),
@@ -55,6 +56,7 @@ impl Artifacts {
     }
 
     /// Fingerprint of the conversation prefix preceding a turn.
+    #[must_use]
     pub fn prefix_key(before: &[Message]) -> Key {
         Key::of(&json!(before))
     }
@@ -74,6 +76,7 @@ impl Artifacts {
         };
         // Each cast selects one 64-bit half of the fingerprint; truncation is the
         // defined extraction of the low half, and shifting selects the high half.
+        #[allow(clippy::cast_possible_truncation)]
         let prefix = [(before.0 >> 64) as u64, before.0 as u64];
         Key::of(&json!(["artifact", provider, prefix, turn]))
     }

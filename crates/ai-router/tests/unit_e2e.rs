@@ -1,4 +1,6 @@
 #![allow(clippy::expect_used)]
+//! End-to-end tests: the whole router against mock Ollama and OpenAI-compatible servers.
+
 #[path = "unit_support.rs"]
 mod common;
 
@@ -677,7 +679,7 @@ async fn anthropic_and_gemini_offline_degrade_to_the_lan() {
         format!("{}/v1", dead_url().await),
         format!("{}/v1", dead_url().await),
     );
-    let dead_local = dead_url().await.to_string();
+    let dead_local = dead_url().await;
     let h = start(&config(&dead_local, &remote.url, &dead_a, &dead_g, "")).await;
     let r = h.chat("auto:cloud", user("hi"), false).await;
     assert_eq!(r.status, 200, "{}", r.body);
@@ -840,14 +842,16 @@ async fn tool_loop_is_sticky_and_a_forced_switch_is_textualized() {
     );
     let remote_sent = w.remote.seen("/api/chat").pop();
     let cloud_sent = w.cloud.seen("/v1/chat/completions").pop();
-    let sent = remote_sent
+    let fallback_sent = remote_sent
         .or(cloud_sent)
         .expect("fallback backend received the request");
-    let msgs = sent["messages"].as_array().expect("test setup failed");
+    let msgs = fallback_sent["messages"]
+        .as_array()
+        .expect("test setup failed");
     assert!(
         msgs.iter()
             .all(|m| m["role"] != "tool" && m.get("tool_calls").is_none()),
-        "{sent}"
+        "{fallback_sent}"
     );
     let last = msgs.last().expect("test setup failed");
     assert_eq!(last["role"], "user");
@@ -1321,13 +1325,13 @@ async fn cycle_retry_world(profile: &str) -> (Mock, Mock, Harness) {
     } else {
         "models = [\"auto-m:latest\"]"
     };
-    let toml = config(&auto_host.url, &remote, &cloud.url, &gem.url, profile)
+    let base_toml = config(&auto_host.url, &remote, &cloud.url, &gem.url, profile)
         .replace(&remote_tier, "")
         .replace("breaker_failures = 1", "breaker_failures = 20")
         .replace(&single_host, &both_hosts)
         .replace(&format!("models = [\"{QWEN}\"]"), tier_models);
     let toml = format!(
-        "{toml}\n[global]\ncycling_models_order = [\"ollama.cycle\"]\n\
+        "{base_toml}\n[global]\ncycling_models_order = [\"ollama.cycle\"]\n\
          [[provider.definition]]\nname = \"ollama\"\nenabled = true\nbackend = \"ollama\"\n\
          hosts = [\"{}\", \"{}\"]\nmodels = [\"auto-m:latest\", \"cycle-m:latest\"]\n\
          aliases = {{ cycle = \"cycle-m:latest\" }}\n\
@@ -1966,14 +1970,14 @@ async fn documentation_goes_to_the_docs_profile_and_comments_in_code_stay_code()
         .await;
     assert_eq!(r.header("x-ai-router-profile"), "javascript");
     assert_eq!(local.seen("/api/chat")[0]["model"], "glm-m:latest");
-    let r = h
+    let docs = h
         .chat(
             "auto",
             user("write the README for this javascript project"),
             false,
         )
         .await;
-    assert_eq!(r.header("x-ai-router-profile"), "docs");
+    assert_eq!(docs.header("x-ai-router-profile"), "docs");
     assert_eq!(local.seen("/api/chat")[1]["model"], "gemma-m:latest");
 }
 
@@ -2098,10 +2102,10 @@ async fn completions_fall_back_to_remote_and_never_to_cloud() {
         COMPLETION,
     ))
     .await;
-    let r = h2
+    let unreachable = h2
         .post("/v1/completions", json!({"prompt": "fn a() {"}))
         .await;
-    assert_eq!(r.status, 503);
+    assert_eq!(unreachable.status, 503);
     assert_eq!(cloud.count("/v1/chat/completions"), 0);
 }
 
@@ -2198,19 +2202,19 @@ async fn bad_requests_get_openai_style_errors() {
         .await;
     assert_eq!(r.status, 404);
     assert_eq!(r.json()["error"]["type"], "model_not_found");
-    let r =
+    let empty_messages =
         w.h.post(
             "/v1/chat/completions",
             json!({"model": "auto", "messages": []}),
         )
         .await;
-    assert_eq!(r.status, 400);
-    let r =
+    assert_eq!(empty_messages.status, 400);
+    let not_an_object =
         w.h.post("/v1/chat/completions", json!("not an object"))
             .await;
-    assert_eq!(r.status, 400);
-    let r = w.h.chat("profile/nope", user("x"), false).await;
-    assert_eq!(r.status, 404);
+    assert_eq!(not_an_object.status, 400);
+    let unknown_profile = w.h.chat("profile/nope", user("x"), false).await;
+    assert_eq!(unknown_profile.status, 404);
 }
 
 #[tokio::test]
@@ -2270,7 +2274,7 @@ async fn decisions_are_logged_with_the_prompt() {
     assert_eq!(rec["prompt"], "rename foo to bar");
     assert_eq!(rec["tier"], "local");
     assert_eq!(rec["ok"], true);
-    std::fs::remove_dir_all(dir).ok();
+    std::fs::remove_dir_all(dir).expect("removing the test dir");
 }
 
 #[tokio::test]

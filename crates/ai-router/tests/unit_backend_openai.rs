@@ -60,11 +60,10 @@ async fn reports_http_errors_and_retry_after() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("test setup failed");
     let address = listener.local_addr().expect("test setup failed");
     let server = thread::spawn(move || {
-        let (socket, _) = listener.accept().expect("test setup failed");
+        let (mut socket, _) = listener.accept().expect("test setup failed");
         let mut reader = BufReader::new(socket.try_clone().expect("test setup failed"));
         let request = read_request(&mut reader);
         let body = r#"{"error":{"message":"slow down"}}"#;
-        let mut socket = socket;
         write!(
                 socket,
                 "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 3\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -117,14 +116,13 @@ async fn uses_the_first_party_endpoint_and_streams_chat_events() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("test setup failed");
     let address = listener.local_addr().expect("test setup failed");
     let server = thread::spawn(move || {
-        let (socket, _) = listener.accept().expect("test setup failed");
+        let (mut socket, _) = listener.accept().expect("test setup failed");
         let mut reader = BufReader::new(socket.try_clone().expect("test setup failed"));
         let request = read_request(&mut reader);
         let data = concat!(
             "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
             "data: [DONE]\n\n"
         );
-        let mut socket = socket;
         write!(
                 socket,
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

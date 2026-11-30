@@ -108,8 +108,9 @@ model = "autocomplete"
     let req: CompletionRequest = serde_json::from_value(json!({"prompt": "fn a() {"}))?;
     match complete(&app, &req).await {
         Ok(_) => Err("a completion without its tier must not succeed".into()),
-        Err((status, message)) => {
-            assert_eq!(status, 503);
+        Err(error) => {
+            assert_eq!(error.status(), 503, "a missing tier should be a 503");
+            let message = error.to_string();
             assert!(message.contains("`local` is not configured"), "{message}");
             Ok(())
         }

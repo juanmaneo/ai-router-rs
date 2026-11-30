@@ -113,6 +113,7 @@ pub struct Dropped {
 
 impl Dropped {
     /// Returns whether ingest discarded or adjusted nothing.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.fields.is_empty()
             && self.empty_assistant_messages == 0
@@ -176,8 +177,8 @@ pub fn ingest(messages: Vec<Value>, tools: Option<Vec<Value>>) -> (Conversation,
                     }
                 }
                 if let Some(calls) = obj.get_mut("tool_calls").and_then(Value::as_array_mut) {
-                    for call in calls {
-                        let Value::Object(mut call) = std::mem::take(call) else {
+                    for slot in calls {
+                        let Value::Object(mut call) = std::mem::take(slot) else {
                             continue;
                         };
                         let foreign = match call.remove("id") {
@@ -229,8 +230,8 @@ pub fn ingest(messages: Vec<Value>, tools: Option<Vec<Value>>) -> (Conversation,
             Role::Tool => {
                 let foreign = obj
                     .remove("tool_call_id")
-                    .and_then(|id| match id {
-                        Value::String(id) => Some(id),
+                    .and_then(|value| match value {
+                        Value::String(foreign_id) => Some(foreign_id),
                         _ => None,
                     })
                     .unwrap_or_default();
@@ -248,9 +249,9 @@ pub fn ingest(messages: Vec<Value>, tools: Option<Vec<Value>>) -> (Conversation,
         conv.messages.push(msg);
     }
 
-    if let Some(tools) = tools {
-        for tool in tools {
-            let Value::Object(mut tool) = tool else {
+    if let Some(listed) = tools {
+        for entry in listed {
+            let Value::Object(mut tool) = entry else {
                 continue;
             };
             let mut function = match tool.remove("function") {
@@ -284,8 +285,8 @@ fn content_to_parts(content: Option<Value>) -> (String, Vec<Image>) {
         Some(Value::Array(parts)) => {
             let mut texts = Vec::new();
             let mut images = Vec::new();
-            for part in parts {
-                let Value::Object(mut part) = part else {
+            for entry in parts {
+                let Value::Object(mut part) = entry else {
                     continue;
                 };
                 let Some(Value::String(kind)) = part.remove("type") else {
@@ -315,6 +316,7 @@ fn content_to_parts(content: Option<Value>) -> (String, Vec<Image>) {
 
 /// Renders the IR back to OpenAI message JSON (for compat backends and for
 /// the `render` layer's generic dialect).
+#[must_use]
 pub fn render_messages(conv: &Conversation) -> Vec<Value> {
     conv.messages
         .iter()
@@ -366,6 +368,7 @@ pub fn render_messages(conv: &Conversation) -> Vec<Value> {
 }
 
 /// Converts the conversation's tool definitions to OpenAI function objects.
+#[must_use]
 pub fn render_tools(conv: &Conversation) -> Vec<Value> {
     conv.tools
         .iter()
@@ -423,6 +426,7 @@ pub enum FinishReason {
 
 impl FinishReason {
     /// Returns the OpenAI-compatible wire name for this finish condition.
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             FinishReason::Stop => "stop",
@@ -457,6 +461,7 @@ fn append_reasoning_content(delta: &mut Value, text: &str) {
 
 impl ChunkWriter {
     /// Creates a chunk serializer for a response and its reasoning-field policy.
+    #[must_use]
     pub fn new(model: &str, reasoning_field: crate::config::ReasoningField) -> Self {
         let created = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -505,7 +510,7 @@ impl ChunkWriter {
         }
     }
 
-    fn envelope(&self, delta: Value, finish: Option<&str>, usage: Option<Value>) -> Value {
+    fn envelope(&self, delta: &Value, finish: Option<&str>, usage: Option<Value>) -> Value {
         let mut v = serde_json::json!({
             "id": self.id, "object": "chat.completion.chunk", "created": self.created,
             "model": self.model,
@@ -524,7 +529,7 @@ impl ChunkWriter {
             Event::Text(t) => {
                 let mut delta = serde_json::json!({"content": t});
                 self.add_citation(&mut delta);
-                self.envelope(delta, None, None)
+                self.envelope(&delta, None, None)
             }
             Event::Reasoning(t) => {
                 let delta = match self.reasoning_field {
@@ -543,7 +548,7 @@ impl ChunkWriter {
                     }
                     R::None => return None,
                 };
-                self.envelope(delta, None, None)
+                self.envelope(&delta, None, None)
             }
             Event::Progress(text) => {
                 let mut delta = serde_json::json!({});
@@ -559,7 +564,7 @@ impl ChunkWriter {
                     }
                     R::None => return None,
                 }
-                self.envelope(delta, None, None)
+                self.envelope(&delta, None, None)
             }
             Event::ToolCall(c) => {
                 let i = self.tool_index;
@@ -569,20 +574,20 @@ impl ChunkWriter {
                     "function": {"name": c.name, "arguments": c.arguments}
                 }]});
                 self.add_citation(&mut delta);
-                self.envelope(delta, None, None)
+                self.envelope(&delta, None, None)
             }
             Event::Usage {
                 prompt_tokens,
                 completion_tokens,
             } => self.envelope(
-                serde_json::json!({}),
+                &serde_json::json!({}),
                 None,
                 Some(serde_json::json!({
                     "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
                     "total_tokens": prompt_tokens + completion_tokens
                 })),
             ),
-            Event::Done(r) => self.envelope(serde_json::json!({}), Some(r.as_str()), None),
+            Event::Done(r) => self.envelope(&serde_json::json!({}), Some(r.as_str()), None),
         })
     }
 
@@ -600,6 +605,7 @@ impl ChunkWriter {
     }
 
     /// Builds a single non-streaming response from all events.
+    #[must_use]
     pub fn complete(&self, events: &[Event]) -> Value {
         let mut text = String::new();
         let mut reasoning = String::new();
@@ -651,9 +657,9 @@ impl ChunkWriter {
         {
             reasoning.push_str(&progress);
             let attribution = self.attribution().unwrap_or_default();
-            let reasoning = format!("{attribution}{reasoning}");
-            message["reasoning"] = reasoning.as_str().into();
-            message["reasoning_content"] = reasoning.into();
+            let attributed = format!("{attribution}{reasoning}");
+            message["reasoning"] = attributed.as_str().into();
+            message["reasoning_content"] = attributed.into();
         }
         serde_json::json!({
             "id": self.id, "object": "chat.completion", "created": self.created, "model": self.model,

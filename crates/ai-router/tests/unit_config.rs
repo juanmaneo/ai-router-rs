@@ -329,9 +329,10 @@ fn the_weights_file_is_loaded_and_checked_at_startup() {
     let mut w = router_shared::scorer::Weights::default();
     w.local.bias = 7.0;
     std::fs::write(&path, w.to_toml_string()).expect("test setup failed");
-    let c = Config::from_toml_str(&with(&path)).expect("test setup failed");
+    let with_weights = Config::from_toml_str(&with(&path)).expect("test setup failed");
     assert_eq!(
-        c.load_scorer()
+        with_weights
+            .load_scorer()
             .expect("test setup failed")
             .weights()
             .local
@@ -347,7 +348,7 @@ fn the_weights_file_is_loaded_and_checked_at_startup() {
         e.contains("weights.toml") && e.contains("missing field"),
         "{e}"
     );
-    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&dir).expect("removing the test dir");
 }
 
 #[test]
@@ -568,8 +569,11 @@ fn first_stage_cannot_use_previous_and_passthrough_is_first_only() {
 
     let two = "[[profiles.stages]]\nname=\"a\"\ntier=\"local\"\nmodel=\"m\"\n\
                [[profiles.stages]]\nname=\"b\"\ntier=\"local\"\nmodel=\"m\"\nprompt=\"passthrough\"\ninput=\"previous\"\n";
-    let e = err(&profile(two));
-    assert!(e.contains("passthrough"), "{e}");
+    let passthrough_error = err(&profile(two));
+    assert!(
+        passthrough_error.contains("passthrough"),
+        "{passthrough_error}"
+    );
 }
 
 #[test]
@@ -584,13 +588,19 @@ fn unknown_prompt_and_first_stage_input_are_validated() {
     let removed_on_error_setting = profile(
         "[[profiles.stages]]\nname=\"a\"\ntier=\"local\"\nmodel=\"m\"\non_error=\"skip\"\n",
     );
-    let e = err(&removed_on_error_setting);
-    assert!(e.contains("unknown field `on_error`"), "{e}");
+    let on_error_error = err(&removed_on_error_setting);
+    assert!(
+        on_error_error.contains("unknown field `on_error`"),
+        "{on_error_error}"
+    );
     let cannot_use_previous_without_request = profile(
         "[[profiles.stages]]\nname=\"a\"\ntier=\"local\"\nmodel=\"m\"\ninput=\"previous\"\n",
     );
-    let e = err(&cannot_use_previous_without_request);
-    assert!(e.contains("first stage has no previous output"), "{e}");
+    let no_previous_error = err(&cannot_use_previous_without_request);
+    assert!(
+        no_previous_error.contains("first stage has no previous output"),
+        "{no_previous_error}"
+    );
 }
 
 #[test]
@@ -631,10 +641,10 @@ fn duplicate_claims_are_rejected_but_aliases_collapse() {
     );
     assert!(err(&duplicate_task).contains("already claims"));
     // same language, different task: fine
-    let t = format!(
+    let different_tasks = format!(
         "{MIN}\n[[profiles]]\nname=\"a\"\nlanguages=[\"js\"]\ntasks=[\"codegen\"]\n{stage}\n[[profiles]]\nname=\"b\"\nlanguages=[\"js\"]\ntasks=[\"chat\"]\n{stage}"
     );
-    assert!(Config::from_toml_str(&t).is_ok());
+    assert!(Config::from_toml_str(&different_tasks).is_ok());
 }
 
 #[test]
@@ -664,8 +674,8 @@ fn completion_never_falls_back_to_cloud() {
     let t =
         format!("{MIN}\n[completion]\ntier=\"local\"\nmodel=\"m\"\nfallback_tiers=[\"cloud\"]\n");
     assert!(err(&t).contains("cloud"));
-    let t = format!("{MIN}\n[completion]\ntier=\"remote\"\nmodel=\"m\"\n");
-    assert!(err(&t).contains("not a configured tier"));
+    let remote_completion = format!("{MIN}\n[completion]\ntier=\"remote\"\nmodel=\"m\"\n");
+    assert!(err(&remote_completion).contains("not a configured tier"));
 }
 
 #[test]
@@ -676,8 +686,6 @@ fn secrets_file_beats_env_and_blank_is_none() {
         resolve_secret_with_sources(Some(" inline "), Some("K"), env, file).as_deref(),
         Some("inline")
     );
-    let env = |_: &str| Some("env-key".to_owned());
-    let file = |_: &str| Some("file-key".to_owned());
     assert_eq!(
         resolve_secret_with_sources(None, Some("K"), env, file).as_deref(),
         Some("file-key")
@@ -749,20 +757,26 @@ fn api_keys_file_is_optional_trimmed_and_checked() {
     assert!(matches!(e, ConfigError::ApiKeysParse(..)), "{e}");
 
     let dir_path = dir.path().to_path_buf();
-    let e = read_api_keys(&dir_path).expect_err("test setup failed");
-    assert!(matches!(e, ConfigError::ApiKeysRead(..)), "{e}");
-    assert!(e.to_string().contains("cannot read API keys file"), "{e}");
+    let read_error = read_api_keys(&dir_path).expect_err("test setup failed");
+    assert!(
+        matches!(read_error, ConfigError::ApiKeysRead(..)),
+        "{read_error}"
+    );
+    assert!(
+        read_error.to_string().contains("cannot read API keys file"),
+        "{read_error}"
+    );
 
-    let read = api_keys_error_for_startup(&e).to_string();
+    let read = api_keys_error_for_startup(&read_error).to_string();
     assert!(
         read.starts_with("config: cannot read API keys file"),
         "{read}"
     );
-    let parse = ConfigError::ApiKeysParse(
-        path.clone(),
+    let parse_error = ConfigError::ApiKeysParse(
+        path,
         toml::from_str::<toml::Value>("[").expect_err("test setup failed"),
     );
-    let parse = api_keys_error_for_startup(&parse).to_string();
+    let parse = api_keys_error_for_startup(&parse_error).to_string();
     assert!(
         parse.starts_with("config: invalid API keys file"),
         "{parse}"
@@ -828,10 +842,10 @@ fn openrouter_needs_an_http_endpoint_and_models() {
         e.contains("provider `openrouter`: openai_compat needs base_url"),
         "{e}"
     );
-    let e = err(&openrouter("").replace(r#"["openrouter/free"]"#, "[]"));
+    let empty_models_error = err(&openrouter("").replace(r#"["openrouter/free"]"#, "[]"));
     assert!(
-        e.contains("provider `openrouter`: models must not be empty"),
-        "{e}"
+        empty_models_error.contains("provider `openrouter`: models must not be empty"),
+        "{empty_models_error}"
     );
 }
 
@@ -983,13 +997,19 @@ fn quota_fallback_is_an_https_cloud_endpoint_with_models() {
     };
     let e = err(&q("").replace("openai_compat", "ollama"));
     assert!(e.contains("must be a cloud backend"), "{e}");
-    let e = err(&q("").replace("https://g.example", "g.example"));
-    assert!(e.contains("must start with http"), "{e}");
+    let scheme_error = err(&q("").replace("https://g.example", "g.example"));
+    assert!(
+        scheme_error.contains("must start with http"),
+        "{scheme_error}"
+    );
     let empty = format!(
         "{MIN}\n[cloud.quota_fallback]\nbackend = \"openai_compat\"\nbase_url = \"https://g.example\"\nmodels = []\n"
     );
-    let e = err(&empty);
-    assert!(e.contains("cloud.quota_fallback.models"), "{e}");
+    let empty_models_error = err(&empty);
+    assert!(
+        empty_models_error.contains("cloud.quota_fallback.models"),
+        "{empty_models_error}"
+    );
 
     // no dialect given: the Gemini wire format is the default
     let c = Config::from_toml_str(&q("")).expect("test setup failed");
@@ -1004,16 +1024,16 @@ fn quota_fallback_is_an_https_cloud_endpoint_with_models() {
     let native =
         q("thinking_level = \"low\"\nmax_tokens = 900\nprompt_cache = \"1h\"\neffort = \"low\"")
             .replace("openai_compat", "gemini");
-    let qf = Config::from_toml_str(&native)
+    let native_fallback = Config::from_toml_str(&native)
         .expect("test setup failed")
         .cloud
         .expect("test setup failed")
         .quota_fallback
         .expect("test setup failed");
-    assert_eq!(qf.backend, BackendKind::Gemini);
-    assert_eq!(qf.thinking_level.as_deref(), Some("low"));
+    assert_eq!(native_fallback.backend, BackendKind::Gemini);
+    assert_eq!(native_fallback.thinking_level.as_deref(), Some("low"));
     assert_eq!(
-        (qf.max_tokens, qf.prompt_cache),
+        (native_fallback.max_tokens, native_fallback.prompt_cache),
         (Some(900), PromptCache::OneHour)
     );
 }
@@ -1030,13 +1050,16 @@ fn native_tiers_need_a_base_url_and_take_their_settings() {
         e.contains("tier `cloud`: anthropic backend needs base_url"),
         "{e}"
     );
-    let e = err(&tier("").replace("anthropic", "gemini"));
+    let gemini_error = err(&tier("").replace("anthropic", "gemini"));
     assert!(
-        e.contains("tier `cloud`: gemini backend needs base_url"),
-        "{e}"
+        gemini_error.contains("tier `cloud`: gemini backend needs base_url"),
+        "{gemini_error}"
     );
-    let e = err(&tier("").replace("anthropic", "openai_compat"));
-    assert!(e.contains("openai_compat backend needs base_url"), "{e}");
+    let compat_error = err(&tier("").replace("anthropic", "openai_compat"));
+    assert!(
+        compat_error.contains("openai_compat backend needs base_url"),
+        "{compat_error}"
+    );
 
     let c = Config::from_toml_str(&tier(
         "base_url = \"https://a.example/v1\"\neffort = \"high\"\nprompt_cache = \"off\"",
@@ -1045,22 +1068,31 @@ fn native_tiers_need_a_base_url_and_take_their_settings() {
     let t = c.tier(Tier::Cloud).expect("test setup failed");
     assert_eq!(t.effort.as_deref(), Some("high"));
     assert_eq!(t.prompt_cache, PromptCache::Off);
-    let e = err(&tier(
+    let cache_error = err(&tier(
         "base_url = \"https://a.example\"\nprompt_cache = \"2h\"",
     ));
-    assert!(e.contains("unknown variant `2h`"), "{e}");
+    assert!(
+        cache_error.contains("unknown variant `2h`"),
+        "{cache_error}"
+    );
     assert_eq!(BackendKind::Ollama.as_str(), "ollama");
 
     // The example uses provider definitions directly; it no longer needs tiers.
-    let c = Config::from_toml_str(EXAMPLE).expect("test setup failed");
-    assert!(c.tiers.is_empty());
-    assert!(c.cloud.is_none());
+    let example = Config::from_toml_str(EXAMPLE).expect("test setup failed");
+    assert!(example.tiers.is_empty());
+    assert!(example.cloud.is_none());
     assert_eq!(
-        c.provider("openai").expect("test setup failed").backend,
+        example
+            .provider("openai")
+            .expect("test setup failed")
+            .backend,
         BackendKind::Openai
     );
     assert_eq!(
-        c.provider("anthropic").expect("test setup failed").backend,
+        example
+            .provider("anthropic")
+            .expect("test setup failed")
+            .backend,
         BackendKind::Anthropic
     );
 }
@@ -1069,8 +1101,11 @@ fn native_tiers_need_a_base_url_and_take_their_settings() {
 fn prompts_are_checked() {
     let e = err(&format!("{MIN}\n[prompts]\npassthrough = \"x\"\n"));
     assert!(e.contains("reserved"), "{e}");
-    let e = err(&format!("{MIN}\n[prompts]\nmine = \"   \"\n"));
-    assert!(e.contains("prompts.mine is empty"), "{e}");
+    let empty_prompt_error = err(&format!("{MIN}\n[prompts]\nmine = \"   \"\n"));
+    assert!(
+        empty_prompt_error.contains("prompts.mine is empty"),
+        "{empty_prompt_error}"
+    );
 }
 
 #[test]
@@ -1079,10 +1114,13 @@ fn completion_needs_a_model_and_configured_fallbacks() {
         "{MIN}\n[completion]\ntier=\"local\"\nmodel=\" \"\n"
     ));
     assert!(e.contains("completion.model"), "{e}");
-    let e = err(&format!(
+    let unknown_fallback_error = err(&format!(
         "{MIN}\n[completion]\ntier=\"local\"\nmodel=\"m\"\nfallback_tiers=[\"remote\"]\n"
     ));
-    assert!(e.contains("`remote` is not a configured tier"), "{e}");
+    assert!(
+        unknown_fallback_error.contains("`remote` is not a configured tier"),
+        "{unknown_fallback_error}"
+    );
 }
 
 #[test]
@@ -1189,13 +1227,13 @@ fn profile_stage_inline_settings_cannot_mix_with_explicit_stages() {
 #[test]
 fn an_ollama_backend_under_another_name_is_not_routable() {
     let config = Config::from_toml_str(EXAMPLE).expect("test setup failed");
-    let renamed = EXAMPLE
+    let renamed_toml = EXAMPLE
         .replace("name = \"ollama\"", "name = \"local-ollama\"")
         .replace("provider = \"ollama\"", "provider = \"local-ollama\"")
         .replace("    \"ollama.lfm\",\n", "")
         .replace("    \"ollama.nemotron\",\n", "")
         .replace("    \"ollama.gemma\",\n", "");
-    let renamed = Config::from_toml_str(&renamed).expect("test setup failed");
+    let renamed = Config::from_toml_str(&renamed_toml).expect("test setup failed");
     assert!(config.resolve_cycle_selector("ollama.gemma").is_some());
     assert!(
         renamed
@@ -1310,8 +1348,11 @@ fn stage_names_models_and_timeouts_are_checked() {
     assert!(e.contains("stage name must be unique"), "{e}");
     assert!(err(&profile(&stage("  ", "m", ""))).contains("stage name must be unique"));
     assert!(err(&profile(&stage("a", " ", ""))).contains("model must not be empty"));
-    let e = err(&profile(&stage("a", "m", "timeout_seconds = 0\n")));
-    assert!(e.contains("timeout_seconds must be positive"), "{e}");
+    let timeout_error = err(&profile(&stage("a", "m", "timeout_seconds = 0\n")));
+    assert!(
+        timeout_error.contains("timeout_seconds must be positive"),
+        "{timeout_error}"
+    );
 }
 
 #[test]
@@ -1410,25 +1451,25 @@ fn timeout_estimator_provider_requirements_are_checked() {
 
     let mut openrouter = Config::from_toml_str(EXAMPLE).expect("cycle example parses");
     openrouter.router.timeout_estimator.model = TimeoutEstimatorModel::OpenRouterHaiku;
-    let provider = openrouter
+    let openrouter_definition = openrouter
         .provider
         .definition
         .iter_mut()
         .find(|provider| provider.name == "openrouter")
         .expect("cycle example defines OpenRouter");
-    provider.models.clear();
+    openrouter_definition.models.clear();
     openrouter.global.deny_models = ["anthropic/claude-haiku-5.5".into()].into();
     assert!(openrouter.validate().is_err());
 
     let mut luna = Config::from_toml_str(EXAMPLE).expect("cycle example parses");
     luna.router.timeout_estimator.model = TimeoutEstimatorModel::OpenRouterLuna;
-    let provider = luna
+    let luna_definition = luna
         .provider
         .definition
         .iter_mut()
-        .find(|provider| provider.name == "openrouter")
+        .find(|definition| definition.name == "openrouter")
         .expect("cycle example defines OpenRouter");
-    provider.models.clear();
+    luna_definition.models.clear();
     assert!(luna.validate().is_err());
 
     let mut denied_haiku = Config::from_toml_str(EXAMPLE).expect("cycle example parses");
@@ -1454,7 +1495,7 @@ fn timeout_estimator_provider_requirements_are_checked() {
         .provider
         .definition
         .iter_mut()
-        .find(|provider| provider.name == "openrouter")
+        .find(|definition| definition.name == "openrouter")
         .expect("cycle example defines OpenRouter")
         .enabled = false;
     disabled_provider.router.timeout_estimator.model = TimeoutEstimatorModel::OpenRouterLuna;

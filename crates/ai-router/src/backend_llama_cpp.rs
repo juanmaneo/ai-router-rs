@@ -17,12 +17,14 @@ pub struct LlamaCpp {
 }
 
 /// Mellum's fill-in-the-middle prompt: the suffix, then the prefix, then the marker.
+#[must_use]
 pub fn fim_prompt(prefix: &str, suffix: &str) -> String {
     format!("<fim_suffix>{suffix}<fim_prefix>{prefix}<fim_middle>")
 }
 
 impl LlamaCpp {
     /// Creates a llama-server client, trimming trailing slashes from its base URL.
+    #[must_use]
     pub fn new(client: reqwest::Client, base: &str) -> Self {
         LlamaCpp {
             client,
@@ -52,9 +54,9 @@ impl LlamaCpp {
             .json(&body)
             .send()
             .await
-            .map_err(|e| from_reqwest(e, &what))?;
+            .map_err(|e| from_reqwest(&e, &what))?;
         let status = r.status().as_u16();
-        let text = r.text().await.map_err(|e| from_reqwest(e, &what))?;
+        let text = r.text().await.map_err(|e| from_reqwest(&e, &what))?;
         if status >= 400 {
             return Err(classify_http_error(status, &text, None));
         }

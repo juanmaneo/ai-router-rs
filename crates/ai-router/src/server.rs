@@ -8,10 +8,10 @@ use crate::config::{BackendKind, Config};
 
 use crate::openai::{self, ChatRequest, ChunkWriter, Event};
 use crate::profiles;
-use crate::router::{App, CallOpts, RouteFailure, Step, Target};
+use crate::router::{App, AppError, CallOpts, RouteFailure, Step, Target};
 use crate::sync::lock;
 use crate::{debug, info, warn};
-use anyhow::Context;
+
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
@@ -43,6 +43,36 @@ pub fn build_router(app: Arc<App>) -> Router {
         .with_state(app)
 }
 
+/// Failures that stop the HTTP server from starting or serving.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum ServerError {
+    /// `[server].listen` is not a socket address.
+    #[error("server.listen `{listen}`")]
+    Listen {
+        /// The configured listen value.
+        listen: String,
+        /// Why it does not parse.
+        #[source]
+        source: std::net::AddrParseError,
+    },
+    /// The application state could not be initialized.
+    #[error(transparent)]
+    App(#[from] AppError),
+    /// The listener could not bind its address.
+    #[error("cannot bind {addr}")]
+    Bind {
+        /// The address that could not be bound.
+        addr: SocketAddr,
+        /// The operating-system error.
+        #[source]
+        source: std::io::Error,
+    },
+    /// Serving connections failed.
+    #[error("serving HTTP")]
+    Serve(#[source] std::io::Error),
+}
+
 /// Serves the router on `[server].listen` until `shutdown` resolves. Open connections are
 /// allowed to finish first. `cfg` is expected to have passed [`Config::validate`].
 ///
@@ -53,28 +83,36 @@ pub fn build_router(app: Arc<App>) -> Router {
 pub async fn run(
     cfg: Config,
     shutdown: impl Future<Output = ()> + Send + 'static,
-) -> anyhow::Result<()> {
-    let addr: SocketAddr = cfg
-        .server
-        .listen
-        .parse()
-        .with_context(|| format!("server.listen `{}`", cfg.server.listen))?;
+) -> Result<(), ServerError> {
+    let addr: SocketAddr = match cfg.server.listen.parse() {
+        Ok(addr) => addr,
+        Err(source) => {
+            return Err(ServerError::Listen {
+                listen: cfg.server.listen,
+                source,
+            });
+        }
+    };
     if !addr.ip().is_loopback() && cfg.server.auth_token.is_none() {
         warn!(
             "listening on {addr} without [server].auth_token: anyone on the network can use your keys and models"
         );
     }
     let app = Arc::new(App::new(cfg)?);
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .with_context(|| format!("cannot bind {addr}"))?;
-    tokio::spawn(Arc::clone(&app).run_ollama_background());
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(listener) => listener,
+        Err(source) => return Err(ServerError::Bind { addr, source }),
+    };
+    // The refresh loop never finishes on its own and logs its own failures; the set
+    // owns it so that it is aborted when the server stops instead of leaking.
+    let mut background = tokio::task::JoinSet::new();
+    background.spawn(Arc::clone(&app).run_ollama_background());
     info!("ai-router listening on http://{addr}  (OpenAI base URL: http://{addr}/v1)");
     // axum documents that this future never fails; the error type is only kept for its API.
     axum::serve(listener, build_router(app))
         .with_graceful_shutdown(shutdown)
         .await
-        .map_err(anyhow::Error::from)
+        .map_err(ServerError::Serve)
 }
 
 // ------------------------------------------------------------------ errors
@@ -90,6 +128,8 @@ pub struct ApiError {
 impl ApiError {
     fn new(status: u16, kind: &'static str, message: impl Into<String>) -> Self {
         ApiError {
+            // Callers pass literal HTTP codes; an out-of-range literal would be a
+            // programming slip, reported as a plain 500 rather than a panic.
             status: StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             kind,
             message: message.into(),
@@ -154,6 +194,7 @@ async fn auth(State(app): State<Arc<App>>, req: Request, next: Next) -> Response
         let given = req
             .headers()
             .get(header::AUTHORIZATION)
+            // A non-visible-ASCII header cannot hold a valid token, so it counts as missing.
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .map(str::trim);
@@ -285,7 +326,7 @@ async fn models(State(app): State<Arc<App>>) -> Json<Value> {
 }
 
 async fn status(State(app): State<Arc<App>>) -> Json<Value> {
-    let mut hosts = Vec::new();
+    let mut probes = Vec::new();
     let app_ref = app.as_ref();
     for t in &app.cfg.tiers {
         if t.backend != BackendKind::Ollama {
@@ -295,28 +336,34 @@ async fn status(State(app): State<Arc<App>>) -> Json<Value> {
             let host = h.as_str();
             let tier = t.name;
             let models = t.models.as_slice();
-            hosts.push(async move {
+            probes.push(async move {
                 let tags = app_ref.ollama_tags(host).await;
+                // Status is a read-only view: a failed `/api/ps` probe shows every model
+                // as cold, and reachability is already reported from the tags probe.
                 let loaded = app_ref.ollama(host).loaded().await.unwrap_or_default();
-                let models: Vec<Value> = models
+                let model_status: Vec<Value> = models
                     .iter()
                     .map(|m| {
                         let n = crate::backends::ollama::normalize_model(m);
+                        // An unknown pull state is `null`; the probe error itself is
+                        // reported once per host in `error` below.
                         json!({
                             "model": m,
-                            "pulled": tags.as_ref().map(|t| t.contains(&n)).ok(),
+                            "pulled": tags.as_ref().map(|names| names.contains(&n)).ok(),
                             "warm": loaded.contains(&n),
                         })
                     })
                     .collect();
                 json!({
                     "tier": tier.as_str(), "host": host,
-                    "reachable": tags.is_ok(), "error": tags.err(), "models": models,
+                    "reachable": tags.is_ok(),
+                    "error": tags.as_ref().err().map(ToString::to_string),
+                    "models": model_status,
                 })
             });
         }
     }
-    let hosts = futures_util::future::join_all(hosts).await;
+    let hosts = futures_util::future::join_all(probes).await;
     let key_ok = |lit: &Option<String>, env: &Option<String>| {
         crate::config::resolve_secret(lit.as_deref(), env.as_deref()).is_some()
     };
@@ -497,8 +544,8 @@ fn finish_attempt(events: &[Event], error: Option<&BackendError>, mut fin: Final
             _ => {}
         }
     }
-    if let Some(error) = error {
-        warn!("stream failed: {error}");
+    if let Some(failure) = error {
+        warn!("stream failed: {failure}");
         fin.failed = true;
     }
     drop(fin);
@@ -575,7 +622,7 @@ async fn run_mode_attempt(
 ) -> Result<ModeAttempt, ApiError> {
     let decision = app
         .chain_for(mode, conv)
-        .map_err(|message| ApiError::new(404, "model_not_found", message))?;
+        .map_err(|error| ApiError::new(404, "model_not_found", error.to_string()))?;
     let min_tier = decision.min_tier;
     let mut reason = decision.reason;
     let started = if mode == "cycle" {
@@ -600,15 +647,15 @@ async fn run_mode_attempt(
     let target_cell = Arc::new(Mutex::new(Some(target.clone())));
     let events: EventStream =
         Box::pin(futures_util::stream::once(async move { Ok(started.first) }).chain(started.rest));
-    let (events, error) = collect_events(events).await;
+    let (collected_events, error) = collect_events(events).await;
     finish_attempt(
-        &events,
+        &collected_events,
         error.as_ref(),
         finalizers.make(None, reason.clone(), min_tier, target_cell),
     );
     Ok(ModeAttempt {
         collected: CollectedAttempt {
-            events,
+            events: collected_events,
             error,
             target: Some(target),
         },
@@ -638,7 +685,7 @@ fn profile_outcome(
     }
 }
 
-fn mode_outcome(mut events: Vec<Event>, attempt: ModeAttempt, reason: String) -> RouteOutcome {
+fn mode_outcome(mut events: Vec<Event>, attempt: ModeAttempt, reason: &str) -> RouteOutcome {
     events.extend(attempt.collected.events);
     RouteOutcome {
         events,
@@ -689,8 +736,9 @@ async fn run_profile_fallback(
         with_tools: true,
     };
 
-    let auto = run_mode_attempt(Arc::clone(&app), "auto", &auto_conv, &opts, finalizers).await;
-    let auto_failure = match auto {
+    let auto_result =
+        run_mode_attempt(Arc::clone(&app), "auto", &auto_conv, &opts, finalizers).await;
+    let auto_failure = match auto_result {
         Ok(auto) => {
             if auto
                 .collected
@@ -732,12 +780,12 @@ async fn run_profile_fallback(
             return Ok(mode_outcome(
                 progress_events(history),
                 auto,
-                format!("profile {} failed; fallback to auto", profile.name),
+                &format!("profile {} failed; fallback to auto", profile.name),
             ));
         }
 
         Err(error) => {
-            let failure = error.message.clone();
+            let failure = error.message;
             history.push(progress_message(format!(
                 "auto could not start ({failure}); switching to cycle"
             )));
@@ -745,8 +793,9 @@ async fn run_profile_fallback(
         }
     };
 
-    let cycle = run_mode_attempt(Arc::clone(&app), "cycle", &auto_conv, &opts, finalizers).await;
-    match cycle {
+    let cycle_result =
+        run_mode_attempt(Arc::clone(&app), "cycle", &auto_conv, &opts, finalizers).await;
+    match cycle_result {
         Ok(cycle) => {
             let cycle_model = format!("{} {}", cycle.backend, cycle.model_name);
             match run_mode_attempt(Arc::clone(&app), "auto", &auto_conv, &opts, finalizers).await {
@@ -791,7 +840,7 @@ async fn run_profile_fallback(
                     return Ok(mode_outcome(
                         progress_events(history),
                         auto_retry,
-                        format!(
+                        &format!(
                             "profile and auto failed; cycle found {cycle_model}; restarted auto"
                         ),
                     ));
@@ -843,7 +892,7 @@ async fn run_profile_fallback(
             Ok(mode_outcome(
                 progress_events(history),
                 cycle,
-                format!("profile and auto failed; fallback to cycle ({auto_failure})"),
+                &format!("profile and auto failed; fallback to cycle ({auto_failure})"),
             ))
         }
         Err(mut error) => {
@@ -993,7 +1042,9 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     let mut selection = None;
     if pinned.is_none() && !repeated_tool_loop {
         match profiles::select(&app.cfg, &requested, &conv) {
-            Err(msg) => return Err(ApiError::new(404, "model_not_found", msg)),
+            Err(error) => {
+                return Err(ApiError::new(404, "model_not_found", error.to_string()));
+            }
             Ok(Some(sel)) => {
                 if profiles::tools_ok(&app, sel.profile, &conv).await {
                     selection = Some(sel);
@@ -1018,10 +1069,10 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     };
     let target_cell = Arc::new(Mutex::new(None));
 
-    if let Some(selection) = selection {
-        let profile = selection.profile.clone();
-        let language = selection.language;
-        let reason = selection.reason;
+    if let Some(chosen) = selection {
+        let profile = chosen.profile.clone();
+        let language = chosen.language;
+        let reason = chosen.reason;
         if req.stream {
             return Ok(profile_fallback_sse(
                 Arc::clone(&app),
@@ -1067,7 +1118,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     let retry_on_output_limit = matches!(fallback_model, "auto" | "auto:local" | "auto:cloud");
     let decision = app
         .chain_for(fallback_model, &conv)
-        .map_err(|message| ApiError::new(404, "model_not_found", message))?;
+        .map_err(|error| ApiError::new(404, "model_not_found", error.to_string()))?;
     let min_tier = decision.min_tier;
     let (mut steps, mut reason) = (decision.steps, decision.reason);
     if cycle_mode {
@@ -1153,13 +1204,12 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
             let events: EventStream = Box::pin(
                 futures_util::stream::once(async move { Ok(started.first) }).chain(started.rest),
             );
-            let stream = tap(
+            let mut tapped = tap(
                 events,
                 stream_finalizers.make(None, stream_reason, stream_min_tier, stream_target_cell),
             );
-            let mut stream = stream;
-            while let Some(event) = stream.next().await {
-                match event {
+            while let Some(item) = tapped.next().await {
+                match item {
                     Ok(event) => {
                         if let Some(value) = writer.chunk(&event) {
                             yield Ok(SseEvent::default().data(value.to_string()));
@@ -1167,8 +1217,8 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
                     }
                     Err(error) => {
                         let text = Event::Text(format!("\n\n[ai-router error: {error}]"));
-                        for event in [text, Event::Done(openai::FinishReason::Stop)] {
-                            if let Some(value) = writer.chunk(&event) {
+                        for closing in [text, Event::Done(openai::FinishReason::Stop)] {
+                            if let Some(value) = writer.chunk(&closing) {
                                 yield Ok(SseEvent::default().data(value.to_string()));
                             }
                         }
@@ -1217,15 +1267,15 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
 
     let mut writer = ChunkWriter::new(&model_name, app.cfg.server.reasoning_field);
     writer.set_provider(&attribution_backend);
-    let mut events = Vec::new();
+    let mut collected = Vec::new();
     let mut s = stream;
     while let Some(ev) = s.next().await {
         match ev {
-            Ok(e) => events.push(e),
+            Ok(e) => collected.push(e),
             Err(e) => return Err(ApiError::from_backend(&e)),
         }
     }
-    let mut response = Json(writer.complete(&events)).into_response();
+    let mut response = Json(writer.complete(&collected)).into_response();
     add_route_headers(response.headers_mut(), &backend, &tier, &reason, None);
     Ok(response)
 }
@@ -1237,7 +1287,7 @@ async fn completions(State(app): State<Arc<App>>, body: Bytes) -> Result<Respons
         .map_err(|e| ApiError::bad_request(format!("invalid request body: {e}")))?;
     let done = completion::complete(&app, &req)
         .await
-        .map_err(|(status, msg)| ApiError::new(status, "completion_error", msg))?;
+        .map_err(|error| ApiError::new(error.status(), "completion_error", error.to_string()))?;
     debug!(
         "completion: backend={} prefix={} suffix={}",
         done.backend,

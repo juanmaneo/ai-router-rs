@@ -18,6 +18,7 @@ use std::borrow::Cow;
 /// - `Gemini`: a tool result must directly follow its call; anything else is
 ///   turned into user text. Several system messages are merged into one.
 /// - `Generic`: as is.
+#[must_use]
 pub fn conversation_for<'a>(dialect: Dialect, conv: &'a Conversation) -> Cow<'a, Conversation> {
     match dialect {
         Dialect::Generic | Dialect::Openai => Cow::Borrowed(conv),
@@ -27,6 +28,7 @@ pub fn conversation_for<'a>(dialect: Dialect, conv: &'a Conversation) -> Cow<'a,
 }
 
 /// Full OpenAI-compatible request body for a dialect.
+#[must_use]
 pub fn openai_body(
     dialect: Dialect,
     model: &str,
@@ -34,10 +36,10 @@ pub fn openai_body(
     params: &openai::Params,
     stream: bool,
 ) -> Value {
-    let conv = conversation_for(dialect, conv);
+    let shaped = conversation_for(dialect, conv);
     let mut body = Map::new();
     body.insert("model".into(), model.into());
-    let mut messages = openai::render_messages(&conv);
+    let mut messages = openai::render_messages(&shaped);
     if dialect == Dialect::Gemini {
         sign_tool_calls_for_gemini(&mut messages);
     }
@@ -69,8 +71,8 @@ pub fn openai_body(
     if !params.stop.is_empty() {
         body.insert("stop".into(), serde_json::json!(params.stop));
     }
-    if !conv.tools.is_empty() {
-        body.insert("tools".into(), Value::Array(openai::render_tools(&conv)));
+    if !shaped.tools.is_empty() {
+        body.insert("tools".into(), Value::Array(openai::render_tools(&shaped)));
         if dialect == Dialect::Openai {
             // /v1/chat/completions refuses function tools on reasoning models unless effort is "none".
             body.insert("reasoning_effort".into(), "none".into());

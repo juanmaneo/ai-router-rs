@@ -97,12 +97,22 @@ pub enum BackendError {
 }
 
 impl BackendError {
+    /// Reclassifies a failed host probe as the host being unreachable. The
+    /// variants carry messages rather than sources, so the probe's description
+    /// becomes the message.
+    #[must_use]
+    pub fn into_unreachable(self) -> Self {
+        BackendError::Unreachable(self.to_string())
+    }
+
     /// Returns whether this error represents exhausted provider quota.
+    #[must_use]
     pub fn is_quota(&self) -> bool {
         matches!(self, BackendError::Quota { .. })
     }
 
     /// A different provider may accept a parameter this provider rejected.
+    #[must_use]
     pub fn is_unsupported_parameter(&self) -> bool {
         matches!(
             self,
@@ -113,6 +123,7 @@ impl BackendError {
 
     /// "Unavailable": the provider cannot serve us right now for reasons that
     /// are not the request's fault.
+    #[must_use]
     pub fn is_unavailable(&self) -> bool {
         matches!(
             self,
@@ -125,11 +136,13 @@ impl BackendError {
     }
 
     /// Worth one immediate retry on the same backend (not when offline).
+    #[must_use]
     pub fn retry_once(&self) -> bool {
         matches!(self, BackendError::Server { .. } | BackendError::Timeout(_))
     }
 
     /// Counts towards opening the circuit breaker.
+    #[must_use]
     pub fn trips_breaker(&self) -> bool {
         matches!(
             self,
@@ -138,6 +151,7 @@ impl BackendError {
     }
 
     /// Returns the stable machine-readable category for this error.
+    #[must_use]
     pub fn kind(&self) -> &'static str {
         match self {
             BackendError::NotConfigured(_) => "not_configured",
@@ -154,7 +168,8 @@ impl BackendError {
 }
 
 /// Classifies a reqwest transport failure while preserving its message.
-pub fn from_reqwest(e: reqwest::Error, what: &str) -> BackendError {
+#[must_use]
+pub fn from_reqwest(e: &reqwest::Error, what: &str) -> BackendError {
     if e.is_timeout() {
         BackendError::Timeout(format!("{what}: {e}"))
     } else if e.is_connect() || e.is_request() {
@@ -178,6 +193,7 @@ const QUOTA_MARKERS: &[&str] = &[
 
 /// Maps an HTTP error response to a [`BackendError`]. Quota detection is
 /// generous on purpose: a false positive only routes this request to another eligible provider.
+#[must_use]
 pub fn classify_http_error(status: u16, body: &str, retry_after: Option<Duration>) -> BackendError {
     let message = error_message(body);
     let lower = body.to_ascii_lowercase();
@@ -211,11 +227,12 @@ pub async fn read_error_body(response: reqwest::Response, what: &str) -> String 
 /// Best-effort extraction of a human-readable message from the error bodies
 /// of OpenAI, Anthropic, Gemini (sometimes a JSON array) and Ollama.
 fn error_message(body: &str) -> String {
-    let v: serde_json::Value = match serde_json::from_str(body) {
-        Ok(v) => v,
+    let parsed: serde_json::Value = match serde_json::from_str(body) {
+        Ok(value) => value,
+        // Many error bodies are plain text or HTML: the body itself is the message.
         Err(_) => return truncate(body.trim(), 500),
     };
-    let v = match v {
+    let v = match parsed {
         serde_json::Value::Array(mut values) if !values.is_empty() => values.remove(0),
         other => other,
     };
@@ -228,6 +245,7 @@ fn error_message(body: &str) -> String {
 }
 
 /// Truncates text at a UTF-8 boundary and marks shortened output.
+#[must_use]
 pub fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_owned();
@@ -241,6 +259,7 @@ pub fn truncate(s: &str, max: usize) -> String {
 
 /// Parses a numeric `Retry-After` header as a delay in seconds.
 pub fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    // The header is advisory: a non-ASCII or HTTP-date value is treated as absent.
     headers
         .get(reqwest::header::RETRY_AFTER)?
         .to_str()
@@ -263,8 +282,8 @@ where
     async_stream::try_stream! {
         let mut buf: Vec<u8> = Vec::new();
         futures_util::pin_mut!(body);
-        while let Some(chunk) = body.next().await {
-            let chunk = chunk.map_err(|e| from_reqwest(e, "reading response"))?;
+        while let Some(next) = body.next().await {
+            let chunk = next.map_err(|e| from_reqwest(&e, "reading response"))?;
             buf.extend_from_slice(&chunk);
             while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
                 let mut line: Vec<u8> = buf.drain(..=pos).collect();

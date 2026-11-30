@@ -30,6 +30,12 @@ pub enum ConfigError {
     /// The configuration text contains invalid TOML.
     #[error("invalid TOML: {0}")]
     Parse(#[from] toml::de::Error),
+    /// The `router.weights` file could not be read.
+    #[error("config: router.weights: cannot read {0}: {1}")]
+    WeightsRead(PathBuf, std::io::Error),
+    /// The `router.weights` file is not a valid scorer weights file.
+    #[error("config: {0}: {1}")]
+    WeightsParse(PathBuf, router_shared::scorer::ScorerError),
     /// The parsed configuration violates a router constraint.
     #[error("config: {0}")]
     Invalid(String),
@@ -136,6 +142,7 @@ pub enum TimeoutEstimatorModel {
 
 impl TimeoutEstimatorModel {
     /// Returns the API model identifier corresponding to this estimator choice.
+    #[must_use]
     pub fn model_id(self) -> &'static str {
         match self {
             Self::Gpt6Luna => "gpt-6-luna",
@@ -262,6 +269,7 @@ pub enum BackendKind {
 
 impl BackendKind {
     /// Returns the configuration spelling for this backend.
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             BackendKind::Ollama => "ollama",
@@ -307,11 +315,9 @@ pub enum Dialect {
 impl Dialect {
     /// The dialect for an OpenAI-compatible base URL: `Openai` only for api.openai.com,
     /// so other hosts keep the generic `max_tokens` wire format.
+    #[must_use]
     pub fn for_openai_base_url(base_url: &str) -> Self {
-        let host = reqwest::Url::parse(base_url)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_owned));
-        if host.as_deref() == Some("api.openai.com") {
+        if url_host(base_url).as_deref() == Some("api.openai.com") {
             Dialect::Openai
         } else {
             Dialect::Generic
@@ -474,6 +480,7 @@ pub enum InputMode {
 
 impl InputMode {
     /// Reports whether this mode includes a preceding stage output.
+    #[must_use]
     pub fn uses_previous(self) -> bool {
         !matches!(self, InputMode::Request)
     }
@@ -493,6 +500,7 @@ pub enum ProfileProvider {
 
 impl ProfileProvider {
     /// Returns the provider name used in configuration and lookups.
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             ProfileProvider::Openai => "openai",
@@ -554,6 +562,7 @@ pub struct ProviderDefinition {
 impl ProviderDefinition {
     /// The endpoint URL: the configured one, or the OpenRouter default for the
     /// `openrouter` definition.
+    #[must_use]
     pub fn endpoint_url(&self) -> &str {
         match &self.base_url {
             Some(url) => url,
@@ -569,6 +578,7 @@ impl ProviderDefinition {
     }
 
     /// Environment variable name from which to resolve the API key.
+    #[must_use]
     pub fn api_key_env(&self) -> Option<&str> {
         self.api_key_env.as_deref().or_else(|| match self.backend {
             BackendKind::Openai => Some("OPENAI_API_KEY"),
@@ -581,6 +591,7 @@ impl ProviderDefinition {
     }
 
     /// Resolves an alias, or accepts a model ID directly when permitted.
+    #[must_use]
     pub fn resolve_model<'a>(&'a self, requested: &'a str) -> Option<std::borrow::Cow<'a, str>> {
         if let Some(model) = self.aliases.get(requested) {
             return Some(std::borrow::Cow::Borrowed(model));
@@ -972,15 +983,12 @@ impl Config {
         else {
             return Ok(Scorer::default());
         };
-        let path = expand_home(path);
-        let text = std::fs::read_to_string(&path).map_err(|e| {
-            ConfigError::Invalid(format!(
-                "router.weights: cannot read {}: {e}",
-                path.display()
-            ))
-        })?;
-        Scorer::from_toml_str(&text)
-            .map_err(|e| ConfigError::Invalid(format!("{}: {e}", path.display())))
+        let weights_path = expand_home(path);
+        let text = match std::fs::read_to_string(&weights_path) {
+            Ok(text) => text,
+            Err(error) => return Err(ConfigError::WeightsRead(weights_path, error)),
+        };
+        Scorer::from_toml_str(&text).map_err(|error| ConfigError::WeightsParse(weights_path, error))
     }
 
     /// Parses and validates a configuration document from TOML text.
@@ -1041,17 +1049,20 @@ impl Config {
     }
 
     /// Returns the legacy tier with this name, if configured.
+    #[must_use]
     pub fn tier(&self, tier: Tier) -> Option<&TierConfig> {
         self.tiers.iter().find(|t| t.name == tier)
     }
 
     /// The definition named `name`, if the config declares one.
+    #[must_use]
     pub fn provider(&self, name: &str) -> Option<&ProviderDefinition> {
         self.provider.definition.iter().find(|d| d.name == name)
     }
 
     /// Whether the provider named `name` is enabled. Providers without a
     /// definition default to enabled.
+    #[must_use]
     pub fn provider_enabled(&self, name: &str) -> bool {
         self.provider(name).is_none_or(|d| d.enabled)
     }
@@ -1063,22 +1074,18 @@ impl Config {
     }
 
     /// The model allowlist of the provider named `name`; empty = no restriction.
+    #[must_use]
     pub fn provider_models(&self, name: &str) -> &[String] {
         self.provider(name).map_or(&[], |d| d.models.as_slice())
     }
 
     /// The `openai_compat` definition serving `host`, matched by endpoint URL.
     fn compat_definition(&self, host: &str) -> Option<&ProviderDefinition> {
-        let host = reqwest::Url::parse(host)
-            .ok()
-            .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
-            .unwrap_or_else(|| host.to_ascii_lowercase());
+        // A bare host name (not a URL) is matched as given.
+        let wanted = url_host(host).unwrap_or_else(|| host.to_owned());
         self.provider.definition.iter().find(|d| {
             d.backend == BackendKind::OpenaiCompat
-                && reqwest::Url::parse(d.endpoint_url())
-                    .ok()
-                    .and_then(|u| u.host_str().map(str::to_owned))
-                    .is_some_and(|h| h.eq_ignore_ascii_case(&host))
+                && url_host(d.endpoint_url()).is_some_and(|h| h.eq_ignore_ascii_case(&wanted))
         })
     }
 
@@ -1090,33 +1097,39 @@ impl Config {
     }
 
     /// Priority for a profile provider. Lower values are preferred.
+    #[must_use]
     pub fn profile_provider_priority(&self, provider: ProfileProvider) -> u32 {
         self.provider_priority(provider.as_str())
     }
 
     /// Check if an OpenAI-compatible host is enabled: true unless a definition
     /// for its endpoint disables it.
+    #[must_use]
     pub fn compat_host_enabled(&self, host: &str) -> bool {
         self.compat_definition(host).is_none_or(|d| d.enabled)
     }
 
     /// Model whitelist check for an OpenAI-compatible host.
+    #[must_use]
     pub fn compat_model_allowed(&self, host: &str, model: &str) -> bool {
         self.compat_definition(host)
             .is_none_or(|d| self.model_allowed(&d.name, model))
     }
 
     /// Reports whether the selected profile provider is enabled.
+    #[must_use]
     pub fn profile_provider_enabled(&self, provider: ProfileProvider) -> bool {
         self.provider_enabled(provider.as_str())
     }
 
     /// Checks a model against global denials and the profile provider allowlist.
+    #[must_use]
     pub fn profile_model_allowed(&self, provider: ProfileProvider, model: &str) -> bool {
         self.model_allowed(provider.as_str(), model)
     }
 
     /// Whether an `openrouter` definition is configured and enabled.
+    #[must_use]
     pub fn openrouter_enabled(&self) -> bool {
         self.provider("openrouter").is_some_and(|d| d.enabled)
     }
@@ -1129,11 +1142,13 @@ impl Config {
 
     /// OpenRouter's definition, including disabled entries (used to construct
     /// explicit skipped attempts).
+    #[must_use]
     pub fn openrouter_definition(&self) -> Option<&ProviderDefinition> {
         self.provider("openrouter")
     }
 
     /// The enabled `openrouter` definition; automatic routing needs one.
+    #[must_use]
     pub fn openrouter(&self) -> Option<&ProviderDefinition> {
         self.openrouter_definition().filter(|d| d.enabled)
     }
@@ -1152,6 +1167,7 @@ impl Config {
 
     /// Resolves a cycle selector as `<provider>.<model-or-alias>`. Bare selectors
     /// retain their historic meaning as OpenRouter models.
+    #[must_use]
     pub fn resolve_cycle_selector<'a>(
         &'a self,
         selector: &'a str,
@@ -1171,6 +1187,7 @@ impl Config {
 
     /// Whether `model` is allowed for the provider named `provider`.
     /// Global denials take precedence over per-provider whitelists.
+    #[must_use]
     pub fn model_allowed(&self, provider: &str, model: &str) -> bool {
         let ollama = self.provider(provider).map_or_else(
             || provider == BackendKind::Ollama.as_str(),
@@ -1198,11 +1215,13 @@ impl Config {
     }
 
     /// Whether `model` is allowed for a backend kind (uses the backend's name).
+    #[must_use]
     pub fn model_allowed_for(&self, kind: BackendKind, model: &str) -> bool {
         self.model_allowed(kind.as_str(), model)
     }
 
     /// The template for a prompt key: user override first, then the default.
+    #[must_use]
     pub fn prompt_template(&self, key: &str) -> Option<String> {
         self.prompts
             .get(key)
@@ -1513,8 +1532,8 @@ impl Config {
                 for language in langs {
                     for task in &tasks {
                         if !claims.insert((language, *task)) {
-                            let task_label =
-                                task.map_or_else(|| "*".to_owned(), |task| format!("{task:?}"));
+                            let task_label = task
+                                .map_or_else(|| "*".to_owned(), |claimed| format!("{claimed:?}"));
                             return invalid(format!(
                                 "profile `{pn}` claims (language {language}, task {task_label}) which another profile already claims"
                             ));
@@ -1675,6 +1694,7 @@ pub fn resolve_secret(literal: Option<&str>, env_name: Option<&str>) -> Option<S
     resolve_secret_with_sources(
         literal,
         env_name,
+        // An unset or non-UTF-8 variable cannot hold a usable key; it counts as absent.
         |name| std::env::var(name).ok(),
         api_key_from_file,
     )
@@ -1700,13 +1720,14 @@ fn validate_api_keys_result(
 
 fn api_keys_error_for_startup(error: &ConfigError) -> ConfigError {
     match error {
-        ConfigError::ApiKeysRead(path, error) => ConfigError::Invalid(format!(
-            "cannot read API keys file {}: {error}",
+        ConfigError::ApiKeysRead(path, source) => ConfigError::Invalid(format!(
+            "cannot read API keys file {}: {source}",
             path.display()
         )),
-        ConfigError::ApiKeysParse(path, error) => {
-            ConfigError::Invalid(format!("invalid API keys file {}: {error}", path.display()))
-        }
+        ConfigError::ApiKeysParse(path, source) => ConfigError::Invalid(format!(
+            "invalid API keys file {}: {source}",
+            path.display()
+        )),
         other => ConfigError::Invalid(other.to_string()),
     }
 }
@@ -1738,8 +1759,8 @@ fn read_api_keys(path: &Path) -> Result<HashMap<String, String>, ConfigError> {
     Ok(file
         .keys
         .into_iter()
-        .filter_map(|(name, value)| {
-            let value = value.trim();
+        .filter_map(|(name, raw)| {
+            let value = raw.trim();
             (!value.is_empty()).then(|| (name, value.to_owned()))
         })
         .collect())
@@ -1753,6 +1774,8 @@ fn api_key_from_result(
     result: &Result<HashMap<String, String>, ConfigError>,
     name: &str,
 ) -> Option<String> {
+    // A broken key file is reported once at startup by `validate_api_keys_file`;
+    // lookups then fall through to the environment.
     result.as_ref().ok()?.get(name).cloned()
 }
 
@@ -1800,11 +1823,21 @@ pub fn expand_home(path: &str) -> PathBuf {
 
 /// Expands a leading `~/` using the supplied home directory, when available.
 #[doc(hidden)]
+#[must_use]
 pub fn expand_home_in(path: &str, home: Option<&Path>) -> PathBuf {
     match (path.strip_prefix("~/"), home) {
-        (Some(rest), Some(home)) => home.join(rest),
+        (Some(rest), Some(home_dir)) => home_dir.join(rest),
         _ => PathBuf::from(path),
     }
+}
+
+/// The host of an absolute URL. A value that does not parse or has no host
+/// yields `None`: there is no host-level policy to apply, so the parse error
+/// itself carries nothing the callers act on.
+pub(crate) fn url_host(url: &str) -> Option<String> {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_owned))
 }
 
 #[cfg(test)]

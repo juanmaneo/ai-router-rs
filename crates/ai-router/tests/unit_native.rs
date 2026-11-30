@@ -308,11 +308,11 @@ name = "sonnet-xhigh"
         )
         .await;
     assert_eq!(escalation.status, 200, "{}", escalation.body);
-    let calls = anthropic.calls("/v1/messages");
-    assert_eq!(calls.len(), 2);
-    assert_eq!(calls[1].body["model"], "claude-sonnet-5-5");
-    assert_eq!(calls[1].body["output_config"]["effort"], "xhigh");
-    assert!(calls[1].body.get("tools").is_some());
+    let all_calls = anthropic.calls("/v1/messages");
+    assert_eq!(all_calls.len(), 2);
+    assert_eq!(all_calls[1].body["model"], "claude-sonnet-5-5");
+    assert_eq!(all_calls[1].body["output_config"]["effort"], "xhigh");
+    assert!(all_calls[1].body.get("tools").is_some());
     assert_eq!(openai.count("/v1/chat/completions"), 0);
 }
 
@@ -530,9 +530,13 @@ async fn streams_that_stop_early_are_errors() {
         200,
         sse(&[json!({"candidates": [{"content": {"parts": [{"text": "half"}]}}]})]),
     );
-    let r = h.chat("gemini/gemini-x", user("hi"), false).await;
-    assert_eq!(r.status, 502, "{}", r.body);
-    assert!(r.body.contains("without a finish reason"), "{}", r.body);
+    let unfinished = h.chat("gemini/gemini-x", user("hi"), false).await;
+    assert_eq!(unfinished.status, 502, "{}", unfinished.body);
+    assert!(
+        unfinished.body.contains("without a finish reason"),
+        "{}",
+        unfinished.body
+    );
 }
 
 #[tokio::test]

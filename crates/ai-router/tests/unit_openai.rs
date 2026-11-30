@@ -129,23 +129,29 @@ fn chunks_follow_openai_shape_and_hide_reasoning_when_asked() {
         .expect("test setup failed");
     assert_eq!(c["object"], "chat.completion.chunk");
     assert_eq!(c["choices"][0]["delta"]["content"], "hi");
-    let c = w
+    let reasoning_chunk = w
         .chunk(&Event::Reasoning("hmm".into()))
         .expect("test setup failed");
-    assert_eq!(c["choices"][0]["delta"]["reasoning"], "hmm");
-    assert_eq!(c["choices"][0]["delta"]["reasoning_content"], "hmm");
-    let c = w
+    assert_eq!(reasoning_chunk["choices"][0]["delta"]["reasoning"], "hmm");
+    assert_eq!(
+        reasoning_chunk["choices"][0]["delta"]["reasoning_content"],
+        "hmm"
+    );
+    let call_chunk = w
         .chunk(&Event::ToolCall(ToolCall {
             id: "rt_1".into(),
             name: "f".into(),
             arguments: "{}".into(),
         }))
         .expect("test setup failed");
-    assert_eq!(c["choices"][0]["delta"]["tool_calls"][0]["index"], 0);
-    let c = w
+    assert_eq!(
+        call_chunk["choices"][0]["delta"]["tool_calls"][0]["index"],
+        0
+    );
+    let done_chunk = w
         .chunk(&Event::Done(FinishReason::ToolCalls))
         .expect("test setup failed");
-    assert_eq!(c["choices"][0]["finish_reason"], "tool_calls");
+    assert_eq!(done_chunk["choices"][0]["finish_reason"], "tool_calls");
 
     let mut hidden = ChunkWriter::new("auto", ReasoningField::None);
     assert!(hidden.chunk(&Event::Reasoning("x".into())).is_none());

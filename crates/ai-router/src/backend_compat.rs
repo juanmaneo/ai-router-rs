@@ -38,12 +38,15 @@ pub struct Compat {
 
 impl Compat {
     /// Creates an adapter for the endpoint, credentials, and wire dialect.
+    #[must_use]
     pub fn new(
         client: reqwest::Client,
         base_url: &str,
         api_key: Option<String>,
         dialect: Dialect,
     ) -> Self {
+        // Optional detection only: an unparsable URL is simply not OpenRouter; the
+        // request itself reports the bad URL when it is sent.
         let openrouter = reqwest::Url::parse(base_url)
             .ok()
             .is_some_and(|url| url.host_str() == Some("openrouter.ai"));
@@ -89,7 +92,7 @@ impl Compat {
                 .header("x-api-key", key)
                 .header("anthropic-version", "2023-06-01");
         }
-        let r = req.send().await.map_err(|e| from_reqwest(e, &what))?;
+        let r = req.send().await.map_err(|e| from_reqwest(&e, &what))?;
         let status = r.status().as_u16();
         if status >= 400 {
             let ra = retry_after(r.headers());
@@ -138,13 +141,13 @@ pub struct SseState {
 
 impl SseState {
     fn call_for(&mut self, index: Option<u64>, id: Option<&str>) -> &mut PendingCall {
-        let id = id.filter(|s| !s.is_empty());
-        let pos = match (index, id) {
+        let given_id = id.filter(|s| !s.is_empty());
+        let found = match (index, given_id) {
             (Some(i), _) => self.calls.iter().position(|c| c.index == Some(i)),
-            (None, Some(id)) => self.calls.iter().position(|c| c.id == id),
+            (None, Some(wanted)) => self.calls.iter().position(|c| c.id == wanted),
             (None, None) => self.calls.len().checked_sub(1),
         };
-        let pos = pos.unwrap_or_else(|| {
+        let pos = found.unwrap_or_else(|| {
             self.calls.push(PendingCall {
                 index,
                 ..Default::default()
@@ -152,8 +155,8 @@ impl SseState {
             self.calls.len() - 1
         });
         let c = &mut self.calls[pos];
-        if let (true, Some(id)) = (c.id.is_empty(), id) {
-            c.id = id.to_owned();
+        if let (true, Some(new_id)) = (c.id.is_empty(), given_id) {
+            c.id = new_id.to_owned();
         }
         c
     }
@@ -177,12 +180,12 @@ impl SseState {
                 arguments,
             }));
         }
-        let reason = if had_calls {
+        let final_reason = if had_calls {
             FinishReason::ToolCalls
         } else {
             reason.unwrap_or(FinishReason::Stop)
         };
-        self.finish = Some(reason);
+        self.finish = Some(final_reason);
         out
     }
 
@@ -204,10 +207,10 @@ impl SseState {
 /// # Errors
 /// Returns an error when the line contains invalid JSON or a provider error.
 pub fn parse_sse_line(line: &str, st: &mut SseState) -> Result<Vec<Event>, BackendError> {
-    let Some(data) = line.strip_prefix("data:") else {
+    let Some(raw_data) = line.strip_prefix("data:") else {
         return Ok(vec![]);
     };
-    let data = data.trim();
+    let data = raw_data.trim();
     if data.is_empty() || data == "[DONE]" {
         return Ok(vec![]);
     }
@@ -215,12 +218,12 @@ pub fn parse_sse_line(line: &str, st: &mut SseState) -> Result<Vec<Event>, Backe
         .map_err(|e| BackendError::Stream(format!("bad SSE data: {e}")))?;
     if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
         let body = serde_json::json!({ "error": err }).to_string();
-        let status = err.get("code").and_then(Value::as_u64).map_or(500, |code| {
+        let code_status = err.get("code").and_then(Value::as_u64).map_or(500, |code| {
             // An out-of-range provider code cannot identify an HTTP response class.
             u16::try_from(code).unwrap_or(500)
         });
-        let status = if (400..=599).contains(&status) {
-            status
+        let status = if (400..=599).contains(&code_status) {
+            code_status
         } else {
             500
         };
@@ -282,6 +285,8 @@ pub fn parse_sse_line(line: &str, st: &mut SseState) -> Result<Vec<Event>, Backe
                 .into_iter()
                 .flatten()
             {
+                // A negative index is meaningless; treat it like an absent one so the
+                // call is matched by id or position instead.
                 let index = tc
                     .get("index")
                     .and_then(Value::as_i64)
@@ -289,12 +294,12 @@ pub fn parse_sse_line(line: &str, st: &mut SseState) -> Result<Vec<Event>, Backe
                 let id = tc.get("id").and_then(Value::as_str);
                 let f = tc.get("function");
                 let name = f
-                    .and_then(|f| f.get("name"))
+                    .and_then(|function| function.get("name"))
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
                 let args = f
-                    .and_then(|f| f.get("arguments"))
+                    .and_then(|function| function.get("arguments"))
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
@@ -317,12 +322,12 @@ pub fn parse_sse_line(line: &str, st: &mut SseState) -> Result<Vec<Event>, Backe
         }
     }
     if let Some(u) = v.get("usage").filter(|u| !u.is_null()) {
-        let p = u.get("prompt_tokens").and_then(Value::as_u64);
-        let c = u.get("completion_tokens").and_then(Value::as_u64);
-        if let (Some(p), Some(c)) = (p, c) {
+        let prompt = u.get("prompt_tokens").and_then(Value::as_u64);
+        let completion = u.get("completion_tokens").and_then(Value::as_u64);
+        if let (Some(prompt_tokens), Some(completion_tokens)) = (prompt, completion) {
             out.push(Event::Usage {
-                prompt_tokens: p,
-                completion_tokens: c,
+                prompt_tokens,
+                completion_tokens,
             });
         }
     }

@@ -41,11 +41,12 @@ fn codegen_re() -> Option<&'static Regex> {
 }
 
 /// Task kind of the latest request; `Chat` when unsure.
+#[must_use]
 pub fn task(conv: &Conversation) -> Task {
     let text = conv.last_user_text();
     // judge the instruction, not pasted code/file contents
     let mut in_fence = false;
-    let head: String = text
+    let instruction: String = text
         .lines()
         .filter(|l| {
             if l.trim_start().starts_with("```") {
@@ -57,10 +58,10 @@ pub fn task(conv: &Conversation) -> Task {
         .take(12)
         .collect::<Vec<_>>()
         .join("\n");
-    let head = if head.len() > 800 {
-        &head[..floor_boundary(&head, 800)]
+    let head = if instruction.len() > 800 {
+        &instruction[..floor_boundary(&instruction, 800)]
     } else {
-        head.as_str()
+        instruction.as_str()
     };
     if coverage_re().is_some_and(|re| re.is_match(head)) {
         Task::Coverage
@@ -74,12 +75,14 @@ pub fn task(conv: &Conversation) -> Task {
 }
 
 /// `auto` asked to reach 100% coverage: answered by the coverage ladder, not the scorer.
+#[must_use]
 pub fn coverage_goal(model: &str, conv: &Conversation) -> bool {
     model == "auto" && task(conv) == Task::Coverage
 }
 
 /// `Some(true)` when a coverage report in `text` is below 100%, `Some(false)` when every
 /// reported figure is 100%, `None` when `text` reports no coverage figure.
+#[must_use]
 pub fn coverage_report_is_short(text: &str) -> Option<bool> {
     if text.contains(GATE_FAILURE) {
         return Some(true);
@@ -102,6 +105,7 @@ fn coverage_report_is_short_with_regex(text: &str, regex: Option<&Regex>) -> Opt
 
 /// Escalation rung for a coverage goal: one rung up for every `attempts_per_rung`
 /// coverage reports below 100% since the latest user message, capped at the last rung.
+#[must_use]
 pub fn coverage_rung(conv: &Conversation, attempts_per_rung: usize, rungs: usize) -> usize {
     let start = conv
         .messages

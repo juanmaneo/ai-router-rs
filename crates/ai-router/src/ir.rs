@@ -92,6 +92,7 @@ impl Message {
     }
 
     /// Returns whether the message has no meaningful text, images, or tool calls.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.text.trim().is_empty() && self.images.is_empty() && self.tool_calls.is_empty()
     }
@@ -123,6 +124,7 @@ pub struct Conversation {
 
 impl Conversation {
     /// Text of the last user message, which is what the scorer sees.
+    #[must_use]
     pub fn last_user_text(&self) -> &str {
         self.messages
             .iter()
@@ -133,18 +135,21 @@ impl Conversation {
     }
 
     /// Whether any message carries an image, which only vision-capable targets can take.
+    #[must_use]
     pub fn has_images(&self) -> bool {
         self.messages.iter().any(|m| !m.images.is_empty())
     }
 
     /// True while the client is in a tool loop: the newest message answers a
     /// tool call rather than starting a new user turn.
+    #[must_use]
     pub fn in_tool_loop(&self) -> bool {
         matches!(self.messages.last(), Some(m) if m.role == Role::Tool)
     }
 
     /// Detects a repeated assistant tool-call batch in the current user turn.
     /// Call IDs are ignored and valid JSON arguments are compared canonically.
+    #[must_use]
     pub fn has_repeated_tool_call_loop(&self) -> bool {
         if !self.in_tool_loop() {
             return false;
@@ -214,6 +219,7 @@ impl Conversation {
     /// Fingerprint of the conversation up to and including the first user
     /// message: stable for the whole thread, used as the sticky-session key.
     /// Computes a stable key from the conversation prefix through its first user message.
+    #[must_use]
     pub fn thread_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -278,6 +284,7 @@ impl Conversation {
 }
 
 /// Mints a router tool-call id. Prefixed so foreign ids are easy to tell apart.
+#[must_use]
 pub fn new_tool_call_id() -> String {
     format!("rt_{}", uuid::Uuid::new_v4().simple())
 }

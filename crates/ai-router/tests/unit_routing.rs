@@ -195,12 +195,20 @@ models = ["first:latest", "second:latest"]
     }
     assert_eq!(local.count("/api/chat"), 1);
 
-    let failed = h
+    let cycle_failure = h
         .chat("cycle", user("try both despite cooldown"), false)
         .await;
-    assert_eq!(failed.status, 502, "{}", failed.body);
-    assert!(failed.body.contains("cycle exhausted"), "{}", failed.body);
-    assert!(!failed.body.contains("skipped"), "{}", failed.body);
+    assert_eq!(cycle_failure.status, 502, "{}", cycle_failure.body);
+    assert!(
+        cycle_failure.body.contains("cycle exhausted"),
+        "{}",
+        cycle_failure.body
+    );
+    assert!(
+        !cycle_failure.body.contains("skipped"),
+        "{}",
+        cycle_failure.body
+    );
     for expected in ["second:latest", "first:latest"] {
         let r = h.chat("cycle", user(expected), false).await;
         assert_eq!(r.status, 200, "{}", r.body);

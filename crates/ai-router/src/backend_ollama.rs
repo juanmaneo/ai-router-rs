@@ -42,6 +42,7 @@ pub struct ChatOptions<'a> {
 }
 
 /// Ollama's own tag form: `name` -> `name:latest`.
+#[must_use]
 pub fn normalize_model(name: &str) -> String {
     let last = name.rsplit('/').next().unwrap_or(name);
     if last.contains(':') {
@@ -53,15 +54,18 @@ pub fn normalize_model(name: &str) -> String {
 
 /// `keep_alive` as Ollama wants it: a bare integer must be a JSON number
 /// (`"-1"` as a string is rejected by Go's duration parser).
+#[must_use]
 pub fn keep_alive_value(s: &str) -> Value {
     match s.trim().parse::<i64>() {
         Ok(n) => json!(n),
+        // Not an integer: a Go duration such as `5m`, which Ollama takes as a string.
         Err(_) => json!(s.trim()),
     }
 }
 
 impl Ollama {
     /// Creates an Ollama client, removing trailing slashes from its base URL.
+    #[must_use]
     pub fn new(client: reqwest::Client, base: &str) -> Self {
         Ollama {
             client,
@@ -77,13 +81,13 @@ impl Ollama {
             .timeout(PROBE_TIMEOUT)
             .send()
             .await
-            .map_err(|e| from_reqwest(e, &what))?;
+            .map_err(|e| from_reqwest(&e, &what))?;
         let status = r.status().as_u16();
         if status >= 400 {
             let body = read_error_body(r, &what).await;
             return Err(classify_http_error(status, &body, None));
         }
-        let body = r.text().await.map_err(|e| from_reqwest(e, &what))?;
+        let body = r.text().await.map_err(|e| from_reqwest(&e, &what))?;
         serde_json::from_str(&body).map_err(|e| BackendError::Stream(format!("{what}: {e}")))
     }
 
@@ -125,9 +129,9 @@ impl Ollama {
             .json(&json!({"model": model}))
             .send()
             .await
-            .map_err(|e| from_reqwest(e, &what))?;
+            .map_err(|e| from_reqwest(&e, &what))?;
         let status = r.status().as_u16();
-        let body = r.text().await.map_err(|e| from_reqwest(e, &what))?;
+        let body = r.text().await.map_err(|e| from_reqwest(&e, &what))?;
         if status >= 400 {
             return Err(classify_http_error(status, &body, None));
         }
@@ -160,11 +164,11 @@ impl Ollama {
             .json(&body)
             .send()
             .await
-            .map_err(|e| from_reqwest(e, &what))?;
+            .map_err(|e| from_reqwest(&e, &what))?;
         let status = r.status().as_u16();
         if status >= 400 {
-            let body = read_error_body(r, &what).await;
-            return Err(classify_http_error(status, &body, None));
+            let error_body = read_error_body(r, &what).await;
+            return Err(classify_http_error(status, &error_body, None));
         }
         let mut state = StreamState::default();
         let mut ls = Box::pin(lines(r.bytes_stream()));
@@ -214,9 +218,9 @@ impl Ollama {
             .json(&body)
             .send()
             .await
-            .map_err(|e| from_reqwest(e, &what))?;
+            .map_err(|e| from_reqwest(&e, &what))?;
         let status = r.status().as_u16();
-        let text = r.text().await.map_err(|e| from_reqwest(e, &what))?;
+        let text = r.text().await.map_err(|e| from_reqwest(&e, &what))?;
         if status >= 400 {
             return Err(classify_http_error(status, &text, None));
         }
@@ -246,8 +250,8 @@ impl Ollama {
             "stream": false,
             "keep_alive": keep_alive_value(keep_alive),
         });
-        if let Some(num_gpu) = num_gpu {
-            body["options"] = json!({"num_gpu": num_gpu});
+        if let Some(gpu_layers) = num_gpu {
+            body["options"] = json!({"num_gpu": gpu_layers});
         }
         match self
             .client
@@ -321,6 +325,7 @@ fn model_names(v: &Value) -> Vec<String> {
 }
 
 /// IR -> `/api/chat` body. Pure; unit-tested.
+#[must_use]
 pub fn chat_body(conv: &Conversation, opts: &ChatOptions<'_>) -> Value {
     let mut names = std::collections::HashMap::<&str, &str>::new();
     let mut messages = Vec::with_capacity(conv.messages.len());
@@ -425,11 +430,11 @@ impl StreamState {
 /// # Errors
 /// Returns an error for malformed JSON or an Ollama stream error.
 pub fn parse_line(line: &str, st: &mut StreamState) -> Result<Vec<Event>, BackendError> {
-    let line = line.trim();
-    if line.is_empty() {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
         return Ok(vec![]);
     }
-    let mut v: Value = serde_json::from_str(line)
+    let mut v: Value = serde_json::from_str(trimmed)
         .map_err(|e| BackendError::Stream(format!("bad NDJSON line: {e}")))?;
     if let Some(e) = v.get("error") {
         return Err(BackendError::Stream(
@@ -455,8 +460,8 @@ pub fn parse_line(line: &str, st: &mut StreamState) -> Result<Vec<Event>, Backen
             out.extend(st.think.push(t));
         }
         if let Some(calls) = msg.get_mut("tool_calls").and_then(Value::as_array_mut) {
-            for call in calls {
-                let Value::Object(mut call) = std::mem::take(call) else {
+            for slot in calls {
+                let Value::Object(mut call) = std::mem::take(slot) else {
                     continue;
                 };
                 let mut function = match call.remove("function") {

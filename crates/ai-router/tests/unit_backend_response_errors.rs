@@ -1,4 +1,5 @@
 #![allow(clippy::expect_used)]
+//! Each native backend keeps a server error when the body of a failed response cannot be read.
 
 use ai_router::artifacts::Artifacts;
 use ai_router::backends::anthropic::Anthropic;
@@ -54,9 +55,9 @@ fn conversation() -> Conversation {
     }
 }
 
-fn assert_body_read_error(error: BackendError, server: thread::JoinHandle<()>) {
+fn assert_body_read_error(error: &BackendError, server: thread::JoinHandle<()>) {
     server.join().expect("test setup failed");
-    let BackendError::Server { status, message } = &error else {
+    let BackendError::Server { status, message } = error else {
         panic!("a 500 response should stay a server error when its body cannot be read: {error:?}");
     };
     assert_eq!(*status, 500, "{error:?}");
@@ -73,7 +74,7 @@ async fn openai_preserves_error_response_body_read_failures() {
     let Err(error) = backend.chat(json!({"model": "gpt-test"})).await else {
         panic!("a truncated error response should fail");
     };
-    assert_body_read_error(error, server);
+    assert_body_read_error(&error, server);
 }
 
 #[tokio::test]
@@ -83,7 +84,7 @@ async fn compat_preserves_error_response_body_read_failures() {
     let Err(error) = backend.chat(json!({"model": "gpt-test"})).await else {
         panic!("a truncated error response should fail");
     };
-    assert_body_read_error(error, server);
+    assert_body_read_error(&error, server);
 }
 
 #[tokio::test]
@@ -102,7 +103,7 @@ async fn ollama_preserves_error_response_body_read_failures() {
     let Err(error) = backend.chat(&conversation(), &options).await else {
         panic!("a truncated error response should fail");
     };
-    assert_body_read_error(error, server);
+    assert_body_read_error(&error, server);
 }
 
 #[tokio::test]
@@ -121,7 +122,7 @@ async fn anthropic_preserves_error_response_body_read_failures() {
     else {
         panic!("a truncated error response should fail");
     };
-    assert_body_read_error(error, server);
+    assert_body_read_error(&error, server);
 }
 
 #[tokio::test]
@@ -166,5 +167,5 @@ async fn gemini_preserves_error_response_body_read_failures() {
     else {
         panic!("a truncated error response should fail");
     };
-    assert_body_read_error(error, server);
+    assert_body_read_error(&error, server);
 }

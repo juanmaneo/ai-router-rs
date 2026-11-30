@@ -78,7 +78,7 @@ impl Gemini {
             .json(&body)
             .send()
             .await
-            .map_err(|e| from_reqwest(e, &what))?;
+            .map_err(|e| from_reqwest(&e, &what))?;
         let status = r.status().as_u16();
         if status >= 400 {
             let ra = retry_after(r.headers());
@@ -100,13 +100,13 @@ impl Gemini {
             if st.finish.is_none() {
                 Err(BackendError::Stream("the stream ended without a finish reason".into()))?;
             }
-            let reason = st.finish.unwrap_or(FinishReason::Stop);
+            let stated = st.finish.unwrap_or(FinishReason::Stop);
             artifacts.record(PROVIDER, st.finished(before));
             yield Event::Usage {
                 prompt_tokens: st.prompt_tokens,
                 completion_tokens: st.output_tokens,
             };
-            let reason = if st.call_ids.is_empty() { reason } else { FinishReason::ToolCalls };
+            let reason = if st.call_ids.is_empty() { stated } else { FinishReason::ToolCalls };
             yield Event::Done(reason);
         }))
     }
@@ -246,16 +246,14 @@ fn user_parts(m: &Message) -> Vec<Value> {
 }
 
 fn append_turn_parts(contents: &mut Vec<Value>, role: &str, parts: Vec<Value>) {
-    let Some(last) = contents
+    match contents
         .last_mut()
-        .filter(|last| last["role"] == role && last["parts"].is_array())
-    else {
-        contents.push(json!({"role": role, "parts": parts}));
-        return;
-    };
-    let _ = last["parts"]
-        .as_array_mut()
-        .map(|existing| existing.extend(parts));
+        .filter(|last| last["role"] == role)
+        .and_then(|last| last["parts"].as_array_mut())
+    {
+        Some(existing) => existing.extend(parts),
+        None => contents.push(json!({"role": role, "parts": parts})),
+    }
 }
 
 fn model_parts(m: &Message) -> Vec<Value> {
@@ -267,6 +265,8 @@ fn model_parts(m: &Message) -> Vec<Value> {
         parts.push(json!({"text": m.text}));
     }
     for (i, c) in m.tool_calls.iter().enumerate() {
+        // Model-written arguments may be malformed; Gemini requires an object, so an
+        // unparsable or non-object value is replayed as `{}`.
         let args: Value = serde_json::from_str(&c.arguments)
             .ok()
             .filter(Value::is_object)
@@ -356,6 +356,7 @@ pub fn parse_line(line: &str, st: &mut State) -> Result<Vec<Event>, BackendError
     let mut v: Value = serde_json::from_str(data.trim())
         .map_err(|e| BackendError::Stream(format!("bad SSE data: {e}")))?;
     if let Some(e) = v.get("error") {
+        // An out-of-range provider code cannot identify an HTTP response class.
         let status = e
             .get("code")
             .and_then(Value::as_u64)

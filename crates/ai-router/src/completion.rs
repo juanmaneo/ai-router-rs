@@ -4,7 +4,6 @@
 //! to its `prompt_format`; this module parses them back into (prefix, suffix)
 //! so Ollama's own template for the model can arrange them.
 
-use crate::backends::BackendError;
 use crate::backends::llama_cpp;
 use crate::backends::ollama::normalize_model;
 use crate::cache::Key;
@@ -76,6 +75,7 @@ const FORMATS: &[Format] = &[
 /// Splits a rendered FIM prompt into prefix and suffix. Handles both marker
 /// orders (prefix-suffix-middle and suffix-prefix-middle). A prompt without
 /// markers is all prefix.
+#[must_use]
 pub fn parse_fim(prompt: &str, suffix_field: Option<&str>) -> Fim {
     if let Some(s) = suffix_field {
         return Fim {
@@ -218,19 +218,42 @@ struct Sampling<'a> {
     stops: Vec<&'a str>,
 }
 
+/// Why an autocomplete request could not be answered.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum CompletionError {
+    /// No `[completion]` section is configured.
+    #[error("autocomplete is not configured ([completion] in the config)")]
+    NotConfigured,
+    /// The completion tier or one of its fallback tiers has no `[tiers]` entry.
+    #[error("completion tier `{}` is not configured", .0.as_str())]
+    TierNotConfigured(Tier),
+    /// Every candidate backend failed; one entry per backend that was tried.
+    #[error("no autocomplete backend answered: {}", .0.join("; "))]
+    NoBackend(Vec<String>),
+}
+
+impl CompletionError {
+    /// HTTP status for the error: 404 when autocomplete is off, 503 otherwise.
+    #[must_use]
+    pub fn status(&self) -> u16 {
+        match self {
+            CompletionError::NotConfigured => 404,
+            CompletionError::TierNotConfigured(_) | CompletionError::NoBackend(_) => 503,
+        }
+    }
+}
+
 /// The cache first, before any backend is looked at; then the configured tier and its
 /// fallback tiers (never cloud), where the first host that answers wins. llama-server and
 /// Ollama serve the same model, so they share cached answers. Empty answers are not stored.
 ///
 /// # Errors
-/// Returns HTTP status and message pairs when autocomplete is unconfigured, a tier is
+/// Returns a [`CompletionError`] when autocomplete is unconfigured, a tier is
 /// unavailable, or no backend answers the request.
-pub async fn complete(app: &App, req: &CompletionRequest) -> Result<Completed, (u16, String)> {
+pub async fn complete(app: &App, req: &CompletionRequest) -> Result<Completed, CompletionError> {
     let Some(c) = &app.cfg.completion else {
-        return Err((
-            404,
-            "autocomplete is not configured ([completion] in the config)".into(),
-        ));
+        return Err(CompletionError::NotConfigured);
     };
     let fim = parse_fim(&req.prompt_text(), req.suffix.as_deref());
     let sampling = Sampling {
@@ -284,7 +307,7 @@ async fn call(
     c: &CompletionConfig,
     fim: Fim,
     s: &Sampling<'_>,
-) -> Result<Completed, (u16, String)> {
+) -> Result<Completed, CompletionError> {
     let (num_predict, temperature, stops) = (s.num_predict, s.temperature, &s.stops);
     let timeout = Duration::from_secs(c.timeout_seconds);
     let mut options = Map::new();
@@ -339,10 +362,7 @@ async fn call(
         .collect();
     for tier in tiers {
         let Some(tc) = app.cfg.tier(tier) else {
-            return Err((
-                503,
-                format!("completion tier `{}` is not configured", tier.as_str()),
-            ));
+            return Err(CompletionError::TierNotConfigured(tier));
         };
         for host in &tc.hosts {
             let key = format!("ollama@{}", strip_scheme(host));
@@ -357,7 +377,7 @@ async fn call(
                     continue;
                 }
                 Err(e) => {
-                    let error = BackendError::Unreachable(e);
+                    let error = e.into_unreachable();
                     app.health
                         .failure(&key, &error, app.cfg.router.breaker_failures);
                     errors.push(format!("{key}: {error}"));
@@ -395,13 +415,11 @@ async fn call(
             }
         }
     }
-    Err((
-        503,
-        format!("no autocomplete backend answered: {}", errors.join("; ")),
-    ))
+    Err(CompletionError::NoBackend(errors))
 }
 
 /// Builds the OpenAI-compatible JSON response for a completed prompt.
+#[must_use]
 pub fn response_json(model: &str, done: &Completed) -> Value {
     let created = crate::health::now_unix();
     json!({

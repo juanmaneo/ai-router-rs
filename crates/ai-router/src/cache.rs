@@ -56,6 +56,7 @@ impl Key {
     /// The fingerprint of `material`'s JSON text. Two SipHash passes with different seeds
     /// make 128 bits, so a false hit needs a collision of both. The hasher is the
     /// standard library's, stable within a build: a new toolchain only causes misses.
+    #[must_use]
     pub fn of(material: &Value) -> Key {
         let text = material.to_string();
         let half = |seed: u64| {
@@ -72,6 +73,7 @@ impl Key {
     }
 
     fn from_bytes(b: &[u8]) -> Option<Key> {
+        // A disk key of the wrong length is a corrupt row, not an error: `load` deletes it.
         <[u8; 16]>::try_from(b)
             .ok()
             .map(|a| Key(u128::from_be_bytes(a)))
@@ -98,6 +100,7 @@ pub struct Lru<V> {
 
 impl<V: Clone> Lru<V> {
     /// Room for at least `entries` values: a power of two of 8-way sets.
+    #[must_use]
     pub fn new(entries: usize) -> Lru<V> {
         let sets = entries.div_ceil(WAYS).max(1).next_power_of_two();
         Lru {
@@ -113,11 +116,13 @@ impl<V: Clone> Lru<V> {
     }
 
     /// Maximum number of values, rounded up to a power-of-two count of full sets.
+    #[must_use]
     pub fn capacity(&self) -> usize {
         self.sets.len() * WAYS
     }
 
     /// Number of values currently stored across all sets.
+    #[must_use]
     pub fn len(&self) -> usize {
         self.sets
             .iter()
@@ -126,6 +131,7 @@ impl<V: Clone> Lru<V> {
     }
 
     /// Whether the map contains no values.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -137,6 +143,7 @@ impl<V: Clone> Lru<V> {
     }
 
     /// The value for `k`, which becomes the most recently used of its set.
+    #[must_use]
     pub fn get(&self, k: Key) -> Option<V> {
         let mut s = self.set(k);
         let i = s.find(k)?;
@@ -164,6 +171,7 @@ impl<V: Clone> Lru<V> {
     }
 
     /// Drops `k`. Its way is free, so the next insert into the set reuses it first.
+    #[must_use]
     pub fn remove(&self, k: Key) -> bool {
         let mut s = self.set(k);
         match s.find(k) {
@@ -198,8 +206,9 @@ impl Stored {
     }
 
     fn decode(b: &[u8]) -> Option<Stored> {
-        let (head, body) = b.split_at_checked(16)?;
-        let body = std::str::from_utf8(body).ok()?;
+        let (head, raw_body) = b.split_at_checked(16)?;
+        // A body that is not UTF-8 is a corrupt row, not an error: `load` deletes it.
+        let body = std::str::from_utf8(raw_body).ok()?;
         Self::decode_parts(head, body)
     }
 
@@ -207,6 +216,7 @@ impl Stored {
     /// testable: `head` may be short.
     fn decode_parts(head: &[u8], body: &str) -> Option<Stored> {
         let word = |at: usize| {
+            // `get` already checked the length, so the conversion to `[u8; 8]` cannot fail.
             head.get(at..at + 8)
                 .and_then(|w| w.try_into().ok())
                 .map(u64::from_be_bytes)
@@ -242,6 +252,7 @@ pub struct ResponseCache {
 impl ResponseCache {
     /// Opens the cache, reading the on-disk copy back when `path` is set. Never fails: a
     /// store that cannot be opened (another router holds it, say) means memory only.
+    #[must_use]
     pub fn open(cfg: CacheConfig) -> ResponseCache {
         ResponseCache::open_in(cfg, Arc::new(OsEnv), now_unix())
     }
@@ -285,7 +296,14 @@ impl ResponseCache {
         };
         let mut live = Vec::new();
         let mut gone = WriteBatch::new();
-        for (k, v) in db.iter(&[], None).map_while(Result::ok) {
+        for row in db.iter(&[], None) {
+            let (k, v) = match row {
+                Ok(entry) => entry,
+                Err(e) => {
+                    warn!("cache: disk read failed: {e}; loading only what was read so far");
+                    break;
+                }
+            };
             match (Key::from_bytes(&k), Stored::decode(&v)) {
                 (Some(key), Some(s)) if s.expires > now => live.push((key, s)),
                 _ => {
@@ -329,6 +347,7 @@ impl ResponseCache {
         let value = found
             .as_ref()
             .filter(|s| s.expires > now)
+            // An answer that no longer parses as `T` is a miss, handled just below.
             .and_then(|s| serde_json::from_str(&s.body).ok());
         match value {
             Some(v) => {
@@ -337,8 +356,8 @@ impl ResponseCache {
             }
             None => {
                 // stale, or written by a version whose answer type was different
-                if found.is_some() {
-                    self.lru.remove(key);
+                // Only the remover deletes the disk copy; a concurrent caller may have won.
+                if found.is_some() && self.lru.remove(key) {
                     let mut b = WriteBatch::new();
                     b.delete(&key.to_bytes());
                     self.persist(&b);
@@ -350,8 +369,12 @@ impl ResponseCache {
     }
 
     fn put_at<T: Serialize>(&self, key: Key, value: &T, now: u64) {
-        let Ok(body) = serde_json::to_string(value) else {
-            return;
+        let body = match serde_json::to_string(value) {
+            Ok(body) => body,
+            Err(e) => {
+                warn!("cache: cannot serialize the answer: {e}; not caching it");
+                return;
+            }
         };
         if body.len() > self.cfg.max_value_bytes {
             return;

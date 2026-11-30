@@ -93,7 +93,9 @@ async fn serves_until_shutdown_then_returns_ok() {
     let server = tokio::spawn(server::run(
         cfg(&format!("127.0.0.1:{port}"), ""),
         async move {
-            let _ = stopped.await;
+            stopped
+                .await
+                .expect("the test signals the stop before dropping the sender");
         },
     ));
     wait_healthy(port).await;
@@ -113,7 +115,9 @@ async fn exposed_without_a_token_is_still_served() {
         let server = tokio::spawn(server::run(
             cfg(&format!("0.0.0.0:{port}"), extra),
             async move {
-                let _ = stopped.await;
+                stopped
+                    .await
+                    .expect("the test signals the stop before dropping the sender");
             },
         ));
         wait_healthy(port).await;

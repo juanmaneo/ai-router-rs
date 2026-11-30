@@ -50,7 +50,7 @@ async fn a_weights_file_changes_the_route_and_the_log_keeps_the_sizes() {
         "auto: scorer: remote (many_files +2.0) -> min remote"
     );
 
-    let r = h
+    let small_rename = h
         .chat(
             "auto",
             json!([{"role": "user", "content": "rename foo"}]),
@@ -59,9 +59,9 @@ async fn a_weights_file_changes_the_route_and_the_log_keeps_the_sizes() {
         .await;
     assert!(
         ["local", "remote", "cloud", "cloud-fallback"]
-            .contains(&r.header("x-ai-router-tier").as_str()),
+            .contains(&small_rename.header("x-ai-router-tier").as_str()),
         "auto should choose from the enabled candidate set: {}",
-        r.header("x-ai-router-tier")
+        small_rename.header("x-ai-router-tier")
     );
 
     let log = h.app.log.recent();
@@ -69,5 +69,5 @@ async fn a_weights_file_changes_the_route_and_the_log_keeps_the_sizes() {
     assert_eq!(first.min_tier, Some(Tier::Remote));
     let stats = first.stats.expect("sizes are logged");
     assert_eq!((stats.chars, stats.files, stats.code_lines), (24, 1, 0));
-    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&dir).expect("removing the test dir");
 }

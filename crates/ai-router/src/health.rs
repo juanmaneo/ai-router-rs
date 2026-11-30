@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 const MAX_COOLDOWN: Duration = Duration::from_secs(600);
 
-type TagsResult = Result<Arc<[String]>, String>;
+type TagsResult = Result<Arc<[String]>, BackendError>;
 
 #[derive(Debug)]
 struct Breaker {
@@ -59,6 +59,7 @@ pub struct Health {
 
 impl Health {
     /// Creates empty health state with the supplied cooldowns and cache lifetimes.
+    #[must_use]
     pub fn new(base_cooldown: Duration, ttl: Duration, net_ttl: Duration) -> Self {
         Health {
             inner: Mutex::new(Inner::default()),
@@ -229,11 +230,12 @@ impl Health {
 }
 
 /// Month index (years * 12 + month) of a Unix timestamp, UTC.
+#[must_use]
 pub fn month_index(unix_secs: u64) -> u64 {
     // Howard Hinnant's civil_from_days
     // Unix seconds are u64, so the day count is at most u64::MAX / 86_400,
     // which is less than i64::MAX; the offset also remains within i64.
-    let z = (unix_secs / 86_400) as i64 + 719_468;
+    let z = (unix_secs / 86_400).cast_signed() + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
     let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
@@ -242,14 +244,16 @@ pub fn month_index(unix_secs: u64) -> u64 {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
     // The timestamp is nonnegative and its greatest month index is below 8e12.
-    (y * 12 + (m - 1)) as u64
+    (y * 12 + (m - 1)).cast_unsigned()
 }
 
 /// Current whole seconds since the Unix epoch, or zero if the clock predates it.
+#[must_use]
 pub fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
+        // A clock before 1970 is a misconfigured host; month 0 only resets the budget.
         .unwrap_or(0)
 }
 

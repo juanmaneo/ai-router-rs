@@ -20,6 +20,7 @@ const SQL: &str = include_str!("../rules/sql_rules.md");
 /// Rule texts for the detected language, in injection order. The generic rules
 /// are always first. C and C++ both inject their file so the model picks the
 /// one that fits the request.
+#[must_use]
 pub fn for_language(language: Option<&str>) -> Vec<&'static str> {
     let mut rules = vec![GENERIC];
     match language {
@@ -93,6 +94,7 @@ fn is_write_tool(name: &str) -> bool {
 }
 
 /// Whether `text` is one of the embedded rule files.
+#[must_use]
 pub fn is_code_rule(text: &str) -> bool {
     [GENERIC, C, CPP, RUST, PYTHON, JS, SHELL, SQL].contains(&text)
 }

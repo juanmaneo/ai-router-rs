@@ -275,9 +275,12 @@ fn config_is_found_under_xdg_config_home_then_under_home() {
         ".config/ai-router/config.toml",
         &serve_toml("127.0.0.1:8787", ""),
     );
-    let (status, out, err) = run(ai_router(&scratch).arg("--check"), &scratch);
-    assert!(status.success(), "{err}");
-    assert!(out.contains(".config/ai-router/config.toml"), "{out}");
+    let (home_status, home_out, home_err) = run(ai_router(&scratch).arg("--check"), &scratch);
+    assert!(home_status.success(), "{home_err}");
+    assert!(
+        home_out.contains(".config/ai-router/config.toml"),
+        "{home_out}"
+    );
 }
 
 #[test]
@@ -317,28 +320,28 @@ fn unreadable_and_invalid_configs_exit_1_with_the_reason() {
     assert!(err.contains("cannot read config file"), "{err}");
 
     let broken = scratch.write("broken.toml", "[[tiers\n");
-    let (status, _, err) = run(
+    let (broken_status, _, broken_err) = run(
         ai_router(&scratch)
             .arg("--config")
             .arg(&broken)
             .arg("--check"),
         &scratch,
     );
-    assert_eq!(status.code(), Some(1), "{err}");
-    assert!(err.contains("invalid TOML"), "{err}");
+    assert_eq!(broken_status.code(), Some(1), "{broken_err}");
+    assert!(broken_err.contains("invalid TOML"), "{broken_err}");
 
     let empty = scratch.write("empty.toml", "");
-    let (status, _, err) = run(
+    let (empty_status, _, empty_err) = run(
         ai_router(&scratch)
             .arg("--config")
             .arg(&empty)
             .arg("--check"),
         &scratch,
     );
-    assert_eq!(status.code(), Some(1), "{err}");
+    assert_eq!(empty_status.code(), Some(1), "{empty_err}");
     assert!(
-        err.contains("at least one enabled provider definition or [[tiers]]"),
-        "{err}"
+        empty_err.contains("at least one enabled provider definition or [[tiers]]"),
+        "{empty_err}"
     );
 }
 

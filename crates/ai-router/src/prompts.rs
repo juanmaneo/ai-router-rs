@@ -47,20 +47,31 @@ fn fallback_pool() -> &'static [Citation] {
     std::slice::from_ref(fallback_citation())
 }
 
+/// Why a bundled prompt pool cannot be used.
+#[derive(Debug, thiserror::Error)]
+enum PoolError {
+    #[error(transparent)]
+    Parse(#[from] toml::de::Error),
+    #[error("the bundled pool is empty")]
+    Empty,
+}
+
+type PoolResult = Result<Vec<Citation>, PoolError>;
+
 fn parse_pool<T: serde::de::DeserializeOwned>(
     source: &'static str,
     extract: fn(T) -> Vec<Citation>,
-) -> Result<Vec<Citation>, String> {
-    let file = toml::from_str::<T>(source).map_err(|error| error.to_string())?;
+) -> PoolResult {
+    let file = toml::from_str::<T>(source)?;
     let entries = extract(file);
     if entries.is_empty() {
-        return Err("the bundled pool is empty".into());
+        return Err(PoolError::Empty);
     }
     Ok(entries)
 }
 
 fn cached_pool<T: serde::de::DeserializeOwned>(
-    pool: &'static std::sync::OnceLock<Result<Vec<Citation>, String>>,
+    pool: &'static std::sync::OnceLock<PoolResult>,
     source: &'static str,
     name: &'static str,
     extract: fn(T) -> Vec<Citation>,
@@ -73,32 +84,38 @@ fn cached_pool<T: serde::de::DeserializeOwned>(
         parsed
     }) {
         Ok(entries) => entries,
+        // Already logged once when the pool was first parsed; prompts keep working
+        // with the empty fallback citation.
         Err(_) => fallback_pool(),
     }
 }
 
 /// The bundled citation pool. The source and license of each entry are
 /// documented at the top of `data/citations.toml`.
+#[must_use]
 pub fn citations() -> &'static [Citation] {
-    static POOL: std::sync::OnceLock<Result<Vec<Citation>, String>> = std::sync::OnceLock::new();
+    static POOL: std::sync::OnceLock<PoolResult> = std::sync::OnceLock::new();
     cached_pool::<CitationFile>(&POOL, CITATIONS_TOML, "citation", |file| file.quote)
 }
 
 /// The bundled citation pool selected for Claude Haiku models. It contains
 /// Bashō haiku and a Zen proverb; sources are documented in `data/haiku.toml`.
+#[must_use]
 pub fn haiku() -> &'static [Citation] {
-    static POOL: std::sync::OnceLock<Result<Vec<Citation>, String>> = std::sync::OnceLock::new();
+    static POOL: std::sync::OnceLock<PoolResult> = std::sync::OnceLock::new();
     cached_pool::<HaikuFile>(&POOL, HAIKU_TOML, "haiku", |file| file.haiku)
 }
 
 /// Whether `model` names a Claude Haiku model, e.g. `claude-haiku-5-5` or
 /// `anthropic/claude-haiku-5.5`.
+#[must_use]
 pub fn is_haiku_model(model: &str) -> bool {
     model.to_ascii_lowercase().contains("haiku")
 }
 
 /// Uniformly chooses a citation for this response. Claude Haiku models get an
 /// entry from their dedicated pool; other models use the general citation pool.
+#[must_use]
 pub fn random_citation_for(model: &str) -> String {
     let pool = if is_haiku_model(model) {
         haiku()
@@ -118,11 +135,13 @@ fn random_citation_from(pool: &[Citation]) -> String {
 }
 
 /// Uniformly chooses a citation from the general pool for this response.
+#[must_use]
 pub fn random_citation() -> String {
     random_citation_for("")
 }
 
 /// Returns the built-in template for a recognized prompt key.
+#[must_use]
 pub fn default_template(key: &str) -> Option<&'static str> {
     Some(match key {
         "draft" => {
@@ -176,6 +195,7 @@ pub fn default_template(key: &str) -> Option<&'static str> {
 /// Renders a template in a single pass, so text that is substituted in (user
 /// code may well contain `{previous}`) is never interpreted again. Unknown
 /// placeholders are left untouched.
+#[must_use]
 pub fn render(template: &str, request: &str, previous: &str, language: &str) -> String {
     let mut out = String::with_capacity(template.len() + request.len() + previous.len());
     let mut rest = template;

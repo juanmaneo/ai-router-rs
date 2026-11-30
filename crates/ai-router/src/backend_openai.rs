@@ -23,6 +23,7 @@ pub struct Openai {
 
 impl Openai {
     /// Creates an OpenAI client for the endpoint and API key.
+    #[must_use]
     pub fn new(client: reqwest::Client, base_url: &str, api_key: String) -> Self {
         Self {
             client,
@@ -49,7 +50,7 @@ impl Openai {
             .json(&body)
             .send()
             .await
-            .map_err(|error| from_reqwest(error, &what))?;
+            .map_err(|error| from_reqwest(&error, &what))?;
         let status = response.status().as_u16();
         if status >= 400 {
             let retry_after = retry_after(response.headers());

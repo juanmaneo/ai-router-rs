@@ -31,6 +31,9 @@ fn writes_jsonl_with_private_permissions() {
     let log = DecisionLog::new(Some(path.clone()));
     log.record(rec(1));
     log.record(rec(2));
+    assert_eq!(log.recent().len(), 2);
+    // Dropping the log flushes the writer thread.
+    drop(log);
     let text = std::fs::read_to_string(&path).expect("test setup failed");
     let lines: Vec<DecisionRecord> = text
         .lines()
@@ -50,7 +53,7 @@ fn writes_jsonl_with_private_permissions() {
             0o600
         );
     }
-    std::fs::remove_dir_all(dir).ok();
+    std::fs::remove_dir_all(dir).expect("removing the test dir");
 }
 
 #[test]
@@ -66,7 +69,7 @@ fn a_log_that_cannot_be_written_is_reported_and_requests_go_on() {
         log.record(rec(7));
         assert_eq!(log.recent().len(), 1);
     }
-    std::fs::remove_dir_all(dir).ok();
+    std::fs::remove_dir_all(dir).expect("removing the test dir");
 }
 
 #[cfg(unix)]
@@ -89,13 +92,11 @@ fn an_existing_log_with_wider_permissions_is_tightened() {
             & 0o777,
         0o600
     );
-    std::fs::remove_dir_all(dir).ok();
+    std::fs::remove_dir_all(dir).expect("removing the test dir");
 }
 
 #[test]
-fn append_helpers_report_closed_files_and_serialization_failures() {
-    assert!(append_record(None, &rec(1)).is_err());
-
+fn write_line_reports_serialization_failures() {
     struct FailsSerialization;
     impl serde::Serialize for FailsSerialization {
         fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
@@ -105,16 +106,57 @@ fn append_helpers_report_closed_files_and_serialization_failures() {
             Err(serde::ser::Error::custom("intentional test failure"))
         }
     }
-    assert!(serialize_record(&FailsSerialization).is_err());
-
     let path = std::env::temp_dir().join(format!(
         "ai-router-decision-serialize-{}.jsonl",
         std::process::id()
     ));
     let mut file = std::fs::File::create(&path).expect("test setup failed");
-    assert!(append_record(Some(&mut file), &FailsSerialization).is_err());
+    assert!(write_line(&mut file, &FailsSerialization).is_err());
     drop(file);
     std::fs::remove_file(path).expect("test cleanup failed");
+}
+
+#[test]
+fn a_stopped_writer_is_reported_and_recent_decisions_are_still_kept() {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    drop(receiver);
+    let log = DecisionLog {
+        path: None,
+        recent: Mutex::new(VecDeque::new()),
+        sender: Some(sender),
+        writer: Some(std::thread::spawn(|| {
+            std::panic::panic_any("intentional writer failure");
+        })),
+    };
+    log.record(rec(3));
+    assert_eq!(log.recent().len(), 1);
+    drop(log);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_log_whose_permissions_cannot_be_tightened_is_still_written() {
+    use std::os::unix::fs::MetadataExt;
+    // A character device reports a wider mode, and only its owner (root) may change it.
+    let device = Path::new("/dev/null");
+    let probe = std::env::temp_dir().join(format!(
+        "ai-router-decision-owner-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::write(&probe, "").expect("test setup failed");
+    let own_uid = std::fs::metadata(&probe).expect("test setup failed").uid();
+    std::fs::remove_file(&probe).expect("test cleanup failed");
+    let Ok(device_meta) = std::fs::metadata(device) else {
+        return;
+    };
+    // Never run as the device owner: the tightening would then succeed on /dev/null.
+    if device_meta.uid() == own_uid {
+        return;
+    }
+    let mut file = None;
+    let written = append(&mut file, device, &rec(4));
+    assert!(written.is_ok(), "{written:?}");
+    assert!(file.is_some());
 }
 
 #[test]

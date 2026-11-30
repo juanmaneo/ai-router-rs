@@ -100,9 +100,9 @@ fn in_stream_quota_error_stays_a_quota_error() {
     )
     .expect_err("test setup failed");
     assert!(e.is_quota(), "{e:?}");
-    let e = parse_sse_line(r#"data: {"error":{"message":"boom"}}"#, &mut st)
+    let other_error = parse_sse_line(r#"data: {"error":{"message":"boom"}}"#, &mut st)
         .expect_err("test setup failed");
-    assert_eq!(e.kind(), "stream");
+    assert_eq!(other_error.kind(), "stream");
 }
 
 #[test]
@@ -185,9 +185,9 @@ async fn openrouter_requests_include_attribution_headers() -> Result<(), Box<dyn
     let events = stream.try_collect::<Vec<_>>().await?;
     assert_eq!(events, [Event::Done(FinishReason::Stop)]);
 
-    let headers = server
-        .join()
-        .map_err(|_| std::io::Error::other("OpenRouter test server panicked"))??;
+    let headers = server.join().map_err(|panic| {
+        std::io::Error::other(format!("OpenRouter test server panicked: {panic:?}"))
+    })??;
     assert!(headers.contains("http-referer: https://github.com/juanmaneo/ai-router-rs\r\n"));
     assert!(headers.contains("x-openrouter-title: ai-router-rs\r\n"));
     Ok(())

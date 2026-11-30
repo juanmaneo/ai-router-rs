@@ -15,13 +15,15 @@ fn one_shot(raw: &str) -> String {
         "http://{}",
         listener.local_addr().expect("test setup failed")
     );
-    let raw = raw.to_owned();
-    std::thread::spawn(move || {
+    let owned_raw = raw.to_owned();
+    // The client observes any I/O failure here as a failed request, which the
+    // calling test asserts on; the thread's own result is not needed.
+    std::thread::spawn(move || -> std::io::Result<()> {
         use std::io::{Read, Write};
-        let (mut socket, _) = listener.accept().expect("test setup failed");
+        let (mut socket, _) = listener.accept()?;
         let mut request = [0u8; 8192];
-        let _ = socket.read(&mut request);
-        let _ = socket.write_all(raw.as_bytes());
+        let _request_len = socket.read(&mut request)?;
+        socket.write_all(owned_raw.as_bytes())
     });
     base
 }

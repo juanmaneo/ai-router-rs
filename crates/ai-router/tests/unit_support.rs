@@ -243,7 +243,7 @@ async fn ollama_chat(State(s): State<Arc<MockState>>, Json(body): Json<Value>) -
         .and_then(|model| model_stream_error(&s, &b, model))
         .or_else(|| b.stream_error_after_answer.clone());
     if let Some(message) = stream_error {
-        let body = Body::from_stream(async_stream::stream! {
+        let stream_body = Body::from_stream(async_stream::stream! {
             let answer = json!({
                 "message": {"role": "assistant", "content": "partial"},
                 "done": false
@@ -253,7 +253,11 @@ async fn ollama_chat(State(s): State<Arc<MockState>>, Json(body): Json<Value>) -
             let failure = json!({"error": message}).to_string();
             yield Ok::<_, std::io::Error>(format!("{failure}\n").into_bytes());
         });
-        return ([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response();
+        return (
+            [(header::CONTENT_TYPE, "application/x-ndjson")],
+            stream_body,
+        )
+            .into_response();
     }
     let model = body["model"].as_str().unwrap_or("").to_owned();
     let mut out = String::new();
@@ -270,8 +274,8 @@ async fn ollama_chat(State(s): State<Arc<MockState>>, Json(body): Json<Value>) -
         ));
     } else {
         let text = reply_text(&b, &model);
-        let mid = text.len() / 2;
-        let mid = (0..=mid)
+        let half = text.len() / 2;
+        let mid = (0..=half)
             .rev()
             .find(|i| text.is_char_boundary(*i))
             .unwrap_or(0);
@@ -518,7 +522,7 @@ async fn native_call(
         headers: kept,
         body,
     });
-    let (status, body) = m
+    let (status, reply_body) = m
         .replies
         .lock()
         .expect("test setup failed")
@@ -527,7 +531,7 @@ async fn native_call(
     (
         StatusCode::from_u16(status).expect("test setup failed"),
         [(header::CONTENT_TYPE, "text/event-stream")],
-        body,
+        reply_body,
     )
         .into_response()
 }
@@ -578,7 +582,9 @@ async fn serve(app: Router) -> String {
     let listener = bind_loopback().await;
     let addr = listener.local_addr().expect("test setup failed");
     tokio::spawn(async move {
-        axum::serve(listener, app).await.ok();
+        if let Err(error) = axum::serve(listener, app).await {
+            eprintln!("mock server stopped: {error}");
+        }
     });
     format!("http://{addr}")
 }

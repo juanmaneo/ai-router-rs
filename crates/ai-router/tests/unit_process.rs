@@ -14,7 +14,13 @@ pub struct Scratch(pub PathBuf);
 impl Scratch {
     pub fn new(name: &str) -> Scratch {
         let dir = std::env::temp_dir().join(format!("ai-router-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
+        if let Err(error) = std::fs::remove_dir_all(&dir) {
+            assert_eq!(
+                error.kind(),
+                std::io::ErrorKind::NotFound,
+                "a scratch dir left by an earlier run should be removable: {error}"
+            );
+        }
         std::fs::create_dir_all(&dir).expect("test setup failed");
         Scratch(dir)
     }
@@ -34,7 +40,7 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        report_cleanup_failure("removing the scratch dir", std::fs::remove_dir_all(&self.0));
     }
 }
 
@@ -108,8 +114,15 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        report_cleanup_failure("killing the server", self.child.kill());
+        report_cleanup_failure("reaping the server", self.child.wait());
+    }
+}
+
+/// Cleanup in `Drop` cannot fail the test, so a failure is only reported.
+fn report_cleanup_failure<T>(what: &str, result: std::io::Result<T>) {
+    if let Err(error) = result {
+        eprintln!("test cleanup: {what} failed: {error}");
     }
 }
 

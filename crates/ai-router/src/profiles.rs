@@ -30,6 +30,33 @@ pub struct Selection<'a> {
     pub reason: String,
 }
 
+/// Why a requested profile cannot be selected.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ProfileError {
+    /// `profile/<name>` names a profile that is not configured.
+    #[error("unknown profile `{name}` (configured: {})", .configured.join(", "))]
+    Unknown {
+        /// Requested profile name.
+        name: String,
+        /// Names of all configured profiles, in configuration order.
+        configured: Vec<String>,
+    },
+}
+
+/// Why an intermediate pipeline stage produced no usable output.
+#[derive(Debug, thiserror::Error)]
+enum StageFailure {
+    #[error("{0} returned no text")]
+    NoText(String),
+    #[error("guard rejected the output: {0}")]
+    GuardRejected(String),
+    #[error(transparent)]
+    Backend(#[from] BackendError),
+    #[error("timed out after {0}s")]
+    TimedOut(u64),
+}
+
 fn matches(p: &ProfileConfig, language: Option<&str>, task: Option<Task>) -> bool {
     // Without a language or task filter a profile is explicit-only (`profile/<name>`).
     if p.languages.is_empty() && p.tasks.is_empty() {
@@ -56,23 +83,21 @@ fn priority(p: &ProfileConfig, task: Option<Task>) -> u32 {
 /// `profile/<name>`; `Ok(None)` means "no profile, route normally".
 ///
 /// # Errors
-/// Returns an error when an explicitly requested profile is not configured.
+/// Returns [`ProfileError::Unknown`] when an explicitly requested profile is
+/// not configured.
 pub fn select<'a>(
     cfg: &'a Config,
     model: &str,
     conv: &Conversation,
-) -> Result<Option<Selection<'a>>, String> {
+) -> Result<Option<Selection<'a>>, ProfileError> {
     if let Some(name) = model.strip_prefix("profile/") {
         let p = cfg
             .profiles
             .iter()
             .find(|p| p.name == name)
-            .ok_or_else(|| {
-                let names: Vec<_> = cfg.profiles.iter().map(|p| p.name.as_str()).collect();
-                format!(
-                    "unknown profile `{name}` (configured: {})",
-                    names.join(", ")
-                )
+            .ok_or_else(|| ProfileError::Unknown {
+                name: name.to_owned(),
+                configured: cfg.profiles.iter().map(|p| p.name.clone()).collect(),
             })?;
         let language = lang::detect(conv.last_user_text());
         return Ok(Some(Selection {
@@ -205,6 +230,7 @@ fn code_of(s: &str) -> String {
 
 /// Sanity check for small cleanup models. Returns the reason
 /// for rejection, or `None` when the output looks like the same code.
+#[must_use]
 pub fn guard_rejects(guard: Guard, input: &str, output: &str) -> Option<String> {
     match guard {
         Guard::CodePreserving => {
@@ -213,6 +239,7 @@ pub fn guard_rejects(guard: Guard, input: &str, output: &str) -> Option<String> 
             }
             // Char counts of in-memory strings stay far below 2^53, so these
             // usize -> f64 conversions are exact; `f64::from(usize)` does not exist.
+            #[allow(clippy::cast_precision_loss)]
             let (a, b) = (
                 input.chars().count().max(1) as f64,
                 output.chars().count() as f64,
@@ -340,13 +367,13 @@ fn stage_conversation(
 /// A stage starts with its configured provider or legacy tier.
 pub(crate) fn stage_steps(stage: &StageConfig) -> Vec<Step> {
     if let Some(provider_name) = &stage.provider {
-        let provider = match provider_name.as_str() {
+        let profile_provider = match provider_name.as_str() {
             "openai" => Some(crate::config::ProfileProvider::Openai),
             "anthropic" => Some(crate::config::ProfileProvider::Anthropic),
             "mistral" => Some(crate::config::ProfileProvider::Mistral),
             _ => None,
         };
-        return match provider {
+        return match profile_provider {
             Some(provider) => vec![Step::ProfileProvider {
                 provider,
                 model: stage.model.clone(),
@@ -443,6 +470,7 @@ fn stage_timeout_cap(stage: &StageConfig, cfg: &Config) -> Duration {
 }
 
 fn parse_timeout_estimate(text: &str, min_seconds: u64, max_seconds: u64) -> Option<Duration> {
+    // The estimate is model-written text: anything but a plain number means no estimate.
     let estimate = text.trim().parse::<u64>().ok()?;
     if estimate == 0 || max_seconds == 0 {
         return None;
@@ -535,15 +563,13 @@ pub fn run(
     app: Arc<App>,
     profile: ProfileConfig,
     language: Option<&'static str>,
-    conv: Conversation,
-    params: Params,
+    mut conv: Conversation,
+    mut params: Params,
 ) -> Piped {
     let final_target = Arc::new(Mutex::new(None));
     let summary = Arc::new(Mutex::new(Vec::new()));
     let (ft, sm) = (Arc::clone(&final_target), Arc::clone(&summary));
     let stream = async_stream::stream! {
-        let mut conv = conv;
-        let mut params = params;
         let n = profile.stages.len();
         let lang_name = language.unwrap_or("the language of the request");
         let mut previous = String::new();
@@ -625,13 +651,13 @@ pub fn run(
             })
             .await;
             let result = match attempt {
-                Ok(Ok((text, who))) if text.trim().is_empty() => Err(format!("{who} returned no text")),
+                Ok(Ok((text, who))) if text.trim().is_empty() => Err(StageFailure::NoText(who)),
                 Ok(Ok((text, who))) => match stage.guard.and_then(|g| guard_rejects(g, &previous, &text)) {
-                    Some(why) if i > 0 => Err(format!("guard rejected the output: {why}")),
+                    Some(why) if i > 0 => Err(StageFailure::GuardRejected(why)),
                     _ => Ok((text, who)),
                 },
-                Ok(Err(e)) => Err(e.to_string()),
-                Err(_) => Err(format!("timed out after {}s", stage_timeout.as_secs())),
+                Ok(Err(e)) => Err(StageFailure::from(e)),
+                Err(_) => Err(StageFailure::TimedOut(stage_timeout.as_secs())),
             };
             match result {
                 Ok((text, who)) => {
@@ -680,6 +706,8 @@ impl App {
             c.keep_alive.clone(),
             c.num_gpu,
         );
+        // Best-effort and detached on purpose: `warm` logs its own failures and the
+        // response must not wait for the model load.
         tokio::spawn(async move { ollama.warm(&model, &keep, Some(gpu)).await });
     }
 }

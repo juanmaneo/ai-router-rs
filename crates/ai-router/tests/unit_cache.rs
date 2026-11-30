@@ -253,13 +253,16 @@ fn a_restart_keeps_the_answers_and_their_order() {
     }
     drop(c);
 
-    let c = on_disk(&env, 8, 50);
-    assert_eq!(c.lru.len(), 8);
-    assert_eq!(c.get_at::<String>(k(3 << 8), 50).as_deref(), Some("3"));
+    let reopened = on_disk(&env, 8, 50);
+    assert_eq!(reopened.lru.len(), 8);
+    assert_eq!(
+        reopened.get_at::<String>(k(3 << 8), 50).as_deref(),
+        Some("3")
+    );
     // the order survived: 0 is the oldest, so it goes first
-    c.put_at(k(8 << 8), &"8", 50);
-    assert_eq!(c.get_at::<String>(k(0), 50), None);
-    drop(c);
+    reopened.put_at(k(8 << 8), &"8", 50);
+    assert_eq!(reopened.get_at::<String>(k(0), 50), None);
+    drop(reopened);
     assert_eq!(disk_keys(&env).len(), 8, "the eviction reached the disk");
 }
 
@@ -289,12 +292,12 @@ fn stale_unreadable_and_surplus_rows_are_deleted_at_startup() {
     }
     // At 125 with a ttl of 100, the answers stored at 0, 10 and 20 are stale. Nine are
     // left for one set of eight, so the oldest of them, 3, goes too.
-    let c = on_disk(&env, 8, 125);
-    assert_eq!(c.lru.len(), 8);
-    let all: Vec<Option<String>> = (0..12u128).map(|n| c.get_at(k(n), 125)).collect();
+    let restarted = on_disk(&env, 8, 125);
+    assert_eq!(restarted.lru.len(), 8);
+    let all: Vec<Option<String>> = (0..12u128).map(|n| restarted.get_at(k(n), 125)).collect();
     let kept: Vec<&str> = all.iter().flatten().map(String::as_str).collect();
     assert_eq!(kept, ["4", "5", "6", "7", "8", "9", "10", "11"]);
-    drop(c);
+    drop(restarted);
     assert_eq!(
         disk_keys(&env).len(),
         8,
@@ -330,6 +333,55 @@ fn a_failing_disk_is_given_up_and_memory_carries_on() {
     assert_eq!(c.get_at::<String>(k(1), 0).as_deref(), Some("one"));
 }
 
+/// A fresh in-memory store holding eight flushed answers, so its table blocks are read
+/// from the environment when the cache loads.
+fn flushed_store() -> MemEnv {
+    let env = MemEnv::new();
+    let stored = on_disk(&env, 8, 0);
+    for n in 0..8u128 {
+        stored.put_at(k(n << 8), &n.to_string(), 0);
+    }
+    stored
+        .disk
+        .as_ref()
+        .expect("the store opened")
+        .flush()
+        .expect("test setup failed");
+    drop(stored);
+    env
+}
+
+#[test]
+fn a_disk_read_failure_at_startup_keeps_what_was_read_so_far() {
+    let clean_env = flushed_store();
+    let before = clean_env.ops();
+    drop(on_disk(&clean_env, 8, 0));
+    let clean_open = clean_env.ops() - before;
+    // Failing each operation of a clean open in turn, each time on an identical fresh
+    // store, reaches every failure point, including the table block reads of the load.
+    let mut cut_short_loads = 0;
+    for allowed in 0..clean_open {
+        let env = flushed_store();
+        env.fail_after(allowed);
+        let reopened = on_disk(&env, 8, 0);
+        env.heal();
+        if reopened.disk.is_some() && reopened.lru.len() < 8 {
+            cut_short_loads += 1;
+        }
+        for n in 0..8u128 {
+            let answer = reopened.get_at::<String>(k(n << 8), 0);
+            assert!(
+                answer.is_none() || answer == Some(n.to_string()),
+                "a failed startup must never serve a wrong answer"
+            );
+        }
+    }
+    assert!(
+        cut_short_loads > 0,
+        "some injected fault should hit the load after the store opened"
+    );
+}
+
 struct Unserializable;
 
 impl Serialize for Unserializable {
@@ -350,7 +402,13 @@ fn an_answer_that_cannot_be_serialized_is_not_stored() {
 #[test]
 fn the_real_filesystem_store_works_through_the_public_api() {
     let dir = std::env::temp_dir().join(format!("ai-router-cache-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    if let Err(error) = std::fs::remove_dir_all(&dir) {
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::NotFound,
+            "a cache dir left by an earlier run should be removable: {error}"
+        );
+    }
     let cfg = CacheConfig {
         path: dir.display().to_string(),
         ..CacheConfig::default()
@@ -359,14 +417,14 @@ fn the_real_filesystem_store_works_through_the_public_api() {
     let c = ResponseCache::open(cfg.clone());
     c.put(key, &"answer");
     drop(c);
-    let c = ResponseCache::open(cfg);
-    assert_eq!(c.get::<String>(key).as_deref(), Some("answer"));
-    drop(c);
+    let reopened = ResponseCache::open(cfg);
+    assert_eq!(reopened.get::<String>(key).as_deref(), Some("answer"));
+    drop(reopened);
     std::fs::remove_dir_all(&dir).expect("test setup failed");
 
-    let c = ResponseCache::open(CacheConfig {
+    let without_disk = ResponseCache::open(CacheConfig {
         path: " ".into(),
         ..CacheConfig::default()
     });
-    assert_eq!(c.stats()["on_disk"], false);
+    assert_eq!(without_disk.stats()["on_disk"], false);
 }

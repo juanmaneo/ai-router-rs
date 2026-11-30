@@ -30,6 +30,7 @@ pub const KNOWN: &[&str] = &[
 ];
 
 /// Maps a user-supplied name, alias or file extension to its canonical name.
+#[must_use]
 pub fn canonical(name: &str) -> Option<&'static str> {
     let n = name.trim().trim_start_matches('.').to_ascii_lowercase();
     let c = match n.as_str() {
@@ -82,6 +83,7 @@ fn word_re() -> Option<&'static Regex> {
 /// Detects the language a request is about, from (in order of strength) code
 /// fences, file paths, then plain keywords. Returns `None` when there is no
 /// signal or when strong signals disagree.
+#[must_use]
 pub fn detect(text: &str) -> Option<&'static str> {
     detect_with_regexes(text, fence_re(), path_re(), word_re())
 }
@@ -111,14 +113,14 @@ fn detect_with_regexes(
         }
     }
     if let Some(re) = words {
-        let words = re
+        let found = re
             .captures_iter(text)
             .map(|c| c[1].to_ascii_lowercase())
             .map(|w| match w.as_str() {
                 "cargo" | "rustc" => "rust".to_owned(),
                 _ => w,
             });
-        for l in words.filter_map(|w| canonical(&w)) {
+        for l in found.filter_map(|w| canonical(&w)) {
             bump(l, 1);
         }
     }

@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,10 +53,13 @@ struct CatalogFile {
 pub struct OllamaCatalog {
     path: PathBuf,
     file: Mutex<CatalogFile>,
+    /// Serializes disk writes so the last writer always saves the newest snapshot.
+    writer: tokio::sync::Mutex<()>,
 }
 
 impl OllamaCatalog {
     /// Opens the catalog at its user data-directory location.
+    #[must_use]
     pub fn open_default() -> Self {
         Self::open(Self::default_path())
     }
@@ -69,11 +72,12 @@ impl OllamaCatalog {
         data_dir.join("ai-router/ollama-models.json")
     }
 
+    /// Loads the catalog, starting empty when the file is missing, unreadable,
+    /// malformed, or from another version; the next refresh rewrites it.
+    /// Blocking I/O is fine here: it runs once at startup, before requests are served.
     pub(crate) fn open(path: PathBuf) -> Self {
-        let file = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .filter(|file: &CatalogFile| file.version == 1)
+        let file = read_catalog(&path)
+            .filter(|file| file.version == 1)
             .unwrap_or_else(|| CatalogFile {
                 version: 1,
                 hosts: HashMap::new(),
@@ -81,6 +85,7 @@ impl OllamaCatalog {
         Self {
             path,
             file: Mutex::new(file),
+            writer: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -94,7 +99,19 @@ impl OllamaCatalog {
 
     /// Reuses the saved order while the installed model snapshot is unchanged.
     /// A changed name, digest, or size produces a new size-ascending ranking.
-    pub fn update(&self, host: &str, models: Vec<OllamaModelInfo>) -> (Arc<[String]>, bool) {
+    pub async fn update(&self, host: &str, models: Vec<OllamaModelInfo>) -> (Arc<[String]>, bool) {
+        let (ranked, changed) = self.record(host, models);
+        if changed && let Err(error) = self.persist().await {
+            tracing::warn!(
+                "could not persist Ollama model catalog {}: {error}",
+                self.path.display()
+            );
+        }
+        (ranked, changed)
+    }
+
+    /// Stores the snapshot in memory and returns its ranking and whether it changed.
+    fn record(&self, host: &str, models: Vec<OllamaModelInfo>) -> (Arc<[String]>, bool) {
         let mut snapshot = models;
         snapshot.sort_by(|a, b| a.name.cmp(&b.name));
 
@@ -105,8 +122,8 @@ impl OllamaCatalog {
             return (Arc::clone(&cached.ranked), false);
         }
 
-        let mut ranked: Vec<&OllamaModelInfo> = snapshot.iter().collect();
-        ranked.sort_by(|a, b| {
+        let mut by_size: Vec<&OllamaModelInfo> = snapshot.iter().collect();
+        by_size.sort_by(|a, b| {
             let a_unknown = a.size == 0;
             let b_unknown = b.size == 0;
             a_unknown
@@ -114,7 +131,10 @@ impl OllamaCatalog {
                 .then_with(|| a.size.cmp(&b.size))
                 .then_with(|| a.name.cmp(&b.name))
         });
-        let ranked: Arc<[String]> = ranked.into_iter().map(|model| model.name.clone()).collect();
+        let ranked: Arc<[String]> = by_size
+            .into_iter()
+            .map(|model| model.name.clone())
+            .collect();
         file.hosts.insert(
             host.to_owned(),
             HostCatalog {
@@ -122,37 +142,57 @@ impl OllamaCatalog {
                 ranked: Arc::clone(&ranked),
             },
         );
-        if let Err(error) = self.persist(&file) {
-            tracing::warn!(
-                "could not persist Ollama model catalog {}: {error}",
-                self.path.display()
-            );
-        }
         (ranked, true)
     }
 
-    fn persist(&self, file: &CatalogFile) -> std::io::Result<()> {
+    /// Atomically rewrites the file with the current in-memory catalog.
+    async fn persist(&self) -> std::io::Result<()> {
+        self.persist_from(&self.file).await
+    }
+
+    /// Atomically rewrites the file with the contents of `file`. Generic over the
+    /// contents so a test can feed one that fails to serialize.
+    async fn persist_from<T: Serialize>(&self, file: &Mutex<T>) -> std::io::Result<()> {
         let Some(parent) = self.path.parent() else {
             return Ok(());
         };
-        std::fs::create_dir_all(parent)?;
+        // Serializing after taking the writer lock means the last write holds the newest state.
+        let _writer = self.writer.lock().await;
+        let bytes = serialize_catalog(&*crate::sync::lock(file))?;
+        tokio::fs::create_dir_all(parent).await?;
         let temporary = self.path.with_extension("json.tmp");
-        persist_serialized(&temporary, &self.path, file)
+        tokio::fs::write(&temporary, bytes).await?;
+        tokio::fs::rename(&temporary, &self.path).await
     }
 }
 
-fn persist_serialized<T: Serialize>(
-    temporary: &std::path::Path,
-    path: &std::path::Path,
-    file: &T,
-) -> std::io::Result<()> {
-    let bytes = serialize_catalog(file)?;
-    std::fs::write(temporary, bytes)?;
-    std::fs::rename(temporary, path)
+fn read_catalog(path: &Path) -> Option<CatalogFile> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    "cannot read Ollama model catalog {} ({error}); starting empty",
+                    path.display()
+                );
+            }
+            return None;
+        }
+    };
+    match serde_json::from_slice(&bytes) {
+        Ok(file) => Some(file),
+        Err(error) => {
+            tracing::warn!(
+                "ignoring malformed Ollama model catalog {} ({error}); starting empty",
+                path.display()
+            );
+            None
+        }
+    }
 }
 
 fn serialize_catalog<T: Serialize>(file: &T) -> std::io::Result<Vec<u8>> {
-    serde_json::to_vec_pretty(file).map_err(std::io::Error::other)
+    serde_json::to_vec_pretty(file).map_err(std::io::Error::from)
 }
 
 #[cfg(test)]

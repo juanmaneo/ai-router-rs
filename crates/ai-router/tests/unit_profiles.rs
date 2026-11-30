@@ -204,10 +204,16 @@ fn language_unknown_chat_uses_the_chat_profile() {
 #[test]
 fn explicit_and_restricted_ids() {
     assert_eq!(pick("profile/docs", "anything").as_deref(), Some("docs"));
+    let unknown = select(&cfg(), "profile/nope", &conv("x"))
+        .expect_err("an unconfigured explicit profile should be rejected");
     assert!(
-        select(&cfg(), "profile/nope", &conv("x"))
-            .expect_err("test setup failed")
-            .contains("docs")
+        matches!(&unknown, ProfileError::Unknown { name, .. } if name == "nope"),
+        "the error should name the requested profile, got {unknown:?}"
+    );
+    let message = unknown.to_string();
+    assert!(
+        message.starts_with("unknown profile `nope` (configured: ") && message.contains("docs"),
+        "the message should list the configured profiles, got {message}"
     );
     assert_eq!(pick("auto:cloud", "write a rust function"), None);
     assert_eq!(pick("local/x", "write a rust function"), None);
@@ -443,9 +449,11 @@ async fn tools_and_completion_rewarm_handle_missing_stage_configuration() {
     assert!(!tools_ok(&app, &profile, &conversation).await);
     app.rewarm_completion_model(&profile);
 
-    let mut config = cfg();
-    config.tiers.retain(|tier| tier.name != Tier::Local);
-    config.completion = Some(ai_router::config::CompletionConfig {
+    let mut completion_config = cfg();
+    completion_config
+        .tiers
+        .retain(|tier| tier.name != Tier::Local);
+    completion_config.completion = Some(ai_router::config::CompletionConfig {
         tier: Tier::Local,
         model: "completion-model".into(),
         keep_alive: "-1".into(),
@@ -456,8 +464,8 @@ async fn tools_and_completion_rewarm_handle_missing_stage_configuration() {
         llama_cpp_url: None,
         fallback_tiers: Vec::new(),
     });
-    let app = std::sync::Arc::new(App::new(config).expect("test app builds"));
-    app.rewarm_completion_model(&profile);
+    let completion_app = std::sync::Arc::new(App::new(completion_config).expect("test app builds"));
+    completion_app.rewarm_completion_model(&profile);
 }
 
 #[test]
@@ -567,7 +575,7 @@ fn timeout_classifier_budgets_are_hard_capped_and_model_selectable() {
     assert_eq!(stage_timeout_cap(&stage, &c), Duration::from_secs(45));
     let short_stage = StageConfig {
         timeout_seconds: 30,
-        ..stage.clone()
+        ..stage
     };
     assert_eq!(stage_timeout_cap(&short_stage, &c), Duration::from_secs(30));
     assert!(matches!(

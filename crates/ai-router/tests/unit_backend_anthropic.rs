@@ -230,13 +230,13 @@ fn limits_caching_and_effort_follow_the_request_then_the_tier() {
         max_tokens: Some(64),
         ..Params::default()
     };
-    let b = with(&asked, &hour);
-    assert_eq!(b["max_tokens"], 64);
+    let asked_body = with(&asked, &hour);
+    assert_eq!(asked_body["max_tokens"], 64);
     assert_eq!(
-        b["cache_control"],
+        asked_body["cache_control"],
         json!({"type": "ephemeral", "ttl": "1h"})
     );
-    assert!(b.get("stop_sequences").is_none());
+    assert!(asked_body.get("stop_sequences").is_none());
 }
 
 #[test]
