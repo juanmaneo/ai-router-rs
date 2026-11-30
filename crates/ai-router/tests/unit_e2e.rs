@@ -265,6 +265,45 @@ aliases = {{ first = "first:latest", second = "second:latest", third = "third:la
 }
 
 #[tokio::test]
+async fn a_turn_that_writes_code_gets_the_coding_rules_on_a_pinned_model() {
+    let w = world("").await;
+    let history = json!([
+        {"role": "user", "content": "make it so"},
+        {"role": "assistant", "content": null, "tool_calls": [{"id": "rt_w1", "type": "function",
+            "function": {"name": "edit_file", "arguments": "{\"path\":\"src/lib.rs\"}"}}]},
+        {"role": "tool", "tool_call_id": "rt_w1", "content": "edited"}
+    ]);
+    let r = w
+        .h
+        .post(
+            "/v1/chat/completions",
+            json!({"model": format!("local/{QWEN}"), "stream": false, "tools": tools(), "messages": history}),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let sent = w
+        .local
+        .seen("/api/chat")
+        .pop()
+        .expect("the pinned model should be called");
+    let systems: Vec<&str> = sent["messages"]
+        .as_array()
+        .expect("the backend request should carry messages")
+        .iter()
+        .filter(|m| m["role"] == "system")
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    assert!(
+        systems.iter().any(|s| s.starts_with("# Generic rules")),
+        "a turn that edited a file should carry the generic rules: {systems:?}"
+    );
+    assert!(
+        systems.iter().any(|s| s.starts_with("# Rust rules")),
+        "editing src/lib.rs should add the Rust rules: {systems:?}"
+    );
+}
+
+#[tokio::test]
 async fn pinned_local_model_streams_openai_chunks() {
     let w = world("").await;
     w.local.set(|b| b.thinking = Some("pondering".into()));

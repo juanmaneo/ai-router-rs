@@ -944,12 +944,12 @@ fn apply_request_style(conv: &mut crate::ir::Conversation, model: &str) {
     if matches!(model, "auto" | "cycle" | "auto:local" | "auto:cloud") {
         insert_router_instruction(conv, profiles::AUTO_STYLE_PROMPT);
     }
-    if matches!(classify::task(conv), crate::config::Task::Codegen) {
+    if let Some(code) = crate::code_rules::detect(conv) {
         insert_router_instruction(conv, profiles::CODEGEN_WORKFLOW_PROMPT);
-        if crate::lang::detect(conv.last_user_text()) == Some("rust") {
+        if code.language == Some("rust") {
             insert_router_instruction(conv, profiles::RUST_ERROR_HANDLING_PROMPT);
         }
-        for rules in crate::code_rules::for_text(conv.last_user_text()) {
+        for rules in code.rules() {
             insert_router_instruction(conv, rules);
         }
     }

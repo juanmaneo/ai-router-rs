@@ -1,9 +1,12 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
-//! Coding rules injected as system messages for codegen requests. The rule files
-//! are embedded at compile time, so the binary carries them and has no runtime
-//! file dependency. The generic rules always come first; the language rules follow.
+//! Coding rules injected as system messages for requests that produce code. The
+//! rule files are embedded at compile time, so the binary carries them and has no
+//! runtime file dependency. The generic rules always come first; the language
+//! rules follow.
 
-use crate::lang;
+use crate::config::Task;
+use crate::ir::{Conversation, Role, ToolCall};
+use crate::{classify, lang};
 
 const GENERIC: &str = include_str!("../rules/generic_rules.md");
 const C: &str = include_str!("../rules/c_rules.md");
@@ -32,9 +35,61 @@ pub fn for_language(language: Option<&str>) -> Vec<&'static str> {
     rules
 }
 
-/// Detects the language of `text` and returns its rule texts.
-pub fn for_text(text: &str) -> Vec<&'static str> {
-    for_language(lang::detect(text))
+/// A request that produces code, with the language it is written in when known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CodeRequest {
+    /// Canonical language name (see [`lang::KNOWN`]), `None` when undetected.
+    pub language: Option<&'static str>,
+}
+
+impl CodeRequest {
+    /// Rule texts to inject for this request, generic rules first.
+    #[must_use]
+    pub fn rules(self) -> Vec<&'static str> {
+        for_language(self.language)
+    }
+}
+
+/// Detects whether `conv` produces code, in any routing mode. It does when the
+/// last user message asks for code or tests (codegen or coverage task), or when
+/// the current user turn already called a file-writing tool. The language comes
+/// from the user's message first, then from the paths the write calls touched.
+#[must_use]
+pub fn detect(conv: &Conversation) -> Option<CodeRequest> {
+    let writes: Vec<&ToolCall> = current_turn_write_calls(conv).collect();
+    let asks_code = matches!(classify::task(conv), Task::Codegen | Task::Coverage);
+    if !asks_code && writes.is_empty() {
+        return None;
+    }
+    let language = lang::detect(conv.last_user_text()).or_else(|| {
+        let touched: Vec<&str> = writes.iter().map(|call| call.arguments.as_str()).collect();
+        lang::detect(&touched.join("\n"))
+    });
+    Some(CodeRequest { language })
+}
+
+/// Assistant tool calls after the last user message whose tool writes files.
+fn current_turn_write_calls(conv: &Conversation) -> impl Iterator<Item = &ToolCall> {
+    let turn_start = conv
+        .messages
+        .iter()
+        .rposition(|message| message.role == Role::User)
+        .map_or(0, |index| index + 1);
+    conv.messages
+        .iter()
+        .skip(turn_start)
+        .filter(|message| message.role == Role::Assistant)
+        .flat_map(|message| &message.tool_calls)
+        .filter(|call| is_write_tool(&call.name))
+}
+
+/// Client tools differ in naming (`edit_file`, `Write`, `apply_patch`,
+/// `str_replace`, `MultiEdit`), so match on the verbs they share.
+fn is_write_tool(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ["edit", "write", "patch", "replace", "insert", "create_file"]
+        .iter()
+        .any(|verb| lower.contains(verb))
 }
 
 /// Whether `text` is one of the embedded rule files.
