@@ -643,8 +643,9 @@ pub fn run(
                 Err(why) => {
                     yield Ok(Event::Progress(done_line(begun)));
                     lock(&sm).push(format!("{label}: FAILED {why}"));
-                    yield Err(BackendError::Stream(format!("{label} failed: {why}")));
-                    break;
+                    yield Ok(Event::Progress(format!(
+                        "  {label} failed ({why}); skipping to the next stage\n"
+                    )));
                 }
             }
         }

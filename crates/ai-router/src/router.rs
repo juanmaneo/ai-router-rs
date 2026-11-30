@@ -679,7 +679,29 @@ pub struct App {
     cycle_cursor: std::sync::atomic::AtomicUsize,
 }
 
-/// How to reach a cloud target.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WalkPolicy {
+    Standard,
+    Auto,
+    Cycle,
+}
+
+impl WalkPolicy {
+    fn check_breaker(self) -> bool {
+        self != Self::Cycle
+    }
+
+    fn provider_unavailable(self, outcome: &Try) -> bool {
+        match outcome {
+            Try::Skip { unavailable, .. } => *unavailable,
+            Try::Failed(BackendError::Unreachable(_)) => true,
+            // A slow model does not establish a provider-wide outage in cycle mode.
+            Try::Failed(BackendError::Timeout(_)) => self != Self::Cycle,
+            _ => false,
+        }
+    }
+}
+
 struct OllamaHostTry<'a> {
     tier: Tier,
     provider: Option<&'a str>,
@@ -1084,7 +1106,7 @@ impl App {
         conv: &Conversation,
         opts: &CallOpts,
     ) -> Result<Started, RouteFailure> {
-        self.walk_with_provider_skip(steps, conv, opts, false, false, false)
+        self.walk_with_policy(steps, conv, opts, WalkPolicy::Standard)
             .await
     }
 
@@ -1095,7 +1117,7 @@ impl App {
         conv: &Conversation,
         opts: &CallOpts,
     ) -> Result<Started, RouteFailure> {
-        self.walk_with_provider_skip(steps, conv, opts, false, true, false)
+        self.walk_with_policy(steps, conv, opts, WalkPolicy::Auto)
             .await
     }
 
@@ -1107,7 +1129,7 @@ impl App {
         conv: &Conversation,
         opts: &CallOpts,
     ) -> Result<Started, RouteFailure> {
-        self.walk_with_provider_skip(steps, conv, opts, true, true, true)
+        self.walk_with_policy(steps, conv, opts, WalkPolicy::Cycle)
             .await
     }
 
@@ -1163,14 +1185,12 @@ impl App {
         }
     }
 
-    async fn walk_with_provider_skip(
+    async fn walk_with_policy(
         &self,
         steps: Vec<Step>,
         conv: &Conversation,
         opts: &CallOpts,
-        skip_unavailable_provider: bool,
-        retry_on_output_limit: bool,
-        cycle_exhausted: bool,
+        policy: WalkPolicy,
     ) -> Result<Started, RouteFailure> {
         let mut attempts: Vec<String> = Vec::new();
         let mut last_error = None;
@@ -1186,9 +1206,9 @@ impl App {
             _ => false,
         });
         let mut fallback_allowed = !has_cloud_step;
-        // A breaker already open before this request still suppresses that host.
-        // If it opens while trying this request's ordered models, finish the Ollama
-        // fallback walk before letting cloud take over.
+        // Normal walks suppress hosts whose breakers were already open, but finish
+        // the ordered Ollama walk if a breaker opens during this request.
+        // Cycle ignores inherited cooldowns and tracks outages only within this walk.
         let ollama_hosts = self
             .cfg
             .tiers
@@ -1204,6 +1224,7 @@ impl App {
                     .flat_map(|provider| provider.hosts.iter()),
             );
         let initially_open_ollama: HashSet<String> = ollama_hosts
+            .filter(|_| policy.check_breaker())
             .filter_map(|host| {
                 let key = format!("ollama@{}", strip_scheme(host));
                 self.health.open_for(&key).map(|_| key)
@@ -1221,7 +1242,7 @@ impl App {
             // Only cycle mode tracks provider availability; the key must be owned
             // because `step` is consumed below. Auto walks never allocate it.
             let provider_key =
-                skip_unavailable_provider.then(|| self.cycle_provider_key(&step).into_owned());
+                (policy == WalkPolicy::Cycle).then(|| self.cycle_provider_key(&step).into_owned());
             if let Some(key) = provider_key.as_deref()
                 && unavailable_providers.contains(key)
             {
@@ -1239,10 +1260,10 @@ impl App {
                 Step::Pinned(t) => {
                     let result = match self.endpoint_for_target(&t) {
                         Some(endpoint) => {
-                            self.try_target_with_endpoint(&t, use_conv, opts, &endpoint)
+                            self.try_target_with_endpoint(&t, use_conv, opts, &endpoint, policy)
                                 .await
                         }
-                        None => self.try_target(&t, use_conv, opts).await,
+                        None => self.try_target(&t, use_conv, opts, policy).await,
                     };
                     vec![(t, result)]
                 }
@@ -1253,6 +1274,7 @@ impl App {
                         use_conv,
                         opts,
                         &initially_open_ollama,
+                        policy,
                     )
                     .await
                 }
@@ -1274,7 +1296,7 @@ impl App {
                                 && self.cfg.compat_model_allowed(host, target.model())
                         });
                     let result = if allowed {
-                        self.try_target_with_endpoint(&target, use_conv, opts, &endpoint)
+                        self.try_target_with_endpoint(&target, use_conv, opts, &endpoint, policy)
                             .await
                     } else {
                         Try::Skip {
@@ -1294,7 +1316,7 @@ impl App {
                         continue;
                     };
                     let result = if allowed {
-                        self.try_target_with_endpoint(&target, use_conv, opts, &endpoint)
+                        self.try_target_with_endpoint(&target, use_conv, opts, &endpoint, policy)
                             .await
                     } else {
                         Try::Skip {
@@ -1355,6 +1377,7 @@ impl App {
                                         },
                                         use_conv,
                                         opts,
+                                        policy,
                                     )
                                     .await;
                                 let started = host_outcomes
@@ -1372,8 +1395,10 @@ impl App {
                             definition.enabled && self.cfg.model_allowed(&name, &resolved_model);
                         let (target, endpoint) = self.provider_target(definition, resolved_model);
                         let result = if allowed {
-                            self.try_target_with_endpoint(&target, use_conv, opts, &endpoint)
-                                .await
+                            self.try_target_with_endpoint(
+                                &target, use_conv, opts, &endpoint, policy,
+                            )
+                            .await
                         } else {
                             Try::Skip {
                                 why: format!(
@@ -1413,7 +1438,7 @@ impl App {
                         continue;
                     };
                     let result = if allowed {
-                        self.try_target(&t, use_conv, opts).await
+                        self.try_target(&t, use_conv, opts, policy).await
                     } else {
                         Try::Skip {
                             why: format!(
@@ -1447,7 +1472,7 @@ impl App {
                                     && self.cfg.compat_model_allowed(host, model)
                             }));
                     let result = if allowed {
-                        self.try_target_with_endpoint(&target, use_conv, opts, &endpoint)
+                        self.try_target_with_endpoint(&target, use_conv, opts, &endpoint, policy)
                             .await
                     } else {
                         Try::Skip {
@@ -1458,7 +1483,12 @@ impl App {
                     vec![(target, result)]
                 }
             };
-            let mut mark_provider_unavailable = false;
+            // A failed host must not suppress models on another reachable host.
+            let mark_provider_unavailable = policy == WalkPolicy::Cycle
+                && !tries.is_empty()
+                && tries
+                    .iter()
+                    .all(|(_, outcome)| policy.provider_unavailable(outcome));
             for (target, outcome) in tries {
                 let label = format!("{} {}", target.backend_label(), target.model());
                 // OpenRouter failures do not unlock the legacy quota-fallback path.
@@ -1472,7 +1502,7 @@ impl App {
                             skipped: response.skipped,
                             cached: response.cached,
                         };
-                        if skip_unavailable_provider || retry_on_output_limit {
+                        if policy != WalkPolicy::Standard {
                             let mut events = vec![started.first];
                             let mut stream_failure = None;
                             while let Some(event) = started.rest.next().await {
@@ -1509,19 +1539,11 @@ impl App {
                         if fallback_source && unavailable {
                             fallback_allowed = true;
                         }
-                        if skip_unavailable_provider && unavailable {
-                            mark_provider_unavailable = true;
-                        }
                         attempts.push(format!("{label}: skipped ({why})"));
                     }
                     Try::Failed(e) => {
                         if fallback_source {
                             fallback_allowed = true;
-                        }
-                        if skip_unavailable_provider
-                            && matches!(&e, BackendError::Unreachable(_) | BackendError::Timeout(_))
-                        {
-                            mark_provider_unavailable = true;
                         }
                         attempts.push(format!("{label}: {e}"));
                         last_error = Some(e);
@@ -1535,7 +1557,7 @@ impl App {
         Err(RouteFailure {
             attempts,
             last_error,
-            cycle_exhausted,
+            cycle_exhausted: policy == WalkPolicy::Cycle,
         })
     }
 
@@ -1546,6 +1568,7 @@ impl App {
         conv: &Conversation,
         opts: &CallOpts,
         initially_open_ollama: &HashSet<String>,
+        policy: WalkPolicy,
     ) -> Vec<(Target, Try)> {
         let tc = self.cfg.tier(tier);
         let provider = (tier == Tier::Local)
@@ -1610,6 +1633,7 @@ impl App {
                             },
                             conv,
                             opts,
+                            policy,
                         )
                         .await;
                     let started = outcomes
@@ -1628,7 +1652,7 @@ impl App {
             | BackendKind::Gemini
             | BackendKind::Mistral => futures_util::future::join_all(
                 tc.into_iter()
-                    .map(|config| self.try_cloud_tier(tier, config, &wanted, conv, opts)),
+                    .map(|config| self.try_cloud_tier(tier, config, &wanted, conv, opts, policy)),
             )
             .await
             .into_iter()
@@ -1644,6 +1668,7 @@ impl App {
         models: &[&str],
         conv: &Conversation,
         opts: &CallOpts,
+        policy: WalkPolicy,
     ) -> Vec<(Target, Try)> {
         let provider_name = provider_label(
             config.backend,
@@ -1658,16 +1683,9 @@ impl App {
                 provider: provider_name.clone(),
                 model: (*model).to_owned(),
             };
-            let result = self.try_target(&target, conv, opts).await;
-            let stop_provider = matches!(
-                &result,
-                Try::Started(_)
-                    | Try::Skip {
-                        unavailable: true,
-                        ..
-                    }
-                    | Try::Failed(BackendError::Unreachable(_) | BackendError::Timeout(_))
-            );
+            let result = self.try_target(&target, conv, opts, policy).await;
+            let stop_provider =
+                matches!(&result, Try::Started(_)) || policy.provider_unavailable(&result);
             outcomes.push((target, result));
             if stop_provider {
                 break;
@@ -1767,6 +1785,7 @@ impl App {
         request: OllamaHostTry<'_>,
         conv: &Conversation,
         opts: &CallOpts,
+        policy: WalkPolicy,
     ) -> Vec<(Target, Try)> {
         let OllamaHostTry {
             tier,
@@ -1876,15 +1895,7 @@ impl App {
             let r = self
                 .call_target_impl(&t, conv, opts, false, None, provider)
                 .await;
-            let stop_host = matches!(
-                &r,
-                Try::Started(_)
-                    | Try::Skip {
-                        unavailable: true,
-                        ..
-                    }
-                    | Try::Failed(BackendError::Unreachable(_) | BackendError::Timeout(_))
-            );
+            let stop_host = matches!(&r, Try::Started(_)) || policy.provider_unavailable(&r);
             outcomes.push((t, r));
             if stop_host {
                 break;
@@ -1958,10 +1969,16 @@ impl App {
     }
 
     /// The cache first, then the target itself.
-    async fn try_target(&self, t: &Target, conv: &Conversation, opts: &CallOpts) -> Try {
+    async fn try_target(
+        &self,
+        t: &Target,
+        conv: &Conversation,
+        opts: &CallOpts,
+        policy: WalkPolicy,
+    ) -> Try {
         match self.cached_try(t, conv, opts, None) {
             Some(hit) => hit,
-            None => self.call_target(t, conv, opts).await,
+            None => self.call_target(t, conv, opts, policy).await,
         }
     }
 
@@ -1971,11 +1988,12 @@ impl App {
         conv: &Conversation,
         opts: &CallOpts,
         endpoint: &Endpoint<'_>,
+        policy: WalkPolicy,
     ) -> Try {
         match self.cached_try(t, conv, opts, None) {
             Some(hit) => hit,
             None => {
-                self.call_target_impl(t, conv, opts, true, Some(endpoint), None)
+                self.call_target_impl(t, conv, opts, policy.check_breaker(), Some(endpoint), None)
                     .await
             }
         }
@@ -1983,8 +2001,15 @@ impl App {
 
     /// Applies the hard rules and calls the target, pulling the first event. A call that
     /// starts is recorded into the cache as it streams.
-    async fn call_target(&self, t: &Target, conv: &Conversation, opts: &CallOpts) -> Try {
-        self.call_target_impl(t, conv, opts, true, None, None).await
+    async fn call_target(
+        &self,
+        t: &Target,
+        conv: &Conversation,
+        opts: &CallOpts,
+        policy: WalkPolicy,
+    ) -> Try {
+        self.call_target_impl(t, conv, opts, policy.check_breaker(), None, None)
+            .await
     }
 
     async fn call_target_impl(
@@ -2835,7 +2860,7 @@ impl App {
             });
         }
         if model == "cycle" {
-            return self.cycle_decision(conv.has_repeated_tool_call_loop());
+            return self.cycle_decision();
         }
         let restrict = match model {
             "auto" => Restrict::None,
@@ -2939,12 +2964,7 @@ impl App {
         }
     }
 
-    fn order_cycle_steps(
-        &self,
-        preferred: Vec<Step>,
-        fallback: Vec<Step>,
-        loop_detected: bool,
-    ) -> Vec<Step> {
+    fn order_cycle_steps(&self, preferred: Vec<Step>, fallback: Vec<Step>) -> Vec<Step> {
         let mut steps = Vec::new();
         let mut weighted_start_order = Vec::new();
 
@@ -2967,13 +2987,12 @@ impl App {
             steps.push(step);
         }
 
-        if !loop_detected && !weighted_start_order.is_empty() {
-            let ticket = self
-                .cycle_cursor
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                % weighted_start_order.len();
-            steps.rotate_left(weighted_start_order[ticket]);
-        }
+        // cycle_decision rejects empty candidate lists before ordering them.
+        let ticket = self
+            .cycle_cursor
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            % weighted_start_order.len();
+        steps.rotate_left(weighted_start_order[ticket]);
 
         steps
     }
@@ -3037,9 +3056,8 @@ impl App {
     }
 
     /// A cycle rotates individual model candidates and preserves selector order.
-    /// Duplicate selectors weight starting positions; repeated tool-call loops retain the
-    /// configured base order for chain advancement.
-    fn cycle_decision(&self, loop_detected: bool) -> Result<Decision, String> {
+    /// Duplicate selectors weight starting positions, including during tool-call loops.
+    fn cycle_decision(&self) -> Result<Decision, String> {
         let configured = !self.cfg.global.cycling_models_order.is_empty();
         let preferred = if configured {
             self.cfg
@@ -3113,12 +3131,10 @@ impl App {
         if preferred.is_empty() && fallback.is_empty() {
             return Err("cycle mode has no enabled configured models".into());
         }
-        let steps = self.order_cycle_steps(preferred, fallback, loop_detected);
+        let steps = self.order_cycle_steps(preferred, fallback);
         Ok(Decision {
             steps,
-            reason: if loop_detected {
-                "cycle: configured base order after repeated tool-call loop".into()
-            } else if configured {
+            reason: if configured {
                 "cycle: configured model order".into()
             } else {
                 "cycle: round-robin".into()

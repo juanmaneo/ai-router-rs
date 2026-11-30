@@ -92,6 +92,87 @@ tasks = ["codegen"]
 }
 
 #[tokio::test]
+async fn a_failed_intermediate_stage_is_skipped_and_the_pipeline_continues() {
+    let draft = spawn_compat().await;
+    let final_stage = spawn_compat().await;
+    let toml = format!(
+        r#"
+[router]
+log_decisions = ""
+first_event_timeout_seconds = 20
+
+[router.timeout_estimator]
+enabled = false
+
+[[provider.definition]]
+name = "draft-cloud"
+backend = "openai_compat"
+base_url = "{}"
+api_key = "test-key"
+models = ["draft-model"]
+
+[[provider.definition]]
+name = "final-cloud"
+backend = "openai_compat"
+base_url = "{}"
+api_key = "test-key"
+models = ["final-model"]
+
+[[profiles]]
+name = "rust"
+tasks = ["codegen"]
+
+  [[profiles.stages]]
+  name = "draft"
+  provider = "draft-cloud"
+  model = "draft-model"
+  prompt = "draft"
+
+  [[profiles.stages]]
+  name = "final"
+  provider = "final-cloud"
+  model = "final-model"
+  prompt = "refine"
+  input = "request+previous"
+"#,
+        draft.url, final_stage.url
+    );
+    let harness = start(&toml).await;
+    draft.set(|behavior| {
+        behavior.model_errors.insert(
+            "draft-model".into(),
+            (500, "draft stage unavailable".into()),
+        );
+    });
+
+    let response = harness.chat("auto", user(ASK), false).await;
+
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.header("x-ai-router-profile"), "rust");
+    assert_eq!(
+        response.json()["choices"][0]["message"]["content"],
+        "reply from final-model",
+        "the final stage should answer after the intermediate stage fails: {}",
+        response.body
+    );
+    assert!(
+        response.body.contains("stage 1/2 draft")
+            && response.body.contains("done in ")
+            && response.body.contains("skipping to the next stage")
+            && response.body.contains("stage 2/2 final"),
+        "the failed stage should be timed and skipped before the next stage: {}",
+        response.body
+    );
+    assert!(
+        !response.body.contains("switching to auto"),
+        "an intermediate stage failure must not trigger mode fallback: {}",
+        response.body
+    );
+    assert!(draft.count("/v1/chat/completions") >= 1);
+    assert_eq!(final_stage.count("/v1/chat/completions"), 1);
+}
+
+#[tokio::test]
 async fn auto_stream_failure_falls_back_to_cycle() {
     let stage_cloud = spawn_compat().await;
     let auto_local = spawn_ollama(&["auto-model:latest"], &["auto-model:latest"]).await;
@@ -247,6 +328,124 @@ tasks = ["codegen"]
         .unwrap_or_default();
     assert!(reasoning.contains("switching to auto"), "{reasoning}");
     assert!(reasoning.contains("switching to cycle"), "{reasoning}");
+}
+
+/// One local model serving the profile, auto and cycle, so the outcome sequence of that model
+/// scripts the whole fallback chain: profile, auto, cycle, restarted auto, profile retry.
+fn single_model_fallback_config(url: &str) -> String {
+    format!(
+        r#"
+[router]
+log_decisions = ""
+breaker_failures = 20
+first_event_timeout_seconds = 20
+
+[router.timeout_estimator]
+enabled = false
+
+[[tiers]]
+name = "local"
+backend = "ollama"
+hosts = ["{url}"]
+models = ["draft-m:latest"]
+num_ctx = 32768
+
+[[provider.definition]]
+name = "ollama"
+backend = "ollama"
+hosts = ["{url}"]
+models = ["draft-m:latest"]
+
+[global]
+cycling_models_order = ["ollama.draft-m:latest"]
+{RUST_ONE_STAGE}"#
+    )
+}
+
+fn scripted_outcomes(local: &Mock, outcomes: &[Option<u16>]) {
+    local.set(|behavior| {
+        behavior.model_outcome_sequences.insert(
+            "draft-m:latest".into(),
+            outcomes
+                .iter()
+                .map(|outcome| outcome.map(|status| (status, "scripted failure".into())))
+                .collect(),
+        );
+    });
+}
+
+#[tokio::test]
+async fn a_failed_profile_retry_retains_the_successful_auto_response() {
+    let local = spawn_ollama(&["draft-m"], &["draft-m"]).await;
+    let h = start(&single_model_fallback_config(&local.url)).await;
+    // profile fails, auto answers, the profile retry fails again
+    scripted_outcomes(&local, &[Some(500), None, Some(500)]);
+
+    let response = h.chat("auto", user(ASK), false).await;
+
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(
+        response.body.contains("retaining the auto response"),
+        "the failed profile retry should keep the auto answer: {}",
+        response.body
+    );
+    assert!(
+        response
+            .header("x-ai-router-reason")
+            .contains("fallback to auto"),
+        "the auto answer should be the selected one: {}",
+        response.header("x-ai-router-reason")
+    );
+}
+
+#[tokio::test]
+async fn a_failed_profile_retry_retains_the_restarted_auto_response() {
+    let local = spawn_ollama(&["draft-m"], &["draft-m"]).await;
+    let h = start(&single_model_fallback_config(&local.url)).await;
+    // profile and auto fail, cycle answers, auto restarts, the profile retry fails
+    scripted_outcomes(&local, &[Some(500), Some(500), None, None, Some(500)]);
+
+    let response = h.chat("auto", user(ASK), false).await;
+
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(
+        response
+            .body
+            .contains("retaining the restarted auto response"),
+        "the failed profile retry should keep the restarted auto answer: {}",
+        response.body
+    );
+    assert!(
+        response
+            .header("x-ai-router-reason")
+            .contains("restarted auto"),
+        "the restarted auto answer should be the selected one: {}",
+        response.header("x-ai-router-reason")
+    );
+}
+
+#[tokio::test]
+async fn a_failed_profile_retry_retains_the_cycle_response() {
+    let local = spawn_ollama(&["draft-m"], &["draft-m"]).await;
+    let h = start(&single_model_fallback_config(&local.url)).await;
+    // profile and auto fail, cycle answers, auto restart fails, the profile retry fails
+    scripted_outcomes(&local, &[Some(500), Some(500), None, Some(500), Some(500)]);
+
+    let response = h.chat("auto", user(ASK), false).await;
+
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(
+        response.body.contains("retaining the cycle response"),
+        "the failed profile retry should keep the cycle answer: {}",
+        response.body
+    );
+    assert!(
+        response
+            .header("x-ai-router-reason")
+            .contains("fallback to cycle"),
+        "the cycle answer should be the selected one: {}",
+        response.header("x-ai-router-reason")
+    );
 }
 
 #[tokio::test]

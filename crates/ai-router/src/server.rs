@@ -1070,7 +1070,11 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         .map_err(|message| ApiError::new(404, "model_not_found", message))?;
     let min_tier = decision.min_tier;
     let (mut steps, mut reason) = (decision.steps, decision.reason);
-    if repeated_tool_loop {
+    if cycle_mode {
+        // Each cycle request takes its scheduled turn, even during tool exchanges.
+        // Textualizing the pending exchange keeps it portable to the next model.
+        conv.textualize_pending_tool_loop();
+    } else if repeated_tool_loop {
         if let Some(active) = pinned.as_ref() {
             steps = app.advance_chain_after_target(steps, active).await;
         }

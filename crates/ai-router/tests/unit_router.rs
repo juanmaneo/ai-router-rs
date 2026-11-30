@@ -385,6 +385,7 @@ async fn tier_provider_host_and_whitelist_gates_return_no_candidates() {
             &Conversation::default(),
             &CallOpts::default(),
             &HashSet::new(),
+            WalkPolicy::Standard,
         )
         .await
         .is_empty()
@@ -405,6 +406,7 @@ async fn tier_provider_host_and_whitelist_gates_return_no_candidates() {
             &Conversation::default(),
             &CallOpts::default(),
             &HashSet::new(),
+            WalkPolicy::Standard,
         )
         .await
         .is_empty()
@@ -433,6 +435,7 @@ async fn tier_provider_host_and_whitelist_gates_return_no_candidates() {
             &Conversation::default(),
             &CallOpts::default(),
             &HashSet::new(),
+            WalkPolicy::Standard,
         )
         .await
         .is_empty()
@@ -449,6 +452,7 @@ async fn tier_provider_host_and_whitelist_gates_return_no_candidates() {
             &Conversation::default(),
             &CallOpts::default(),
             &HashSet::new(),
+            WalkPolicy::Standard,
         )
         .await;
     assert!(matches!(
@@ -595,7 +599,7 @@ async fn direct_compat_calls_honor_a_disabled_provider_host() {
         model: "model".into(),
     };
     assert!(matches!(
-        app.call_target(&target, &Conversation::default(), &CallOpts::default()).await,
+        app.call_target(&target, &Conversation::default(), &CallOpts::default(), WalkPolicy::Standard).await,
         Try::Skip { why, unavailable: true } if why.contains("provider api.cortecs.invalid is disabled")
     ));
 }
@@ -993,6 +997,7 @@ async fn ollama_tier_skips_models_that_are_not_installed() {
             &Conversation::default(),
             &CallOpts::default(),
             &HashSet::new(),
+            WalkPolicy::Standard,
         )
         .await;
     assert_eq!(outcomes.len(), 1);
@@ -1015,6 +1020,7 @@ async fn ollama_stops_after_an_unreachable_installed_model() {
             &Conversation::default(),
             &CallOpts::default(),
             &HashSet::new(),
+            WalkPolicy::Standard,
         )
         .await;
     let models: Vec<_> = outcomes.iter().map(|(target, _)| target.model()).collect();
@@ -1716,7 +1722,7 @@ fn configured_cycle_order_rotates_across_each_model_and_wraps() {
 }
 
 #[test]
-fn configured_cycle_order_is_provider_agnostic_and_preserved_after_loops() {
+fn configured_cycle_order_is_provider_agnostic_and_advances_during_loops() {
     let mut config = Config::from_toml_str(EXAMPLE).expect("test setup failed");
     provider_mut(&mut config, "ollama", BackendKind::Ollama, "").enabled = false;
     provider_mut(&mut config, "openai", BackendKind::Openai, "").enabled = true;
@@ -1735,10 +1741,30 @@ fn configured_cycle_order_is_provider_agnostic_and_preserved_after_loops() {
         [("anthropic", "claude-haiku-5-5"), ("openai", "gpt-6-luna")],
         [("openai", "gpt-6-luna"), ("anthropic", "claude-haiku-5-5")],
     ];
-    for expected_order in expected {
-        let decision = app
-            .chain_for("cycle", &Conversation::default())
-            .expect("test setup failed");
+    let mut loop_conv = Conversation::default();
+    loop_conv
+        .messages
+        .push(Message::text(Role::User, "inspect"));
+    for id in ["call-1", "call-2"] {
+        let mut assistant = Message::text(Role::Assistant, "");
+        assistant.tool_calls.push(ai_router::ir::ToolCall {
+            id: id.into(),
+            name: "read_file".into(),
+            arguments: r#"{"path":"a"}"#.into(),
+        });
+        loop_conv.messages.push(assistant);
+        loop_conv.messages.push(Message::text(Role::Tool, "result"));
+    }
+    assert!(loop_conv.has_repeated_tool_call_loop());
+    let ordinary_conv = Conversation::default();
+    for (request, expected_order) in expected.into_iter().cycle().take(9).enumerate() {
+        let conv = if request % 3 == 0 {
+            &ordinary_conv
+        } else {
+            &loop_conv
+        };
+        let decision = app.chain_for("cycle", conv).expect("test setup failed");
+        assert_eq!(decision.reason, "cycle: configured model order");
         let models: Vec<(&str, &str)> = decision
             .steps
             .iter()
@@ -1749,16 +1775,6 @@ fn configured_cycle_order_is_provider_agnostic_and_preserved_after_loops() {
             .collect();
         assert_eq!(models, expected_order);
     }
-    let loop_decision = app.cycle_decision(true).expect("test setup failed");
-    let loop_order: Vec<&str> = loop_decision
-        .steps
-        .iter()
-        .map(|step| match step {
-            Step::Provider { name, .. } => name.as_str(),
-            other => panic!("unexpected cycle step: {other:?}"),
-        })
-        .collect();
-    assert_eq!(loop_order, ["openai", "anthropic"]);
 }
 
 #[test]
@@ -1788,7 +1804,7 @@ fn disabled_cycle_provider_aliases_are_skipped() {
         .expect("disabled provider selectors should be ignored by validation");
 
     let app = App::new(config).expect("disabled cycle selectors should not invalidate config");
-    let decision = app.cycle_decision(false).expect("test setup failed");
+    let decision = app.cycle_decision().expect("test setup failed");
     let models: Vec<(&str, &str)> = decision
         .steps
         .iter()
@@ -1814,7 +1830,7 @@ fn disabled_cycle_selectors_can_fall_back_to_enabled_ollama() {
         .expect("disabled provider selectors should be ignored by validation");
 
     let app = App::new(config).expect("disabled provider selectors should be ignored");
-    let decision = app.cycle_decision(false).expect("test setup failed");
+    let decision = app.cycle_decision().expect("test setup failed");
 
     let models: Vec<&str> = decision
         .steps
@@ -1948,14 +1964,14 @@ fn cycle_expands_and_rotates_discovered_ollama_models_after_catalog_warmup() {
     let host = "http://127.0.0.1:11434";
     let app = App::new(ollama_config(host, "[]", None, false)).expect("test setup failed");
 
-    let initial = app.cycle_decision(false).expect("test setup failed");
+    let initial = app.cycle_decision().expect("test setup failed");
     assert!(matches!(
         initial.steps.as_slice(),
         [Step::Tier { models: None, .. }]
     ));
 
     cache_ollama_state(&app, host, &["alpha:latest", "beta:latest"]);
-    let next = app.cycle_decision(false).expect("test setup failed");
+    let next = app.cycle_decision().expect("test setup failed");
     let models: Vec<&str> = next
         .steps
         .iter()
@@ -1981,6 +1997,7 @@ async fn an_unreachable_cycle_provider_skips_its_remaining_models() {
     );
     openrouter.base_url = Some("http://127.0.0.1:1/v1".into());
     openrouter.api_key = Some("test-key".into());
+    openrouter.models = vec!["first".into(), "second".into()];
     let openai = provider_mut(&mut config, "openai", BackendKind::Openai, "");
     openai.enabled = true;
     openai.api_key_env = Some("AI_ROUTER_CYCLE_TEST_MISSING_KEY".into());
@@ -2008,6 +2025,10 @@ async fn an_unreachable_cycle_provider_skips_its_remaining_models() {
     };
 
     assert_eq!(failure.attempts.len(), 3, "{failure:?}");
+    assert!(
+        matches!(failure.last_error, Some(BackendError::Unreachable(_))),
+        "{failure:?}"
+    );
     assert!(failure.attempts[0].contains("first"), "{failure:?}");
     assert!(
         failure.attempts[1].contains("skipped after it was unavailable"),
@@ -2020,6 +2041,40 @@ async fn an_unreachable_cycle_provider_skips_its_remaining_models() {
             .contains("cycle exhausted after one full circle"),
         "{}",
         failure.message()
+    );
+
+    let Err(next_failure) = app
+        .walk_cycle(
+            vec![
+                Step::OpenRouter {
+                    model: "second".into(),
+                },
+                Step::OpenRouter {
+                    model: "first".into(),
+                },
+            ],
+            &Conversation::default(),
+            &CallOpts::default(),
+        )
+        .await
+    else {
+        panic!("provider is still unreachable")
+    };
+    assert!(
+        matches!(next_failure.last_error, Some(BackendError::Unreachable(_))),
+        "{next_failure:?}"
+    );
+    assert!(
+        next_failure.attempts[0].contains("second"),
+        "{next_failure:?}"
+    );
+    assert!(
+        !next_failure.attempts[0].contains("circuit open"),
+        "{next_failure:?}"
+    );
+    assert!(
+        next_failure.attempts[1].contains("skipped after it was unavailable"),
+        "{next_failure:?}"
     );
 }
 
@@ -2042,7 +2097,7 @@ async fn cycle_continues_to_installed_ollama_model_after_an_unpulled_candidate()
     cache_ollama_state(&app, &host, &["good:latest"]);
 
     let steps = app
-        .cycle_decision(false)
+        .cycle_decision()
         .expect("cycle should include configured Ollama models")
         .steps;
     let started = app
@@ -2339,7 +2394,7 @@ async fn cycle_loop_fallback_wraps_after_later_configured_candidates() {
     conv.messages.push(Message::text(Role::Tool, "result"));
 
     let decision = app.chain_for("cycle", &conv).expect("test setup failed");
-    assert!(decision.reason.contains("configured base order"));
+    assert_eq!(decision.reason, "cycle: round-robin");
     assert!(matches!(
         decision.steps.first(),
         Some(Step::Tier {
@@ -2465,7 +2520,12 @@ async fn a_cloud_target_without_an_endpoint_is_skipped_without_panicking() {
     };
 
     let result = app
-        .try_target(&target, &Conversation::default(), &CallOpts::default())
+        .try_target(
+            &target,
+            &Conversation::default(),
+            &CallOpts::default(),
+            WalkPolicy::Standard,
+        )
         .await;
     assert!(matches!(
         result,
@@ -2944,7 +3004,8 @@ async fn router_tier_and_target_constructors_cover_missing_and_legacy_endpoints(
             None,
             &Conversation::default(),
             &CallOpts::default(),
-            &HashSet::new()
+            &HashSet::new(),
+            WalkPolicy::Standard,
         )
         .await
         .is_empty()
@@ -3007,7 +3068,7 @@ fn cycle_order_and_fallback_keys_cover_missing_configuration() {
         "quota_fallback"
     );
     assert!(!app.cycle_ollama_enabled());
-    assert!(app.cycle_decision(false).is_err());
+    assert!(app.cycle_decision().is_err());
 
     let preferred = vec![
         Step::Provider {
@@ -3032,7 +3093,7 @@ fn cycle_order_and_fallback_keys_cover_missing_configuration() {
             model: "third".into(),
         },
     ];
-    let ordered = app.order_cycle_steps(preferred, fallback, true);
+    let ordered = app.order_cycle_steps(preferred, fallback);
     assert_eq!(ordered.len(), 3);
     assert!(matches!(ordered.first(), Some(Step::Provider { model, .. }) if model == "a"));
 }
@@ -3279,6 +3340,7 @@ async fn compat_image_gate_and_ollama_catalog_empty_candidates_are_covered() {
             &Conversation::default(),
             &CallOpts::default(),
             &HashSet::new(),
+            WalkPolicy::Standard,
         )
         .await;
     assert!(
@@ -3601,7 +3663,8 @@ async fn walk_skips_unconfigured_steps_and_rejects_disabled_provider_tiers() {
             None,
             &Conversation::default(),
             &CallOpts::default(),
-            &HashSet::new()
+            &HashSet::new(),
+            WalkPolicy::Standard,
         )
         .await
         .is_empty()
@@ -3630,7 +3693,8 @@ async fn walk_skips_unconfigured_steps_and_rejects_disabled_provider_tiers() {
             None,
             &Conversation::default(),
             &CallOpts::default(),
-            &HashSet::new()
+            &HashSet::new(),
+            WalkPolicy::Standard,
         )
         .await
         .is_empty()
@@ -3649,6 +3713,7 @@ async fn walk_skips_unconfigured_steps_and_rejects_disabled_provider_tiers() {
             &Conversation::default(),
             &CallOpts::default(),
             &HashSet::new(),
+            WalkPolicy::Standard,
         )
         .await;
     assert!(!outcome.is_empty());
@@ -3712,7 +3777,7 @@ fn cycle_order_fallback_dedup_and_unconfigured_ollama_paths_are_covered() {
     config.global.cycling_models_order.clear();
     openrouter_def(&mut config, &["m"], 10);
     let app = App::new(config).expect("test setup failed");
-    assert!(app.cycle_decision(false).is_ok());
+    assert!(app.cycle_decision().is_ok());
 
     let preferred = vec![Step::Provider {
         name: "provider".into(),
@@ -3731,7 +3796,7 @@ fn cycle_order_fallback_dedup_and_unconfigured_ollama_paths_are_covered() {
             model: "third".into(),
         },
     ];
-    let ordered = app.order_cycle_steps(preferred, fallback, true);
+    let ordered = app.order_cycle_steps(preferred, fallback);
     assert_eq!(ordered.len(), 3);
 
     let mut config = cfg();
@@ -3740,7 +3805,7 @@ fn cycle_order_fallback_dedup_and_unconfigured_ollama_paths_are_covered() {
     provider_mut(&mut config, "ollama", BackendKind::Ollama, "").hosts =
         vec!["http://127.0.0.1:11434".into()];
     let app = App::new(config).expect("test setup failed");
-    assert!(app.cycle_decision(false).is_ok());
+    assert!(app.cycle_decision().is_ok());
 }
 
 #[tokio::test]
@@ -3879,7 +3944,7 @@ fn cycle_decision_builds_an_ollama_tier_from_a_provider_alias() {
     provider.models = vec!["llama:latest".into()];
     provider.hosts = vec!["http://127.0.0.1:11434".into()];
     let app = App::new(config).expect("test setup failed");
-    let decision = app.cycle_decision(false).expect("Ollama cycle selector");
+    let decision = app.cycle_decision().expect("Ollama cycle selector");
     assert!(matches!(
         decision.steps.first(),
         Some(Step::Tier {
@@ -4227,12 +4292,19 @@ async fn cycle_marks_remaining_models_skipped_for_a_provider_only_ollama_definit
 }
 
 #[tokio::test]
-async fn auto_failure_error_is_kept_when_the_cycle_walk_has_no_error_of_its_own() {
-    let (host, server) = mock_http(vec![(
-        503,
-        "application/json",
-        r#"{"error":"temporary failure"}"#.into(),
-    )]);
+async fn auto_cycle_retries_host_after_auto_opens_breaker() {
+    let (host, server) = mock_http(vec![
+        (
+            503,
+            "application/json",
+            r#"{"error":"auto failure"}"#.into(),
+        ),
+        (
+            503,
+            "application/json",
+            r#"{"error":"cycle failure"}"#.into(),
+        ),
+    ]);
     let app = App::new(ollama_config(&host, r#"["bad"]"#, None, false)).expect("test setup failed");
     cache_ollama_state(&app, &host, &["bad:latest"]);
 
@@ -4248,7 +4320,7 @@ async fn auto_failure_error_is_kept_when_the_cycle_walk_has_no_error_of_its_own(
         )
         .await
     else {
-        panic!("the model fails with a 503 and the breaker then blocks the cycle");
+        panic!("both auto and cycle should receive a 503");
     };
 
     assert_eq!(failure.attempts.len(), 2, "{failure:?}");
@@ -4257,18 +4329,21 @@ async fn auto_failure_error_is_kept_when_the_cycle_walk_has_no_error_of_its_own(
         "{failure:?}"
     );
     assert!(
-        failure.attempts[1].contains("circuit open"),
-        "the cycle walk should only find the host's open circuit: {failure:?}"
+        failure.attempts[1].contains("cycle failure"),
+        "cycle must retry the host despite auto's open circuit: {failure:?}"
     );
     assert!(
-        failure.last_error.is_some(),
-        "the auto walk's 503 error should be kept as the last error"
+        failure
+            .last_error
+            .as_ref()
+            .is_some_and(|error| error.to_string().contains("cycle failure")),
+        "the last error must come from the cycle's actual attempt: {failure:?}"
     );
     let requests = server.join().expect("mock server thread");
     assert_eq!(
         requests.len(),
-        1,
-        "the open circuit must not retry the host"
+        2,
+        "auto and cycle must each attempt the host"
     );
 }
 
@@ -4353,9 +4428,7 @@ async fn auto_keeps_the_cycle_response_when_the_restart_fails() {
             r#"{"error":"temporary failure"}"#.into(),
         ),
     ]);
-    let mut config = ollama_config(&host, r#"["m"]"#, None, false);
-    config.router.breaker_failures = 5;
-    let app = App::new(config).expect("test setup failed");
+    let app = App::new(ollama_config(&host, r#"["m"]"#, None, false)).expect("test setup failed");
     cache_ollama_state(&app, &host, &["m:latest"]);
 
     let started = app

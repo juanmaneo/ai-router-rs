@@ -47,6 +47,224 @@ async fn world(extra: &str) -> World {
 }
 
 #[tokio::test]
+async fn cycle_advances_each_prompt_and_retries_previously_failed_models() {
+    let (luna, haiku) = (spawn_compat().await, spawn_compat().await);
+    luna.set(|behavior| {
+        behavior
+            .model_errors
+            .insert("gpt-6-luna".into(), (503, "temporarily unavailable".into()));
+    });
+    let extra = format!(
+        r#"
+[global]
+cycling_models_order = ["luna.gpt-6-luna", "haiku.claude-haiku-5-5"]
+
+[[provider.definition]]
+name = "luna"
+enabled = true
+backend = "openai_compat"
+base_url = "{}"
+api_key = "test-key"
+models = ["gpt-6-luna"]
+
+[[provider.definition]]
+name = "haiku"
+enabled = true
+backend = "openai_compat"
+base_url = "{}"
+api_key = "test-key"
+models = ["claude-haiku-5-5"]
+{NO_OLLAMA_AUTO}
+"#,
+        luna.url, haiku.url
+    );
+    let local = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let gem = spawn_compat().await;
+    let h = start(&config(
+        &local.url,
+        &remote.url,
+        &luna.url,
+        &gem.url,
+        &extra,
+    ))
+    .await;
+
+    let first = h.chat("cycle", user("first"), false).await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert_eq!(luna.seen("/v1/chat/completions")[0]["model"], "gpt-6-luna");
+    assert_eq!(
+        haiku.seen("/v1/chat/completions")[0]["model"],
+        "claude-haiku-5-5"
+    );
+    let luna_calls_after_first = luna.count("/v1/chat/completions");
+
+    let second = h.chat("cycle", user("second"), false).await;
+    assert_eq!(second.status, 200, "{}", second.body);
+    assert_eq!(
+        haiku
+            .seen("/v1/chat/completions")
+            .last()
+            .expect("Haiku should answer the second prompt")["model"],
+        "claude-haiku-5-5",
+        "cycle should start the second prompt at Haiku"
+    );
+    assert_eq!(
+        luna.count("/v1/chat/completions"),
+        luna_calls_after_first,
+        "cycle should not try Luna after Haiku answers the second prompt"
+    );
+
+    luna.set(|behavior| behavior.model_errors.clear());
+    let third = h.chat("cycle", user("third"), false).await;
+    assert_eq!(third.status, 200, "{}", third.body);
+    assert_eq!(
+        third.json()["model"],
+        "gpt-6-luna",
+        "the recovered model should answer when its turn returns"
+    );
+    assert_eq!(
+        luna.count("/v1/chat/completions"),
+        luna_calls_after_first + 1,
+        "cycle must retry Luna before its circuit cooldown expires"
+    );
+    assert_eq!(
+        luna.seen("/v1/chat/completions")
+            .last()
+            .expect("Luna should be retried on the third prompt")["model"],
+        "gpt-6-luna",
+        "a prior model failure should not permanently remove it from the cycle"
+    );
+    assert_eq!(
+        haiku.count("/v1/chat/completions"),
+        2,
+        "cycle should stop at Luna after it answers the third prompt"
+    );
+}
+
+#[tokio::test]
+async fn cycle_advances_during_tool_followups_and_repeated_tool_loops() {
+    let models = ["first:latest", "second:latest", "third:latest"];
+    let local = spawn_ollama(&models, &models).await;
+    let toml = format!(
+        r#"
+[router]
+log_decisions = ""
+[router.timeout_estimator]
+enabled = false
+[global]
+cycling_models_order = ["ollama.first", "ollama.second", "ollama.third"]
+[[provider.definition]]
+name = "ollama"
+backend = "ollama"
+hosts = ["{}"]
+models = ["first:latest", "second:latest", "third:latest"]
+aliases = {{ first = "first:latest", second = "second:latest", third = "third:latest" }}
+"#,
+        local.url
+    );
+    let harness = start(&toml).await;
+    local.set(|behavior| {
+        behavior.reply = Reply::ToolCall {
+            name: "ls".into(),
+            args: json!({}),
+        };
+    });
+    let request = |messages: &Value| json!({"model": "cycle", "stream": false, "tools": tools(), "messages": messages});
+    let first = harness
+        .post("/v1/chat/completions", request(&user("list the files")))
+        .await;
+    assert_eq!(
+        first.status, 200,
+        "the first model should start the tool exchange: {}",
+        first.body
+    );
+    let first_call = first.json()["choices"][0]["message"]["tool_calls"][0].clone();
+    let history = json!([
+        {"role": "user", "content": "list the files"},
+        {"role": "assistant", "content": null, "tool_calls": [first_call]},
+        {"role": "tool", "tool_call_id": first_call["id"], "content": "a.txt b.txt"}
+    ]);
+    local.set(|behavior| behavior.reply = Reply::Text("two files".into()));
+    let second = harness
+        .post("/v1/chat/completions", request(&history))
+        .await;
+    assert_eq!(
+        second.status, 200,
+        "the second model should continue the tool exchange: {}",
+        second.body
+    );
+    assert_eq!(
+        second.json()["model"],
+        "second:latest",
+        "tool followups must not pin cycle to the first model"
+    );
+    let sent = local.seen("/api/chat");
+    let forwarded = sent
+        .last()
+        .expect("the second model should receive a request");
+    let messages = forwarded["messages"]
+        .as_array()
+        .expect("forwarded messages should be an array");
+    assert!(
+        messages
+            .iter()
+            .all(|message| message["role"] != "tool" && message.get("tool_calls").is_none()),
+        "the next model should receive a portable, textualized tool exchange: {forwarded}"
+    );
+    let mut repeated = history
+        .as_array()
+        .expect("history should be an array")
+        .clone();
+    repeated.extend([
+        json!({"role": "assistant", "content": null, "tool_calls": [{"id": "repeat-call", "type": "function", "function": {"name": "ls", "arguments": "{}"}}]}),
+        json!({"role": "tool", "tool_call_id": "repeat-call", "content": "a.txt b.txt"}),
+    ]);
+    let repeated_messages = Value::Array(repeated);
+    let third = harness
+        .post("/v1/chat/completions", request(&repeated_messages))
+        .await;
+    assert_eq!(
+        third.status, 200,
+        "the third model should serve the repeated tool loop: {}",
+        third.body
+    );
+    assert_eq!(
+        third.json()["model"],
+        "third:latest",
+        "a repeated tool loop must retain the scheduled cycle position"
+    );
+    let fourth = harness
+        .post("/v1/chat/completions", request(&repeated_messages))
+        .await;
+    assert_eq!(
+        fourth.status, 200,
+        "cycle should wrap during a repeated tool loop: {}",
+        fourth.body
+    );
+    assert_eq!(
+        fourth.json()["model"],
+        "first:latest",
+        "repeated tool requests must each advance the cursor and wrap"
+    );
+    let attempted: Vec<_> = local
+        .seen("/api/chat")
+        .into_iter()
+        .map(|body| body["model"].clone())
+        .collect();
+    assert_eq!(
+        attempted,
+        [
+            "first:latest",
+            "second:latest",
+            "third:latest",
+            "first:latest"
+        ],
+        "each successful cycle request should call exactly its scheduled model"
+    );
+}
+
+#[tokio::test]
 async fn pinned_local_model_streams_openai_chunks() {
     let w = world("").await;
     w.local.set(|b| b.thinking = Some("pondering".into()));
@@ -713,7 +931,7 @@ fn per_model(pairs: &[(&str, &str)]) -> Reply {
 
 const ASK: &str = "Write a function in Rust that adds two numbers";
 
-/// A stage failure reports its time and stops the profile before later stages.
+/// Every attempted stage reports its time, and only the failed final stage ends the profile.
 #[tokio::test]
 async fn every_attempted_pipeline_stage_reports_its_time_when_the_profile_fails() {
     let (local, h) = pipeline_world(RUST_PIPELINE).await;
@@ -728,11 +946,19 @@ async fn every_attempted_pipeline_stage_reports_its_time_when_the_profile_fails(
     let r = h.chat("auto", user(ASK), true).await;
     assert_eq!(r.status, 200, "{}", r.body);
     let progress = r.sse_text("reasoning_content");
-    assert_eq!(progress.matches("▸ stage").count(), 2, "{progress}");
-    assert_eq!(progress.matches("done in").count(), 2, "{progress}");
+    assert_eq!(progress.matches("▸ stage").count(), 3, "{progress}");
+    assert_eq!(progress.matches("done in").count(), 3, "{progress}");
+    assert!(
+        progress.contains("stage 2/3 refine (refine-m) failed"),
+        "{progress}"
+    );
+    assert!(
+        progress.contains("skipping to the next stage"),
+        "{progress}"
+    );
+    assert!(progress.contains("stage 3/3 optimize"), "{progress}");
     assert!(progress.contains("profile rust failed"), "{progress}");
     assert!(progress.contains("switching to auto"), "{progress}");
-    assert!(!progress.contains("stage 3/3"), "{progress}");
 }
 
 #[tokio::test]
@@ -836,7 +1062,7 @@ async fn a_chat_question_about_rust_does_not_start_the_pipeline() {
 }
 
 #[tokio::test]
-async fn a_cleanup_guard_failure_fails_the_profile_and_falls_back_to_auto() {
+async fn a_cleanup_guard_failure_skips_to_the_next_stage() {
     let extra = r#"
 [[profiles]]
 name = "rust"
@@ -873,25 +1099,32 @@ tasks = ["codegen"]
     let r = h.chat("auto", user(ASK), true).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert!(r.body.contains("guard rejected the output"), "{}", r.body);
-    assert!(r.body.contains("switching to auto"), "{}", r.body);
+    assert!(r.body.contains("skipping to the next stage"), "{}", r.body);
+    assert!(r.body.contains("DONE"), "{}", r.body);
     assert!(
         local
             .seen("/api/chat")
             .iter()
-            .all(|call| call["model"] != "opt-m"),
-        "the profile must stop before its optimize stage"
+            .any(|call| call["model"] == "opt-m:latest"),
+        "the optimize stage should run after cleanup is skipped"
     );
 }
 
 #[tokio::test]
-async fn a_failing_profile_stage_falls_back_to_auto() {
-    let extra = RUST_PIPELINE.replace("model = \"draft-m\"", "model = \"not-pulled\"");
+async fn a_failing_final_profile_stage_falls_back_to_auto() {
+    let extra = RUST_PIPELINE.replace("model = \"opt-m\"", "model = \"not-pulled\"");
     let (_local, h) = pipeline_world(&extra).await;
     let r = h.chat("auto", user(ASK), false).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert!(r.body.contains("reply from "), "{}", r.body);
     assert!(r.body.contains("profile rust failed"), "{}", r.body);
     assert!(r.body.contains("switching to auto"), "{}", r.body);
+    assert!(
+        r.body.contains("stage 3/3 optimize (not-pulled) failed"),
+        "{}",
+        r.body
+    );
+    assert!(!r.body.contains("skipping to the next stage"), "{}", r.body);
 }
 
 #[tokio::test]
@@ -1068,7 +1301,7 @@ async fn cycle_retry_world(profile: &str) -> (Mock, Mock, Harness) {
 }
 
 #[tokio::test]
-async fn a_failed_profile_retry_retains_the_successful_auto_response() {
+async fn a_missing_intermediate_stage_does_not_prevent_the_profile_answer() {
     let extra = format!(
         r#"
 [[profiles]]
@@ -1111,16 +1344,15 @@ tasks = ["codegen"]
         format!("reply from {QWEN}")
     );
     assert!(
-        response.body.contains("profile retry failed"),
-        "the retry failure should be reported while preserving the auto answer: {}",
+        response.body.contains("skipping to the next stage"),
+        "the missing intermediate stage should be skipped: {}",
         response.body
     );
+    assert_eq!(response.header("x-ai-router-profile"), "rust");
     assert!(
-        response
-            .header("x-ai-router-reason")
-            .contains("fallback to auto"),
-        "the successful auto result should be selected: {}",
-        response.header("x-ai-router-reason")
+        !response.body.contains("switching to auto"),
+        "the successful final stage should prevent mode fallback: {}",
+        response.body
     );
 }
 
@@ -1170,7 +1402,7 @@ async fn profile_stream_error_falls_back_to_an_unmatched_cycle_after_auto_start_
 }
 
 #[tokio::test]
-async fn cycle_response_is_kept_after_auto_and_profile_stream_retries_fail() {
+async fn a_failed_auto_stage_is_skipped_before_the_cycle_profile_stage() {
     let (auto_host, _cycle_host, h) = cycle_retry_world(CYCLE_RETRY_PROFILE).await;
     auto_host.set(|behavior| {
         behavior.raw = Some(
@@ -1188,26 +1420,21 @@ async fn cycle_response_is_kept_after_auto_and_profile_stream_retries_fail() {
         "the successful cycle response should survive failed retries"
     );
     assert!(
-        response.body.contains("auto restart failed"),
-        "the failed auto stream restart should be recorded: {}",
+        response.body.contains("stage 1/2 auto (auto-m) failed")
+            && response.body.contains("skipping to the next stage"),
+        "the failed intermediate auto stage should be skipped: {}",
         response.body
     );
     assert!(
-        response.body.contains("retaining the cycle response"),
-        "the failed profile retry should leave the cycle answer intact: {}",
+        response.body.contains("stage 2/2 cycle (cycle-m)"),
+        "the cycle profile stage should run after auto is skipped: {}",
         response.body
     );
-    assert!(
-        response
-            .header("x-ai-router-reason")
-            .contains("fallback to cycle"),
-        "the cycle fallback should be identified: {}",
-        response.header("x-ai-router-reason")
-    );
+    assert_eq!(response.header("x-ai-router-profile"), "rust");
 }
 
 #[tokio::test]
-async fn cycle_response_is_kept_when_auto_cannot_start_again() {
+async fn an_unavailable_auto_profile_stage_is_skipped_to_the_cycle_stage() {
     let (auto_host, _cycle_host, h) = cycle_retry_world(CYCLE_RETRY_PROFILE).await;
     auto_host.set(|behavior| {
         behavior.model_errors.insert(
@@ -1225,22 +1452,17 @@ async fn cycle_response_is_kept_when_auto_cannot_start_again() {
         "the cycle answer should be returned after auto routing fails"
     );
     assert!(
-        response.body.contains("auto could not start"),
-        "the initial auto routing failure should be explained: {}",
+        response.body.contains("stage 1/2 auto (auto-m) failed")
+            && response.body.contains("skipping to the next stage"),
+        "the unavailable intermediate stage should be skipped: {}",
         response.body
     );
     assert!(
-        response.body.contains("auto restart failed"),
-        "the repeated auto routing failure should be explained: {}",
+        response.body.contains("stage 2/2 cycle (cycle-m)"),
+        "{}",
         response.body
     );
-    assert!(
-        response
-            .header("x-ai-router-reason")
-            .contains("fallback to cycle"),
-        "the cycle fallback should be identified: {}",
-        response.header("x-ai-router-reason")
-    );
+    assert_eq!(response.header("x-ai-router-profile"), "rust");
 }
 
 #[tokio::test]
@@ -1324,7 +1546,7 @@ async fn cycle_start_failure_keeps_prior_progress_in_the_api_error() {
 }
 
 #[tokio::test]
-async fn restarted_auto_is_retained_when_its_profile_retry_fails() {
+async fn a_successful_auto_model_retries_the_profile_after_a_stage_failure() {
     let (auto_host, _cycle_host, h) = cycle_retry_world(CYCLE_RESTART_RETRY_PROFILE).await;
     auto_host.set(|behavior| {
         behavior.model_error_sequences.insert(
@@ -1339,22 +1561,20 @@ async fn restarted_auto_is_retained_when_its_profile_retry_fails() {
     assert_eq!(
         response.json()["choices"][0]["message"]["content"],
         "reply from auto-m:latest",
-        "the restarted auto answer should be retained after the profile retry fails"
+        "the successful profile retry should use the auto model"
     );
-    assert!(
-        response.body.contains("profile retry failed")
-            && response
-                .body
-                .contains("retaining the restarted auto response"),
-        "the profile retry failure should be reported: {}",
-        response.body
-    );
+    assert_eq!(response.header("x-ai-router-profile"), "rust");
     assert!(
         response
             .header("x-ai-router-reason")
-            .contains("restarted auto"),
-        "the restarted auto attempt should be selected: {}",
+            .contains("recovered after auto selected a profile-stage model"),
+        "the successful retried profile should be selected: {}",
         response.header("x-ai-router-reason")
+    );
+    assert!(
+        response.body.contains("skipping to the next stage"),
+        "the missing stage should be skipped on the profile retry: {}",
+        response.body
     );
 }
 

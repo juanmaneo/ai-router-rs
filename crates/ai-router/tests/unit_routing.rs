@@ -5,7 +5,11 @@
 #[path = "unit_support.rs"]
 mod common;
 
+use ai_router::config::ProfileProvider;
+use ai_router::ir::Conversation;
+use ai_router::router::{CallOpts, Step, Target};
 use common::*;
+use router_shared::Tier;
 use serde_json::{Value, json};
 use std::time::Duration;
 
@@ -43,10 +47,428 @@ fn cloud_tier(base_url: &str, key: &str, num_ctx: Option<u32>) -> String {
     )
 }
 
+/// The model named by each request a mock received on `path`, in arrival order.
+fn asked_models(mock: &Mock, path: &str) -> Vec<String> {
+    mock.seen(path)
+        .iter()
+        .map(|body| body["model"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
 fn gemini_section(base_url: &str, extra: &str) -> String {
     format!(
         "\n[cloud.quota_fallback]\nbackend = \"openai_compat\"\ndialect = \"gemini\"\nbase_url = \"{base_url}\"\napi_key = \"gemini-key\"\nmodels = [\"gemini-flash-latest\"]\n{extra}"
     )
+}
+
+#[tokio::test]
+async fn cycle_cloud_failures_do_not_suppress_order_or_later_turns() {
+    for name in ["gateway", "openrouter"] {
+        let cloud = spawn_compat().await;
+        cloud.set(|b| {
+            for model in ["first", "third"] {
+                b.model_error_sequences.insert(
+                    model.into(),
+                    vec![(503, r#"{"error":"temporary failure"}"#.into()); 2],
+                );
+            }
+            b.model_error_sequences.insert(
+                "second".into(),
+                vec![(401, r#"{"error":{"message":"model denied"}}"#.into())],
+            );
+        });
+        let fallback = spawn_compat().await;
+        let h = start(&format!(
+            r#"{}
+[global]
+cycling_models_order = ["{name}.first", "{name}.second", "{name}.third"]
+[[provider.definition]]
+name = "{name}"
+enabled = true
+backend = "openai_compat"
+base_url = "{}"
+api_key = "test-key"
+# Both mocks share 127.0.0.1, so this host whitelist also governs the fallback.
+models = ["first", "second", "third", "fallback"]
+[cloud.openai_fallback]
+base_url = "{}"
+api_key = "test-key"
+models = ["fallback"]
+"#,
+            router_section(20),
+            cloud.url,
+            fallback.url
+        ))
+        .await;
+
+        let failed = h.chat("cycle", user("exhaust the cycle"), false).await;
+        assert_eq!(failed.status, 502, "{}", failed.body);
+        assert!(failed.body.contains("cycle exhausted"), "{}", failed.body);
+        assert!(!failed.body.contains("skipped"), "{}", failed.body);
+        assert_eq!(cloud.count("/v1/chat/completions"), 5);
+        assert_eq!(fallback.count("/v1/chat/completions"), 0);
+
+        let explicit = h
+            .chat(&format!("{name}.first"), user("explicit"), false)
+            .await;
+        assert_eq!(explicit.status, 503, "{}", explicit.body);
+        assert!(explicit.body.contains("circuit open"), "{}", explicit.body);
+        // A healthy normal fallback prevents auto from legitimately entering cycle.
+        let auto = h.chat("auto:cloud", user("auto"), false).await;
+        assert_eq!(auto.status, 200, "{}", auto.body);
+        assert_eq!(auto.json()["model"], "fallback");
+        assert!(auto.header("x-ai-router-reason").contains("circuit open"));
+        assert_eq!(cloud.count("/v1/chat/completions"), 5);
+
+        // In-request failures and ordinary requests must not consume cycle turns.
+        for expected in ["second", "third", "first"] {
+            let r = h.chat("cycle", user(expected), false).await;
+            assert_eq!(r.status, 200, "{}", r.body);
+            assert_eq!(r.json()["model"], expected);
+        }
+        assert_eq!(
+            asked_models(&cloud, "/v1/chat/completions"),
+            [
+                "first", "first", "second", "third", "third", "second", "third", "first"
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn cycle_ollama_bypasses_inherited_cooldowns_and_retries_failed_turns() {
+    let local = spawn_ollama(&["first:latest", "second:latest"], &[]).await;
+    local.set(|b| {
+        b.model_error_sequences.insert(
+            "first:latest".into(),
+            vec![(503, r#"{"error":"temporary failure"}"#.into()); 2],
+        );
+        b.model_error_sequences.insert(
+            "second:latest".into(),
+            vec![(503, r#"{"error":"temporary failure"}"#.into())],
+        );
+    });
+    let h = start(&format!(
+        r#"{}
+[[provider.definition]]
+name = "ollama"
+enabled = true
+backend = "ollama"
+hosts = ["{}"]
+models = ["first:latest", "second:latest"]
+"#,
+        router_section(20),
+        local.url
+    ))
+    .await;
+    let failed = h
+        .chat("ollama.first:latest", user("open the breaker"), false)
+        .await;
+    assert_eq!(failed.status, 502, "{}", failed.body);
+    assert!(failed.body.contains("temporary failure"), "{}", failed.body);
+
+    // These normal dispatch paths share the host breaker opened by the HTTP failure.
+    for step in [
+        Step::Tier {
+            tier: Tier::Local,
+            models: Some(vec!["first:latest".into()]),
+        },
+        Step::Provider {
+            name: "ollama".into(),
+            model: "first:latest".into(),
+        },
+        Step::Pinned(Target::Ollama {
+            tier: Tier::Local,
+            host: local.url.clone(),
+            model: "first:latest".into(),
+        }),
+    ] {
+        let Err(failure) = h
+            .app
+            .walk(vec![step], &Conversation::default(), &CallOpts::default())
+            .await
+        else {
+            panic!("normal routing must honor the open circuit");
+        };
+        assert_eq!(failure.attempts.len(), 1, "{failure:?}");
+        assert!(failure.attempts[0].contains("circuit open"), "{failure:?}");
+    }
+    assert_eq!(local.count("/api/chat"), 1);
+
+    let failed = h
+        .chat("cycle", user("try both despite cooldown"), false)
+        .await;
+    assert_eq!(failed.status, 502, "{}", failed.body);
+    assert!(failed.body.contains("cycle exhausted"), "{}", failed.body);
+    assert!(!failed.body.contains("skipped"), "{}", failed.body);
+    for expected in ["second:latest", "first:latest"] {
+        let r = h.chat("cycle", user(expected), false).await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(r.json()["model"], expected);
+    }
+    assert_eq!(
+        asked_models(&local, "/api/chat"),
+        [
+            "first:latest",
+            "first:latest",
+            "second:latest",
+            "second:latest",
+            "first:latest"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn cycle_reachable_host_keeps_later_models_after_http_or_stream_failure() {
+    for stream_failure in [false, true] {
+        for stream in [false, true] {
+            let local = spawn_ollama(&["bad:latest", "good:latest"], &[]).await;
+            local.set(|b| {
+                if stream_failure {
+                    b.model_stream_sequences
+                        .insert("bad:latest".into(), vec![Some("stream failure".into())]);
+                } else {
+                    b.model_error_sequences.insert(
+                        "bad:latest".into(),
+                        vec![(503, r#"{"error":"temporary failure"}"#.into())],
+                    );
+                }
+            });
+            let dead = dead_url().await;
+            let h = start(&format!(
+                r#"{}
+[[tiers]]
+name = "local"
+backend = "ollama"
+hosts = ["{dead}", "{}"]
+models = ["bad:latest", "good:latest"]
+"#,
+                router_section(20),
+                local.url
+            ))
+            .await;
+            for (request, expected) in ["good:latest", "good:latest", "bad:latest"]
+                .into_iter()
+                .enumerate()
+            {
+                let r = h
+                    .chat("cycle", user(&format!("request {request}")), stream)
+                    .await;
+                assert_eq!(r.status, 200, "{}", r.body);
+                let content = if stream {
+                    r.sse_text("content")
+                } else {
+                    assert_eq!(r.json()["model"], expected);
+                    r.json()["choices"][0]["message"]["content"]
+                        .as_str()
+                        .expect("answer")
+                        .to_owned()
+                };
+                assert_eq!(
+                    content,
+                    format!("reply from {expected}"),
+                    "failed partial stream must be discarded"
+                );
+                // Streaming responses send route headers before the walk finishes.
+                if request == 0 && !stream {
+                    let reason = r.header("x-ai-router-reason");
+                    assert!(reason.contains("failure"), "{reason}");
+                    assert!(
+                        !reason.contains("skipped after it was unavailable"),
+                        "{reason}"
+                    );
+                }
+            }
+            assert_eq!(
+                asked_models(&local, "/api/chat"),
+                ["bad:latest", "good:latest", "good:latest", "bad:latest"]
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn cycle_model_timeout_does_not_skip_later_models() {
+    for cloud in [false, true] {
+        let (backend, provider, path, slow_calls, expected) = if cloud {
+            (
+                spawn_compat().await,
+                "gateway",
+                "/v1/chat/completions",
+                2,
+                "fast",
+            )
+        } else {
+            (
+                spawn_ollama(&["slow:latest", "fast:latest"], &[]).await,
+                "ollama",
+                "/api/chat",
+                1,
+                "fast:latest",
+            )
+        };
+        let endpoint = if cloud {
+            format!(
+                "backend = \"openai_compat\"\nbase_url = \"{}\"\napi_key = \"test-key\"",
+                backend.url
+            )
+        } else {
+            format!("backend = \"ollama\"\nhosts = [\"{}\"]", backend.url)
+        };
+        let h = start(&format!(
+            r#"{}
+[global]
+cycling_models_order = ["{provider}.slow", "{provider}.fast"]
+[[provider.definition]]
+name = "{provider}"
+enabled = true
+{endpoint}
+models = ["slow", "fast"]
+"#,
+            router_section(1)
+        ))
+        .await;
+        backend.set(|b| b.delay = Some(Duration::from_secs(3)));
+        let release_fast = async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while backend.count(path) < slow_calls {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("slow attempts reached the mock");
+            // The mock snapshots delay before yielding. On this current-thread runtime,
+            // observing the last slow call lets us release only subsequent model calls.
+            backend.set(|b| b.delay = None);
+        };
+        let (r, ()) = tokio::join!(h.chat("cycle", user("slow then fast"), false), release_fast);
+        assert_eq!(r.status, 200, "{}", r.body);
+        assert_eq!(r.json()["model"], expected);
+        assert!(
+            r.header("x-ai-router-reason")
+                .contains("timed out: no answer within 1s")
+        );
+        let expected_calls: &[&str] = if cloud {
+            &["slow", "slow", "fast"]
+        } else {
+            &["slow:latest", "fast:latest"]
+        };
+        assert_eq!(asked_models(&backend, path), expected_calls);
+    }
+}
+
+#[tokio::test]
+async fn cycle_recovers_shared_breaker_for_legacy_and_fallback_routes() {
+    let cloud = spawn_compat().await;
+    let h = start(&format!(
+        r#"{}
+[global]
+cycling_models_order = ["gateway.recovery"]
+[[provider.definition]]
+name = "gateway"
+enabled = true
+backend = "openai_compat"
+base_url = "{base}"
+api_key = "test-key"
+# Every endpoint below shares this host, so its whitelist covers each route's model.
+models = ["recovery", "legacy", "openai-fallback", "quota-fallback", "profile", "pinned"]
+[[tiers]]
+name = "cloud"
+backend = "openai_compat"
+base_url = "{base}"
+api_key = "test-key"
+models = ["legacy"]
+[cloud.openai_fallback]
+base_url = "{base}"
+api_key = "test-key"
+models = ["openai-fallback"]
+[cloud.quota_fallback]
+backend = "openai_compat"
+# Generic compat endpoints share their host breaker; Gemini uses a provider-wide key.
+dialect = "generic"
+base_url = "{base}"
+api_key = "test-key"
+models = ["quota-fallback"]
+"#,
+        router_section(20),
+        base = cloud.url
+    ))
+    .await;
+    let steps = [
+        (
+            "legacy",
+            Step::Tier {
+                tier: Tier::Cloud,
+                models: None,
+            },
+        ),
+        (
+            "openai-fallback",
+            Step::QuotaOpenaiFallback {
+                model: "openai-fallback".into(),
+            },
+        ),
+        (
+            "quota-fallback",
+            Step::QuotaFallback {
+                model: "quota-fallback".into(),
+            },
+        ),
+        (
+            "profile",
+            Step::ProfileProvider {
+                provider: ProfileProvider::Openai,
+                model: "profile".into(),
+            },
+        ),
+        (
+            "pinned",
+            Step::Pinned(Target::Compat {
+                tier: Tier::Cloud,
+                quota_fallback: true,
+                provider: cloud.url.trim_start_matches("http://").to_owned(),
+                model: "pinned".into(),
+            }),
+        ),
+    ];
+    let conv = Conversation::default();
+    let opts = CallOpts::default();
+    let mut expected_calls = Vec::new();
+    for (model, step) in steps {
+        cloud.set(|b| {
+            b.status = Some(503);
+            b.error_body = r#"{"error":"temporary failure"}"#.into();
+        });
+        let Err(failure) = h.app.walk(vec![step.clone()], &conv, &opts).await else {
+            panic!("upstream failure must open the shared breaker");
+        };
+        assert_eq!(failure.attempts.len(), 1, "{failure:?}");
+        assert!(
+            failure.attempts[0].contains("temporary failure"),
+            "{failure:?}"
+        );
+        expected_calls.extend([model, model]);
+        cloud.set(|b| b.status = None);
+        let Err(blocked) = h.app.walk(vec![step.clone()], &conv, &opts).await else {
+            panic!("normal routing must still honor the breaker after upstream recovers");
+        };
+        assert_eq!(blocked.attempts.len(), 1, "{blocked:?}");
+        assert!(blocked.attempts[0].contains("circuit open"), "{blocked:?}");
+        assert_eq!(cloud.count("/v1/chat/completions"), expected_calls.len());
+
+        let recovered = h.chat("cycle", user(model), false).await;
+        assert_eq!(recovered.status, 200, "{}", recovered.body);
+        assert_eq!(recovered.json()["model"], "recovery");
+        let normal = h
+            .app
+            .walk(vec![step], &conv, &opts)
+            .await
+            .expect("cycle success clears the shared breaker");
+        assert_eq!(normal.target.model(), model);
+        assert!(normal.skipped.is_empty(), "{:?}", normal.skipped);
+        expected_calls.extend(["recovery", model]);
+    }
+    assert_eq!(asked_models(&cloud, "/v1/chat/completions"), expected_calls);
 }
 
 #[tokio::test]
