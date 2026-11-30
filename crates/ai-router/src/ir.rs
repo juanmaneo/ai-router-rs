@@ -148,7 +148,6 @@ impl Conversation {
     }
 
     /// Detects a repeated assistant tool-call batch in the current user turn.
-    /// Call IDs are ignored and valid JSON arguments are compared canonically.
     #[must_use]
     pub fn has_repeated_tool_call_loop(&self) -> bool {
         if !self.in_tool_loop() {
@@ -172,17 +171,7 @@ impl Conversation {
                 consecutive = 0;
                 continue;
             }
-            let signature: Vec<_> = message
-                .tool_calls
-                .iter()
-                .map(|call| {
-                    let arguments = serde_json::from_str::<Value>(&call.arguments).map_or_else(
-                        |_| Cow::Borrowed(call.arguments.trim()),
-                        |value| Cow::Owned(value.to_string()),
-                    );
-                    (call.name.as_str(), arguments)
-                })
-                .collect();
+            let signature = tool_call_signature(&message.tool_calls);
             if previous.as_ref() == Some(&signature) {
                 consecutive += 1;
             } else {
@@ -194,6 +183,40 @@ impl Conversation {
             }
         }
         false
+    }
+
+    /// Number of identical tool-call batches at the end of the current user turn.
+    /// Zero outside a tool loop; a text-only assistant message ends the count.
+    #[must_use]
+    pub fn trailing_tool_repeats(&self) -> usize {
+        if !self.in_tool_loop() {
+            return 0;
+        }
+        let Some(start) = self
+            .messages
+            .iter()
+            .rposition(|message| message.role == Role::User)
+        else {
+            return 0;
+        };
+        let mut newest: Option<Vec<(&str, Cow<'_, str>)>> = None;
+        let mut repeats = 0;
+        for message in self.messages[start + 1..].iter().rev() {
+            if message.role != Role::Assistant {
+                continue;
+            }
+            if message.tool_calls.is_empty() {
+                break;
+            }
+            let signature = tool_call_signature(&message.tool_calls);
+            if newest.is_none() {
+                newest = Some(signature);
+            } else if newest.as_ref() != Some(&signature) {
+                break;
+            }
+            repeats += 1;
+        }
+        repeats
     }
 
     /// Rough token estimate (chars / 4, plus a per-message overhead), enough
@@ -281,6 +304,21 @@ impl Conversation {
         );
         self.messages.push(Message::text(Role::User, note));
     }
+}
+
+/// Identity of a tool-call batch: names plus canonical arguments. Call IDs are
+/// ignored, and valid JSON arguments compare canonically so key order does not matter.
+fn tool_call_signature(calls: &[ToolCall]) -> Vec<(&str, Cow<'_, str>)> {
+    calls
+        .iter()
+        .map(|call| {
+            let arguments = serde_json::from_str::<Value>(&call.arguments).map_or_else(
+                |_| Cow::Borrowed(call.arguments.trim()),
+                |value| Cow::Owned(value.to_string()),
+            );
+            (call.name.as_str(), arguments)
+        })
+        .collect()
 }
 
 /// Mints a router tool-call id. Prefixed so foreign ids are easy to tell apart.

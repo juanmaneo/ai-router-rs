@@ -221,3 +221,67 @@ fn a_result_without_its_call_is_named_tool_and_stray_turns_are_dropped() {
     let note = c.messages[1].text.clone();
     assert!(note.contains("[Tool `tool`"), "{note}");
 }
+
+fn push_batch(c: &mut Conversation, id: &str, arguments: &str) {
+    let mut batch = Message::text(Role::Assistant, "");
+    batch.tool_calls.push(ToolCall {
+        id: id.into(),
+        name: "read_file".into(),
+        arguments: arguments.into(),
+    });
+    c.messages.push(batch);
+    c.messages.push(Message::text(Role::Tool, "result"));
+}
+
+fn turn(calls: &[(&str, &str)]) -> Conversation {
+    let mut c = Conversation::default();
+    c.messages.push(Message::text(Role::User, "go"));
+    for (id, arguments) in calls {
+        push_batch(&mut c, id, arguments);
+    }
+    c
+}
+
+#[test]
+fn trailing_repeats_is_zero_outside_a_tool_loop() {
+    let mut c = turn(&[]);
+    assert_eq!(c.trailing_tool_repeats(), 0);
+    c.messages.push(Message::text(Role::User, "new request"));
+    assert_eq!(c.trailing_tool_repeats(), 0);
+}
+
+#[test]
+fn trailing_repeats_is_zero_without_a_user_turn() {
+    let mut c = Conversation::default();
+    c.messages.push(Message::text(Role::Tool, "orphan result"));
+    assert_eq!(c.trailing_tool_repeats(), 0);
+}
+
+#[test]
+fn trailing_repeats_counts_identical_batches_at_the_end() {
+    assert_eq!(turn(&[("rt_1", "{}")]).trailing_tool_repeats(), 1);
+    assert_eq!(turn(&[("rt_1", "{}"), ("rt_2", "{}")]).trailing_tool_repeats(), 2);
+    let three = turn(&[("rt_1", "{}"), ("rt_2", "{}"), ("rt_3", "{}")]);
+    assert_eq!(three.trailing_tool_repeats(), 3);
+}
+
+#[test]
+fn trailing_repeats_restarts_at_the_first_different_batch() {
+    let mut c = turn(&[("rt_1", r#"{"path":"a"}"#), ("rt_2", r#"{"path":"a"}"#)]);
+    push_batch(&mut c, "rt_3", r#"{"path":"b"}"#);
+    assert_eq!(c.trailing_tool_repeats(), 1);
+}
+
+#[test]
+fn trailing_repeats_ignores_ids_and_json_spacing() {
+    let c = turn(&[("rt_1", r#"{"path": "a"}"#), ("rt_2", r#"{"path":"a"}"#)]);
+    assert_eq!(c.trailing_tool_repeats(), 2);
+}
+
+#[test]
+fn trailing_repeats_stops_at_a_text_only_assistant_reply() {
+    let mut c = turn(&[("rt_1", "{}")]);
+    c.messages.push(Message::text(Role::Assistant, "still working"));
+    push_batch(&mut c, "rt_2", "{}");
+    assert_eq!(c.trailing_tool_repeats(), 1);
+}
