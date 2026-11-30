@@ -27,6 +27,7 @@ impl Tier {
     pub const ALL: [Tier; 3] = [Tier::Local, Tier::Remote, Tier::Cloud];
 
     /// Returns the lowercase configuration spelling.
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Tier::Local => "local",
@@ -36,6 +37,7 @@ impl Tier {
     }
 
     /// Parses a tier name case-insensitively, ignoring surrounding whitespace.
+    #[must_use]
     pub fn parse(s: &str) -> Option<Tier> {
         match s.trim().to_ascii_lowercase().as_str() {
             "local" => Some(Tier::Local),
@@ -56,7 +58,6 @@ impl std::fmt::Display for Tier {
 /// learns the scorer's weights from.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DecisionRecord {
-    /// Unix seconds.
     /// Unix timestamp in seconds.
     pub ts: u64,
     /// Model id the client asked for (`auto`, `profile/rust`, ...).

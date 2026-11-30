@@ -1,4 +1,6 @@
 #![allow(clippy::expect_used)]
+//! Tests for the shared `Tier` and `DecisionRecord` types.
+
 use router_shared::scorer::Measures;
 use router_shared::{DecisionRecord, Tier};
 

@@ -18,6 +18,7 @@ use thiserror::Error;
 
 /// Errors raised while parsing or validating scorer weights.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ScorerError {
     /// The weights document is invalid TOML.
     #[error("invalid weights TOML: {0}")]
@@ -69,6 +70,7 @@ pub struct Measures {
 
 impl Measures {
     /// Measures the request text using the scorer's feature definitions.
+    #[must_use]
     pub fn of(text: &str) -> Measures {
         Measures {
             chars: text.chars().count(),
@@ -214,6 +216,7 @@ pub struct TierWeights {
 
 impl TierWeights {
     /// The feature weights in `FEATURES` order (without the bias).
+    #[must_use]
     pub fn values(&self) -> [f64; N_FEATURES] {
         [
             self.cloud_keyword,
@@ -227,6 +230,7 @@ impl TierWeights {
     }
 
     /// Builds tier weights from the bias and feature-order values.
+    #[must_use]
     pub fn from_values(bias: f64, v: [f64; N_FEATURES]) -> Self {
         TierWeights {
             bias,
@@ -275,6 +279,7 @@ impl Default for Weights {
 
 impl Weights {
     /// Returns the weights for a tier.
+    #[must_use]
     pub fn tier(&self, t: Tier) -> &TierWeights {
         match t {
             Tier::Local => &self.local,
@@ -303,10 +308,15 @@ impl Weights {
         Ok(w)
     }
 
-    // Every field is a number, a string or a list of strings, which TOML always encodes, so
-    // serialization cannot fail and the signature stays infallible.
-    #[allow(clippy::expect_used)]
     /// Serializes weights as a readable TOML document.
+    ///
+    /// # Panics
+    ///
+    /// Never: every field is a number, a string or a list of strings, which TOML
+    /// always encodes.
+    // Serialization cannot fail (see above), so the signature stays infallible.
+    #[allow(clippy::expect_used)]
+    #[must_use]
     pub fn to_toml_string(&self) -> String {
         let body = toml::to_string_pretty(self).expect("weights are always TOML-serializable");
         format!(
@@ -406,11 +416,13 @@ impl Scorer {
     }
 
     /// Returns the weights used by this scorer.
+    #[must_use]
     pub fn weights(&self) -> &Weights {
         &self.weights
     }
 
     /// Extracts binary features from the last message and conversation size.
+    #[must_use]
     pub fn features(&self, text: &str, stats: &Measures, context_tokens: usize) -> Features {
         let t = &self.weights.thresholds;
         let find = |re: &Option<Regex>| {
@@ -437,6 +449,7 @@ impl Scorer {
     }
 
     /// Scores in `Tier::ALL` order.
+    #[must_use]
     pub fn scores(&self, f: &Features) -> [f64; 3] {
         Tier::ALL.map(|t| {
             let w = self.weights.tier(t);
@@ -444,7 +457,7 @@ impl Scorer {
                 + w.values()
                     .iter()
                     .zip(&f.values)
-                    .map(|(w, x)| w * x)
+                    .map(|(weight, x)| weight * x)
                     .sum::<f64>()
         })
     }
@@ -452,11 +465,13 @@ impl Scorer {
     /// Returns the minimum tier for a request using measured message text.
     ///
     /// `context_tokens` is the size of the whole conversation.
+    #[must_use]
     pub fn decide(&self, text: &str, context_tokens: usize) -> Decision {
         self.decide_with(text, &Measures::of(text), context_tokens)
     }
 
     /// Returns a decision using previously measured request statistics.
+    #[must_use]
     pub fn decide_with(&self, text: &str, stats: &Measures, context_tokens: usize) -> Decision {
         let f = self.features(text, stats, context_tokens);
         let tier = self.pick(&f);
@@ -467,6 +482,7 @@ impl Scorer {
     }
 
     /// Returns the highest-scoring tier, breaking ties toward the cheaper tier.
+    #[must_use]
     pub fn pick(&self, f: &Features) -> Tier {
         let s = self.scores(f);
         let mut best = 0;

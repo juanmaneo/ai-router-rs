@@ -1,4 +1,6 @@
 #![allow(clippy::expect_used)]
+//! Tests for `router_shared::scorer` through its public API.
+
 use regex::Regex;
 use router_shared::Tier;
 use router_shared::scorer::*;
@@ -56,16 +58,19 @@ fn built_in_weights_reproduce_the_original_rules() {
 #[test]
 fn the_reason_names_the_features_that_fired() {
     let s = Scorer::default();
-    let d = s.decide("why does this deadlock under load?", 100);
-    assert_eq!(d.tier, Tier::Cloud);
-    assert_eq!(d.reason, "scorer: cloud (cloud_keyword `deadlock` +10.0)");
-    let d = s.decide("rename this variable", 100);
-    assert_eq!(d.reason, "scorer: local (bias +1.5)");
-    let long = format!("refactor this module\n{}", "fn a() {}\n".repeat(200));
-    let d = s.decide(&long, 100);
-    assert_eq!(d.tier, Tier::Remote);
+    let cloud = s.decide("why does this deadlock under load?", 100);
+    assert_eq!(cloud.tier, Tier::Cloud);
     assert_eq!(
-        d.reason,
+        cloud.reason,
+        "scorer: cloud (cloud_keyword `deadlock` +10.0)"
+    );
+    let local = s.decide("rename this variable", 100);
+    assert_eq!(local.reason, "scorer: local (bias +1.5)");
+    let long = format!("refactor this module\n{}", "fn a() {}\n".repeat(200));
+    let remote = s.decide(&long, 100);
+    assert_eq!(remote.tier, Tier::Remote);
+    assert_eq!(
+        remote.reason,
         "scorer: remote (remote_keyword `refactor` +1.0, substantial_request +1.0)"
     );
 }
@@ -82,9 +87,9 @@ fn files_and_code_size_are_inert_until_weighted() {
 
     let mut w = Weights::default();
     w.remote.big_code = 2.0;
-    let s = Scorer::new(w).expect("test setup failed");
-    assert_eq!(s.decide_with("hi", &big, 0).tier, Tier::Remote);
-    assert_eq!(s.decide("hi", 0).tier, Tier::Local);
+    let weighted = Scorer::new(w).expect("weights with a big_code weight should be valid");
+    assert_eq!(weighted.decide_with("hi", &big, 0).tier, Tier::Remote);
+    assert_eq!(weighted.decide("hi", 0).tier, Tier::Local);
 }
 
 #[test]
