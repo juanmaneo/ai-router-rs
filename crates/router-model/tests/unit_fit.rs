@@ -64,6 +64,31 @@ fn the_fit_learns_a_missing_signal() {
 }
 
 #[test]
+fn the_fit_learns_cloud_labeled_examples() {
+    let example = ex("ordinary request".to_owned(), Tier::Cloud, 0);
+    let examples = [&example];
+    let start = Scorer::default();
+
+    let (weights, report) = fit(&start, &examples, &FitOptions::default())
+        .expect("a cloud-labelled example should fit successfully");
+    let fitted = Scorer::new(weights.clone()).expect("fitted weights should be valid");
+
+    assert!(
+        report.loss_after < report.loss_before,
+        "loss should decrease: {report:?}"
+    );
+    assert!(
+        weights.cloud.bias > start.weights().cloud.bias,
+        "cloud training should increase the cloud bias: {weights:?}"
+    );
+    assert_eq!(
+        fitted.decide(&example.text, example.context_tokens()).tier,
+        Tier::Cloud,
+        "the trained scorer should route the cloud-labelled example to cloud"
+    );
+}
+
+#[test]
 fn the_prior_bounds_the_drift() {
     let data = many_files_need_remote();
     let refs: Vec<&Example> = data.iter().collect();

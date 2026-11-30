@@ -87,10 +87,6 @@ fn run_in(
     (result, String::from_utf8(out).expect("test setup failed"))
 }
 
-fn failure(message: &str) -> Error {
-    Error::Failure(message.to_string())
-}
-
 // ---- plan ------------------------------------------------------------------------------
 
 #[test]
@@ -164,7 +160,10 @@ fn preflight_explains_how_to_install_cargo_llvm_cov() {
             .contains("could not check cargo-llvm-cov installation")
     );
     assert_eq!(cannot_spawn.captured.len(), 1, "stops after a spawn error");
-    assert_eq!(preflight(&mut exits_nonzero), Err(failure(MISSING_TOOL)));
+    let missing_tool = preflight(&mut exits_nonzero)
+        .expect_err("missing cargo-llvm-cov should be reported as a typed error");
+    assert_eq!(missing_tool, Error::MissingCoverageTool);
+    assert_eq!(missing_tool.to_string(), MISSING_TOOL);
     assert_eq!(
         exits_nonzero.captured.len(),
         1,
@@ -181,7 +180,10 @@ fn preflight_explains_how_to_install_llvm_tools() {
             true,
             "cargo-x86_64\nclippy-x86_64\nrustfmt-x86_64",
         )));
-    assert_eq!(preflight(&mut fake), Err(failure(MISSING_COMPONENT)));
+    let missing_component =
+        preflight(&mut fake).expect_err("missing llvm-tools should be reported as a typed error");
+    assert_eq!(missing_component, Error::MissingLlvmTools);
+    assert_eq!(missing_component.to_string(), MISSING_COMPONENT);
     assert!(MISSING_COMPONENT.contains("rustup component add llvm-tools-preview"));
 }
 
@@ -254,8 +256,11 @@ fn parse_export_rejects_unusable_input() {
         error.starts_with("cannot parse target/llvm-cov/export.json: "),
         "{error}"
     );
+    let empty =
+        parse_export(r#"{"data": []}"#).expect_err("an export without coverage data should fail");
+    assert_eq!(empty, Error::EmptyCoverageExport);
     assert_eq!(
-        error_message(parse_export(r#"{"data": []}"#)),
+        empty.to_string(),
         "target/llvm-cov/export.json contains no coverage data"
     );
 }
@@ -547,9 +552,16 @@ fn run_fails_naming_each_file_and_listing_its_uncovered_regions() {
 
     assert_eq!(
         result,
-        Err(failure(
-            "coverage is not 100%: 1 file(s) below it, 0 source file(s) missing from the report"
-        ))
+        Err(Error::CoverageIncomplete {
+            below_files: 1,
+            missing_sources: 0,
+        })
+    );
+    assert_eq!(
+        result
+            .expect_err("an incomplete coverage verdict should fail")
+            .to_string(),
+        "coverage is not 100%: 1 file(s) below it, 0 source file(s) missing from the report"
     );
     assert!(out.contains("below 100%: crates/a/src/b.rs"), "{out}");
     assert!(out.contains("regions   1 missed of 2 (50.00%)"), "{out}");
@@ -571,9 +583,16 @@ fn run_fails_for_a_source_file_that_is_absent_from_the_report() {
 
     assert_eq!(
         result,
-        Err(failure(
-            "coverage is not 100%: 0 file(s) below it, 1 source file(s) missing from the report"
-        ))
+        Err(Error::CoverageIncomplete {
+            below_files: 0,
+            missing_sources: 1,
+        })
+    );
+    assert_eq!(
+        result
+            .expect_err("a missing source file should fail the coverage verdict")
+            .to_string(),
+        "coverage is not 100%: 0 file(s) below it, 1 source file(s) missing from the report"
     );
     assert!(out.contains("not in the coverage report"), "{out}");
     assert!(out.contains("  crates/a/src/b.rs"), "{out}");
@@ -610,7 +629,12 @@ fn run_stops_before_the_gate_when_a_command_fails() {
 
     let (result, _) = run_in(&workspace, &options(), &mut fake);
 
-    assert_eq!(result, Err(failure(&format!("`{RUN_TESTS}` failed"))));
+    assert_eq!(
+        result,
+        Err(Error::CommandFailed {
+            command: RUN_TESTS.into(),
+        })
+    );
     assert_eq!(fake.ran, [WIPE, RUN_TESTS]);
 }
 
@@ -621,7 +645,13 @@ fn run_does_not_start_without_the_tools() {
 
     let (result, out) = run_in(&workspace, &options(), &mut fake);
 
-    assert_eq!(result, Err(failure(MISSING_TOOL)));
+    assert_eq!(result, Err(Error::MissingCoverageTool));
+    assert_eq!(
+        result
+            .expect_err("missing cargo-llvm-cov should fail the coverage run")
+            .to_string(),
+        MISSING_TOOL
+    );
     assert!(fake.ran.is_empty());
     assert_eq!(out, "");
 }
@@ -708,6 +738,28 @@ fn a_failing_check_names_the_cause_for_each_problem() {
         "{lines:?}"
     );
     assert!(lines.contains(&"  src/gone.rs".to_owned()), "{lines:?}");
+}
+
+#[test]
+fn verdict_summary_reports_incomplete_and_missing_file_counts() {
+    let verdict = verify(
+        vec![FileCoverage {
+            path: "src/a.rs".into(),
+            lines: Metric {
+                count: 1,
+                covered: 0,
+            },
+            regions: Metric::default(),
+            functions: Metric::default(),
+            missed: vec![],
+        }],
+        vec!["src/gone.rs".into()],
+    );
+
+    assert_eq!(
+        verdict.summary(),
+        "coverage is not 100%: 1 file(s) below it, 1 source file(s) missing from the report"
+    );
 }
 
 // ---- errors while reading sources and printing ------------------------------------------

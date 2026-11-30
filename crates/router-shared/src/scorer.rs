@@ -16,21 +16,29 @@ use std::collections::HashSet;
 use std::sync::LazyLock;
 use thiserror::Error;
 
+/// Errors raised while parsing or validating scorer weights.
 #[derive(Debug, Error)]
 pub enum ScorerError {
+    /// The weights document is invalid TOML.
     #[error("invalid weights TOML: {0}")]
     Parse(#[from] toml::de::Error),
+    /// A tier contains a non-finite weight.
     #[error("[{0}] has a weight that is not a finite number")]
     NonFiniteWeight(Tier),
+    /// A keyword pattern list contains an empty entry.
     #[error("keywords.{0} has an empty entry")]
     EmptyKeyword(&'static str),
+    /// A keyword pattern is not a valid regular expression.
     #[error("keywords.{what}: {source}")]
     InvalidKeyword {
+        /// Keyword feature whose pattern failed.
         what: &'static str,
+        /// Regex parser failure.
         source: regex::Error,
     },
 }
 
+/// Number of binary request features scored by the model.
 pub const N_FEATURES: usize = 7;
 
 /// Feature names, in vector order. The same order is used by `TierWeights`,
@@ -51,12 +59,16 @@ pub const FEATURES: [&str; N_FEATURES] = [
 /// decision, because the log keeps only the first 4000 characters of the text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Measures {
+    /// Unicode scalar values in the last user message.
     pub chars: usize,
+    /// Distinct source or configuration paths in the message.
     pub files: usize,
+    /// Lines inside fenced code blocks.
     pub code_lines: usize,
 }
 
 impl Measures {
+    /// Measures the request text using the scorer's feature definitions.
     pub fn of(text: &str) -> Measures {
         Measures {
             chars: text.chars().count(),
@@ -132,7 +144,9 @@ impl Default for Thresholds {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Keywords {
+    /// Regex fragments that activate the cloud feature.
     pub cloud: Vec<String>,
+    /// Regex fragments that activate the remote feature.
     pub remote: Vec<String>,
 }
 
@@ -180,13 +194,21 @@ impl Default for Keywords {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TierWeights {
+    /// Constant score added regardless of request features.
     pub bias: f64,
+    /// Weight for the cloud keyword feature.
     pub cloud_keyword: f64,
+    /// Weight for the remote keyword feature.
     pub remote_keyword: f64,
+    /// Weight for a conversation above the context threshold.
     pub big_context: f64,
+    /// Weight for a message above the long-request threshold.
     pub long_request: f64,
+    /// Weight for a message above the substantial-request threshold.
     pub substantial_request: f64,
+    /// Weight for a message with enough distinct files.
     pub many_files: f64,
+    /// Weight for a message with enough fenced code lines.
     pub big_code: f64,
 }
 
@@ -204,6 +226,7 @@ impl TierWeights {
         ]
     }
 
+    /// Builds tier weights from the bias and feature-order values.
     pub fn from_values(bias: f64, v: [f64; N_FEATURES]) -> Self {
         TierWeights {
             bias,
@@ -222,10 +245,15 @@ impl TierWeights {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Weights {
+    /// Thresholds that activate numeric features.
     pub thresholds: Thresholds,
+    /// Regex patterns that activate keyword features.
     pub keywords: Keywords,
+    /// Weights for local decisions.
     pub local: TierWeights,
+    /// Weights for remote decisions.
     pub remote: TierWeights,
+    /// Weights for cloud decisions.
     pub cloud: TierWeights,
 }
 
@@ -246,6 +274,7 @@ impl Default for Weights {
 }
 
 impl Weights {
+    /// Returns the weights for a tier.
     pub fn tier(&self, t: Tier) -> &TierWeights {
         match t {
             Tier::Local => &self.local,
@@ -254,6 +283,7 @@ impl Weights {
         }
     }
 
+    /// Returns mutable weights for a tier.
     pub fn tier_mut(&mut self, t: Tier) -> &mut TierWeights {
         match t {
             Tier::Local => &mut self.local,
@@ -262,6 +292,11 @@ impl Weights {
         }
     }
 
+    /// Parses and validates a TOML weights document.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid TOML, non-finite weights, or empty keyword entries.
     pub fn from_toml_str(text: &str) -> Result<Weights, ScorerError> {
         let w: Weights = toml::from_str(text)?;
         w.validate()?;
@@ -271,6 +306,7 @@ impl Weights {
     // Every field is a number, a string or a list of strings, which TOML always encodes, so
     // serialization cannot fail and the signature stays infallible.
     #[allow(clippy::expect_used)]
+    /// Serializes weights as a readable TOML document.
     pub fn to_toml_string(&self) -> String {
         let body = toml::to_string_pretty(self).expect("weights are always TOML-serializable");
         format!(
@@ -302,9 +338,12 @@ impl Weights {
 
 // ------------------------------------------------------------------- scorer
 
+/// A selected tier and the explanation for that decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Decision {
+    /// Minimum tier selected by the scorer.
     pub tier: Tier,
+    /// Human-readable score explanation.
     pub reason: String,
 }
 
@@ -312,11 +351,15 @@ pub struct Decision {
 /// keyword features (for the reason text).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Features {
+    /// Binary feature values in [`FEATURES`] order.
     pub values: [f64; N_FEATURES],
+    /// Matched cloud keyword, if the feature is active.
     pub cloud_match: Option<String>,
+    /// Matched remote keyword, if the feature is active.
     pub remote_match: Option<String>,
 }
 
+/// Validated weights and compiled keyword patterns for request scoring.
 #[derive(Debug, Clone)]
 pub struct Scorer {
     weights: Weights,
@@ -339,6 +382,11 @@ fn compile(patterns: &[String], what: &'static str) -> Result<Option<Regex>, Sco
 }
 
 impl Scorer {
+    /// Validates weights and compiles their keyword patterns.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for non-finite weights, empty keyword entries, or invalid patterns.
     pub fn new(weights: Weights) -> Result<Scorer, ScorerError> {
         weights.validate()?;
         Ok(Scorer {
@@ -348,14 +396,21 @@ impl Scorer {
         })
     }
 
+    /// Parses TOML and constructs a scorer from the validated weights.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid TOML, weights, or keyword patterns.
     pub fn from_toml_str(text: &str) -> Result<Scorer, ScorerError> {
         Scorer::new(Weights::from_toml_str(text)?)
     }
 
+    /// Returns the weights used by this scorer.
     pub fn weights(&self) -> &Weights {
         &self.weights
     }
 
+    /// Extracts binary features from the last message and conversation size.
     pub fn features(&self, text: &str, stats: &Measures, context_tokens: usize) -> Features {
         let t = &self.weights.thresholds;
         let find = |re: &Option<Regex>| {
@@ -394,13 +449,14 @@ impl Scorer {
         })
     }
 
-    /// Minimum tier for a request. `text` is the last user message and
-    /// `context_tokens` the size of the whole conversation.
+    /// Returns the minimum tier for a request using measured message text.
+    ///
+    /// `context_tokens` is the size of the whole conversation.
     pub fn decide(&self, text: &str, context_tokens: usize) -> Decision {
         self.decide_with(text, &Measures::of(text), context_tokens)
     }
 
-    /// Like `decide` with the measurements already known (decision-log replay).
+    /// Returns a decision using previously measured request statistics.
     pub fn decide_with(&self, text: &str, stats: &Measures, context_tokens: usize) -> Decision {
         let f = self.features(text, stats, context_tokens);
         let tier = self.pick(&f);
@@ -410,7 +466,7 @@ impl Scorer {
         }
     }
 
-    /// Highest score wins; a tie goes to the cheaper tier.
+    /// Returns the highest-scoring tier, breaking ties toward the cheaper tier.
     pub fn pick(&self, f: &Features) -> Tier {
         let s = self.scores(f);
         let mut best = 0;

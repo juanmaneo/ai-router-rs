@@ -375,3 +375,30 @@ fn other_lines_bad_data_and_errors_in_the_stream() {
     );
     assert_eq!(error(json!({"message": "m"})).kind(), "server");
 }
+
+#[tokio::test]
+async fn a_refused_gemini_connection_is_reported_as_unreachable() {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("test setup failed");
+    let backend = Gemini::new(
+        client,
+        "http://127.0.0.1:1",
+        "secret".into(),
+        NativeOpts::default(),
+        Arc::new(Artifacts::new(1)),
+    );
+    let c = conv(vec![Message::text(Role::User, "hi")]);
+    let Err(error) = backend.chat("m", &c, &Params::default()).await else {
+        panic!("a refused connection should fail the request");
+    };
+    assert_eq!(error.kind(), "unreachable");
+    let BackendError::Unreachable(message) = &error else {
+        panic!("a refused connection should be unreachable: {error:?}");
+    };
+    assert!(
+        message.starts_with("http://127.0.0.1:1 m: "),
+        "the failure should name the endpoint and model: {message}"
+    );
+}

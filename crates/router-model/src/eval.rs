@@ -7,9 +7,14 @@ use router_shared::scorer::Scorer;
 use std::fmt;
 
 fn idx(t: Tier) -> usize {
-    t as usize
+    match t {
+        Tier::Local => 0,
+        Tier::Remote => 1,
+        Tier::Cloud => 2,
+    }
 }
 
+/// Aggregate classification results for a set of labelled examples.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Metrics {
     /// `confusion[label][predicted]`, in `Tier::ALL` order.
@@ -17,6 +22,7 @@ pub struct Metrics {
 }
 
 impl Metrics {
+    /// Evaluates predictions and builds a label-by-prediction confusion matrix.
     pub fn of(scorer: &Scorer, examples: &[&Example]) -> Metrics {
         let mut m = Metrics::default();
         for e in examples {
@@ -28,14 +34,21 @@ impl Metrics {
         m
     }
 
+    /// Returns the number of evaluated examples.
     pub fn total(&self) -> usize {
         self.confusion.iter().flatten().sum()
     }
 
     fn ratio(n: usize, d: usize) -> f64 {
-        if d == 0 { 0.0 } else { n as f64 / d as f64 }
+        if d == 0 {
+            0.0
+        } else {
+            // Metrics intentionally use floating-point ratios; counts above 2^53 are approximate.
+            n as f64 / d as f64
+        }
     }
 
+    /// Returns the fraction of examples assigned the expected tier.
     pub fn accuracy(&self) -> f64 {
         Self::ratio((0..3).map(|i| self.confusion[i][i]).sum(), self.total())
     }
@@ -58,6 +71,7 @@ impl Metrics {
         Self::ratio(n, self.total())
     }
 
+    /// Returns the fraction of predictions for `t` whose label was `t`.
     pub fn precision(&self, t: Tier) -> f64 {
         let i = idx(t);
         Self::ratio(
@@ -66,6 +80,7 @@ impl Metrics {
         )
     }
 
+    /// Returns the fraction of examples labelled `t` that were predicted as `t`.
     pub fn recall(&self, t: Tier) -> f64 {
         let i = idx(t);
         Self::ratio(self.confusion[i][i], self.confusion[i].iter().sum())

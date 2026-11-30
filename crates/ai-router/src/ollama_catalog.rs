@@ -7,11 +7,15 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Installed Ollama model metadata used to detect catalog changes.
 pub struct OllamaModelInfo {
+    /// Model name reported by the Ollama host.
     pub name: String,
     #[serde(default)]
+    /// Model content digest reported by the host, or empty when unavailable.
     pub digest: String,
     #[serde(default)]
+    /// Model size in bytes, or zero when the host does not report it.
     pub size: u64,
 }
 
@@ -45,12 +49,14 @@ struct CatalogFile {
     hosts: HashMap<String, HostCatalog>,
 }
 
+/// Persistent per-host Ollama model snapshots and ranked names.
 pub struct OllamaCatalog {
     path: PathBuf,
     file: Mutex<CatalogFile>,
 }
 
 impl OllamaCatalog {
+    /// Opens the catalog at its user data-directory location.
     pub fn open_default() -> Self {
         Self::open(Self::default_path())
     }
@@ -78,6 +84,7 @@ impl OllamaCatalog {
         }
     }
 
+    /// Returns the saved model order for a host, if present.
     pub fn cached_names(&self, host: &str) -> Option<Arc<[String]>> {
         crate::sync::lock(&self.file)
             .hosts

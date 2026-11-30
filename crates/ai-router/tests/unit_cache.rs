@@ -38,7 +38,8 @@ fn the_matrix_tracks_recency_exactly_and_finds_the_least_recent_way() {
                 assert_eq!(bit, last[r] > last[c], "step {step}: bit ({r}, {c})");
             }
         }
-        let i = (rng.next() % WAYS as u64) as usize;
+        let i = usize::try_from(rng.next() % u64::try_from(WAYS).expect("test setup failed"))
+            .expect("the remainder fits usize");
         matrix = touch(matrix, i);
         last[i] = Some(step);
     }
@@ -90,6 +91,19 @@ fn a_full_set_evicts_its_least_recently_used_key() {
     assert_eq!(lru.insert(k(10), 10), None);
     assert_eq!(lru.len(), 8);
     assert_eq!(lru.insert(k(11), 11), Some(k(5)));
+}
+
+#[test]
+fn high_key_bits_do_not_change_the_low_bit_set_selection_through_the_public_api() {
+    let lru = ai_router::cache::Lru::new(16);
+    for n in 0..9u128 {
+        lru.insert(ai_router::cache::Key((n << 64) | 1), n);
+    }
+    assert_eq!(
+        lru.get(ai_router::cache::Key(1)),
+        None,
+        "keys with matching low set bits must share one eviction set"
+    );
 }
 
 #[test]
@@ -255,7 +269,11 @@ fn stale_unreadable_and_surplus_rows_are_deleted_at_startup() {
     // two sets; consecutive keys alternate between them, so none of the 12 is evicted
     let c = on_disk(&env, 16, 0);
     for n in 0..12u128 {
-        c.put_at(k(n), &n.to_string(), n as u64 * 10);
+        c.put_at(
+            k(n),
+            &n.to_string(),
+            u64::try_from(n).expect("test values fit u64") * 10,
+        );
     }
     assert_eq!(c.lru.len(), 12);
     drop(c);

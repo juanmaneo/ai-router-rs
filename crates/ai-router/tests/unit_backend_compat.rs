@@ -253,6 +253,18 @@ fn errors_inside_the_stream_keep_their_meaning_and_bad_json_is_a_stream_error() 
         kind(r#"data: {"error":{"code":429,"message":"slow down"}}"#),
         "quota"
     );
+
+    let oversized_status = parse_sse_line(
+        r#"data: {"error":{"code":65936,"message":"invalid status"}}"#,
+        &mut SseState::default(),
+    )
+    .expect_err("an out-of-range status should use the documented server fallback");
+    assert!(
+        oversized_status
+            .to_string()
+            .contains("server error (HTTP 500)"),
+        "out-of-range status codes should fall back to HTTP 500"
+    );
 }
 
 #[test]

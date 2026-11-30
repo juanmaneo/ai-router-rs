@@ -16,15 +16,21 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 #[derive(Debug, thiserror::Error)]
+/// Configuration loading or validation failure.
 pub enum ConfigError {
+    /// The configuration file could not be read.
     #[error("cannot read config file {0}: {1}")]
     Read(PathBuf, std::io::Error),
+    /// The API-key file could not be read.
     #[error("cannot read API keys file {0}: {1}")]
     ApiKeysRead(PathBuf, std::io::Error),
+    /// The API-key file contains invalid TOML.
     #[error("invalid API keys file {0}: {1}")]
     ApiKeysParse(PathBuf, toml::de::Error),
+    /// The configuration text contains invalid TOML.
     #[error("invalid TOML: {0}")]
     Parse(#[from] toml::de::Error),
+    /// The parsed configuration violates a router constraint.
     #[error("config: {0}")]
     Invalid(String),
 }
@@ -35,16 +41,23 @@ fn invalid<T>(msg: impl Into<String>) -> Result<T, ConfigError> {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
+/// Router configuration deserialized from TOML and validated before use.
 pub struct Config {
     #[serde(default)]
+    /// Listener and request-authentication settings.
     pub server: ServerConfig,
     #[serde(default)]
+    /// Routing policy, timeouts, logging, and model-catalog settings.
     pub router: RouterConfig,
     #[serde(default)]
+    /// Legacy backend tiers used by existing routes.
     pub tiers: Vec<TierConfig>,
+    /// Legacy cloud fallback configuration.
     pub cloud: Option<CloudConfig>,
     #[serde(default)]
+    /// Prompt pipeline definitions selected for matching requests.
     pub profiles: Vec<ProfileConfig>,
+    /// Autocomplete model and fallback settings.
     pub completion: Option<CompletionConfig>,
     /// Prompt/response cache in front of every model call. Absent = no caching.
     pub cache: Option<CacheConfig>,
@@ -52,10 +65,13 @@ pub struct Config {
     #[serde(default)]
     pub coverage: CoverageConfig,
     #[serde(default)]
+    /// User-provided overrides for named stage prompt templates.
     pub prompts: BTreeMap<String, String>,
     #[serde(default)]
+    /// Provider definitions and their enablement and priority settings.
     pub provider: ProviderSection,
     #[serde(default)]
+    /// Global model denial and cycle-order settings.
     pub global: GlobalConfig,
 }
 
@@ -65,7 +81,9 @@ pub struct Config {
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningField {
     #[default]
+    /// Include a randomly selected citation in the client-facing reasoning field.
     Citation,
+    /// Expose the backend reasoning in the client-facing reasoning field.
     Reasoning,
     /// Hide reasoning from the client completely.
     None,
@@ -73,11 +91,15 @@ pub enum ReasoningField {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// HTTP listener and client-facing reasoning configuration.
 pub struct ServerConfig {
     #[serde(default = "d_listen")]
+    /// Socket address on which the HTTP server listens.
     pub listen: String,
+    /// Optional bearer token required to access the server.
     pub auth_token: Option<String>,
     #[serde(default)]
+    /// Selects citation, backend reasoning, or no client-facing reasoning.
     pub reasoning_field: ReasoningField,
 }
 
@@ -92,21 +114,28 @@ impl Default for ServerConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+/// Model used to estimate profile-stage timeouts.
 pub enum TimeoutEstimatorModel {
     #[default]
     #[serde(rename = "gpt-6-luna")]
+    /// Use the built-in GPT-6 Luna timeout estimator.
     Gpt6Luna,
     #[serde(rename = "claude-haiku-5-5")]
+    /// Use the Anthropic Claude Haiku timeout estimator.
     Haiku55,
     #[serde(rename = "nemotron-3.5-lightning:latest")]
+    /// Use the local Nemotron 3.5 Lightning timeout estimator.
     Nemotron35Lightning,
     #[serde(rename = "openrouter.luna")]
+    /// Use GPT-6 Luna through OpenRouter.
     OpenRouterLuna,
     #[serde(rename = "openrouter.haiku")]
+    /// Use Claude Haiku through OpenRouter.
     OpenRouterHaiku,
 }
 
 impl TimeoutEstimatorModel {
+    /// Returns the API model identifier corresponding to this estimator choice.
     pub fn model_id(self) -> &'static str {
         match self {
             Self::Gpt6Luna => "gpt-6-luna",
@@ -120,8 +149,11 @@ impl TimeoutEstimatorModel {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+/// Controls model-based estimates for profile-stage deadlines.
 pub struct TimeoutEstimatorConfig {
+    /// Whether to ask the estimator for stage timeouts.
     pub enabled: bool,
+    /// Provider model used to produce each estimate.
     pub model: TimeoutEstimatorModel,
     /// Hard deadline for the estimator call itself; it never estimates this value.
     pub timeout_seconds: u64,
@@ -145,6 +177,7 @@ impl Default for TimeoutEstimatorConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// Global routing, health, timeout, logging, and Ollama settings.
 pub struct RouterConfig {
     /// Scoring weights (TOML, see `router-model init`). The built-in weights
     /// are used while unset.
@@ -153,16 +186,22 @@ pub struct RouterConfig {
     #[serde(default = "d_log")]
     pub log_decisions: String,
     #[serde(default = "d_health_ttl")]
+    /// Seconds a backend health result remains fresh.
     pub health_ttl_seconds: u64,
     #[serde(default = "d_breaker_failures")]
+    /// Consecutive failures that open a backend circuit breaker.
     pub breaker_failures: u32,
     #[serde(default = "d_breaker_cooldown")]
+    /// Seconds an open circuit breaker waits before retrying.
     pub breaker_cooldown_seconds: u64,
     #[serde(default = "d_net_ttl")]
+    /// Seconds a network probe result remains fresh.
     pub network_probe_ttl_seconds: u64,
     #[serde(default = "d_sticky_ttl")]
+    /// Seconds a client remains pinned to its selected backend.
     pub sticky_ttl_seconds: u64,
     #[serde(default = "d_connect_timeout")]
+    /// Maximum seconds allowed to establish a backend connection.
     pub connect_timeout_seconds: u64,
     /// Time allowed until the first event of a backend stream arrives. Local
     /// models can need tens of seconds to load, hence the generous default.
@@ -179,6 +218,7 @@ pub struct RouterConfig {
     #[serde(default)]
     pub ollama_catalog_path: String,
     #[serde(default)]
+    /// Model and bounds used for estimating profile-stage timeouts.
     pub timeout_estimator: TimeoutEstimatorConfig,
 }
 
@@ -204,9 +244,13 @@ impl Default for RouterConfig {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
+/// Backend protocol used by a tier or provider.
 pub enum BackendKind {
+    /// Use the Ollama native API.
     Ollama,
+    /// Use the OpenAI API.
     Openai,
+    /// Use an OpenAI-compatible endpoint.
     OpenaiCompat,
     /// Anthropic's own Messages API: thinking, signatures, prompt caching.
     Anthropic,
@@ -217,6 +261,7 @@ pub enum BackendKind {
 }
 
 impl BackendKind {
+    /// Returns the configuration spelling for this backend.
     pub fn as_str(self) -> &'static str {
         match self {
             BackendKind::Ollama => "ollama",
@@ -234,11 +279,13 @@ impl BackendKind {
 pub enum PromptCache {
     #[default]
     #[serde(rename = "5m")]
+    /// Write Anthropic prompt-cache entries with a five-minute lifetime.
     FiveMinutes,
     /// Costs 2x on writes instead of 1.25x; for threads that pause longer than 5 minutes.
     #[serde(rename = "1h")]
     OneHour,
     #[serde(rename = "off")]
+    /// Disable Anthropic prompt caching.
     Off,
 }
 
@@ -247,8 +294,11 @@ pub enum PromptCache {
 #[serde(rename_all = "snake_case")]
 pub enum Dialect {
     #[default]
+    /// Use the generic OpenAI-compatible request and response format.
     Generic,
+    /// Use Anthropic-compatible request and response conventions.
     Anthropic,
+    /// Use Gemini-compatible request and response conventions.
     Gemini,
     /// api.openai.com: newer models reject `max_tokens` and take `max_completion_tokens`.
     Openai,
@@ -274,16 +324,21 @@ impl Dialect {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TierConfig {
+    /// Legacy tier selected by routes and autocomplete.
     pub name: Tier,
+    /// Backend protocol used for this tier.
     pub backend: BackendKind,
     /// Ollama only: base URLs, tried in order.
     #[serde(default)]
     pub hosts: Vec<String>,
     /// openai_compat only.
     pub base_url: Option<String>,
+    /// Environment variable name from which to resolve the API key.
     pub api_key_env: Option<String>,
+    /// Literal API key, taking precedence over file and environment sources.
     pub api_key: Option<String>,
     #[serde(default)]
+    /// Wire-format variant for an OpenAI-compatible backend.
     pub dialect: Dialect,
     /// Ollama models are ordered candidates: installed models are attempted in
     /// order until one starts; for openai_compat the first entry is used.
@@ -291,6 +346,7 @@ pub struct TierConfig {
     pub models: Vec<String>,
     /// Context window used by the "prompt does not fit" hard rule.
     pub num_ctx: Option<u32>,
+    /// Ollama model residency duration after a request.
     pub keep_alive: Option<String>,
     /// Overrides runtime tool-capability detection (`/api/show`).
     pub supports_tools: Option<bool>,
@@ -321,6 +377,7 @@ pub struct TierConfig {
 pub struct CloudConfig {
     /// Optional OpenAI-compatible hop after the primary legacy cloud tier.
     pub openai_fallback: Option<OpenaiFallback>,
+    /// Optional secondary cloud provider after the primary tier and optional OpenAI fallback.
     pub quota_fallback: Option<QuotaFallback>,
 }
 
@@ -328,15 +385,22 @@ pub struct CloudConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OpenaiFallback {
+    /// HTTP(S) base URL of the OpenAI-compatible fallback.
     pub base_url: String,
+    /// Environment variable name from which to resolve the API key.
     pub api_key_env: Option<String>,
+    /// Literal API key, taking precedence over file and environment sources.
     pub api_key: Option<String>,
+    /// Ordered model identifiers available on this fallback.
     pub models: Vec<String>,
     /// Model IDs from this fallback that accept images.
     #[serde(default)]
     pub image_models: Vec<String>,
+    /// Context-window size used by prompt-fit routing.
     pub num_ctx: Option<u32>,
+    /// Optional provider effort level sent with requests.
     pub effort: Option<String>,
+    /// Default output-token limit when a request sets none.
     pub max_tokens: Option<u32>,
 }
 
@@ -344,51 +408,72 @@ pub struct OpenaiFallback {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuotaFallback {
+    /// Backend protocol used by this secondary cloud provider.
     pub backend: BackendKind,
+    /// HTTP(S) base URL of the secondary provider.
     pub base_url: String,
+    /// Environment variable name from which to resolve the API key.
     pub api_key_env: Option<String>,
+    /// Literal API key, taking precedence over file and environment sources.
     pub api_key: Option<String>,
     #[serde(default = "d_gemini_dialect")]
+    /// Wire-format variant used by this provider.
     pub dialect: Dialect,
+    /// Ordered model identifiers available on this provider.
     pub models: Vec<String>,
     /// Model IDs from this fallback that accept images.
     #[serde(default)]
     pub image_models: Vec<String>,
+    /// Context-window size used by prompt-fit routing.
     pub num_ctx: Option<u32>,
     #[serde(default = "d_quota_cooldown")]
+    /// Seconds to wait before retrying this provider after a quota response.
     pub quota_cooldown_seconds: u64,
     /// Optional router-side budget, counted from response `usage`. In-memory:
     /// it restarts with the process.
     pub anthropic_tokens_per_month: Option<u64>,
     /// As on a tier.
     pub effort: Option<String>,
+    /// Optional Gemini thinking level sent with requests.
     pub thinking_level: Option<String>,
     #[serde(default)]
+    /// Anthropic prompt-cache lifetime for requests to this provider.
     pub prompt_cache: PromptCache,
+    /// Default output-token limit when a request sets none.
     pub max_tokens: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "lowercase")]
+/// Request category used to select a matching profile.
 pub enum Task {
+    /// Implementation or code-generation request.
     Codegen,
+    /// Documentation-writing request.
     Docs,
+    /// Request to increase test coverage.
     Coverage,
+    /// General conversational request.
     Chat,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+/// Source text supplied to a profile stage.
 pub enum InputMode {
     #[default]
     #[serde(rename = "request")]
+    /// Use the original user request as stage input.
     Request,
     #[serde(rename = "previous")]
+    /// Use the preceding stage output as stage input.
     Previous,
     #[serde(rename = "request+previous")]
+    /// Use both the original request and preceding stage output.
     RequestAndPrevious,
 }
 
 impl InputMode {
+    /// Reports whether this mode includes a preceding stage output.
     pub fn uses_previous(self) -> bool {
         !matches!(self, InputMode::Request)
     }
@@ -396,14 +481,18 @@ impl InputMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
+/// Provider family selectable by a profile stage.
 pub enum ProfileProvider {
+    /// Use the OpenAI profile provider.
     Openai,
+    /// Use the Anthropic profile provider.
     Anthropic,
     /// Mistral's native API, with `MISTRAL_API_KEY`.
     Mistral,
 }
 
 impl ProfileProvider {
+    /// Returns the provider name used in configuration and lookups.
     pub fn as_str(self) -> &'static str {
         match self {
             ProfileProvider::Openai => "openai",
@@ -420,16 +509,22 @@ impl ProfileProvider {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderDefinition {
+    /// Unique provider name used to reference this definition.
     pub name: String,
     #[serde(default = "d_true")]
+    /// Whether automatic routing may select this provider.
     pub enabled: bool,
     #[serde(default = "d_provider_priority")]
+    /// Relative provider preference; lower values are selected first.
     pub priority: u32,
+    /// Backend protocol implemented by this provider.
     pub backend: BackendKind,
     /// Required for `openai_compat` definitions other than `openrouter`, whose
     /// endpoint defaults to the OpenRouter API.
     pub base_url: Option<String>,
+    /// Environment variable name from which to resolve the API key.
     pub api_key_env: Option<String>,
+    /// Literal API key, taking precedence over file and environment sources.
     pub api_key: Option<String>,
     /// Ollama base URLs, tried in order.
     #[serde(default)]
@@ -443,10 +538,13 @@ pub struct ProviderDefinition {
     /// Provider model IDs that accept images.
     #[serde(default)]
     pub image_models: Vec<String>,
+    /// Context-window size used by prompt-fit routing.
     pub num_ctx: Option<u32>,
     /// Ollama only: how long a loaded model stays in memory after a request (for example `30m`, or `-1` to keep it loaded).
     pub keep_alive: Option<String>,
+    /// Optional provider effort level sent with requests.
     pub effort: Option<String>,
+    /// Default output-token limit when a request sets none.
     pub max_tokens: Option<u32>,
     /// Ollama only: how long to wait for the first answer before skipping this
     /// model, capped by `router.first_event_timeout_seconds`.
@@ -470,6 +568,7 @@ impl ProviderDefinition {
         }
     }
 
+    /// Environment variable name from which to resolve the API key.
     pub fn api_key_env(&self) -> Option<&str> {
         self.api_key_env.as_deref().or_else(|| match self.backend {
             BackendKind::Openai => Some("OPENAI_API_KEY"),
@@ -497,8 +596,10 @@ impl ProviderDefinition {
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
+/// Global model restrictions and cycle-mode ordering.
 pub struct GlobalConfig {
     #[serde(default)]
+    /// Model identifiers excluded from routing across all providers.
     pub deny_models: Vec<String>,
     /// Ordered model candidates for cycle mode. Each request starts at the next unique model;
     /// repeated selectors weight how often a model starts. Bare model IDs remain OpenRouter
@@ -513,6 +614,7 @@ pub struct GlobalConfig {
 #[serde(deny_unknown_fields)]
 pub struct ProviderSection {
     #[serde(default)]
+    /// Provider entries that declare endpoints, models, enablement, and priority.
     pub definition: Vec<ProviderDefinition>,
 }
 
@@ -532,38 +634,53 @@ const MISTRAL_BASE_URL: &str = "https://api.mistral.ai/v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
+/// Output checks applied to a profile stage.
 pub enum Guard {
+    /// Reject output with large size changes or newly unbalanced brackets.
     CodePreserving,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// Settings for one ordered stage in a profile pipeline.
 pub struct StageConfig {
+    /// Unique stage name within its profile.
     pub name: String,
     /// Legacy routing tier. New configurations should select a provider directly.
     pub tier: Option<Tier>,
+    /// Model identifier or provider-local alias requested for this stage.
     pub model: String,
     #[serde(default = "d_prompt")]
+    /// Named prompt template applied before the stage call.
     pub prompt: String,
     #[serde(default)]
+    /// Selects whether the stage receives the request, prior output, or both.
     pub input: InputMode,
     /// Forward request tools to this stage; disable for text-only profiles such as planning.
     #[serde(default = "d_stage_tools")]
     pub tools: bool,
     /// Anthropic effort override for this stage (`low`, `medium`, `high`, `xhigh`, `max`).
     pub effort: Option<String>,
+    /// Optional sampling temperature sent to the backend.
     pub temperature: Option<f32>,
+    /// Optional context-window override for this stage.
     pub num_ctx: Option<u32>,
+    /// Optional Ollama model residency duration after this stage.
     pub keep_alive: Option<String>,
     #[serde(default = "d_stage_timeout")]
+    /// Maximum seconds allowed for this stage call.
     pub timeout_seconds: u64,
+    /// Cloud provider family used by this stage.
     pub provider: Option<ProfileProvider>,
+    /// Optional output validation applied before accepting this stage result.
     pub guard: Option<Guard>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
+/// Request-matching profile and its ordered stages.
 pub struct ProfileConfig {
+    /// Profile name used for explicit selection and diagnostics.
     pub name: String,
     /// Empty = any language.
     #[serde(default)]
@@ -572,19 +689,31 @@ pub struct ProfileConfig {
     #[serde(default)]
     pub tasks: Vec<Task>,
     #[serde(default)]
+    /// Ordered model stages run for requests matched to this profile.
     pub stages: Vec<StageConfig>,
     /// Inline settings for a profile with exactly one stage.
     pub tier: Option<Tier>,
+    /// Model identifier for a single inline stage.
     pub model: Option<String>,
+    /// Prompt template for a single inline stage.
     pub prompt: Option<String>,
+    /// Input source for a single inline stage.
     pub input: Option<InputMode>,
+    /// Whether a single inline stage receives request tools.
     pub tools: Option<bool>,
+    /// Provider effort level for a single inline stage.
     pub effort: Option<String>,
+    /// Sampling temperature for a single inline stage.
     pub temperature: Option<f32>,
+    /// Context-window override for a single inline stage.
     pub num_ctx: Option<u32>,
+    /// Ollama model residency duration for a single inline stage.
     pub keep_alive: Option<String>,
+    /// Maximum seconds for a single inline stage.
     pub timeout_seconds: Option<u64>,
+    /// Cloud provider family for a single inline stage.
     pub provider: Option<ProfileProvider>,
+    /// Output validation for a single inline stage.
     pub guard: Option<Guard>,
 }
 
@@ -607,16 +736,23 @@ impl ProfileConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// Autocomplete model, latency, and fallback settings.
 pub struct CompletionConfig {
+    /// Configured backend tier used for autocomplete.
     pub tier: Tier,
+    /// Model identifier used to generate completions.
     pub model: String,
     #[serde(default = "d_minus_one")]
+    /// Ollama model residency duration after autocomplete.
     pub keep_alive: String,
     #[serde(default = "d_completion_tokens")]
+    /// Maximum number of completion output tokens.
     pub max_tokens: u32,
     #[serde(default = "d_completion_temp")]
+    /// Sampling temperature used for autocomplete.
     pub temperature: f32,
     #[serde(default = "d_completion_timeout")]
+    /// Maximum seconds allowed for an autocomplete request.
     pub timeout_seconds: u64,
     /// Layers of the autocomplete model on the GPU (Ollama `num_gpu`). 0 keeps
     /// it on the CPU, so it takes no VRAM from the chat model.
@@ -640,6 +776,7 @@ pub struct CacheConfig {
     #[serde(default = "d_cache_entries")]
     pub entries: usize,
     #[serde(default = "d_cache_ttl")]
+    /// Seconds a cached model response remains valid.
     pub ttl_seconds: u64,
     /// Larger answers are not cached.
     #[serde(default = "d_cache_value_bytes")]
@@ -687,8 +824,11 @@ pub enum LadderProvider {
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
+/// One provider/model choice in the coverage escalation ladder.
 pub struct LadderRung {
+    /// Provider called for this escalation rung.
     pub provider: LadderProvider,
+    /// Model identifier called for this escalation rung.
     pub model: String,
 }
 
@@ -698,8 +838,10 @@ pub struct LadderRung {
 #[serde(deny_unknown_fields)]
 pub struct CoverageConfig {
     #[serde(default = "d_coverage_attempts")]
+    /// Incomplete coverage reports allowed before advancing one rung.
     pub attempts_per_rung: usize,
     #[serde(default = "d_coverage_ladder")]
+    /// Ordered provider/model choices used for coverage escalation.
     pub ladder: Vec<LadderRung>,
 }
 
@@ -806,6 +948,10 @@ fn d_completion_timeout() -> u64 {
 }
 
 impl Config {
+    /// Loads configuration from a TOML file and validates it before returning.
+    ///
+    /// # Errors
+    /// Returns an error if the file cannot be read, parsed, or validated.
     pub fn load(path: &Path) -> Result<Config, ConfigError> {
         let text =
             std::fs::read_to_string(path).map_err(|e| ConfigError::Read(path.to_path_buf(), e))?;
@@ -814,6 +960,9 @@ impl Config {
 
     /// The routing scorer: the weights file when `router.weights` is set,
     /// otherwise the built-in weights.
+    ///
+    /// # Errors
+    /// Returns an error if the configured weights file cannot be read or parsed.
     pub fn load_scorer(&self) -> Result<Scorer, ConfigError> {
         let Some(path) = self
             .router
@@ -834,6 +983,10 @@ impl Config {
             .map_err(|e| ConfigError::Invalid(format!("{}: {e}", path.display())))
     }
 
+    /// Parses and validates a configuration document from TOML text.
+    ///
+    /// # Errors
+    /// Returns an error if the document cannot be parsed or violates a configuration constraint.
     pub fn from_toml_str(text: &str) -> Result<Config, ConfigError> {
         let mut cfg: Config = toml::from_str(text)?;
         cfg.normalize_single_stage_profiles()?;
@@ -887,6 +1040,7 @@ impl Config {
         Ok(())
     }
 
+    /// Returns the legacy tier with this name, if configured.
     pub fn tier(&self, tier: Tier) -> Option<&TierConfig> {
         self.tiers.iter().find(|t| t.name == tier)
     }
@@ -952,10 +1106,12 @@ impl Config {
             .is_none_or(|d| self.model_allowed(&d.name, model))
     }
 
+    /// Reports whether the selected profile provider is enabled.
     pub fn profile_provider_enabled(&self, provider: ProfileProvider) -> bool {
         self.provider_enabled(provider.as_str())
     }
 
+    /// Checks a model against global denials and the profile provider allowlist.
     pub fn profile_model_allowed(&self, provider: ProfileProvider, model: &str) -> bool {
         self.model_allowed(provider.as_str(), model)
     }
@@ -965,6 +1121,7 @@ impl Config {
         self.provider("openrouter").is_some_and(|d| d.enabled)
     }
 
+    /// Returns OpenRouter priority, using the default when no definition exists.
     pub fn openrouter_priority(&self) -> u32 {
         self.provider("openrouter")
             .map_or_else(d_provider_priority, |d| d.priority)
@@ -1041,6 +1198,10 @@ impl Config {
             .or_else(|| prompts::default_template(key).map(str::to_owned))
     }
 
+    /// Checks configuration constraints that do not require network access.
+    ///
+    /// # Errors
+    /// Returns an error describing the first invalid or inconsistent setting.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.router.ollama_startup_keep_alive.trim().is_empty() {
             return invalid("router.ollama_startup_keep_alive must not be empty");
@@ -1503,6 +1664,9 @@ pub fn resolve_secret(literal: Option<&str>, env_name: Option<&str>) -> Option<S
 
 /// Read and validate the host-local API key file. The result is cached for the
 /// process lifetime; missing files are allowed so environment-only setups work.
+///
+/// # Errors
+/// Returns an error if the file exists but cannot be read or parsed.
 pub fn validate_api_keys_file() -> Result<(), ConfigError> {
     validate_api_keys_result(API_KEYS.get_or_init(load_api_keys_file))
 }
@@ -1578,6 +1742,7 @@ fn model_matches(allowed: &str, model: &str) -> bool {
     allowed == model
 }
 
+/// Resolves a key using a caller-provided environment lookup.
 #[doc(hidden)]
 pub fn resolve_secret_with(
     literal: Option<&str>,
@@ -1587,6 +1752,7 @@ pub fn resolve_secret_with(
     resolve_secret_with_sources(literal, env_name, lookup, |_| None)
 }
 
+/// Resolves a key using caller-provided environment and file lookups, in precedence order.
 #[doc(hidden)]
 pub fn resolve_secret_with_sources(
     literal: Option<&str>,
@@ -1609,6 +1775,7 @@ pub fn expand_home(path: &str) -> PathBuf {
     expand_home_in(path, std::env::var_os("HOME").map(PathBuf::from).as_deref())
 }
 
+/// Expands a leading `~/` using the supplied home directory, when available.
 #[doc(hidden)]
 pub fn expand_home_in(path: &str, home: Option<&Path>) -> PathBuf {
     match (path.strip_prefix("~/"), home) {

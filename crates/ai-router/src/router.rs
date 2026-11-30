@@ -40,21 +40,30 @@ use std::time::{Duration, Instant};
 /// A concrete backend + model the router can call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
+    /// A model served by an Ollama host.
     Ollama {
+        /// Tier assigned to the host.
         tier: Tier,
+        /// Base URL of the selected host.
         host: String,
+        /// Selected model identifier.
         model: String,
     },
     /// An OpenAI-compatible endpoint reached through provider or legacy tier config.
     Compat {
+        /// Tier assigned to the provider.
         tier: Tier,
+        /// Whether this target is a quota fallback.
         quota_fallback: bool,
+        /// Configured provider identifier.
         provider: String,
+        /// Selected model identifier.
         model: String,
     },
 }
 
 impl Target {
+    /// Returns the stable key used to track this target's circuit breaker.
     pub fn breaker_key(&self) -> Cow<'_, str> {
         match self {
             Target::Ollama { host, .. } => Cow::Owned(format!("ollama@{}", strip_scheme(host))),
@@ -62,10 +71,12 @@ impl Target {
         }
     }
 
+    /// Returns the backend identifier shown in routing results.
     pub fn backend_label(&self) -> String {
         self.breaker_key().into_owned()
     }
 
+    /// Returns the display label for this target's routing tier.
     pub fn tier_label(&self) -> &'static str {
         match self {
             Target::Compat {
@@ -76,12 +87,14 @@ impl Target {
         }
     }
 
+    /// Returns the routing tier assigned to this target.
     pub fn tier(&self) -> Tier {
         match self {
             Target::Ollama { tier, .. } | Target::Compat { tier, .. } => *tier,
         }
     }
 
+    /// Returns this target's model identifier.
     pub fn model(&self) -> &str {
         match self {
             Target::Ollama { model, .. } | Target::Compat { model, .. } => model,
@@ -139,7 +152,9 @@ fn with_http_scheme(url: &str, default_scheme: &str) -> String {
 /// The chain for one request and why it was chosen.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Decision {
+    /// Ordered candidates for the request.
     pub steps: Vec<Step>,
+    /// Explanation of the chain selection.
     pub reason: String,
     /// Minimum tier from the scorer; `None` for explicit model ids and
     /// `auto:cloud`.
@@ -153,29 +168,51 @@ pub enum Step {
     Pinned(Target),
     /// A tier; `models` overrides the tier's configured model list.
     Tier {
+        /// Tier to resolve.
         tier: Tier,
+        /// Candidate models overriding the configured list when present.
         models: Option<Vec<String>>,
     },
     /// OpenAI-compatible fallback from legacy cloud-tier configuration.
-    QuotaOpenaiFallback { model: String },
+    QuotaOpenaiFallback {
+        /// Candidate model identifier.
+        model: String,
+    },
     /// One model of the OpenRouter provider definition.
-    OpenRouter { model: String },
+    OpenRouter {
+        /// Candidate model identifier.
+        model: String,
+    },
     /// A model from another configured OpenAI-compatible provider definition.
-    Provider { name: String, model: String },
+    Provider {
+        /// Configured provider name.
+        name: String,
+        /// Candidate model identifier.
+        model: String,
+    },
     /// Secondary provider from legacy cloud-fallback configuration, unless the chain
     /// has no cloud step (explicit `gemini/...`).
-    QuotaFallback { model: String },
+    QuotaFallback {
+        /// Candidate model identifier.
+        model: String,
+    },
     /// A built-in provider model, independent of legacy cloud-tier configuration.
     ProfileProvider {
+        /// Built-in provider to use.
         provider: ProfileProvider,
+        /// Candidate model identifier.
         model: String,
     },
 }
 
+/// Network scope permitted while constructing an automatic routing chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Restrict {
+    /// Allow candidates from any configured network scope.
     None,
+    /// Limit candidates to local-network providers.
     LanOnly,
+    /// Prefer cloud candidates before lower tiers.
     CloudFirst,
 }
 
@@ -373,6 +410,7 @@ fn weighted_shuffle_steps(cfg: &Config, steps: Vec<Step>) -> Vec<Step> {
     while !remaining.is_empty() {
         let total_weight: f64 = remaining.iter().map(|(_, weight)| weight).sum();
         let mixed = knuth_m_random(&mut source, &mut splitmix_state, &mut borrow);
+        // Both values are exact because they fit within f64's 53-bit significand.
         let unit = (mixed >> 11) as f64 / ((1u64 << 53) as f64);
         let mut selected_weight = unit * total_weight;
         let selected = remaining
@@ -451,16 +489,25 @@ fn step_provider_priority(cfg: &Config, step: &Step) -> u32 {
 /// Per-call options that may override backend defaults (including profile-stage settings).
 #[derive(Debug, Clone, Default)]
 pub struct CallOpts {
+    /// Sampling and output parameters passed to the backend.
     pub params: Params,
+    /// Optional context window limit for the selected backend.
     pub num_ctx: Option<u32>,
+    /// Optional backend-specific model lifetime setting.
     pub keep_alive: Option<String>,
+    /// Optional reasoning effort requested from the model.
     pub effort: Option<String>,
+    /// Whether the call may include conversation tools.
     pub with_tools: bool,
 }
 
+/// A backend response stream after its first event has arrived.
 pub struct Started {
+    /// Backend and model that started the response.
     pub target: Target,
+    /// First event received from the backend.
     pub first: Event,
+    /// Remaining events from the backend.
     pub rest: EventStream,
     /// What was tried before this target, for the reason header.
     pub skipped: Vec<String>,
@@ -480,8 +527,10 @@ impl Started {
     }
 }
 
+/// Details collected when no candidate starts responding.
 #[derive(Debug)]
 pub struct RouteFailure {
+    /// Candidate outcomes in routing order.
     pub attempts: Vec<String>,
     /// The last real backend error, if any (decides the HTTP status).
     pub last_error: Option<BackendError>,
@@ -489,6 +538,7 @@ pub struct RouteFailure {
 }
 
 impl RouteFailure {
+    /// Formats the failure details for an API response.
     pub fn message(&self) -> String {
         if self.cycle_exhausted && !self.attempts.is_empty() {
             format!(
@@ -523,12 +573,14 @@ enum Try {
     Failed(BackendError),
 }
 
+/// Stores recently successful targets to keep related requests on one backend.
 pub struct Sticky {
     ttl: Duration,
     map: Mutex<HashMap<u64, (Instant, Target)>>,
 }
 
 impl Sticky {
+    /// Creates an empty target map with the supplied entry lifetime.
     pub fn new(ttl: Duration) -> Self {
         Sticky {
             ttl,
@@ -536,6 +588,7 @@ impl Sticky {
         }
     }
 
+    /// Returns an unexpired target associated with the request key, if any.
     pub fn get(&self, key: u64) -> Option<Target> {
         let m = lock(&self.map);
         m.get(&key)
@@ -543,6 +596,7 @@ impl Sticky {
             .map(|(_, t)| t.clone())
     }
 
+    /// Associates a target with a request key, refreshing its lifetime.
     pub fn set(&self, key: u64, t: Target) {
         let mut m = lock(&self.map);
         if m.len() > 10_000 {
@@ -553,18 +607,27 @@ impl Sticky {
     }
 }
 
+/// Shared application state for routing and serving requests.
 pub struct App {
+    /// Validated router configuration.
     pub cfg: Config,
+    /// HTTP client that bypasses environment proxies for LAN requests.
     pub lan: reqwest::Client,
+    /// HTTP client that follows environment proxy configuration.
     pub cloud: reqwest::Client,
+    /// Provider health and circuit-breaker state.
     pub health: Health,
+    /// Cached Ollama model catalog.
     pub ollama_catalog: OllamaCatalog,
+    /// Recent target assignments for request continuity.
     pub sticky: Sticky,
+    /// Routing decisions recorded for diagnostics.
     pub log: DecisionLog,
     /// Picks the minimum tier of `auto` requests.
     pub scorer: Scorer,
     /// Prompt/response cache in front of every model call (`[cache]` in the config).
     pub cache: Option<Arc<ResponseCache>>,
+    /// Shared artifact storage used while preparing requests.
     pub artifacts: Arc<Artifacts>,
     cycle_cursor: std::sync::atomic::AtomicUsize,
 }
@@ -638,7 +701,17 @@ fn quota_fallback_endpoint(fallback: &QuotaFallback) -> Endpoint<'_> {
     }
 }
 
+fn exceeds_context(estimated_tokens: usize, num_ctx: u32) -> bool {
+    // Estimates beyond u32::MAX exceed every representable context limit.
+    u32::try_from(estimated_tokens).map_or(true, |estimate| estimate > num_ctx)
+}
+
 impl App {
+    /// Initializes shared clients and runtime state from configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if client construction or scorer loading fails.
     pub fn new(cfg: Config) -> anyhow::Result<App> {
         Self::with_client_builder(cfg, |connect, read| {
             build_clients(
@@ -707,10 +780,12 @@ impl App {
         })
     }
 
+    /// Creates an Ollama client using the LAN HTTP settings.
     pub fn ollama(&self, host: &str) -> Ollama {
         Ollama::new(self.lan.clone(), host)
     }
 
+    /// Creates a llama.cpp client using the LAN HTTP settings.
     pub fn llama_cpp(&self, url: &str) -> crate::backends::llama_cpp::LlamaCpp {
         crate::backends::llama_cpp::LlamaCpp::new(self.lan.clone(), url)
     }
@@ -1466,19 +1541,11 @@ impl App {
             config.base_url.as_deref().unwrap_or(""),
         );
         let mut outcomes = Vec::new();
-        let last = models.len().saturating_sub(1);
-        let mut provider_name = Some(provider_name);
-        for (index, model) in models.iter().enumerate() {
-            let provider = if index == last {
-                provider_name.take()
-            } else {
-                provider_name.clone()
-            }
-            .unwrap_or_default();
+        for model in models {
             let target = Target::Compat {
                 tier,
                 quota_fallback: false,
-                provider,
+                provider: provider_name.clone(),
                 model: (*model).to_owned(),
             };
             let result = self.try_target(&target, conv, opts).await;
@@ -1818,7 +1885,7 @@ impl App {
                     .or(tc.and_then(|config| config.num_ctx))
                     .or_else(|| provider.and_then(|definition| definition.num_ctx));
                 if let Some(n) = num_ctx
-                    && est > n as usize
+                    && exceeds_context(est, n)
                 {
                     return Try::Skip {
                         why: format!("~{est} tokens exceed num_ctx {n}"),
@@ -1957,7 +2024,7 @@ impl App {
                     };
                 }
                 if let Some(n) = ep.num_ctx
-                    && est > n as usize
+                    && exceeds_context(est, n)
                 {
                     return Try::Skip {
                         why: format!("~{est} tokens exceed num_ctx {n}"),

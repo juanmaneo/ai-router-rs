@@ -3,6 +3,7 @@
 
 use crate::Error;
 
+/// Usage text printed by the help task.
 pub const HELP: &str = "\
 Usage: cargo xtask <task> [options]
 
@@ -20,23 +21,39 @@ coverage options:
   --lcov          Also write target/llvm-cov/lcov.info
   --text          Also write an annotated report (target/llvm-cov/coverage.txt)";
 
+/// A parsed workspace task and its options.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Task {
+    /// Print usage information.
     Help,
+    /// Run formatting, lint, and test checks.
     Ci,
+    /// Run dependency security audits.
     Security,
+    /// Run the coverage gate with the selected reports.
     Coverage(CoverageOptions),
 }
 
+/// Optional reports and run mode for the coverage task.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CoverageOptions {
+    /// Reuse existing profile data instead of running tests.
     pub report_only: bool,
+    /// Write the HTML report.
     pub html: bool,
+    /// Open the HTML report after writing it.
     pub open: bool,
+    /// Write an LCOV report.
     pub lcov: bool,
+    /// Write an annotated text report.
     pub text: bool,
 }
 
+/// Parses task arguments without performing I/O.
+///
+/// # Errors
+///
+/// Returns [`Error::Usage`] when a task or option is invalid.
 pub fn parse(args: &[String]) -> Result<Task, Error> {
     let Some((task, rest)) = args.split_first() else {
         return Ok(Task::Help);

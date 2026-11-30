@@ -120,10 +120,11 @@ fn append_helpers_report_closed_files_and_serialization_failures() {
 #[test]
 fn ring_buffer_is_bounded_and_disabled_log_still_tracks_recent() {
     let log = DecisionLog::new(None);
-    for i in 0..(RECENT as u64 + 5) {
+    let total = u64::try_from(RECENT).expect("RECENT fits in u64") + 5;
+    for i in 0..total {
         log.record(rec(i));
     }
     let r = log.recent();
-    assert_eq!(r.len(), RECENT);
+    assert_eq!(r.len(), 50);
     assert_eq!(r[0].ts, 5);
 }

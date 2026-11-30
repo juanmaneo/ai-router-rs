@@ -22,8 +22,11 @@ use std::time::{Duration, Instant};
 /// Why a profile was (not) chosen; shown in `x-ai-router-reason`.
 #[derive(Debug)]
 pub struct Selection<'a> {
+    /// Matched profile to run for the request.
     pub profile: &'a ProfileConfig,
+    /// Canonical detected language, if one was identified.
     pub language: Option<&'static str>,
+    /// Human-readable explanation returned with the selected profile.
     pub reason: String,
 }
 
@@ -51,6 +54,9 @@ fn priority(p: &ProfileConfig, task: Option<Task>) -> u32 {
 
 /// Picks a profile for a request. `Err` only for an explicit unknown
 /// `profile/<name>`; `Ok(None)` means "no profile, route normally".
+///
+/// # Errors
+/// Returns an error when an explicitly requested profile is not configured.
 pub fn select<'a>(
     cfg: &'a Config,
     model: &str,
@@ -181,6 +187,8 @@ pub fn guard_rejects(guard: Guard, input: &str, output: &str) -> Option<String> 
             if input.contains("```") && !output.contains("```") {
                 return Some("code fences disappeared".into());
             }
+            // Char counts of in-memory strings stay far below 2^53, so these
+            // usize -> f64 conversions are exact; `f64::from(usize)` does not exist.
             let (a, b) = (
                 input.chars().count().max(1) as f64,
                 output.chars().count() as f64,
@@ -248,10 +256,13 @@ pub(crate) fn add_model_style(conv: &mut Conversation, model: &str) {
     }
 }
 
+/// Profile execution stream and shared final routing metadata.
 pub struct Piped {
+    /// Events produced by the running profile pipeline.
     pub stream: EventStream,
     /// Set when the last stage started; read after the stream ended.
     pub final_target: Arc<Mutex<Option<Target>>>,
+    /// Per-stage summary strings collected while the pipeline runs.
     pub summary: Arc<Mutex<Vec<String>>>,
 }
 
@@ -473,9 +484,6 @@ async fn estimated_stage_timeout(app: &App, stage: &StageConfig, conv: &Conversa
     }
 }
 
-/// Runs a profile. The returned stream first emits progress as `Reasoning`
-/// events, runs the intermediate stages internally, then streams the last
-/// stage as normal content.
 pub(crate) fn matches_target(app: &App, profile: &ProfileConfig, target: &Target) -> bool {
     profile.stages.iter().any(|stage| {
         stage_steps(stage)
@@ -484,6 +492,9 @@ pub(crate) fn matches_target(app: &App, profile: &ProfileConfig, target: &Target
     })
 }
 
+/// Runs the profile stages and returns their event stream.
+/// The stream emits progress events, keeps intermediate-stage output internal,
+/// and streams the last stage as normal content.
 pub fn run(
     app: Arc<App>,
     profile: ProfileConfig,

@@ -11,8 +11,10 @@ use crate::backends::compat::{self, SseState};
 use futures_util::StreamExt;
 use serde_json::Value;
 
+/// Stable identifier for the Mistral backend.
 pub const PROVIDER: &str = "mistral";
 
+/// Client for Mistral's native chat-completions endpoint.
 pub struct Mistral {
     client: reqwest::Client,
     base_url: String,
@@ -20,6 +22,7 @@ pub struct Mistral {
 }
 
 impl Mistral {
+    /// Creates a Mistral client for the endpoint and API key.
     pub fn new(client: reqwest::Client, base_url: &str, api_key: String) -> Self {
         Self {
             client,
@@ -29,6 +32,9 @@ impl Mistral {
     }
 
     /// Sends a streaming request to Mistral's `/chat/completions` endpoint.
+    ///
+    /// # Errors
+    /// Returns an error if the request fails or the response is rejected.
     pub async fn chat(&self, body: Value) -> Result<EventStream, BackendError> {
         self.chat_ref(&body).await
     }

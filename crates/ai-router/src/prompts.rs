@@ -27,7 +27,9 @@ struct HaikuFile {
 /// One quotation from `data/citations.toml`, with its attribution.
 #[derive(Debug, serde::Deserialize)]
 pub struct Citation {
+    /// Quotation text displayed to the client.
     pub text: String,
+    /// Attribution shown alongside the quotation.
     pub source: String,
 }
 
@@ -120,6 +122,7 @@ pub fn random_citation() -> String {
     random_citation_for("")
 }
 
+/// Returns the built-in template for a recognized prompt key.
 pub fn default_template(key: &str) -> Option<&'static str> {
     Some(match key {
         "draft" => {

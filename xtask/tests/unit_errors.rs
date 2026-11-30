@@ -134,11 +134,30 @@ fn output_errors_with_a_different_message_are_not_equal() {
 #[test]
 fn errors_of_different_variants_are_never_equal() {
     let pairs = [
-        (Error::Usage("stop".into()), Error::Failure("stop".into())),
         (
-            Error::Failure("stop".into()),
+            Error::Usage("stop".into()),
+            Error::CommandFailed {
+                command: "stop".into(),
+            },
+        ),
+        (
+            Error::CommandFailed {
+                command: "stop".into(),
+            },
             io_error("stop", ErrorKind::NotFound, "stop"),
         ),
+        (
+            Error::MissingSecurityTool {
+                subcommand: "audit".into(),
+                package: "cargo-audit".into(),
+            },
+            Error::CoverageIncomplete {
+                below_files: 1,
+                missing_sources: 0,
+            },
+        ),
+        (Error::MissingCoverageTool, Error::MissingLlvmTools),
+        (Error::EmptyCoverageExport, Error::Usage("stop".into())),
         (
             io_error("stop", ErrorKind::NotFound, "stop"),
             parse_failure("stop", "{"),
@@ -158,6 +177,70 @@ fn errors_of_different_variants_are_never_equal() {
             "errors of different variants should never be equal"
         );
     }
+}
+
+#[test]
+fn missing_security_tool_errors_compare_subcommand_and_package() {
+    let expected = Error::MissingSecurityTool {
+        subcommand: "audit".into(),
+        package: "cargo-audit".into(),
+    };
+    assert_eq!(
+        expected,
+        Error::MissingSecurityTool {
+            subcommand: "audit".into(),
+            package: "cargo-audit".into(),
+        },
+        "missing-tool errors with matching values should be equal"
+    );
+    assert_ne!(
+        expected,
+        Error::MissingSecurityTool {
+            subcommand: "deny".into(),
+            package: "cargo-audit".into(),
+        },
+        "missing-tool errors with different subcommands should not be equal"
+    );
+    assert_ne!(
+        expected,
+        Error::MissingSecurityTool {
+            subcommand: "audit".into(),
+            package: "another-package".into(),
+        },
+        "missing-tool errors with different packages should not be equal"
+    );
+}
+
+#[test]
+fn coverage_incomplete_errors_compare_both_counts() {
+    let expected = Error::CoverageIncomplete {
+        below_files: 1,
+        missing_sources: 2,
+    };
+    assert_eq!(
+        expected,
+        Error::CoverageIncomplete {
+            below_files: 1,
+            missing_sources: 2,
+        },
+        "coverage errors with matching counts should be equal"
+    );
+    assert_ne!(
+        expected,
+        Error::CoverageIncomplete {
+            below_files: 2,
+            missing_sources: 2,
+        },
+        "coverage errors with different below-file counts should not be equal"
+    );
+    assert_ne!(
+        expected,
+        Error::CoverageIncomplete {
+            below_files: 1,
+            missing_sources: 3,
+        },
+        "coverage errors with different missing-source counts should not be equal"
+    );
 }
 
 // ---- cause chain -----------------------------------------------------------------------
@@ -194,7 +277,12 @@ fn output_errors_expose_their_io_error_as_the_source() {
 
 #[test]
 fn messages_without_a_cause_have_no_source() {
-    for error in [Error::Usage("bad".into()), Error::Failure("broke".into())] {
+    for error in [
+        Error::Usage("bad".into()),
+        Error::CommandFailed {
+            command: "broke".into(),
+        },
+    ] {
         assert!(
             std::error::Error::source(&error).is_none(),
             "{error} has no underlying cause, so it should have no source"
@@ -244,7 +332,20 @@ fn output_errors_without_an_os_code_have_no_raw_os_error() {
 fn errors_other_than_output_have_no_io_kind_or_os_code() {
     for error in [
         Error::Usage("bad".into()),
-        Error::Failure("broke".into()),
+        Error::CommandFailed {
+            command: "broke".into(),
+        },
+        Error::MissingSecurityTool {
+            subcommand: "audit".into(),
+            package: "cargo-audit".into(),
+        },
+        Error::CoverageIncomplete {
+            below_files: 1,
+            missing_sources: 0,
+        },
+        Error::MissingCoverageTool,
+        Error::MissingLlvmTools,
+        Error::EmptyCoverageExport,
         io_error("reading", ErrorKind::NotFound, "missing"),
         parse_failure("reading", "{"),
     ] {

@@ -234,22 +234,31 @@ fn model_catalog_reads_identity_and_rejects_missing_models_array() {
     assert!(model_catalog(&json!({})).is_err());
 }
 
-#[test]
-fn model_catalog_skips_invalid_names_and_falls_back_to_model() {
-    let catalog = match model_catalog(&json!({
-        "models": [
-            {"name": "named"},
-            {"model": "fallback"},
-            {},
-            {"name": 7},
-            {"name": null, "model": false}
-        ]
-    })) {
-        Ok(catalog) => catalog,
-        Err(error) => panic!("valid models array was rejected: {error}"),
-    };
+#[tokio::test]
+async fn model_catalog_rejects_nameless_entries_and_keeps_valid_names() {
+    let listed = host(&response(
+        "200 OK",
+        r#"{"models":[{"name":"named"},{"model":"fallback"}]}"#,
+    ));
+    let catalog = listed
+        .model_catalog()
+        .await
+        .expect("named and fallback model entries should be accepted");
     let names: Vec<_> = catalog.iter().map(|model| model.name.as_str()).collect();
     assert_eq!(names, ["named", "fallback"]);
+
+    let malformed = host(&response(
+        "200 OK",
+        r#"{"models":[{"name":"named"},{},{"name":7}]}"#,
+    ));
+    let error = malformed
+        .model_catalog()
+        .await
+        .expect_err("a nameless model entry should not be silently discarded");
+    assert_eq!(
+        error.to_string(),
+        "stream error: Ollama /api/tags model at index 1 has no name"
+    );
 }
 
 #[tokio::test]
@@ -263,6 +272,19 @@ async fn listing_models_reports_errors_by_kind() {
     assert_eq!(not_json.tags().await.expect_err("json").kind(), "stream");
     let cut = host(CUT_SHORT);
     assert!(cut.loaded().await.is_err(), "a cut-off body is an error");
+
+    let cut_error = host(
+        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 100\r\nConnection: close\r\n\r\nshort",
+    );
+    let error = cut_error
+        .tags()
+        .await
+        .expect_err("an error status must be classified even if its body is truncated");
+    assert_eq!(error.kind(), "server");
+    assert!(
+        error.to_string().contains("could not read the error body"),
+        "the response-body read failure should be retained in the server error"
+    );
 }
 
 #[tokio::test]

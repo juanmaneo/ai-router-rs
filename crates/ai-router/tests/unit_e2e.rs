@@ -895,6 +895,123 @@ async fn a_failing_profile_stage_falls_back_to_auto() {
 }
 
 #[tokio::test]
+async fn auto_retries_a_failed_profile_when_it_selects_the_profile_model() {
+    let extra = format!(
+        r#"
+[[profiles]]
+name = "rust"
+languages = ["rust"]
+tasks = ["codegen"]
+  [[profiles.stages]]
+  name = "main"
+  tier = "local"
+  model = "{QWEN}"
+  prompt = "passthrough"
+"#
+    );
+    let local = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    let remote_tier = format!(
+        "[[tiers]]\nname = \"remote\"\nbackend = \"ollama\"\nhosts = [\"{}\"]\nmodels = [\"{QWEN}\"]\nnum_ctx = 32768\n",
+        remote.url
+    );
+    let restricted_config = config(&local.url, &remote.url, &cloud.url, &gem.url, &extra)
+        .replace(&remote_tier, "")
+        .replace("breaker_failures = 1", "breaker_failures = 5");
+    let no_compat_auto = format!(
+        "{restricted_config}\n[[provider.definition]]\nname = \"openai_compat\"\nbackend = \"openai_compat\"\nbase_url = \"https://api.openai.com/v1\"\nenabled = false\n"
+    );
+    let h = start(&no_compat_auto).await;
+    local.set(|behavior| {
+        behavior.model_error_sequences.insert(
+            QWEN.into(),
+            vec![(503, "{\"error\":\"temporary failure\"}".into())],
+        );
+    });
+
+    let response = h.chat("auto:local", user(ASK), false).await;
+
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(
+        response.header("x-ai-router-profile"),
+        "rust",
+        "reason={} body={}",
+        response.header("x-ai-router-reason"),
+        response.body
+    );
+    assert!(
+        response
+            .header("x-ai-router-reason")
+            .contains("recovered after auto selected a profile-stage model"),
+        "{}",
+        response.header("x-ai-router-reason")
+    );
+    assert_eq!(
+        local.count("/api/chat"),
+        3,
+        "the failed profile, auto attempt, and retried profile should reach the backend"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_profile_uses_a_cycle_response_then_restarts_auto() {
+    let extra = r#"
+[[profiles]]
+name = "rust"
+languages = ["rust"]
+tasks = ["codegen"]
+  [[profiles.stages]]
+  name = "main"
+  tier = "local"
+  model = "not-pulled"
+  prompt = "passthrough"
+"#;
+    let local = spawn_ollama(&[QWEN], &[QWEN]).await;
+    local.set(|behavior| {
+        behavior.model_error_sequences.insert(
+            QWEN.into(),
+            vec![(503, "{\"error\":\"temporary failure\"}".into())],
+        );
+    });
+    let remote = dead_url().await;
+    let cloud = format!("{}/v1", dead_url().await);
+    let gem = format!("{}/v1", dead_url().await);
+    let full_extra = format!("{extra}\n[cache]\npath = \"\"\n");
+    let toml = config(&local.url, &remote, &cloud, &gem, &full_extra)
+        .replace("breaker_failures = 1", "breaker_failures = 5");
+    let h = start(&toml).await;
+
+    let response = h.chat("auto", user(ASK), false).await;
+
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(
+        response.body.contains("profile rust failed"),
+        "{}",
+        response.body
+    );
+    assert!(
+        response
+            .header("x-ai-router-reason")
+            .contains("cycle found"),
+        "{}",
+        response.header("x-ai-router-reason")
+    );
+    assert!(
+        response
+            .header("x-ai-router-reason")
+            .contains("restarted auto"),
+        "{}",
+        response.header("x-ai-router-reason")
+    );
+    assert_eq!(
+        local.count("/api/chat"),
+        2,
+        "the cycle response should be reused by restarted auto"
+    );
+}
+
+#[tokio::test]
 async fn a_stage_the_backend_cut_off_is_passed_on_as_it_is() {
     let (local, h) = pipeline_world(RUST_PIPELINE).await;
     // Every stage answers with text and then stops without `done`.
@@ -1333,4 +1450,58 @@ async fn decisions_are_logged_with_the_prompt() {
     assert_eq!(rec["tier"], "local");
     assert_eq!(rec["ok"], true);
     std::fs::remove_dir_all(dir).ok();
+}
+
+#[tokio::test]
+async fn auto_local_recovers_when_cycle_succeeds_and_restarts_auto() {
+    let local = spawn_ollama(&[QWEN], &[QWEN]).await;
+    local.set(|behavior| {
+        behavior.model_error_sequences.insert(
+            QWEN.into(),
+            vec![(503, "{\"error\":\"temporary failure\"}".into())],
+        );
+    });
+    let remote_url = dead_url().await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    let toml = config(&local.url, &remote_url, &cloud.url, &gem.url, "")
+        .replace("breaker_failures = 1", "breaker_failures = 5");
+    let h = start(&toml).await;
+
+    let response = h.chat("auto:local", user("hi"), false).await;
+
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(
+        response.json()["choices"][0]["message"]["content"],
+        format!("reply from {QWEN}")
+    );
+    assert!(
+        response
+            .header("x-ai-router-reason")
+            .contains("auto exhausted all models"),
+        "{}",
+        response.header("x-ai-router-reason")
+    );
+}
+
+#[tokio::test]
+async fn failed_profile_and_auto_report_when_cycle_has_no_candidates() {
+    let w = world(&format!(
+        "{NO_OLLAMA_AUTO}\n[[profiles]]\nname = \"javascript\"\nlanguages = [\"javascript\"]\n  [[profiles.stages]]\n  name = \"main\"\n  tier = \"cloud\"\n  model = \"claude-haiku-5-5\"\n  prompt = \"passthrough\"\n"
+    ))
+    .await;
+    w.cloud.set(|behavior| behavior.status = Some(503));
+    w.gem.set(|behavior| behavior.status = Some(503));
+
+    let response =
+        w.h.chat("auto", user("write a javascript function"), false)
+            .await;
+
+    assert_eq!(response.status, 404, "{}", response.body);
+    assert!(
+        response
+            .body
+            .contains("cycle could not start (cycle mode has no enabled configured models)"),
+        "{}",
+        response.body
+    );
 }

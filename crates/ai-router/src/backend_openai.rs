@@ -11,8 +11,10 @@ use crate::backends::compat::{self, SseState};
 use futures_util::StreamExt;
 use serde_json::Value;
 
+/// Stable identifier for the OpenAI backend.
 pub const PROVIDER: &str = "openai";
 
+/// Client for OpenAI's first-party Chat Completions endpoint.
 pub struct Openai {
     client: reqwest::Client,
     base_url: String,
@@ -20,6 +22,7 @@ pub struct Openai {
 }
 
 impl Openai {
+    /// Creates an OpenAI client for the endpoint and API key.
     pub fn new(client: reqwest::Client, base_url: &str, api_key: String) -> Self {
         Self {
             client,
@@ -29,6 +32,9 @@ impl Openai {
     }
 
     /// Streams a Chat Completions request to OpenAI's first-party API.
+    ///
+    /// # Errors
+    /// Returns an error if the request fails or the response is rejected.
     pub async fn chat(&self, body: Value) -> Result<EventStream, BackendError> {
         self.chat_ref(&body).await
     }

@@ -26,8 +26,10 @@ use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Stable identifier used to associate artifacts with Gemini.
 pub const PROVIDER: &str = "gemini";
 
+/// Client for Gemini's native generate-content API.
 pub struct Gemini {
     client: reqwest::Client,
     base_url: String,
@@ -37,6 +39,7 @@ pub struct Gemini {
 }
 
 impl Gemini {
+    /// Creates a Gemini client with provider options and artifact storage.
     pub fn new(
         client: reqwest::Client,
         base_url: &str,
@@ -54,6 +57,9 @@ impl Gemini {
     }
 
     /// `conv` should carry this provider's artifacts ([`Artifacts::attach`]).
+    ///
+    /// # Errors
+    /// Returns an error if the request is rejected or the response stream fails.
     pub async fn chat(
         &self,
         model: &str,
@@ -278,6 +284,7 @@ fn model_parts(m: &Message) -> Vec<Value> {
 
 // ----------------------------------------------------------------- response
 
+/// Accumulates parts and usage across Gemini response chunks.
 #[derive(Default)]
 pub struct State {
     /// The turn's parts as they will be sent back; consecutive plain text merged.
@@ -339,6 +346,9 @@ fn append_text(part: &mut Value, more: &str) {
 }
 
 /// One SSE line -> events. `Usage` and `Done` come at the end of the stream.
+///
+/// # Errors
+/// Returns an error when the line contains invalid JSON or a provider error.
 pub fn parse_line(line: &str, st: &mut State) -> Result<Vec<Event>, BackendError> {
     let Some(data) = line.strip_prefix("data:") else {
         return Ok(vec![]);

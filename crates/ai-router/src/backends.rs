@@ -28,43 +28,76 @@ use futures_util::stream::BoxStream;
 use futures_util::{Stream, StreamExt};
 use std::time::Duration;
 
+/// A backend event stream that preserves typed backend errors.
 pub type EventStream = BoxStream<'static, Result<Event, BackendError>>;
 
 /// Settings for the native Anthropic and Gemini backends, from provider or tier config.
 #[derive(Debug, Clone, Default)]
 pub struct NativeOpts {
+    /// Provider-specific reasoning effort setting, when configured.
     pub effort: Option<String>,
+    /// Gemini-specific thinking depth, when configured.
     pub thinking_level: Option<String>,
+    /// Prompt-cache policy for native providers.
     pub prompt_cache: PromptCache,
+    /// Output-token limit for native providers, when configured.
     pub max_tokens: Option<u32>,
 }
 
+/// Categorizes failures produced while selecting or calling a backend.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum BackendError {
+    /// The backend cannot be used until required configuration is supplied.
     #[error("not configured: {0}")]
     NotConfigured(String),
+    /// The request could not reach the backend.
     #[error("unreachable: {0}")]
     Unreachable(String),
+    /// The backend request exceeded its time limit.
     #[error("timed out: {0}")]
     Timeout(String),
+    /// The provider rejected the request because quota is unavailable.
     #[error("out of quota: {message}")]
     Quota {
+        /// Provider-supplied quota explanation.
         message: String,
+        /// Provider-supplied delay before retrying, if available.
         retry_after: Option<Duration>,
     },
+    /// The provider rejected authentication credentials.
     #[error("authentication failed (HTTP {status}): {message}")]
-    Auth { status: u16, message: String },
+    Auth {
+        /// HTTP response status.
+        status: u16,
+        /// Provider-supplied explanation.
+        message: String,
+    },
+    /// The provider failed while serving an otherwise valid request.
     #[error("server error (HTTP {status}): {message}")]
-    Server { status: u16, message: String },
+    Server {
+        /// HTTP response status.
+        status: u16,
+        /// Provider-supplied explanation.
+        message: String,
+    },
+    /// The requested model is unavailable from this provider.
     #[error("model `{0}` not found")]
     ModelMissing(String),
+    /// The provider rejected the request for a client-side reason.
     #[error("request rejected (HTTP {status}): {message}")]
-    Rejected { status: u16, message: String },
+    Rejected {
+        /// HTTP response status.
+        status: u16,
+        /// Provider-supplied explanation.
+        message: String,
+    },
+    /// The response stream or payload could not be processed.
     #[error("stream error: {0}")]
     Stream(String),
 }
 
 impl BackendError {
+    /// Returns whether this error represents exhausted provider quota.
     pub fn is_quota(&self) -> bool {
         matches!(self, BackendError::Quota { .. })
     }
@@ -104,6 +137,7 @@ impl BackendError {
         )
     }
 
+    /// Returns the stable machine-readable category for this error.
     pub fn kind(&self) -> &'static str {
         match self {
             BackendError::NotConfigured(_) => "not_configured",
@@ -119,6 +153,7 @@ impl BackendError {
     }
 }
 
+/// Classifies a reqwest transport failure while preserving its message.
 pub fn from_reqwest(e: reqwest::Error, what: &str) -> BackendError {
     if e.is_timeout() {
         BackendError::Timeout(format!("{what}: {e}"))
@@ -192,6 +227,7 @@ fn error_message(body: &str) -> String {
     truncate(msg.unwrap_or(body).trim(), 500)
 }
 
+/// Truncates text at a UTF-8 boundary and marks shortened output.
 pub fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_owned();
@@ -203,6 +239,7 @@ pub fn truncate(s: &str, max: usize) -> String {
     format!("{}...", &s[..end])
 }
 
+/// Parses a numeric `Retry-After` header as a delay in seconds.
 pub fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     headers
         .get(reqwest::header::RETRY_AFTER)?
@@ -216,6 +253,9 @@ pub fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
 
 /// Splits a byte stream into lines (`\n`, with an optional `\r`), across chunk
 /// boundaries, without assuming chunks end on a UTF-8 boundary.
+///
+/// # Errors
+/// Each yielded error reports a failure while reading the response stream.
 pub fn lines<S>(body: S) -> impl Stream<Item = Result<String, BackendError>>
 where
     S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,

@@ -26,6 +26,7 @@ fn openrouter_attribution_headers() -> HeaderMap {
     ])
 }
 
+/// Adapter for OpenAI-compatible chat-completions endpoints.
 #[derive(Clone)]
 pub struct Compat {
     client: reqwest::Client,
@@ -36,6 +37,7 @@ pub struct Compat {
 }
 
 impl Compat {
+    /// Creates an adapter for the endpoint, credentials, and wire dialect.
     pub fn new(
         client: reqwest::Client,
         base_url: &str,
@@ -55,6 +57,9 @@ impl Compat {
     }
 
     /// Sends a streaming request (the body must have `stream: true`).
+    ///
+    /// # Errors
+    /// Returns an error if the request cannot be sent or the response is rejected.
     pub async fn chat(&self, body: Value) -> Result<EventStream, BackendError> {
         self.chat_ref(&body).await
     }
@@ -121,10 +126,12 @@ struct PendingCall {
     arguments: String,
 }
 
+/// Accumulates state across server-sent event lines.
 #[derive(Default)]
 pub struct SseState {
     calls: Vec<PendingCall>,
     think: ThinkSplitter,
+    /// Whether a finish reason has been received from the provider.
     pub finished: bool,
     finish: Option<FinishReason>,
 }
@@ -179,6 +186,7 @@ impl SseState {
         out
     }
 
+    /// Flushes pending events and emits a final completion event.
     pub fn finish(&mut self) -> Vec<Event> {
         let mut out = Vec::new();
         if !self.finished {
@@ -192,6 +200,9 @@ impl SseState {
 
 /// One SSE line -> events. Pure; unit-tested. `Done` is emitted by `finish`
 /// so that a trailing usage-only chunk is not lost.
+///
+/// # Errors
+/// Returns an error when the line contains invalid JSON or a provider error.
 pub fn parse_sse_line(line: &str, st: &mut SseState) -> Result<Vec<Event>, BackendError> {
     let Some(data) = line.strip_prefix("data:") else {
         return Ok(vec![]);
@@ -204,7 +215,10 @@ pub fn parse_sse_line(line: &str, st: &mut SseState) -> Result<Vec<Event>, Backe
         .map_err(|e| BackendError::Stream(format!("bad SSE data: {e}")))?;
     if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
         let body = serde_json::json!({ "error": err }).to_string();
-        let status = err.get("code").and_then(Value::as_u64).unwrap_or(500) as u16;
+        let status = err.get("code").and_then(Value::as_u64).map_or(500, |code| {
+            // An out-of-range provider code cannot identify an HTTP response class.
+            u16::try_from(code).unwrap_or(500)
+        });
         let status = if (400..=599).contains(&status) {
             status
         } else {

@@ -17,19 +17,25 @@ use std::time::Duration;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Client for Ollama's native HTTP API.
 #[derive(Clone)]
 pub struct Ollama {
     client: reqwest::Client,
     base: String,
 }
 
+/// Request controls for an Ollama chat completion.
 #[derive(Debug, Clone)]
 pub struct ChatOptions<'a> {
+    /// Model identifier to request.
     pub model: &'a str,
+    /// Context-window size override, when configured.
     pub num_ctx: Option<u32>,
+    /// Model residency duration after the request, when configured.
     pub keep_alive: Option<&'a str>,
     /// Ollama's `think`; sent only when set (the caller checks the capability).
     pub think: Option<bool>,
+    /// Sampling and output controls for the request.
     pub params: &'a Params,
     /// Send the conversation's tool definitions (false for internal stages).
     pub with_tools: bool,
@@ -55,6 +61,7 @@ pub fn keep_alive_value(s: &str) -> Value {
 }
 
 impl Ollama {
+    /// Creates an Ollama client, removing trailing slashes from its base URL.
     pub fn new(client: reqwest::Client, base: &str) -> Self {
         Ollama {
             client,
@@ -72,30 +79,43 @@ impl Ollama {
             .await
             .map_err(|e| from_reqwest(e, &what))?;
         let status = r.status().as_u16();
-        let body = r.text().await.map_err(|e| from_reqwest(e, &what))?;
         if status >= 400 {
+            let body = read_error_body(r, &what).await;
             return Err(classify_http_error(status, &body, None));
         }
+        let body = r.text().await.map_err(|e| from_reqwest(e, &what))?;
         serde_json::from_str(&body).map_err(|e| BackendError::Stream(format!("{what}: {e}")))
     }
 
     /// Models present on the host (health check).
+    ///
+    /// # Errors
+    /// Returns an error if the API request or response cannot be processed.
     pub async fn tags(&self) -> Result<Vec<String>, BackendError> {
         Ok(model_names(&self.get_json("/api/tags").await?))
     }
 
     /// Installed model identity and size for persistent ranking.
+    ///
+    /// # Errors
+    /// Returns an error if the API response is invalid or a model entry has no name.
     pub async fn model_catalog(&self) -> Result<Vec<OllamaModelInfo>, BackendError> {
         model_catalog(&self.get_json("/api/tags").await?)
     }
 
     /// Models currently loaded in memory (warm).
+    ///
+    /// # Errors
+    /// Returns an error if the API request or response cannot be processed.
     pub async fn loaded(&self) -> Result<Vec<String>, BackendError> {
         Ok(model_names(&self.get_json("/api/ps").await?))
     }
 
     /// Capabilities as reported by the model (`completion`, `tools`,
     /// `thinking`, `insert`, `vision`, ...).
+    ///
+    /// # Errors
+    /// Returns an error if the API request fails or the response is invalid.
     pub async fn capabilities(&self, model: &str) -> Result<Vec<String>, BackendError> {
         let what = format!("ollama {}/api/show", self.base);
         let r = self
@@ -123,6 +143,10 @@ impl Ollama {
             .unwrap_or_default())
     }
 
+    /// Sends a streaming chat request.
+    ///
+    /// # Errors
+    /// Returns an error if the request is rejected or the stream cannot be read.
     pub async fn chat(
         &self,
         conv: &Conversation,
@@ -164,6 +188,9 @@ impl Ollama {
 
     /// Fill-in-the-middle generation (non-streaming). The model's template
     /// arranges `prompt` and `suffix` (e.g. Mellum: suffix first).
+    ///
+    /// # Errors
+    /// Returns an error if generation fails or the response cannot be processed.
     pub async fn generate_fim(
         &self,
         model: &str,
@@ -231,6 +258,7 @@ impl Ollama {
         {
             Ok(r) if r.status().is_success() => match r.bytes().await {
                 Ok(_) => debug!("re-warmed {model} on {}", self.base),
+                // Preloading is best-effort; the real request reports a body-read failure.
                 Err(e) => warn!(
                     "re-warm of {model} on {} failed while reading response: {e}",
                     self.base
@@ -246,15 +274,21 @@ fn model_catalog(v: &Value) -> Result<Vec<OllamaModelInfo>, BackendError> {
     let models = v.get("models").and_then(Value::as_array).ok_or_else(|| {
         BackendError::Stream("Ollama /api/tags response has no models array".into())
     })?;
-    Ok(models
+    models
         .iter()
-        .filter_map(|model| {
+        .enumerate()
+        .map(|(index, model)| {
             let name = model
                 .get("name")
-                .or_else(|| model.get("model"))?
-                .as_str()?
+                .or_else(|| model.get("model"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    BackendError::Stream(format!(
+                        "Ollama /api/tags model at index {index} has no name"
+                    ))
+                })?
                 .to_owned();
-            Some(OllamaModelInfo {
+            Ok(OllamaModelInfo {
                 name,
                 digest: model
                     .get("digest")
@@ -267,7 +301,7 @@ fn model_catalog(v: &Value) -> Result<Vec<OllamaModelInfo>, BackendError> {
                     .unwrap_or_default(),
             })
         })
-        .collect())
+        .collect()
 }
 
 fn model_names(v: &Value) -> Vec<String> {
@@ -367,6 +401,7 @@ pub fn chat_body(conv: &Conversation, opts: &ChatOptions<'_>) -> Value {
     body
 }
 
+/// Tracks stream metadata that is needed to finish an Ollama response.
 #[derive(Default)]
 pub struct StreamState {
     think: ThinkSplitter,
@@ -386,6 +421,9 @@ impl StreamState {
 }
 
 /// One NDJSON line -> events. Pure; unit-tested.
+///
+/// # Errors
+/// Returns an error for malformed JSON or an Ollama stream error.
 pub fn parse_line(line: &str, st: &mut StreamState) -> Result<Vec<Event>, BackendError> {
     let line = line.trim();
     if line.is_empty() {

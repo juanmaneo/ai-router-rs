@@ -44,6 +44,7 @@ fn touch(matrix: u64, i: usize) -> u64 {
 fn least_recent(matrix: u64) -> usize {
     // 0x80 in each zero byte, 0 elsewhere (Hacker's Delight 6-1, no carries between bytes)
     let high = !(((matrix & LOW_7) + LOW_7) | matrix | LOW_7);
+    // The zero row is one of eight rows, so this quotient is always in 0..8.
     (high.trailing_zeros() / 8) as usize
 }
 
@@ -111,10 +112,12 @@ impl<V: Clone> Lru<V> {
         }
     }
 
+    /// Maximum number of values, rounded up to a power-of-two count of full sets.
     pub fn capacity(&self) -> usize {
         self.sets.len() * WAYS
     }
 
+    /// Number of values currently stored across all sets.
     pub fn len(&self) -> usize {
         self.sets
             .iter()
@@ -122,12 +125,14 @@ impl<V: Clone> Lru<V> {
             .sum()
     }
 
+    /// Whether the map contains no values.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
     fn set(&self, k: Key) -> MutexGuard<'_, Set<V>> {
-        // the low bits pick the set; the length is a power of two
+        // The set count is a power of two, so only low bits matter; narrowing u128
+        // to usize preserves those low bits even when usize is narrower.
         lock(&self.sets[k.0 as usize & (self.sets.len() - 1)])
     }
 
@@ -222,7 +227,9 @@ struct Counters {
     evictions: AtomicU64,
 }
 
+/// Response cache with an in-memory LRU and an optional disk mirror.
 pub struct ResponseCache {
+    /// Cache limits and persistence settings used by this instance.
     pub cfg: CacheConfig,
     lru: Lru<Stored>,
     disk: Option<Db>,
@@ -307,10 +314,12 @@ impl ResponseCache {
         }
     }
 
+    /// Returns a live cached value that can be deserialized as `T`.
     pub fn get<T: DeserializeOwned>(&self, key: Key) -> Option<T> {
         self.get_at(key, now_unix())
     }
 
+    /// Stores a serialized value unless it exceeds the configured size limit.
     pub fn put<T: Serialize>(&self, key: Key, value: &T) {
         self.put_at(key, value, now_unix());
     }

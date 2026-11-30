@@ -24,11 +24,13 @@ use futures_util::StreamExt;
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
+/// Stable identifier used to associate artifacts with Anthropic.
 pub const PROVIDER: &str = "anthropic";
 const VERSION: &str = "2023-06-01";
 /// Output limit when neither the request nor provider/tier config sets one. Thinking counts toward it.
 const DEFAULT_MAX_TOKENS: u64 = 16_384;
 
+/// Client for Anthropic's native Messages API.
 pub struct Anthropic {
     client: reqwest::Client,
     base_url: String,
@@ -38,6 +40,7 @@ pub struct Anthropic {
 }
 
 impl Anthropic {
+    /// Creates an Anthropic client with provider options and artifact storage.
     pub fn new(
         client: reqwest::Client,
         base_url: &str,
@@ -55,6 +58,9 @@ impl Anthropic {
     }
 
     /// `conv` should carry this provider's artifacts ([`Artifacts::attach`]).
+    ///
+    /// # Errors
+    /// Returns an error if the request is rejected or the response stream fails.
     pub async fn chat(
         &self,
         model: &str,
@@ -307,6 +313,9 @@ fn append(block: &mut Value, key: &str, more: &str) {
 }
 
 /// One SSE line -> events. Only `data:` lines matter: each carries its event type.
+///
+/// # Errors
+/// Returns an error when the line contains invalid JSON or a provider error.
 pub fn parse_line(line: &str, st: &mut State) -> Result<Vec<Event>, BackendError> {
     let Some(data) = line.strip_prefix("data:") else {
         return Ok(vec![]);

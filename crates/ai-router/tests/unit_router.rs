@@ -3704,3 +3704,210 @@ fn cycle_decision_builds_an_ollama_tier_from_a_provider_alias() {
         }) if models == &["llama:latest"]
     ));
 }
+
+#[tokio::test]
+async fn public_ollama_apis_cover_probe_failure_image_skip_and_discovered_cycle_models() {
+    let host = "http://127.0.0.1:1";
+    let app = App::new(ollama_config(host, "[]", None, false)).expect("test setup failed");
+    assert!(
+        !app.ollama_has_capability(host, "missing-model", "vision")
+            .await,
+        "an unreachable capability probe should report unsupported"
+    );
+
+    let (host, server) = mock_http(vec![
+        (
+            200,
+            "application/json",
+            r#"{"models":[{"name":"visionless:latest"}]}"#.into(),
+        ),
+        (
+            200,
+            "application/json",
+            r#"{"capabilities":["completion"]}"#.into(),
+        ),
+    ]);
+    let app = App::new(ollama_config(&host, "[\"visionless:latest\"]", None, false))
+        .expect("test setup failed");
+    let mut conversation = Conversation::default();
+    let mut image_message = Message::text(Role::User, "describe this");
+    image_message.images.push(ai_router::ir::Image {
+        url: "https://example.test/image.png".into(),
+    });
+    conversation.messages.push(image_message);
+    let failure = match app
+        .walk(
+            vec![Step::Tier {
+                tier: Tier::Local,
+                models: None,
+            }],
+            &conversation,
+            &CallOpts::default(),
+        )
+        .await
+    {
+        Ok(_) => panic!("a model without vision support must be skipped"),
+        Err(failure) => failure,
+    };
+    assert!(
+        failure.message().contains("model does not support images"),
+        "the public route should explain why the image candidate was skipped"
+    );
+    assert_eq!(server.join().expect("mock server thread").len(), 2);
+
+    let model = "discovered:latest";
+    let (host, server) = mock_http(vec![(
+        200,
+        "application/json",
+        format!(r#"{{"models":[{{"name":"{model}"}}]}}"#),
+    )]);
+    let mut config = ollama_config(&host, "[]", None, false);
+    config.tiers[0].hosts = vec![host.clone(), host.clone()];
+    let app = App::new(config).expect("test setup failed");
+    let installed = app
+        .ollama_tags(&host)
+        .await
+        .expect("the catalog request should succeed");
+    assert_eq!(installed.as_ref(), [model]);
+    let decision = app
+        .chain_for("cycle", &Conversation::default())
+        .expect("the public cycle decision should include discovered models");
+    assert!(matches!(
+        decision.steps.as_slice(),
+        [Step::Tier {
+            tier: Tier::Local,
+            models: Some(models)
+        }] if models == &[model]
+    ));
+    assert_eq!(server.join().expect("mock server thread").len(), 1);
+}
+
+#[tokio::test]
+async fn public_walk_skips_ollama_model_when_context_limit_is_too_small() {
+    let (host, server) = mock_http(vec![(
+        200,
+        "application/json",
+        r#"{"models":[{"name":"small-context:latest"}]}"#.into(),
+    )]);
+    let app = App::new(ollama_config(
+        &host,
+        r#"["small-context:latest"]"#,
+        None,
+        false,
+    ))
+    .expect("test setup failed");
+    let mut conversation = Conversation::default();
+    conversation.messages.push(Message::text(
+        Role::User,
+        "This prompt is longer than one token.",
+    ));
+
+    let failure = match app
+        .walk(
+            vec![Step::Tier {
+                tier: Tier::Local,
+                models: None,
+            }],
+            &conversation,
+            &CallOpts {
+                num_ctx: Some(1),
+                ..CallOpts::default()
+            },
+        )
+        .await
+    {
+        Ok(_) => panic!("the model should be skipped when its context limit is too small"),
+        Err(failure) => failure,
+    };
+    assert!(failure.message().contains("exceed num_ctx 1"));
+    assert_eq!(server.join().expect("mock server thread").len(), 1);
+}
+
+#[tokio::test]
+async fn public_pinned_walk_resolves_ambiguous_and_missing_provider_endpoints() {
+    let response = concat!(
+        "data: ",
+        r#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#,
+        "\n\ndata: [DONE]\n\n"
+    );
+    for duplicate_definition in [false, true] {
+        let (host, server) = mock_http(vec![(200, "text/event-stream", response.into())]);
+        let base_url = format!("{host}/v1");
+        let mut config = cfg();
+        let provider = provider_mut(
+            &mut config,
+            "pinned-provider",
+            BackendKind::OpenaiCompat,
+            &base_url,
+        );
+        provider.api_key = Some("test-key".into());
+        provider.models = vec!["pinned-model".into()];
+        if duplicate_definition {
+            let duplicate = provider_mut(
+                &mut config,
+                "duplicate-provider",
+                BackendKind::OpenaiCompat,
+                &base_url,
+            );
+            duplicate.api_key = Some("test-key".into());
+        }
+        let cloud = config
+            .tiers
+            .iter_mut()
+            .find(|tier| tier.name == Tier::Cloud)
+            .expect("cloud tier configured");
+        cloud.base_url = Some(base_url);
+        cloud.api_key = Some("test-key".into());
+        cloud.api_key_env = None;
+        let app = App::new(config).expect("test setup failed");
+        let target = Target::Compat {
+            tier: Tier::Cloud,
+            quota_fallback: false,
+            provider: host
+                .strip_prefix("http://")
+                .expect("mock server uses HTTP")
+                .to_owned()
+                + "/v1",
+            model: "pinned-model".into(),
+        };
+        let started = app
+            .walk(
+                vec![Step::Pinned(target)],
+                &Conversation::default(),
+                &CallOpts::default(),
+            )
+            .await
+            .expect("a pinned target should resolve through the configured endpoint");
+        assert_eq!(started.target.model(), "pinned-model");
+        let requests = server.join().expect("mock server thread");
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, "/v1/chat/completions");
+    }
+
+    let mut config = cfg();
+    config.cloud = None;
+    config.tiers.retain(|tier| tier.name != Tier::Cloud);
+    config.provider.definition.clear();
+    let app = App::new(config).expect("test setup failed");
+    let target = Target::Compat {
+        tier: Tier::Cloud,
+        quota_fallback: false,
+        provider: "unconfigured.example/v1".into(),
+        model: "unavailable-model".into(),
+    };
+    let failure = match app
+        .walk(
+            vec![Step::Pinned(target)],
+            &Conversation::default(),
+            &CallOpts::default(),
+        )
+        .await
+    {
+        Ok(_) => panic!("a pinned target without an endpoint must fail"),
+        Err(failure) => failure,
+    };
+    assert!(
+        failure.message().contains("no endpoint is configured"),
+        "the failure should identify the missing pinned endpoint"
+    );
+}

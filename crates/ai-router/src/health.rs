@@ -21,11 +21,16 @@ struct Breaker {
     last_error: Option<String>,
 }
 
+/// Snapshot of one backend's circuit-breaker state.
 #[derive(Debug, Clone, Serialize)]
 pub struct BreakerView {
+    /// Backend identifier used by the router.
     pub key: String,
+    /// Consecutive failures currently recorded.
     pub failures: u32,
+    /// Remaining open time, when the breaker is open.
     pub open_for_seconds: Option<u64>,
+    /// Most recently recorded backend error.
     pub last_error: Option<String>,
 }
 
@@ -41,14 +46,19 @@ struct Inner {
     anthropic_tokens: (u64, u64),
 }
 
+/// In-memory health, probe-cache, breaker, and provider-quota state.
 pub struct Health {
     inner: Mutex<Inner>,
+    /// Initial breaker cooldown, also used when a breaker is reset.
     pub base_cooldown: Duration,
+    /// Lifetime of cached model-tag and capability probes.
     pub ttl: Duration,
+    /// Lifetime of cached network-up results.
     pub net_ttl: Duration,
 }
 
 impl Health {
+    /// Creates empty health state with the supplied cooldowns and cache lifetimes.
     pub fn new(base_cooldown: Duration, ttl: Duration, net_ttl: Duration) -> Self {
         Health {
             inner: Mutex::new(Inner::default()),
@@ -69,6 +79,7 @@ impl Health {
         until.checked_duration_since(Instant::now())
     }
 
+    /// Clears the failure count and open state for `key`.
     pub fn success(&self, key: &str) {
         let mut g = self.lock();
         if let Some(b) = g.breakers.get_mut(key) {
@@ -104,6 +115,7 @@ impl Health {
         }
     }
 
+    /// Returns breaker snapshots sorted by backend key.
     pub fn breakers(&self) -> Vec<BreakerView> {
         let g = self.lock();
         let now = Instant::now();
@@ -126,18 +138,21 @@ impl Health {
 
     // ------------------------------------------------------------ Ollama cache
 
+    /// Returns a host's cached tag probe while it remains within `ttl`.
     pub fn cached_tags(&self, host: &str) -> Option<TagsResult> {
         let g = self.lock();
         let (at, r) = g.tags.get(host)?;
         (at.elapsed() < self.ttl).then(|| r.clone())
     }
 
+    /// Stores a host's tag-probe result with the current instant.
     pub fn store_tags(&self, host: &str, r: TagsResult) {
         self.lock()
             .tags
             .insert(host.to_owned(), (Instant::now(), r));
     }
 
+    /// Returns whether a cached capability probe for `model` contains `cap`.
     pub fn cached_cap(&self, host: &str, model: &str, cap: &str) -> Option<bool> {
         self.lock()
             .caps
@@ -146,6 +161,7 @@ impl Health {
             .map(|caps| caps.iter().any(|cached| cached == cap))
     }
 
+    /// Replaces the cached capabilities for a host and model.
     pub fn store_caps(&self, host: &str, model: &str, caps: Vec<String>) {
         self.lock()
             .caps
@@ -154,18 +170,21 @@ impl Health {
             .insert(model.to_owned(), caps);
     }
 
+    /// Removes all cached capability probes for `host`.
     pub fn clear_caps_for_host(&self, host: &str) {
         self.lock().caps.remove(host);
     }
 
     // ------------------------------------------------------------ network probe
 
+    /// Returns a host's cached network state while it remains within `net_ttl`.
     pub fn cached_net(&self, host: &str) -> Option<bool> {
         let g = self.lock();
         let (at, up) = g.net.get(host)?;
         (at.elapsed() < self.net_ttl).then_some(*up)
     }
 
+    /// Stores a host's network state with the current instant.
     pub fn store_net(&self, host: &str, up: bool) {
         self.lock()
             .net
@@ -174,12 +193,14 @@ impl Health {
 
     // ------------------------------------------------------------ Anthropic quota
 
+    /// Returns the remaining quota cooldown and its reason, when active.
     pub fn quota_exhausted_for(&self) -> Option<(Duration, String)> {
         let g = self.lock();
         let left = g.quota_until?.checked_duration_since(Instant::now())?;
         Some((left, g.quota_reason.clone().unwrap_or_default()))
     }
 
+    /// Marks the provider quota as exhausted for `cooldown` with a diagnostic reason.
     pub fn mark_quota(&self, cooldown: Duration, reason: &str) {
         let mut g = self.lock();
         g.quota_until = Some(Instant::now() + cooldown);
@@ -196,6 +217,7 @@ impl Health {
         g.anthropic_tokens.1
     }
 
+    /// Returns this month's Anthropic token count, or zero for another month.
     pub fn anthropic_tokens(&self, month: u64) -> u64 {
         let g = self.lock();
         if g.anthropic_tokens.0 == month {
@@ -209,6 +231,8 @@ impl Health {
 /// Month index (years * 12 + month) of a Unix timestamp, UTC.
 pub fn month_index(unix_secs: u64) -> u64 {
     // Howard Hinnant's civil_from_days
+    // Unix seconds are u64, so the day count is at most u64::MAX / 86_400,
+    // which is less than i64::MAX; the offset also remains within i64.
     let z = (unix_secs / 86_400) as i64 + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -217,9 +241,11 @@ pub fn month_index(unix_secs: u64) -> u64 {
     let mp = (5 * doy + 2) / 153;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
+    // The timestamp is nonnegative and its greatest month index is below 8e12.
     (y * 12 + (m - 1)) as u64
 }
 
+/// Current whole seconds since the Unix epoch, or zero if the clock predates it.
 pub fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

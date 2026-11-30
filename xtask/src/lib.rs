@@ -24,13 +24,43 @@ use runner::{say, step};
 pub enum Error {
     /// The command line was wrong. Exit status 2.
     Usage(String),
-    /// A check ran and failed, with no underlying cause to report. Exit status 1.
-    Failure(String),
+    /// A command completed unsuccessfully.
+    CommandFailed {
+        /// Rendered command that returned a nonzero status.
+        command: String,
+    },
+    /// A required cargo subcommand is not installed.
+    MissingSecurityTool {
+        /// Cargo subcommand that was probed.
+        subcommand: String,
+        /// Crate installed to provide the subcommand.
+        package: String,
+    },
+    /// Coverage did not reach 100% for all reported source files.
+    CoverageIncomplete {
+        /// Reported files below the coverage threshold.
+        below_files: usize,
+        /// Product source files absent from the report.
+        missing_sources: usize,
+    },
+    /// cargo-llvm-cov is not installed.
+    MissingCoverageTool,
+    /// The llvm-tools rustup component is not installed.
+    MissingLlvmTools,
+    /// The coverage export contains no data.
+    EmptyCoverageExport,
     /// A file or command could not be read, written or spawned. Exit status 1.
-    Io { context: String, source: io::Error },
+    Io {
+        /// Operation context shown before the underlying I/O error.
+        context: String,
+        /// The original filesystem or process error.
+        source: io::Error,
+    },
     /// A file did not hold the JSON the task expects. Exit status 1.
     Parse {
+        /// Parsing context shown before the underlying JSON error.
         context: String,
+        /// The original JSON parsing error.
         source: serde_json::Error,
     },
     /// Writing task output failed.
@@ -40,8 +70,33 @@ pub enum Error {
 impl PartialEq for Error {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Error::Usage(left), Error::Usage(right))
-            | (Error::Failure(left), Error::Failure(right)) => left == right,
+            (Error::Usage(left), Error::Usage(right)) => left == right,
+            (Error::CommandFailed { command: left }, Error::CommandFailed { command: right }) => {
+                left == right
+            }
+            (
+                Error::MissingSecurityTool {
+                    subcommand: left_command,
+                    package: left_package,
+                },
+                Error::MissingSecurityTool {
+                    subcommand: right_command,
+                    package: right_package,
+                },
+            ) => left_command == right_command && left_package == right_package,
+            (
+                Error::CoverageIncomplete {
+                    below_files: left_below,
+                    missing_sources: left_missing,
+                },
+                Error::CoverageIncomplete {
+                    below_files: right_below,
+                    missing_sources: right_missing,
+                },
+            ) => left_below == right_below && left_missing == right_missing,
+            (Error::MissingCoverageTool, Error::MissingCoverageTool)
+            | (Error::MissingLlvmTools, Error::MissingLlvmTools)
+            | (Error::EmptyCoverageExport, Error::EmptyCoverageExport) => true,
             (
                 Error::Io {
                     context: left_context,
@@ -82,7 +137,13 @@ impl std::error::Error for Error {
             Error::Io { source, .. } => Some(source),
             Error::Parse { source, .. } => Some(source),
             Error::Output(error) => Some(error),
-            Error::Usage(_) | Error::Failure(_) => None,
+            Error::Usage(_)
+            | Error::CommandFailed { .. }
+            | Error::MissingSecurityTool { .. }
+            | Error::CoverageIncomplete { .. }
+            | Error::MissingCoverageTool
+            | Error::MissingLlvmTools
+            | Error::EmptyCoverageExport => None,
         }
     }
 }
@@ -98,7 +159,15 @@ impl Error {
     pub fn kind(&self) -> Option<io::ErrorKind> {
         match self {
             Error::Output(error) => Some(error.kind()),
-            Error::Usage(_) | Error::Failure(_) | Error::Io { .. } | Error::Parse { .. } => None,
+            Error::Usage(_)
+            | Error::CommandFailed { .. }
+            | Error::MissingSecurityTool { .. }
+            | Error::CoverageIncomplete { .. }
+            | Error::MissingCoverageTool
+            | Error::MissingLlvmTools
+            | Error::EmptyCoverageExport
+            | Error::Io { .. }
+            | Error::Parse { .. } => None,
         }
     }
 
@@ -106,7 +175,15 @@ impl Error {
     pub fn raw_os_error(&self) -> Option<i32> {
         match self {
             Error::Output(error) => error.raw_os_error(),
-            Error::Usage(_) | Error::Failure(_) | Error::Io { .. } | Error::Parse { .. } => None,
+            Error::Usage(_)
+            | Error::CommandFailed { .. }
+            | Error::MissingSecurityTool { .. }
+            | Error::CoverageIncomplete { .. }
+            | Error::MissingCoverageTool
+            | Error::MissingLlvmTools
+            | Error::EmptyCoverageExport
+            | Error::Io { .. }
+            | Error::Parse { .. } => None,
         }
     }
 
@@ -114,7 +191,15 @@ impl Error {
     pub fn exit_code(&self) -> u8 {
         match self {
             Error::Usage(_) => 2,
-            Error::Failure(_) | Error::Io { .. } | Error::Parse { .. } | Error::Output(_) => 1,
+            Error::CommandFailed { .. }
+            | Error::MissingSecurityTool { .. }
+            | Error::CoverageIncomplete { .. }
+            | Error::MissingCoverageTool
+            | Error::MissingLlvmTools
+            | Error::EmptyCoverageExport
+            | Error::Io { .. }
+            | Error::Parse { .. }
+            | Error::Output(_) => 1,
         }
     }
 }
@@ -122,7 +207,28 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Usage(message) | Error::Failure(message) => f.write_str(message),
+            Error::Usage(message) => f.write_str(message),
+            Error::CommandFailed { command } => write!(f, "`{command}` failed"),
+            Error::MissingSecurityTool {
+                subcommand,
+                package,
+            } => write!(
+                f,
+                "cargo {subcommand} is not installed. Install it with:\n  cargo install --locked {package}"
+            ),
+            Error::CoverageIncomplete {
+                below_files,
+                missing_sources,
+            } => f.write_str(&crate::coverage::summary(*below_files, *missing_sources)),
+            Error::MissingCoverageTool => f.write_str(crate::coverage::MISSING_TOOL),
+            Error::MissingLlvmTools => f.write_str(crate::coverage::MISSING_COMPONENT),
+            Error::EmptyCoverageExport => {
+                write!(
+                    f,
+                    "{} contains no coverage data",
+                    crate::coverage::EXPORT_JSON
+                )
+            }
             Error::Io { context, source } => write!(f, "{context}: {source}"),
             Error::Parse { context, source } => write!(f, "{context}: {source}"),
             Error::Output(error) => write!(f, "cannot write task output: {error}"),
@@ -136,7 +242,7 @@ pub fn workspace_root() -> PathBuf {
     manifest.parent().unwrap_or(manifest).to_path_buf()
 }
 
-/// Entry point of the binary.
+/// Runs the binary entry point and returns its process status.
 pub fn main(args: &[String]) -> ExitCode {
     let root = workspace_root();
     let mut runner = System::new(root.clone());
@@ -150,7 +256,7 @@ pub fn main(args: &[String]) -> ExitCode {
     ExitCode::from(code)
 }
 
-/// Runs one task and returns the process exit status.
+/// Runs one task and returns its process exit status, reporting failures to `err`.
 pub fn execute(
     args: &[String],
     root: &Path,
@@ -243,8 +349,9 @@ fn require_installed(
     if captured.success {
         Ok(())
     } else {
-        Err(Error::Failure(format!(
-            "cargo {subcommand} is not installed. Install it with:\n  cargo install --locked {package}"
-        )))
+        Err(Error::MissingSecurityTool {
+            subcommand: subcommand.into(),
+            package: package.into(),
+        })
     }
 }

@@ -27,9 +27,12 @@ fn exec(list: &[&str], fake: &mut Fake) -> (u8, String, String) {
 #[test]
 fn error_exit_codes_and_messages() {
     assert_eq!(Error::Usage("bad".into()).exit_code(), 2);
-    assert_eq!(Error::Failure("broke".into()).exit_code(), 1);
+    let failed_command = Error::CommandFailed {
+        command: "broke".into(),
+    };
+    assert_eq!(failed_command.exit_code(), 1);
     assert_eq!(Error::Usage("bad".into()).to_string(), "bad");
-    assert_eq!(Error::Failure("broke".into()).to_string(), "broke");
+    assert_eq!(failed_command.to_string(), "`broke` failed");
 }
 
 #[test]
@@ -329,7 +332,9 @@ fn step_distinguishes_success_failure_and_spawn_errors() {
     let mut fake = Fake::default().run_returns(Ok(false));
     assert_eq!(
         step(&mut fake, &mut out, &cmd),
-        Err(Error::Failure("`cargo test` failed".into()))
+        Err(Error::CommandFailed {
+            command: "cargo test".into(),
+        })
     );
 
     let mut fake = Fake::default().run_returns(Err(io::ErrorKind::NotFound.into()));

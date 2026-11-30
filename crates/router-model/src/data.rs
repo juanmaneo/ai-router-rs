@@ -14,7 +14,9 @@ use std::path::Path;
 /// One labelled request.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Example {
+    /// Last user message used as the model input.
     pub text: String,
+    /// Expected minimum routing tier.
     pub label: Tier,
     /// Size of the whole conversation; defaults to the text's own size.
     #[serde(default)]
@@ -25,10 +27,12 @@ pub struct Example {
 }
 
 impl Example {
+    /// Returns provided measurements or measures the example text.
     pub fn stats(&self) -> Measures {
         self.stats.unwrap_or_else(|| Measures::of(&self.text))
     }
 
+    /// Returns the conversation token count, estimating it from text when absent.
     pub fn context_tokens(&self) -> usize {
         self.context_tokens
             .unwrap_or_else(|| self.text.chars().count().div_ceil(4))
@@ -65,9 +69,12 @@ pub fn from_record(r: &DecisionRecord) -> Option<Example> {
     })
 }
 
+/// Counts the input lines and examples handled by [`load`].
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct LoadStats {
+    /// Non-empty input lines read.
     pub lines: usize,
+    /// Usable examples after duplicate replacement.
     pub labelled: usize,
     /// Decision records without a usable label (auto, failed, pipelines).
     pub unlabelled: usize,
@@ -76,7 +83,11 @@ pub struct LoadStats {
 }
 
 /// Reads JSONL files where each line is either a labelled example
-/// (`{"text", "label", ...}`) or a decision-log record.
+/// (`{"text", "label", ...}`) or a decision-log record, retaining the latest duplicate.
+///
+/// # Errors
+///
+/// Returns an error when an input file cannot be read or a non-empty line is invalid JSON.
 pub fn load(paths: &[impl AsRef<Path>]) -> Result<(Vec<Example>, LoadStats)> {
     let mut stats = LoadStats::default();
     let mut order: Vec<(String, usize)> = Vec::new();
@@ -148,6 +159,11 @@ pub fn review_lines(records: &[DecisionRecord]) -> Vec<Example> {
         .collect()
 }
 
+/// Reads decision records from a JSONL file.
+///
+/// # Errors
+///
+/// Returns an error when the file cannot be read or a non-empty line is invalid JSON.
 pub fn read_records(path: &Path) -> Result<Vec<DecisionRecord>> {
     let text = std::fs::read_to_string(path).map_err(|source| Error::Io {
         context: "cannot read",

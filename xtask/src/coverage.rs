@@ -30,15 +30,23 @@ use crate::Error;
 use crate::cli::CoverageOptions;
 use crate::runner::{Cmd, Runner, say, step};
 
+/// Directory containing coverage report artifacts.
 pub const REPORT_DIR: &str = "target/llvm-cov";
+/// Build directory cleared before collecting new coverage data.
 pub const LLVM_BUILD_DIR: &str = "target/llvm-cov-target";
+/// Path to the JSON coverage export consumed by the gate.
 pub const EXPORT_JSON: &str = "target/llvm-cov/export.json";
+/// Path to the optional LCOV report.
 pub const LCOV: &str = "target/llvm-cov/lcov.info";
+/// Path to the optional annotated text report.
 pub const TEXT: &str = "target/llvm-cov/coverage.txt";
+/// Path to the index of the optional HTML report.
 pub const HTML_INDEX: &str = "target/llvm-cov/html/index.html";
 
+/// Installation instructions shown when cargo-llvm-cov is unavailable.
 pub const MISSING_TOOL: &str = "cargo-llvm-cov is not installed. Install it with:\n  \
                             cargo install cargo-llvm-cov --locked";
+/// Installation instructions shown when llvm-tools is unavailable.
 pub const MISSING_COMPONENT: &str = "the llvm-tools component is not installed. Install it with:\n  \
                                  rustup component add llvm-tools-preview";
 
@@ -49,6 +57,11 @@ pub const NOT_REPORTED: [&str; 3] = ["tests", "examples", "benches"];
 /// Region kind of an ordinary code region (the others are expansions, gaps and skips).
 pub const CODE_REGION: u8 = 0;
 
+/// Runs coverage collection, report generation, and the per-file gate.
+///
+/// # Errors
+///
+/// Returns an I/O, parse, tool, command, output, or coverage-verdict error.
 pub fn run(
     options: &CoverageOptions,
     root: &Path,
@@ -99,11 +112,18 @@ pub fn run(
 
     match verdict.problems() {
         0 => Ok(()),
-        _ => Err(Error::Failure(verdict.summary())),
+        _ => Err(Error::CoverageIncomplete {
+            below_files: verdict.below().len(),
+            missing_sources: verdict.missing.len(),
+        }),
     }
 }
 
-/// Checks the tools are present before a long test run, with an actionable message.
+/// Checks required coverage tools before starting the test run.
+///
+/// # Errors
+///
+/// Returns an I/O error or a typed missing-tool error.
 pub fn preflight(runner: &mut dyn Runner) -> Result<(), Error> {
     let tool = runner
         .capture(&Cmd::cargo(&["llvm-cov", "--version"]))
@@ -112,7 +132,7 @@ pub fn preflight(runner: &mut dyn Runner) -> Result<(), Error> {
             source,
         })?;
     if !tool.success {
-        return Err(Error::Failure(MISSING_TOOL.into()));
+        return Err(Error::MissingCoverageTool);
     }
 
     // Without rustup (a distribution toolchain) there is nothing to ask; cargo-llvm-cov
@@ -124,7 +144,7 @@ pub fn preflight(runner: &mut dyn Runner) -> Result<(), Error> {
             source,
         })?;
     if components.success && !components.stdout.contains("llvm-tools") {
-        return Err(Error::Failure(MISSING_COMPONENT.into()));
+        return Err(Error::MissingLlvmTools);
     }
     Ok(())
 }
@@ -156,6 +176,7 @@ pub fn plan(options: &CoverageOptions) -> Vec<Cmd> {
     steps
 }
 
+/// Builds a `cargo llvm-cov report` command.
 pub fn report(args: &[&str]) -> Cmd {
     let mut all = vec!["llvm-cov", "report"];
     all.extend_from_slice(args);
@@ -167,19 +188,25 @@ pub fn report(args: &[&str]) -> Cmd {
 /// `cargo llvm-cov report --json`, reduced to the records the gate merges.
 #[derive(Debug, Deserialize)]
 pub struct Export {
+    /// Coverage data records emitted by llvm-cov.
     pub data: Vec<Data>,
 }
 
+/// One data record in the llvm-cov export.
 #[derive(Debug, Deserialize)]
 pub struct Data {
+    /// Function coverage records contained in this data record.
     pub functions: Vec<Function>,
 }
 
+/// Function execution counts and source regions from llvm-cov.
 #[derive(Debug, Deserialize)]
 pub struct Function {
+    /// Maximum execution count reported for this function copy.
     pub count: u64,
     /// Files that the regions below refer to by index.
     pub filenames: Vec<String>,
+    /// Source regions attributed to this function.
     pub regions: Vec<Region>,
 }
 
@@ -192,15 +219,18 @@ pub struct Region(u64, u64, u64, u64, u64, usize, usize, u8);
 /// A source span as llvm-cov writes it: start line, start column, end line, end column.
 pub type Span = (u64, u64, u64, u64);
 
+/// Parses the llvm-cov JSON export and rejects exports with no data.
+///
+/// # Errors
+///
+/// Returns a parse error for invalid JSON or an empty-export error.
 pub fn parse_export(json: &str) -> Result<Export, Error> {
     let export: Export = serde_json::from_str(json).map_err(|source| Error::Parse {
         context: format!("cannot parse {EXPORT_JSON}"),
         source,
     })?;
     if export.data.is_empty() {
-        return Err(Error::Failure(format!(
-            "{EXPORT_JSON} contains no coverage data"
-        )));
+        return Err(Error::EmptyCoverageExport);
     }
     Ok(export)
 }
@@ -255,6 +285,7 @@ pub fn merge(export: &Export, root: &Path) -> BTreeMap<String, Merged> {
     files
 }
 
+/// Converts platform path separators to `/` for report keys.
 pub fn slashed(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
@@ -264,15 +295,19 @@ pub fn slashed(path: &Path) -> String {
 /// Counts, not percentages: "covered == count" is the exact statement the gate wants.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Metric {
+    /// Number of executable items.
     pub count: u64,
+    /// Number of executable items that ran.
     pub covered: u64,
 }
 
 impl Metric {
+    /// Returns the number of uncovered items.
     pub fn missed(self) -> u64 {
         self.count.saturating_sub(self.covered)
     }
 
+    /// Returns whether every counted item is covered.
     pub fn complete(self) -> bool {
         self.missed() == 0
     }
@@ -282,6 +317,7 @@ impl Metric {
         if self.count == 0 {
             return 100.0;
         }
+        // Floating-point arithmetic is used for the two-decimal report; large counts need not be exactly representable.
         let percent = self.covered as f64 * 100.0 / self.count as f64;
         (percent * 100.0).floor() / 100.0
     }
@@ -301,22 +337,31 @@ impl Add for Metric {
 /// A region no test ran, with the start of its source line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Missed {
+    /// One-based source line of the uncovered region.
     pub line: u64,
+    /// One-based source column of the uncovered region.
     pub column: u64,
+    /// Trimmed source line text.
     pub text: String,
 }
 
+/// Coverage counts and missed regions for one product source file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileCoverage {
     /// Relative to the workspace root, with `/` separators.
     pub path: String,
+    /// Executable line coverage for this file.
     pub lines: Metric,
+    /// Code-region coverage for this file.
     pub regions: Metric,
+    /// Function coverage for this file.
     pub functions: Metric,
+    /// Uncovered regions and their source snippets.
     pub missed: Vec<Missed>,
 }
 
 impl FileCoverage {
+    /// Returns the line, region, and function metrics in report order.
     pub fn metrics(&self) -> [(&'static str, Metric); 3] {
         [
             ("lines", self.lines),
@@ -325,6 +370,7 @@ impl FileCoverage {
         ]
     }
 
+    /// Returns whether all three coverage metrics are complete.
     pub fn complete(&self) -> bool {
         self.metrics().iter().all(|(_, metric)| metric.complete())
     }
@@ -348,20 +394,23 @@ pub fn coverage_of(path: &str, merged: &Merged, source: &str) -> FileCoverage {
     FileCoverage {
         path: path.to_owned(),
         lines: Metric {
-            count: lines.len() as u64,
-            covered: lines.values().filter(|hit| **hit).count() as u64,
+            count: u64::try_from(lines.len()).unwrap_or(u64::MAX),
+            covered: u64::try_from(lines.values().filter(|hit| **hit).count()).unwrap_or(u64::MAX),
         },
         regions: Metric {
-            count: merged.spans.len() as u64,
-            covered: merged.spans.values().filter(|count| **count > 0).count() as u64,
+            count: u64::try_from(merged.spans.len()).unwrap_or(u64::MAX),
+            covered: u64::try_from(merged.spans.values().filter(|count| **count > 0).count())
+                .unwrap_or(u64::MAX),
         },
         functions: Metric {
-            count: merged.functions.len() as u64,
+            count: u64::try_from(merged.functions.len()).unwrap_or(u64::MAX),
             covered: merged
                 .functions
                 .values()
                 .filter(|count| **count > 0)
-                .count() as u64,
+                .count()
+                .try_into()
+                .unwrap_or(u64::MAX),
         },
         missed,
     }
@@ -369,15 +418,20 @@ pub fn coverage_of(path: &str, merged: &Merged, source: &str) -> FileCoverage {
 
 /// The source line a missed region starts on, shortened for the report.
 pub fn snippet(source: &str, line: u64) -> String {
-    let text = source
-        .lines()
-        .nth(line.saturating_sub(1) as usize)
-        .unwrap_or("")
-        .trim();
-    if text.chars().count() > 100 {
-        format!("{}...", text.chars().take(97).collect::<String>())
+    let mut remaining = line.saturating_sub(1);
+    let mut text = "";
+    for source_line in source.lines() {
+        if remaining == 0 {
+            text = source_line;
+            break;
+        }
+        remaining -= 1;
+    }
+    let trimmed = text.trim();
+    if trimmed.chars().count() > 100 {
+        format!("{}...", trimmed.chars().take(97).collect::<String>())
     } else {
-        text.to_owned()
+        trimmed.to_owned()
     }
 }
 
@@ -385,6 +439,10 @@ pub fn snippet(source: &str, line: u64) -> String {
 
 /// Every product source file under `root` that has code in it, keyed by its `/`-separated
 /// relative path, with its text.
+///
+/// # Errors
+///
+/// Returns the first filesystem or UTF-8 decoding error encountered.
 pub fn find_sources(root: &Path) -> io::Result<BTreeMap<String, String>> {
     let mut sources = BTreeMap::new();
     let mut pending = vec![PathBuf::new()];
@@ -409,6 +467,7 @@ pub fn find_sources(root: &Path) -> io::Result<BTreeMap<String, String>> {
     Ok(sources)
 }
 
+/// Returns whether source discovery should skip a directory name.
 pub fn is_skipped_dir(name: &str) -> bool {
     name == "target" || name.starts_with('.')
 }
@@ -456,38 +515,49 @@ pub fn only_declarations(source: &str) -> bool {
 
 // ---- verdict ---------------------------------------------------------------------------
 
+pub(crate) fn summary(below_files: usize, missing_sources: usize) -> String {
+    format!(
+        "coverage is not 100%: {below_files} file(s) below it, {missing_sources} source file(s) missing from the report"
+    )
+}
+
+/// Coverage results for reported files and source files absent from the report.
 pub struct Verdict {
+    /// Coverage metrics for files present in the report.
     pub files: Vec<FileCoverage>,
+    /// Product source paths absent from the report.
     pub missing: Vec<String>,
 }
 
+/// Creates a verdict from covered and missing source files.
 pub fn verify(files: Vec<FileCoverage>, missing: Vec<String>) -> Verdict {
     Verdict { files, missing }
 }
 
 impl Verdict {
+    /// Sums one selected metric across all reported files.
     pub fn total(&self, pick: fn(&FileCoverage) -> Metric) -> Metric {
         self.files
             .iter()
             .fold(Metric::default(), |total, file| total + pick(file))
     }
 
+    /// Returns files that are incomplete in at least one metric.
     pub fn below(&self) -> Vec<&FileCoverage> {
         self.files.iter().filter(|file| !file.complete()).collect()
     }
 
+    /// Counts incomplete files and missing source files.
     pub fn problems(&self) -> usize {
         self.below().len() + self.missing.len()
     }
 
+    /// Formats the compact failure message for this verdict.
     pub fn summary(&self) -> String {
-        format!(
-            "coverage is not 100%: {} file(s) below it, {} source file(s) missing from the report",
-            self.below().len(),
-            self.missing.len()
-        )
+        summary(self.below().len(), self.missing.len())
     }
 
+    /// Formats the detailed coverage report.
     pub fn render(&self) -> Vec<String> {
         let mut lines = vec![format!(
             "coverage over {} source files",

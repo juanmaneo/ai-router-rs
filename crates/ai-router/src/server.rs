@@ -30,6 +30,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// Builds the HTTP router for the application API.
 pub fn build_router(app: Arc<App>) -> Router {
     Router::new()
         .route("/health", get(health))
@@ -44,6 +45,11 @@ pub fn build_router(app: Arc<App>) -> Router {
 
 /// Serves the router on `[server].listen` until `shutdown` resolves. Open connections are
 /// allowed to finish first. `cfg` is expected to have passed [`Config::validate`].
+///
+/// # Errors
+///
+/// Returns an error if the configured address cannot be parsed, application initialization fails,
+/// the listener cannot bind, or serving fails.
 pub async fn run(
     cfg: Config,
     shutdown: impl Future<Output = ()> + Send + 'static,
@@ -73,6 +79,7 @@ pub async fn run(
 
 // ------------------------------------------------------------------ errors
 
+/// An HTTP error response with a status, error kind, message, and routing attempts.
 pub struct ApiError {
     status: StatusCode,
     kind: &'static str,

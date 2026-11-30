@@ -9,6 +9,7 @@ use crate::openai::FinishReason;
 use serde_json::{Map, Value, json};
 use std::time::Duration;
 
+/// Client for llama-server's completion endpoint.
 #[derive(Clone)]
 pub struct LlamaCpp {
     client: reqwest::Client,
@@ -21,6 +22,7 @@ pub fn fim_prompt(prefix: &str, suffix: &str) -> String {
 }
 
 impl LlamaCpp {
+    /// Creates a llama-server client, trimming trailing slashes from its base URL.
     pub fn new(client: reqwest::Client, base: &str) -> Self {
         LlamaCpp {
             client,
@@ -30,6 +32,9 @@ impl LlamaCpp {
 
     /// Non-streaming `POST /completion`. `options` use llama-server's names (`n_predict`,
     /// `temperature`, `top_p`, `stop`). Returns the text and why generation stopped.
+    ///
+    /// # Errors
+    /// Returns an error if the request fails or the response cannot be parsed.
     pub async fn complete(
         &self,
         prompt: &str,

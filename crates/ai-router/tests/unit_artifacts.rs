@@ -46,6 +46,33 @@ fn tags(c: &Conversation) -> Vec<Option<String>> {
 }
 
 #[test]
+fn fingerprint_halves_are_preserved_when_artifact_turns_are_recorded() {
+    let a = ai_router::artifacts::Artifacts::new(8);
+    let prefix = ai_router::ir::Message::text(ai_router::ir::Role::User, "prefix");
+    let turn = ai_router::ir::Message::text(ai_router::ir::Role::Assistant, "answer");
+    let before = ai_router::artifacts::Artifacts::prefix_key(std::slice::from_ref(&prefix));
+    a.record(
+        "anthropic",
+        ai_router::artifacts::Finished {
+            before,
+            call_ids: &[],
+            text: &turn.text,
+            blocks: Some(vec![json!("kept")]),
+            cache_read: 0,
+            cache_written: 0,
+        },
+    );
+    let conversation = ai_router::ir::Conversation {
+        messages: vec![prefix, turn],
+        tools: vec![],
+    };
+    assert_eq!(
+        tags(&a.attach("anthropic", &conversation)),
+        [None, Some("kept".into())]
+    );
+}
+
+#[test]
 fn turns_get_their_blocks_back_for_their_own_provider_only() {
     let a = Artifacts::new(64);
     let mut msgs = vec![Message::text(Role::User, "list")];

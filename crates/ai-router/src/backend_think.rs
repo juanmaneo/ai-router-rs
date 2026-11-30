@@ -10,6 +10,7 @@ use crate::openai::Event;
 const OPEN: &str = "<think>";
 const CLOSE: &str = "</think>";
 
+/// Separates inline thinking tags from streamed model text.
 #[derive(Debug, Default)]
 pub struct ThinkSplitter {
     in_think: bool,
@@ -21,6 +22,7 @@ pub struct ThinkSplitter {
 }
 
 impl ThinkSplitter {
+    /// Processes a text chunk, preserving incomplete tags for the next chunk.
     pub fn push(&mut self, chunk: &str) -> Vec<Event> {
         let mut text = std::mem::take(&mut self.carry);
         text.push_str(chunk);

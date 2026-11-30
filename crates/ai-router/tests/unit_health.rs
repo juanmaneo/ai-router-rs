@@ -94,6 +94,15 @@ fn token_budget_resets_monthly() {
 }
 
 #[test]
+fn month_index_handles_the_full_unsigned_timestamp_range_through_the_public_api() {
+    let index = ai_router::health::month_index(u64::MAX);
+    assert!(
+        index < 8_000_000_000_000,
+        "the result must remain a month index"
+    );
+}
+
+#[test]
 fn month_index_known_dates() {
     // 2026-11-17 00:00:00 UTC
     assert_eq!(month_index(1_795_305_600), 2026 * 12 + 10);

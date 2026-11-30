@@ -21,6 +21,7 @@ struct CacheTokens {
     written: AtomicU64,
 }
 
+/// Memory cache for provider-specific data needed to continue earlier turns.
 pub struct Artifacts {
     lru: Lru<Arc<NativeTurn>>,
     anthropic: CacheTokens,
@@ -33,15 +34,18 @@ pub struct Finished<'a> {
     pub before: Key,
     /// Router ids of the tool calls of the turn, in order.
     pub call_ids: &'a [String],
+    /// Assistant text used to identify a turn without tool calls.
     pub text: &'a str,
     /// The provider's blocks, when the turn has any that must go back.
     pub blocks: Option<Vec<Value>>,
-    /// Input tokens the provider read from, and wrote to, its prompt cache.
+    /// Input tokens the provider read from its prompt cache.
     pub cache_read: u64,
+    /// Input tokens written to the provider's prompt cache.
     pub cache_written: u64,
 }
 
 impl Artifacts {
+    /// Creates an artifact cache with room for at least `entries` turns.
     pub fn new(entries: usize) -> Artifacts {
         Artifacts {
             lru: Lru::new(entries),
@@ -68,6 +72,8 @@ impl Artifacts {
         } else {
             json!(ids)
         };
+        // Each cast selects one 64-bit half of the fingerprint; truncation is the
+        // defined extraction of the low half, and shifting selects the high half.
         let prefix = [(before.0 >> 64) as u64, before.0 as u64];
         Key::of(&json!(["artifact", provider, prefix, turn]))
     }
@@ -80,6 +86,7 @@ impl Artifacts {
         }
     }
 
+    /// Records cache usage and retains provider blocks when the turn supplies them.
     pub fn record(&self, provider: &'static str, f: Finished<'_>) {
         let t = self.tokens(provider);
         t.read.fetch_add(f.cache_read, Relaxed);

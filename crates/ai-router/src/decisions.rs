@@ -13,6 +13,7 @@ use std::sync::Mutex;
 
 const RECENT: usize = 50;
 
+/// Append-only decision log with a bounded in-memory recent-record buffer.
 pub struct DecisionLog {
     path: Option<PathBuf>,
     recent: Mutex<VecDeque<DecisionRecord>>,
@@ -20,6 +21,7 @@ pub struct DecisionLog {
 }
 
 impl DecisionLog {
+    /// Creates a decision log that optionally appends records to a JSONL path.
     pub fn new(path: Option<PathBuf>) -> Self {
         DecisionLog {
             path,
@@ -28,10 +30,12 @@ impl DecisionLog {
         }
     }
 
+    /// Returns the configured JSONL path, if file logging is enabled.
     pub fn path(&self) -> Option<&PathBuf> {
         self.path.as_ref()
     }
 
+    /// Returns the recent decisions in oldest-to-newest order.
     pub fn recent(&self) -> Vec<DecisionRecord> {
         lock(&self.recent).iter().cloned().collect()
     }

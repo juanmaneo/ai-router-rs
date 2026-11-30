@@ -17,9 +17,12 @@ use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::time::Duration;
 
+/// Prefix and suffix surrounding a fill-in-the-middle hole.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fim {
+    /// Prompt text preceding the hole.
     pub prefix: String,
+    /// Prompt text following the hole.
     pub suffix: String,
 }
 
@@ -125,27 +128,37 @@ fn segment(prompt: &str, marks: &[(usize, usize, bool)], start_pos: usize, padde
     seg.to_owned()
 }
 
+/// Request fields accepted by the OpenAI-compatible completions endpoint.
 #[derive(Debug, Deserialize)]
 pub struct CompletionRequest {
+    /// Requested model label; an empty value uses the configured completion model.
     #[serde(default)]
     pub model: String,
+    /// Prompt text or an array of text fragments.
     #[serde(default)]
     pub prompt: Value,
+    /// Explicit text after the fill-in-the-middle hole.
     #[serde(default)]
     pub suffix: Option<String>,
+    /// Requested output limit, capped by configuration.
     #[serde(default)]
     pub max_tokens: Option<u32>,
+    /// Requested sampling temperature.
     #[serde(default)]
     pub temperature: Option<f32>,
+    /// Requested nucleus-sampling probability.
     #[serde(default)]
     pub top_p: Option<f32>,
+    /// One stop string or an array of stop strings.
     #[serde(default)]
     pub stop: Option<Value>,
+    /// Whether the client requested streaming output.
     #[serde(default)]
     pub stream: bool,
 }
 
 impl CompletionRequest {
+    /// Concatenates string prompt fragments, returning an empty string for other JSON shapes.
     pub fn prompt_text(&self) -> Cow<'_, str> {
         match &self.prompt {
             Value::String(s) => Cow::Borrowed(s),
@@ -163,13 +176,17 @@ impl CompletionRequest {
     }
 }
 
+/// Completion text and routing metadata returned by a backend or cache.
 pub struct Completed {
+    /// Generated completion text.
     pub text: String,
+    /// Reason the backend stopped generating.
     pub finish: FinishReason,
     /// Who answered, as in `x-ai-router-backend` (`ollama@host`, `llama_cpp@host`).
     pub backend: String,
     /// `local`, `remote`, ... as in `x-ai-router-tier`.
     pub tier: String,
+    /// Parsed prompt prefix and suffix used for generation.
     pub fim: Fim,
     /// Answered from the response cache; `backend` and `tier` are the ones that wrote it.
     pub cached: bool,
@@ -204,6 +221,10 @@ struct Sampling<'a> {
 /// The cache first, before any backend is looked at; then the configured tier and its
 /// fallback tiers (never cloud), where the first host that answers wins. llama-server and
 /// Ollama serve the same model, so they share cached answers. Empty answers are not stored.
+///
+/// # Errors
+/// Returns HTTP status and message pairs when autocomplete is unconfigured, a tier is
+/// unavailable, or no backend answers the request.
 pub async fn complete(app: &App, req: &CompletionRequest) -> Result<Completed, (u16, String)> {
     let Some(c) = &app.cfg.completion else {
         return Err((
@@ -380,6 +401,7 @@ async fn call(
     ))
 }
 
+/// Builds the OpenAI-compatible JSON response for a completed prompt.
 pub fn response_json(model: &str, done: &Completed) -> Value {
     let created = crate::health::now_unix();
     json!({

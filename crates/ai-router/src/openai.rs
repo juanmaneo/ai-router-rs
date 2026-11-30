@@ -16,29 +16,42 @@ use std::collections::{HashMap, HashSet};
 /// reject them, which would break a model switch.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ChatRequest {
+    /// Model identifier requested by the client.
     pub model: String,
+    /// OpenAI-format conversation messages.
     #[serde(default)]
     pub messages: Vec<Value>,
+    /// Whether the client requests a streamed response.
     #[serde(default)]
     pub stream: bool,
+    /// Optional streaming response controls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_options: Option<Value>,
+    /// Legacy maximum output-token limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u64>,
+    /// Preferred maximum output-token limit when supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_completion_tokens: Option<u64>,
+    /// Sampling temperature requested by the client.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
+    /// Nucleus-sampling probability requested by the client.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f32>,
+    /// Stop sequence or sequence list supplied by the client.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop: Option<Value>,
+    /// Tool definitions in OpenAI wire format.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<Value>>,
+    /// Tool-selection policy supplied by the client.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<Value>,
+    /// Whether the client permits parallel tool calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parallel_tool_calls: Option<bool>,
+    /// Unrecognized request fields retained for inspection.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -46,15 +59,22 @@ pub struct ChatRequest {
 /// Sampling and limit parameters that survive routing, backend-agnostic.
 #[derive(Debug, Clone, Default)]
 pub struct Params {
+    /// Maximum generated token count, if specified.
     pub max_tokens: Option<u64>,
+    /// Sampling temperature, if specified.
     pub temperature: Option<f32>,
+    /// Nucleus-sampling probability, if specified.
     pub top_p: Option<f32>,
+    /// Stop sequences to apply during generation.
     pub stop: Vec<String>,
+    /// Tool-selection policy, if specified.
     pub tool_choice: Option<Value>,
+    /// Whether multiple tool calls may be emitted together.
     pub parallel_tool_calls: Option<bool>,
 }
 
 impl ChatRequest {
+    /// Removes sampling and tool controls from this request into backend-neutral parameters.
     pub fn take_params(&mut self) -> Params {
         let stop = match self.stop.take() {
             Some(Value::String(stop)) => vec![stop],
@@ -81,13 +101,18 @@ impl ChatRequest {
 /// What ingest threw away, for the log and for tests.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Dropped {
+    /// Unrecognized or provider-specific fields omitted during ingest.
     pub fields: Vec<String>,
+    /// Count of empty assistant messages removed.
     pub empty_assistant_messages: usize,
+    /// Count of tool results whose calls were absent.
     pub orphan_tool_results: usize,
+    /// Count of tool-call ids replaced with router-issued ids.
     pub remapped_tool_ids: usize,
 }
 
 impl Dropped {
+    /// Returns whether ingest discarded or adjusted nothing.
     pub fn is_empty(&self) -> bool {
         self.fields.is_empty()
             && self.empty_assistant_messages == 0
@@ -340,6 +365,7 @@ pub fn render_messages(conv: &Conversation) -> Vec<Value> {
         .collect()
 }
 
+/// Converts the conversation's tool definitions to OpenAI function objects.
 pub fn render_tools(conv: &Conversation) -> Vec<Value> {
     conv.tools
         .iter()
@@ -362,29 +388,41 @@ pub fn render_tools(conv: &Conversation) -> Vec<Value> {
 /// One streamed event in the router's internal, backend-neutral form.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Event {
+    /// User-visible text emitted by a model.
     Text(String),
+    /// Model-provided reasoning content.
     Reasoning(String),
     /// Router-generated status text, distinct from model-provided reasoning.
     Progress(String),
     /// A complete tool call (router id already assigned).
     ToolCall(ToolCall),
+    /// Token counts reported for the completed request.
     Usage {
+        /// Tokens consumed by the prompt.
         prompt_tokens: u64,
+        /// Tokens generated in the response.
         completion_tokens: u64,
     },
+    /// Marks completion of the response and its stopping condition.
     Done(FinishReason),
 }
 
+/// Describes why a model stopped generating a response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FinishReason {
+    /// Generation ended normally.
     Stop,
+    /// Generation ended by producing tool calls.
     ToolCalls,
+    /// Generation reached its output limit.
     Length,
+    /// Generation was stopped by a content filter.
     ContentFilter,
 }
 
 impl FinishReason {
+    /// Returns the OpenAI-compatible wire name for this finish condition.
     pub fn as_str(self) -> &'static str {
         match self {
             FinishReason::Stop => "stop",
@@ -418,6 +456,7 @@ fn append_reasoning_content(delta: &mut Value, text: &str) {
 }
 
 impl ChunkWriter {
+    /// Creates a chunk serializer for a response and its reasoning-field policy.
     pub fn new(model: &str, reasoning_field: crate::config::ReasoningField) -> Self {
         let created = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
