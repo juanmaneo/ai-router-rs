@@ -13,7 +13,8 @@
 //! it read from its cache as `cachedContentTokenCount`.
 
 use super::{
-    BackendError, EventStream, NativeOpts, classify_http_error, from_reqwest, lines, retry_after,
+    BackendError, EventStream, NativeOpts, classify_http_error, from_reqwest, lines,
+    read_error_body, retry_after,
 };
 use crate::artifacts::{Artifacts, Finished};
 use crate::config::Dialect;
@@ -75,7 +76,7 @@ impl Gemini {
         let status = r.status().as_u16();
         if status >= 400 {
             let ra = retry_after(r.headers());
-            let text = r.text().await.unwrap_or_default();
+            let text = read_error_body(r, &what).await;
             return Err(classify_http_error(status, &text, ra));
         }
         let mut ls = Box::pin(lines(r.bytes_stream()));

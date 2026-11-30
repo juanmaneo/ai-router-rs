@@ -3,7 +3,10 @@
 //! `/api/tags`, `/api/ps`, `/api/show`. The native API is used instead of
 //! Ollama's OpenAI shim because it accepts `num_ctx` and `keep_alive`.
 
-use super::{BackendError, EventStream, ThinkSplitter, classify_http_error, from_reqwest, lines};
+use super::{
+    BackendError, EventStream, ThinkSplitter, classify_http_error, from_reqwest, lines,
+    read_error_body,
+};
 use crate::ir::{Conversation, Role, ToolCall, new_tool_call_id};
 use crate::ollama_catalog::OllamaModelInfo;
 use crate::openai::{Event, FinishReason, Params, render_tools};
@@ -136,7 +139,7 @@ impl Ollama {
             .map_err(|e| from_reqwest(e, &what))?;
         let status = r.status().as_u16();
         if status >= 400 {
-            let body = r.text().await.unwrap_or_default();
+            let body = read_error_body(r, &what).await;
             return Err(classify_http_error(status, &body, None));
         }
         let mut state = StreamState::default();

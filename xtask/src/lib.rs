@@ -5,11 +5,8 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
-#[doc(hidden)]
 pub mod cli;
-#[doc(hidden)]
 pub mod coverage;
-#[doc(hidden)]
 pub mod runner;
 
 use std::fmt;
@@ -22,27 +19,114 @@ pub use runner::{Captured, Cmd, Runner, System};
 use cli::Task;
 use runner::{say, step};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// An error that determines the task's process exit status.
+#[derive(Debug)]
 pub enum Error {
     /// The command line was wrong. Exit status 2.
     Usage(String),
-    /// A task ran and failed. Exit status 1.
+    /// A check ran and failed, with no underlying cause to report. Exit status 1.
     Failure(String),
+    /// A file or command could not be read, written or spawned. Exit status 1.
+    Io { context: String, source: io::Error },
+    /// A file did not hold the JSON the task expects. Exit status 1.
+    Parse {
+        context: String,
+        source: serde_json::Error,
+    },
+    /// Writing task output failed.
+    Output(io::Error),
+}
+
+impl PartialEq for Error {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Error::Usage(left), Error::Usage(right))
+            | (Error::Failure(left), Error::Failure(right)) => left == right,
+            (
+                Error::Io {
+                    context: left_context,
+                    source: left,
+                },
+                Error::Io {
+                    context: right_context,
+                    source: right,
+                },
+            ) => {
+                left_context == right_context
+                    && left.kind() == right.kind()
+                    && left.to_string() == right.to_string()
+            }
+            (
+                Error::Parse {
+                    context: left_context,
+                    source: left,
+                },
+                Error::Parse {
+                    context: right_context,
+                    source: right,
+                },
+            ) => left_context == right_context && left.to_string() == right.to_string(),
+            (Error::Output(left), Error::Output(right)) => {
+                left.kind() == right.kind() && left.to_string() == right.to_string()
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Error {}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Io { source, .. } => Some(source),
+            Error::Parse { source, .. } => Some(source),
+            Error::Output(error) => Some(error),
+            Error::Usage(_) | Error::Failure(_) => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Error::Output(error)
+    }
 }
 
 impl Error {
+    /// Returns the I/O error kind when output failed.
+    pub fn kind(&self) -> Option<io::ErrorKind> {
+        match self {
+            Error::Output(error) => Some(error.kind()),
+            Error::Usage(_) | Error::Failure(_) | Error::Io { .. } | Error::Parse { .. } => None,
+        }
+    }
+
+    /// Returns the raw operating-system error when output failed and one is available.
+    pub fn raw_os_error(&self) -> Option<i32> {
+        match self {
+            Error::Output(error) => error.raw_os_error(),
+            Error::Usage(_) | Error::Failure(_) | Error::Io { .. } | Error::Parse { .. } => None,
+        }
+    }
+
+    /// Returns the process exit code associated with this error.
     pub fn exit_code(&self) -> u8 {
         match self {
             Error::Usage(_) => 2,
-            Error::Failure(_) => 1,
+            Error::Failure(_) | Error::Io { .. } | Error::Parse { .. } | Error::Output(_) => 1,
         }
     }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (Error::Usage(message) | Error::Failure(message)) = self;
-        f.write_str(message)
+        match self {
+            Error::Usage(message) | Error::Failure(message) => f.write_str(message),
+            Error::Io { context, source } => write!(f, "{context}: {source}"),
+            Error::Parse { context, source } => write!(f, "{context}: {source}"),
+            Error::Output(error) => write!(f, "cannot write task output: {error}"),
+        }
     }
 }
 
@@ -77,11 +161,16 @@ pub fn execute(
     match dispatch(args, root, runner, out) {
         Ok(()) => 0,
         Err(error) => {
-            say(err, &format!("error: {error}"));
-            if matches!(error, Error::Usage(_)) {
-                say(err, "run `cargo xtask help` for usage");
+            let code = error.exit_code();
+            if say(err, &format!("error: {error}")).is_err() {
+                return 1;
             }
-            error.exit_code()
+            if matches!(error, Error::Usage(_))
+                && say(err, "run `cargo xtask help` for usage").is_err()
+            {
+                return 1;
+            }
+            code
         }
     }
 }
@@ -94,7 +183,7 @@ fn dispatch(
 ) -> Result<(), Error> {
     match cli::parse(args)? {
         Task::Help => {
-            say(out, cli::HELP);
+            say(out, cli::HELP)?;
             Ok(())
         }
         Task::Ci => ci(runner, out),
@@ -120,7 +209,7 @@ fn ci(runner: &mut dyn Runner, out: &mut dyn Write) -> Result<(), Error> {
     for check in &checks {
         step(runner, out, check)?;
     }
-    say(out, "ci: all checks passed");
+    say(out, "ci: all checks passed")?;
     Ok(())
 }
 
@@ -137,7 +226,7 @@ fn security(runner: &mut dyn Runner, out: &mut dyn Write) -> Result<(), Error> {
     for check in &checks {
         step(runner, out, check)?;
     }
-    say(out, "security: all checks passed");
+    say(out, "security: all checks passed")?;
     Ok(())
 }
 
@@ -147,11 +236,11 @@ fn require_installed(
     package: &str,
 ) -> Result<(), Error> {
     let probe = Cmd::cargo(&[subcommand, "--version"]);
-    let installed = runner
-        .capture(&probe)
-        .map(|captured| captured.success)
-        .unwrap_or(false);
-    if installed {
+    let captured = runner.capture(&probe).map_err(|source| Error::Io {
+        context: format!("could not check whether cargo {subcommand} is installed"),
+        source,
+    })?;
+    if captured.success {
         Ok(())
     } else {
         Err(Error::Failure(format!(

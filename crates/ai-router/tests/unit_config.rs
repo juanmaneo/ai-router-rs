@@ -335,8 +335,7 @@ fn the_weights_file_is_loaded_and_checked_at_startup() {
     // a file with a changed weight is used
     let mut w = router_shared::scorer::Weights::default();
     w.local.bias = 7.0;
-    std::fs::write(&path, w.to_toml_string().expect("test setup failed"))
-        .expect("test setup failed");
+    std::fs::write(&path, w.to_toml_string()).expect("test setup failed");
     let c = Config::from_toml_str(&with(&path)).expect("test setup failed");
     assert_eq!(
         c.load_scorer()

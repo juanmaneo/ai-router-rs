@@ -420,7 +420,7 @@ async fn anthropic_and_gemini_offline_degrade_to_the_lan() {
         format!("{}/v1", dead_url().await),
         format!("{}/v1", dead_url().await),
     );
-    let dead_local = format!("{}", dead_url().await);
+    let dead_local = dead_url().await.to_string();
     let h = start(&config(&dead_local, &remote.url, &dead_a, &dead_g, "")).await;
     let r = h.chat("auto:cloud", user("hi"), false).await;
     assert_eq!(r.status, 200, "{}", r.body);

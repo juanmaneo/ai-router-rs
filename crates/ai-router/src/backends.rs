@@ -163,6 +163,16 @@ pub fn classify_http_error(status: u16, body: &str, retry_after: Option<Duration
     }
 }
 
+/// Reads an error response body for [`classify_http_error`]. A body that cannot be read
+/// must not change the error kind, which comes from the status: the read cause goes into
+/// the body text instead.
+pub async fn read_error_body(response: reqwest::Response, what: &str) -> String {
+    match response.text().await {
+        Ok(body) => body,
+        Err(error) => format!("{what}: could not read the error body: {error}"),
+    }
+}
+
 /// Best-effort extraction of a human-readable message from the error bodies
 /// of OpenAI, Anthropic, Gemini (sometimes a JSON array) and Ollama.
 fn error_message(body: &str) -> String {

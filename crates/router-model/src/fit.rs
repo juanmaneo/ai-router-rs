@@ -4,9 +4,11 @@
 //! weights so that a few examples nudge the scorer instead of replacing it
 //! Thresholds and keywords are not fitted; edit them by hand.
 
+use crate::Error;
 use crate::data::Example;
-use anyhow::Result;
 use router_shared::Tier;
+
+type Result<T> = std::result::Result<T, Error>;
 use router_shared::scorer::{N_FEATURES, Scorer, TierWeights, Weights};
 use safetensors::tensor::{Dtype, TensorView, serialize_to_file};
 use std::path::Path;
@@ -51,8 +53,7 @@ fn design(scorer: &Scorer, examples: &[&Example]) -> Vec<f32> {
 }
 
 /// The weights as a `[COLS, 3]` matrix: one column per tier, bias first.
-#[doc(hidden)]
-pub fn to_matrix(w: &Weights) -> Vec<f32> {
+fn to_matrix(w: &Weights) -> Vec<f32> {
     let mut m = vec![0f32; COLS * 3];
     for (j, t) in Tier::ALL.into_iter().enumerate() {
         let tw = w.tier(t);
@@ -65,8 +66,7 @@ pub fn to_matrix(w: &Weights) -> Vec<f32> {
 }
 
 /// Rounded to three decimals so the TOML stays readable.
-#[doc(hidden)]
-pub fn from_matrix(start: &Weights, m: &[f32]) -> Weights {
+fn from_matrix(start: &Weights, m: &[f32]) -> Weights {
     let round = |v: f32| (f64::from(v) * 1000.0).round() / 1000.0;
     let mut w = start.clone();
     for (j, t) in Tier::ALL.into_iter().enumerate() {
@@ -121,12 +121,19 @@ fn loss_and_gradient(
     )
 }
 
+/// Fits a scorer's tier weights to labelled examples while regularizing toward `start`.
+///
+/// # Errors
+///
+/// Returns [`Error::NoExamples`] when `examples` is empty.
 pub fn fit(
     start: &Scorer,
     examples: &[&Example],
     opts: &FitOptions,
 ) -> Result<(Weights, FitReport)> {
-    anyhow::ensure!(!examples.is_empty(), "no examples to fit");
+    if examples.is_empty() {
+        return Err(Error::NoExamples);
+    }
     let x = design(start, examples);
     let labels: Vec<u32> = examples.iter().map(|e| e.label as u32).collect();
     let initial = to_matrix(start.weights());
@@ -161,17 +168,26 @@ pub fn fit(
 /// The tier weights as a PyTorch-style `nn.Linear(7, 3)`: `weight` is
 /// `[3, 7]` (tiers by features, in `scorer::FEATURES` order) and `bias` is
 /// `[3]`, both f32. Thresholds and keywords stay in the TOML file.
-fn tensor_view(shape: Vec<usize>, bytes: &[u8]) -> Result<TensorView<'_>> {
-    TensorView::new(Dtype::F32, shape, bytes).map_err(anyhow::Error::from)
+// WHY: the shapes are fixed and the bytes are produced by `save_safetensors` with exactly one
+// f32 per element, so `TensorView::new` cannot reject them.
+#[allow(clippy::expect_used)]
+fn tensor_view(shape: Vec<usize>, bytes: &[u8]) -> TensorView<'_> {
+    TensorView::new(Dtype::F32, shape, bytes).expect("tensor bytes match their shape")
 }
 
-fn tensor_views<'a>(weight_bytes: &'a [u8], bias_bytes: &'a [u8]) -> Result<[TensorView<'a>; 2]> {
-    Ok([
-        tensor_view(vec![3, N_FEATURES], weight_bytes)?,
-        tensor_view(vec![3], bias_bytes)?,
-    ])
+fn tensor_views<'a>(weight_bytes: &'a [u8], bias_bytes: &'a [u8]) -> [TensorView<'a>; 2] {
+    [
+        tensor_view(vec![3, N_FEATURES], weight_bytes),
+        tensor_view(vec![3], bias_bytes),
+    ]
 }
 
+/// Writes tier weights as a PyTorch-compatible safetensors linear layer.
+///
+/// # Errors
+///
+/// Returns a tensor error if the data cannot be encoded, or a path-qualified error if the
+/// destination cannot be written.
 pub fn save_safetensors(w: &Weights, path: &Path) -> Result<()> {
     let mut weights = Vec::with_capacity(3 * N_FEATURES);
     let mut bias = Vec::with_capacity(3);
@@ -186,32 +202,11 @@ pub fn save_safetensors(w: &Weights, path: &Path) -> Result<()> {
 }
 
 fn serialize_safetensors(weight_bytes: &[u8], bias_bytes: &[u8], path: &Path) -> Result<()> {
-    let [weight, bias] = tensor_views(weight_bytes, bias_bytes)?;
+    let [weight, bias] = tensor_views(weight_bytes, bias_bytes);
     let tensors = [("weight", weight), ("bias", bias)];
-    serialize_to_file(tensors, None, path)?;
+    serialize_to_file(tensors, None, path).map_err(|source| Error::TensorFile {
+        path: path.to_path_buf(),
+        source,
+    })?;
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn malformed_tensor_data_returns_a_safe_error() {
-        assert!(tensor_view(vec![3], &[0; 3]).is_err());
-        assert!(tensor_views(&[0; 3], &[0; 3]).is_err());
-        assert!(tensor_views(&[0; 3 * N_FEATURES * 4], &[0; 3]).is_err());
-        assert!(serialize_safetensors(&[0; 3], &[0; 3], std::env::temp_dir().as_path()).is_err());
-    }
-
-    #[test]
-    fn safetensors_export_writes_weight_and_bias_tensors() {
-        let path =
-            std::env::temp_dir().join(format!("ai-router-fit-{}.safetensors", std::process::id()));
-        assert!(save_safetensors(&Weights::default(), &path).is_ok());
-        assert!(std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() > 0));
-        assert!(std::fs::remove_file(path).is_ok());
-
-        assert!(save_safetensors(&Weights::default(), &std::env::temp_dir()).is_err());
-    }
 }

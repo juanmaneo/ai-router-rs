@@ -3,7 +3,10 @@
 //! with Chat Completions, but this adapter owns Mistral authentication and
 //! transport rather than routing through the generic OpenAI-compatible backend.
 
-use super::{BackendError, EventStream, classify_http_error, from_reqwest, lines, retry_after};
+use super::{
+    BackendError, EventStream, classify_http_error, from_reqwest, lines, read_error_body,
+    retry_after,
+};
 use crate::backends::compat::{self, SseState};
 use futures_util::StreamExt;
 use serde_json::Value;
@@ -44,7 +47,7 @@ impl Mistral {
         let status = response.status().as_u16();
         if status >= 400 {
             let retry_after = retry_after(response.headers());
-            let text = response.text().await.unwrap_or_default();
+            let text = read_error_body(response, &what).await;
             return Err(classify_http_error(status, &text, retry_after));
         }
 

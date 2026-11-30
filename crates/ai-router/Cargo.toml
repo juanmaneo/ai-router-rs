@@ -25,6 +25,10 @@ name = "unit_autocomplete"
 path = "tests/unit_autocomplete.rs"
 
 [[test]]
+name = "unit_backend_response_errors"
+path = "tests/unit_backend_response_errors.rs"
+
+[[test]]
 name = "unit_binary"
 path = "tests/unit_binary.rs"
 

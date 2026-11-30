@@ -95,11 +95,14 @@ fn security_names_the_missing_tool_and_runs_nothing() {
 }
 
 #[test]
-fn security_treats_a_probe_that_cannot_spawn_as_missing() {
+fn security_reports_a_probe_spawn_error() {
     let mut fake = Fake::default().capture_returns(Err(io::ErrorKind::NotFound.into()));
     let (code, _, err) = exec(&["security"], &mut fake);
     assert_eq!(code, 1);
-    assert!(err.contains("cargo audit is not installed"), "{err}");
+    assert!(
+        err.contains("could not check whether cargo audit is installed"),
+        "spawn errors should not be reported as a missing tool: {err}"
+    );
 }
 
 #[test]
@@ -295,7 +298,7 @@ fn system_runner_uses_its_working_directory() {
 }
 
 #[test]
-fn say_ignores_write_errors() {
+fn say_reports_write_errors() {
     struct Closed;
     impl Write for Closed {
         fn write(&mut self, _: &[u8]) -> io::Result<usize> {
@@ -305,10 +308,10 @@ fn say_ignores_write_errors() {
             Ok(())
         }
     }
-    say(&mut Closed, "dropped");
-    assert!(Closed.flush().is_ok());
+    let error = say(&mut Closed, "dropped").expect_err("closed output should fail");
+    assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
     let mut buffer = Vec::new();
-    say(&mut buffer, "kept");
+    say(&mut buffer, "kept").expect("buffer should accept output");
     assert_eq!(
         String::from_utf8(buffer).expect("test setup failed"),
         "kept\n"

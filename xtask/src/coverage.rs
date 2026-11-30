@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::ops::Add;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -55,45 +55,37 @@ pub fn run(
     runner: &mut dyn Runner,
     out: &mut dyn Write,
 ) -> Result<(), Error> {
-    run_with(options, root, runner, out, &find_sources)
-}
-
-/// [`run`] with the source-file lister injected.
-pub fn run_with(
-    options: &CoverageOptions,
-    root: &Path,
-    runner: &mut dyn Runner,
-    out: &mut dyn Write,
-    list_sources: &dyn Fn(&Path) -> io::Result<Vec<String>>,
-) -> Result<(), Error> {
     preflight(runner)?;
     // cargo-llvm-cov writes `--output-path` files but does not create their directory.
-    fs::create_dir_all(root.join(REPORT_DIR))
-        .map_err(|error| Error::Failure(format!("cannot create {REPORT_DIR}: {error}")))?;
+    fs::create_dir_all(root.join(REPORT_DIR)).map_err(|source| Error::Io {
+        context: format!("cannot create {REPORT_DIR}"),
+        source,
+    })?;
     for cmd in plan(options) {
         step(runner, out, &cmd)?;
     }
 
-    let json = fs::read_to_string(root.join(EXPORT_JSON))
-        .map_err(|error| Error::Failure(format!("cannot read {EXPORT_JSON}: {error}")))?;
+    let json = fs::read_to_string(root.join(EXPORT_JSON)).map_err(|source| Error::Io {
+        context: format!("cannot read {EXPORT_JSON}"),
+        source,
+    })?;
     let merged = merge(&parse_export(&json)?, root);
-    let sources = list_sources(root)
-        .map_err(|error| Error::Failure(format!("cannot list source files: {error}")))?;
+    let sources = find_sources(root).map_err(|source| Error::Io {
+        context: "cannot list source files".into(),
+        source,
+    })?;
 
     let mut files = Vec::new();
     let mut missing = Vec::new();
-    for path in &sources {
+    for (path, source) in &sources {
         match merged.get(path) {
-            Some(found) => {
-                let source = fs::read_to_string(root.join(path)).unwrap_or_default();
-                files.push(coverage_of(path, found, &source));
-            }
+            Some(found) => files.push(coverage_of(path, found, source)),
             None => missing.push(path.clone()),
         }
     }
     let verdict = verify(files, missing);
     for line in verdict.render() {
-        say(out, &line);
+        say(out, &line)?;
     }
     for (enabled, path) in [
         (options.html, HTML_INDEX),
@@ -101,7 +93,7 @@ pub fn run_with(
         (options.text, TEXT),
     ] {
         if enabled {
-            say(out, &format!("report written: {path}"));
+            say(out, &format!("report written: {path}"))?;
         }
     }
 
@@ -113,15 +105,25 @@ pub fn run_with(
 
 /// Checks the tools are present before a long test run, with an actionable message.
 pub fn preflight(runner: &mut dyn Runner) -> Result<(), Error> {
-    let tool = runner.capture(&Cmd::cargo(&["llvm-cov", "--version"]));
-    if !tool.is_ok_and(|tool| tool.success) {
+    let tool = runner
+        .capture(&Cmd::cargo(&["llvm-cov", "--version"]))
+        .map_err(|source| Error::Io {
+            context: "could not check cargo-llvm-cov installation".into(),
+            source,
+        })?;
+    if !tool.success {
         return Err(Error::Failure(MISSING_TOOL.into()));
     }
 
     // Without rustup (a distribution toolchain) there is nothing to ask; cargo-llvm-cov
     // reports a missing component itself in that case.
-    let components = runner.capture(&Cmd::new("rustup", &["component", "list", "--installed"]));
-    if components.is_ok_and(|list| list.success && !list.stdout.contains("llvm-tools")) {
+    let components = runner
+        .capture(&Cmd::new("rustup", &["component", "list", "--installed"]))
+        .map_err(|source| Error::Io {
+            context: "could not check installed rustup components".into(),
+            source,
+        })?;
+    if components.success && !components.stdout.contains("llvm-tools") {
         return Err(Error::Failure(MISSING_COMPONENT.into()));
     }
     Ok(())
@@ -191,8 +193,10 @@ pub struct Region(u64, u64, u64, u64, u64, usize, usize, u8);
 pub type Span = (u64, u64, u64, u64);
 
 pub fn parse_export(json: &str) -> Result<Export, Error> {
-    let export: Export = serde_json::from_str(json)
-        .map_err(|error| Error::Failure(format!("cannot parse {EXPORT_JSON}: {error}")))?;
+    let export: Export = serde_json::from_str(json).map_err(|source| Error::Parse {
+        context: format!("cannot parse {EXPORT_JSON}"),
+        source,
+    })?;
     if export.data.is_empty() {
         return Err(Error::Failure(format!(
             "{EXPORT_JSON} contains no coverage data"
@@ -379,27 +383,29 @@ pub fn snippet(source: &str, line: u64) -> String {
 
 // ---- source discovery ------------------------------------------------------------------
 
-/// Every product source file under `root` that has code in it, as a `/`-separated relative
-/// path, sorted.
-pub fn find_sources(root: &Path) -> io::Result<Vec<String>> {
-    let mut sources = Vec::new();
-    let mut pending = vec![root.to_path_buf()];
+/// Every product source file under `root` that has code in it, keyed by its `/`-separated
+/// relative path, with its text.
+pub fn find_sources(root: &Path) -> io::Result<BTreeMap<String, String>> {
+    let mut sources = BTreeMap::new();
+    let mut pending = vec![PathBuf::new()];
     while let Some(dir) = pending.pop() {
-        for entry in fs::read_dir(&dir)?.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
+        let entries = fs::read_dir(root.join(&dir))
+            .and_then(|entries| entries.collect::<io::Result<Vec<_>>>())?;
+        for entry in entries {
+            let relative = dir.join(entry.file_name());
+            let path = root.join(&relative);
+            if fs::metadata(&path)?.is_dir() {
                 if !is_skipped_dir(&entry.file_name().to_string_lossy()) {
-                    pending.push(path);
+                    pending.push(relative);
                 }
-            } else {
-                let relative = path.strip_prefix(root).unwrap_or(&path);
-                if is_product_source(relative) && !has_no_code(&path) {
-                    sources.push(slashed(relative));
+            } else if is_product_source(&relative) {
+                let text = fs::read_to_string(&path)?;
+                if !only_declarations(&text) {
+                    sources.insert(slashed(&relative), text);
                 }
             }
         }
     }
-    sources.sort();
     Ok(sources)
 }
 
@@ -427,11 +433,7 @@ pub fn is_product_source(relative: &Path) -> bool {
 
 /// True for a file that only declares modules and imports, such as a `lib.rs` that lists
 /// `pub mod ...;`. It has no executable code, so llvm-cov never reports it and there is
-/// nothing to cover. An unreadable file is not exempt.
-pub fn has_no_code(path: &Path) -> bool {
-    fs::read_to_string(path).is_ok_and(|source| only_declarations(&source))
-}
-
+/// nothing to cover.
 pub fn only_declarations(source: &str) -> bool {
     const DECLARATIONS: [&str; 6] = [
         "mod ",

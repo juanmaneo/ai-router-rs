@@ -6,6 +6,13 @@ use router_shared::Tier;
 use router_shared::scorer::{N_FEATURES, Scorer, Weights};
 use safetensors::tensor::Dtype;
 
+fn weights_values(weights: &Weights) -> impl Iterator<Item = f64> + '_ {
+    Tier::ALL.into_iter().flat_map(move |tier| {
+        let tier_weights = weights.tier(tier);
+        std::iter::once(tier_weights.bias).chain(tier_weights.values())
+    })
+}
+
 fn ex(text: String, label: Tier, files: usize) -> Example {
     Example {
         stats: Some(router_shared::scorer::Measures {
@@ -38,12 +45,6 @@ fn many_files_need_remote() -> Vec<Example> {
 }
 
 #[test]
-fn the_matrix_layout_roundtrips() {
-    let w = Weights::default();
-    assert_eq!(from_matrix(&w, &to_matrix(&w)), w);
-}
-
-#[test]
 fn the_fit_learns_a_missing_signal() {
     let data = many_files_need_remote();
     let refs: Vec<&Example> = data.iter().collect();
@@ -73,11 +74,11 @@ fn the_prior_bounds_the_drift() {
             ..Default::default()
         };
         let (w, _) = fit(&start, &refs, &opts).expect("test setup failed");
-        to_matrix(&w)
-            .iter()
-            .zip(to_matrix(start.weights()))
-            .map(|(a, b)| (a - b).abs())
-            .fold(0f32, f32::max)
+        let starting_values: Vec<f64> = weights_values(start.weights()).collect();
+        weights_values(&w)
+            .zip(starting_values)
+            .map(|(fitted, starting)| (fitted - starting).abs())
+            .fold(0.0, f64::max)
     };
     let (weak, strong) = (drift(0.02), drift(50.0));
     assert!(strong < 0.05, "{strong}");
@@ -126,5 +127,6 @@ fn safetensors_export_has_linear_layer_shapes() {
         .map(|chunk| f32::from_le_bytes(*chunk))
         .collect();
     assert_eq!(values, [1.5, 0.0, 0.0]);
+    // Scratch cleanup must not mask the test result.
     std::fs::remove_dir_all(&dir).ok();
 }

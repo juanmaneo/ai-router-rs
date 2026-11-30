@@ -13,15 +13,13 @@ use crate::Tier;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum ScorerError {
     #[error("invalid weights TOML: {0}")]
     Parse(#[from] toml::de::Error),
-    #[error("cannot serialize weights: {0}")]
-    Serialize(#[from] toml::ser::Error),
     #[error("[{0}] has a weight that is not a finite number")]
     NonFiniteWeight(Tier),
     #[error("keywords.{0} has an empty entry")]
@@ -70,24 +68,16 @@ impl Measures {
 
 /// Distinct file paths or `@`-mentions with a source or config extension.
 fn count_files(text: &str) -> usize {
-    static RE: OnceLock<Option<Regex>> = OnceLock::new();
-    count_files_with_regex(
-        text,
-        RE.get_or_init(|| {
-            Regex::new(
-                r"[\w.\-/]+\.(rs|py|js|jsx|ts|tsx|go|java|kt|c|h|cc|cpp|hpp|cs|rb|php|swift|sh|sql|md|toml|yaml|yml|json|html|css)\b",
-            )
-            .ok()
-        })
-        .as_ref(),
-    )
-}
-
-fn count_files_with_regex(text: &str, re: Option<&Regex>) -> usize {
-    let Some(re) = re else {
-        return 0;
-    };
-    re.find_iter(text)
+    // The pattern is a literal, so compiling it cannot fail; the test suite compiles it on every run.
+    #[allow(clippy::expect_used)]
+    static FILE_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"[\w.\-/]+\.(rs|py|js|jsx|ts|tsx|go|java|kt|c|h|cc|cpp|hpp|cs|rb|php|swift|sh|sql|md|toml|yaml|yml|json|html|css)\b",
+        )
+        .expect("the file pattern is a valid regex")
+    });
+    FILE_RE
+        .find_iter(text)
         .map(|m| m.as_str())
         .collect::<HashSet<_>>()
         .len()
@@ -278,24 +268,17 @@ impl Weights {
         Ok(w)
     }
 
-    pub fn to_toml_string(&self) -> Result<String, ScorerError> {
-        Self::to_toml_with(self, &|w| toml::to_string_pretty(w))
-    }
-
-    /// `to_toml_string` with the TOML serializer injectable, so a failing one is
-    /// testable: `serialize` produces the document body.
-    #[doc(hidden)]
-    pub fn to_toml_with(
-        weights: &Weights,
-        serialize: &dyn Fn(&Weights) -> Result<String, toml::ser::Error>,
-    ) -> Result<String, ScorerError> {
-        let body = serialize(weights)?;
-        Ok(format!(
+    // Every field is a number, a string or a list of strings, which TOML always encodes, so
+    // serialization cannot fail and the signature stays infallible.
+    #[allow(clippy::expect_used)]
+    pub fn to_toml_string(&self) -> String {
+        let body = toml::to_string_pretty(self).expect("weights are always TOML-serializable");
+        format!(
             "# ai-router scoring weights (see the README, \"How `auto` picks a tier\").\n\
              # score(tier) = bias + sum(weight * feature); the highest score is the minimum\n\
              # tier, and a tie goes to the cheaper tier. Keywords are case-insensitive,\n\
              # word-bounded regex fragments.\n\n{body}"
-        ))
+        )
     }
 
     fn validate(&self) -> Result<(), ScorerError> {
@@ -471,24 +454,9 @@ impl Scorer {
 }
 
 impl Default for Scorer {
+    // The default weights are constants that the test suite builds on every run, so they cannot fail.
+    #[allow(clippy::expect_used)]
     fn default() -> Self {
-        let weights = Weights::default();
-        let cloud_re = compile(&weights.keywords.cloud, "cloud").unwrap_or(None);
-        let remote_re = compile(&weights.keywords.remote, "remote").unwrap_or(None);
-        Scorer {
-            weights,
-            cloud_re,
-            remote_re,
-        }
-    }
-}
-
-#[cfg(test)]
-mod internal_tests {
-    use super::*;
-
-    #[test]
-    fn file_measurement_without_a_compiled_regex_is_zero() {
-        assert_eq!(count_files_with_regex("src/main.rs", None), 0);
+        Scorer::new(Weights::default()).expect("the default weights are valid")
     }
 }

@@ -105,7 +105,7 @@ fn a_tie_goes_to_the_cheaper_tier() {
 #[test]
 fn weights_roundtrip_through_toml() {
     let w = Weights::default();
-    let text = w.to_toml_string().expect("test setup failed");
+    let text = w.to_toml_string();
     assert!(text.starts_with("# ai-router scoring weights"));
     assert_eq!(Weights::from_toml_str(&text).expect("test setup failed"), w);
     assert_eq!(Weights::from_toml_str("").expect("test setup failed"), w);
@@ -131,7 +131,7 @@ fn bad_weight_files_are_rejected() {
     assert!(err("typo = 1\n").contains("unknown field"));
     let mut w = Weights::default();
     w.cloud.bias = f64::NAN;
-    assert!(err(&w.to_toml_string().expect("test setup failed")).contains("finite"));
+    assert!(err(&w.to_toml_string()).contains("finite"));
     assert!(err("[keywords]\ncloud = [\"(\"]\n").contains("keywords.cloud"));
     assert!(err("[keywords]\nremote = [\"(\"]\n").contains("keywords.remote"));
     assert!(err("[keywords]\nremote = [\" \"]\n").contains("empty entry"));
@@ -156,6 +156,16 @@ fn empty_keyword_lists_switch_the_keyword_features_off() {
     w.keywords.remote = Vec::new();
     let s = Scorer::new(w).expect("test setup failed");
     assert_eq!(s.decide("why is there a deadlock", 0).tier, Tier::Local);
+    assert_eq!(
+        s.features(
+            "why is there a deadlock",
+            &Measures::of("why is there a deadlock"),
+            0
+        )
+        .values[..2],
+        [0.0, 0.0],
+        "empty keyword lists should disable both keyword features"
+    );
 }
 
 #[test]
@@ -165,22 +175,4 @@ fn custom_keywords_and_weights_change_the_decision() {
     let s = Scorer::new(w).expect("test setup failed");
     assert_eq!(s.decide("fix my Kubernetes setup", 0).tier, Tier::Cloud);
     assert_eq!(s.decide("why does this deadlock", 0).tier, Tier::Local);
-}
-
-#[test]
-fn a_failing_toml_serializer_is_reported() {
-    use serde::ser::Error as _;
-    let failing = |_: &Weights| Err(toml::ser::Error::custom("serializer on fire"));
-    let e = Weights::to_toml_with(&Weights::default(), &failing).expect_err("test setup failed");
-    assert!(matches!(e, ScorerError::Serialize(_)), "{e:?}");
-    assert!(e.to_string().contains("serializer on fire"), "{e}");
-
-    // the real serializer still works through the same helper
-    let text = Weights::to_toml_with(&Weights::default(), &|w| toml::to_string_pretty(w))
-        .expect("test setup failed");
-    assert!(text.starts_with("# ai-router scoring weights"));
-    assert_eq!(
-        Weights::from_toml_str(&text).expect("test setup failed"),
-        Weights::default()
-    );
 }

@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use router_model::command::{init_cmd_with, weights_toml, write_fitted, write_new};
+use router_model::command::{init_cmd, write_fitted, write_new};
 use router_model::data::{self, Example};
 use router_model::eval::Metrics;
 use router_model::fit::{self, FitOptions};
@@ -161,13 +161,16 @@ fn load_examples(paths: &[PathBuf]) -> Result<Vec<Example>> {
     Ok(examples)
 }
 
-fn review_jsonl<T: serde::Serialize>(lines: &[T]) -> Result<String> {
+// The review lines are strings, enums and numbers: their serialization cannot
+// fail, so the error path does not exist and is not tested.
+#[allow(clippy::expect_used)]
+fn review_jsonl<T: serde::Serialize>(lines: &[T]) -> String {
     let mut text = String::new();
     for line in lines {
-        text.push_str(&serde_json::to_string(line)?);
+        text.push_str(&serde_json::to_string(line).expect("review line serializes to JSON"));
         text.push('\n');
     }
-    Ok(text)
+    text
 }
 
 fn review_output<T: serde::Serialize>(
@@ -176,7 +179,7 @@ fn review_output<T: serde::Serialize>(
     out: &Path,
     force: bool,
 ) -> Result<()> {
-    let text = review_jsonl(lines)?;
+    let text = review_jsonl(lines);
     write_new(out, &text, force)?;
     eprintln!(
         "wrote {} of {} records to {}; correct the labels, then: router-model fit --data {}",
@@ -190,7 +193,7 @@ fn review_output<T: serde::Serialize>(
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
-        Cmd::Init { out, force } => init_cmd_with(out, force, &weights_toml)?,
+        Cmd::Init { out, force } => init_cmd(out, force)?,
         Cmd::Explain {
             weights,
             context_tokens,
@@ -280,7 +283,7 @@ fn main() -> Result<()> {
                     );
                 }
             }
-            write_fitted(&out, &fitted, force, &weights_toml)?;
+            write_fitted(&out, &fitted, force)?;
             eprintln!("wrote {}", out.display());
             if let Some(p) = safetensors {
                 if p.exists() && !force {
@@ -296,38 +299,4 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{review_jsonl, review_output};
-    use std::path::PathBuf;
-
-    #[test]
-    fn review_jsonl_serializes_lines_and_propagates_errors() {
-        assert!(matches!(
-            review_jsonl(&["record"]).as_deref(),
-            Ok(text) if text == "\"record\"\n"
-        ));
-
-        struct FailsSerialization;
-        impl serde::Serialize for FailsSerialization {
-            fn serialize<S>(&self, _serializer: S) -> Result<S::Ok, S::Error>
-            where
-                S: serde::Serializer,
-            {
-                Err(serde::ser::Error::custom("intentional test failure"))
-            }
-        }
-        assert!(review_jsonl(&[FailsSerialization]).is_err());
-
-        let path =
-            std::env::temp_dir().join(format!("router-model-review-{}.jsonl", std::process::id()));
-        assert!(review_output(&["record"], 1, &path, false).is_ok());
-        assert!(std::fs::read_to_string(&path).is_ok_and(|text| text == "\"record\"\n"));
-        assert!(std::fs::remove_file(&path).is_ok());
-
-        let path = PathBuf::from("unused-review-output.jsonl");
-        assert!(review_output(&[FailsSerialization], 1, &path, false).is_err());
-    }
 }

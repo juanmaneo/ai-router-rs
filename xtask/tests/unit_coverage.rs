@@ -11,7 +11,7 @@ use xtask::{Cmd, Error};
 
 #[path = "unit_support.rs"]
 mod support;
-use support::{Fake, captured, error_message};
+use support::{FailAfter, Fake, captured, error_message};
 
 const RUN_TESTS: &str = "cargo llvm-cov --workspace --no-report";
 const WRITE_JSON: &str = "cargo llvm-cov report --json --output-path target/llvm-cov/export.json";
@@ -57,7 +57,7 @@ impl Workspace {
         self.dir.path()
     }
 
-    fn write(&self, relative: &str, content: &str) {
+    fn write(&self, relative: &str, content: impl AsRef<[u8]>) {
         let path = self.root().join(relative);
         fs::create_dir_all(path.parent().expect("test setup failed")).expect("test setup failed");
         fs::write(path, content).expect("test setup failed");
@@ -157,10 +157,19 @@ fn preflight_passes_when_both_tools_are_there() {
 fn preflight_explains_how_to_install_cargo_llvm_cov() {
     let mut cannot_spawn = Fake::default().capture_returns(Err(io::ErrorKind::NotFound.into()));
     let mut exits_nonzero = Fake::default().capture_returns(Ok(captured(false, "")));
-    for fake in [&mut cannot_spawn, &mut exits_nonzero] {
-        assert_eq!(preflight(fake), Err(failure(MISSING_TOOL)));
-        assert_eq!(fake.captured.len(), 1, "stops at the first missing tool");
-    }
+    let error = preflight(&mut cannot_spawn).expect_err("spawn errors should be reported");
+    assert!(
+        error
+            .to_string()
+            .contains("could not check cargo-llvm-cov installation")
+    );
+    assert_eq!(cannot_spawn.captured.len(), 1, "stops after a spawn error");
+    assert_eq!(preflight(&mut exits_nonzero), Err(failure(MISSING_TOOL)));
+    assert_eq!(
+        exits_nonzero.captured.len(),
+        1,
+        "stops at the first missing tool"
+    );
     assert!(MISSING_TOOL.contains("cargo install cargo-llvm-cov --locked"));
 }
 
@@ -177,7 +186,7 @@ fn preflight_explains_how_to_install_llvm_tools() {
 }
 
 #[test]
-fn preflight_trusts_cargo_llvm_cov_when_rustup_cannot_answer() {
+fn preflight_reports_rustup_probe_errors_and_accepts_a_non_rustup_toolchain() {
     let tool = || Ok(captured(true, "cargo-llvm-cov 0.9.1"));
     let mut no_rustup = Fake::default()
         .capture_returns(tool())
@@ -185,7 +194,12 @@ fn preflight_trusts_cargo_llvm_cov_when_rustup_cannot_answer() {
     let mut rustup_fails = Fake::default()
         .capture_returns(tool())
         .capture_returns(Ok(captured(false, "")));
-    assert_eq!(preflight(&mut no_rustup), Ok(()));
+    let error = preflight(&mut no_rustup).expect_err("rustup spawn errors should be reported");
+    assert!(
+        error
+            .to_string()
+            .contains("could not check installed rustup components")
+    );
     assert_eq!(preflight(&mut rustup_fails), Ok(()));
 }
 
@@ -430,7 +444,10 @@ fn find_sources_walks_the_tree_and_skips_build_output() {
     ]);
     workspace.write("crates/a/src/lib.rs", "pub mod deep;\n");
     assert_eq!(
-        find_sources(workspace.root()).expect("test setup failed"),
+        find_sources(workspace.root())
+            .expect("test setup failed")
+            .into_keys()
+            .collect::<Vec<_>>(),
         [
             "crates/a/src/deep/er/y.rs",
             "crates/a/src/main.rs",
@@ -470,12 +487,17 @@ mod tests;
 }
 
 #[test]
-fn an_unreadable_file_is_not_exempt() {
-    let workspace = Workspace::new(&["decl.rs", "code.rs"]);
-    workspace.write("decl.rs", "pub mod a;\n");
-    assert!(has_no_code(&workspace.root().join("decl.rs")));
-    assert!(!has_no_code(&workspace.root().join("code.rs")));
-    assert!(!has_no_code(&workspace.root().join("missing.rs")));
+fn find_sources_leaves_out_files_that_only_declare_modules() {
+    let workspace = Workspace::new(&["crates/a/src/lib.rs", "crates/a/src/code.rs"]);
+    workspace.write("crates/a/src/lib.rs", "pub mod code;\n");
+    assert_eq!(
+        find_sources(workspace.root())
+            .expect("test setup failed")
+            .into_keys()
+            .collect::<Vec<_>>(),
+        ["crates/a/src/code.rs"],
+        "a file that only declares modules has no code to cover"
+    );
 }
 
 #[test]
@@ -607,7 +629,15 @@ fn run_does_not_start_without_the_tools() {
 #[test]
 fn run_creates_the_report_directory_before_cargo_llvm_cov_needs_it() {
     let workspace = Workspace::new(&[]);
-    let _ = run_in(&workspace, &options(), &mut Fake::default());
+    let (result, _) = run_in(&workspace, &options(), &mut Fake::default());
+    let error = result
+        .expect_err("run should reach the missing export after creating its report directory");
+    assert!(
+        error
+            .to_string()
+            .contains("cannot read target/llvm-cov/export.json"),
+        "expected the missing export to stop the run, got {error}"
+    );
     assert!(workspace.root().join(REPORT_DIR).is_dir());
 }
 
@@ -641,23 +671,6 @@ fn run_reports_a_missing_or_broken_export() {
     workspace.write_export("{");
     let (result, _) = run_in(&workspace, &options(), &mut Fake::default());
     assert!(error_message(result).starts_with("cannot parse "));
-}
-
-#[test]
-fn run_with_reports_a_source_listing_failure() {
-    let workspace = Workspace::new(&[]);
-    workspace.write_export(&export(vec![]));
-    let mut out = Vec::new();
-
-    let result = run_with(
-        &options(),
-        workspace.root(),
-        &mut Fake::default(),
-        &mut out,
-        &|_| Err(io::Error::other("denied")),
-    );
-
-    assert_eq!(result, Err(failure("cannot list source files: denied")));
 }
 
 #[test]
@@ -695,4 +708,131 @@ fn a_failing_check_names_the_cause_for_each_problem() {
         "{lines:?}"
     );
     assert!(lines.contains(&"  src/gone.rs".to_owned()), "{lines:?}");
+}
+
+// ---- errors while reading sources and printing ------------------------------------------
+
+/// A symlink whose target was deleted, so its metadata cannot be read.
+#[cfg(unix)]
+fn dangling_link(workspace: &Workspace, relative: &str) {
+    std::os::unix::fs::symlink(
+        workspace.root().join("deleted.rs"),
+        workspace.root().join(relative),
+    )
+    .expect("test setup failed");
+}
+
+#[cfg(unix)]
+#[test]
+fn find_sources_fails_for_a_dangling_symlink() {
+    let workspace = Workspace::new(&["crates/a/src/lib.rs"]);
+    dangling_link(&workspace, "crates/a/src/gone.rs");
+    assert!(
+        find_sources(workspace.root()).is_err(),
+        "a dangling symlink should fail the source listing"
+    );
+}
+
+#[test]
+fn find_sources_fails_for_a_source_file_that_is_not_utf8() {
+    let workspace = Workspace::new(&["crates/a/src/lib.rs"]);
+    workspace.write("crates/a/src/bytes.rs", b"\xff\xfe");
+    assert!(
+        find_sources(workspace.root()).is_err(),
+        "a product source file that cannot be read should fail the source listing"
+    );
+}
+
+#[test]
+fn find_sources_never_reads_files_outside_the_product_sources() {
+    let workspace = Workspace::new(&["crates/a/src/lib.rs"]);
+    workspace.write("crates/a/build.rs", b"\xff\xfe");
+    workspace.write("crates/a/tests/it.rs", b"\xff\xfe");
+    assert_eq!(
+        find_sources(workspace.root())
+            .expect("test setup failed")
+            .into_keys()
+            .collect::<Vec<_>>(),
+        ["crates/a/src/lib.rs"],
+        "files that are not product sources should not be read"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn run_reports_a_source_tree_it_cannot_list() {
+    let workspace = Workspace::new(&["crates/a/src/lib.rs"]);
+    dangling_link(&workspace, "crates/a/src/gone.rs");
+    workspace.write_export(&export(vec![]));
+    let (result, _) = run_in(&workspace, &options(), &mut Fake::default());
+    let message = error_message(result);
+    assert!(
+        message.starts_with("cannot list source files: "),
+        "an unreadable source entry should be reported as a listing failure: {message}"
+    );
+}
+
+#[test]
+fn run_reports_a_source_file_it_cannot_read() {
+    let workspace = Workspace::new(&["crates/a/src/lib.rs"]);
+    workspace.write("crates/a/src/bytes.rs", b"\xff\xfe");
+    workspace.write_export(&export(vec![]));
+    let (result, _) = run_in(&workspace, &options(), &mut Fake::default());
+    let message = error_message(result);
+    assert!(
+        message.starts_with("cannot list source files: "),
+        "an unreadable source file should be reported as a listing failure: {message}"
+    );
+}
+
+#[test]
+fn run_reports_output_that_closes_while_printing_the_verdict() {
+    let workspace = Workspace::new(&["crates/a/src/lib.rs"]);
+    workspace.write_export(&export(vec![function(
+        workspace.root(),
+        "crates/a/src/lib.rs",
+        1,
+        &[(1, 1)],
+    )]));
+    let (result, full) = run_in(&workspace, &options(), &mut Fake::default());
+    assert_eq!(result, Ok(()), "setup: the run should pass with all output");
+
+    let verdict_at = full
+        .find("coverage over")
+        .expect("the verdict should be printed");
+    let mut out = FailAfter::new(verdict_at);
+    let closed = run(&options(), workspace.root(), &mut Fake::default(), &mut out);
+    assert_eq!(
+        closed
+            .expect_err("a closed output should fail the run")
+            .kind(),
+        Some(io::ErrorKind::BrokenPipe),
+        "the failure should be the output error from the verdict"
+    );
+}
+
+#[test]
+fn run_reports_output_that_closes_while_announcing_a_report() {
+    let workspace = Workspace::new(&[]);
+    workspace.write_export(&export(vec![]));
+    let html = CoverageOptions {
+        report_only: true,
+        html: true,
+        ..options()
+    };
+    let (result, full) = run_in(&workspace, &html, &mut Fake::default());
+    assert_eq!(result, Ok(()), "setup: the run should pass with all output");
+
+    let announced_at = full
+        .find("report written:")
+        .expect("the report should be announced");
+    let mut out = FailAfter::new(announced_at);
+    let closed = run(&html, workspace.root(), &mut Fake::default(), &mut out);
+    assert_eq!(
+        closed
+            .expect_err("a closed output should fail the run")
+            .kind(),
+        Some(io::ErrorKind::BrokenPipe),
+        "the failure should be the output error from the report announcement"
+    );
 }

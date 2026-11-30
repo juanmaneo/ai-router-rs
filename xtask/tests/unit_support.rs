@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::fmt::Debug;
-use std::io;
+use std::io::{self, Write};
 
 use xtask::{Captured, Cmd, Error, Runner};
 
@@ -35,6 +35,37 @@ pub fn captured(success: bool, stdout: &str) -> Captured {
     Captured {
         success,
         stdout: stdout.to_string(),
+    }
+}
+
+/// Keeps the first `limit` bytes it is given, then fails the way a closed pipe does.
+pub struct FailAfter {
+    pub written: Vec<u8>,
+    limit: usize,
+}
+
+impl FailAfter {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            written: Vec::new(),
+            limit,
+        }
+    }
+}
+
+impl Write for FailAfter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let room = self.limit - self.written.len();
+        if room == 0 {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        let taken = room.min(buf.len());
+        self.written.extend_from_slice(&buf[..taken]);
+        Ok(taken)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 

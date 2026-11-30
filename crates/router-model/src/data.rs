@@ -2,8 +2,10 @@
 //! Labelled examples for the fit: read from the decision log and from
 //! hand-labelled JSONL files.
 
-use anyhow::{Context, Result};
+use crate::Error;
 use router_shared::scorer::Measures;
+
+type Result<T> = std::result::Result<T, Error>;
 use router_shared::{DecisionRecord, Tier};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -80,20 +82,33 @@ pub fn load(paths: &[impl AsRef<Path>]) -> Result<(Vec<Example>, LoadStats)> {
     let mut order: Vec<(String, usize)> = Vec::new();
     let mut by_key: HashMap<(String, usize), Example> = HashMap::new();
     for path in paths {
-        let path = path.as_ref();
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("cannot read {}", path.display()))?;
+        let input_path = path.as_ref();
+        let text = std::fs::read_to_string(input_path).map_err(|source| Error::Io {
+            context: "cannot read",
+            path: input_path.to_path_buf(),
+            source,
+        })?;
         for (i, line) in text.lines().enumerate() {
             if line.trim().is_empty() {
                 continue;
             }
             stats.lines += 1;
-            let at = || format!("{}:{}", path.display(), i + 1);
-            let v: serde_json::Value = serde_json::from_str(line).with_context(at)?;
+            let location = format!("{}:{}", input_path.display(), i + 1);
+            let v: serde_json::Value =
+                serde_json::from_str(line).map_err(|source| Error::Json {
+                    location: location.clone(),
+                    source,
+                })?;
             let example = if v.get("label").is_some() {
-                Some(serde_json::from_value::<Example>(v).with_context(at)?)
+                Some(
+                    serde_json::from_value::<Example>(v)
+                        .map_err(|source| Error::Json { location, source })?,
+                )
             } else {
-                from_record(&serde_json::from_value::<DecisionRecord>(v).with_context(at)?)
+                from_record(
+                    &serde_json::from_value::<DecisionRecord>(v)
+                        .map_err(|source| Error::Json { location, source })?,
+                )
             };
             let Some(e) = example else {
                 stats.unlabelled += 1;
@@ -134,20 +149,25 @@ pub fn review_lines(records: &[DecisionRecord]) -> Vec<Example> {
 }
 
 pub fn read_records(path: &Path) -> Result<Vec<DecisionRecord>> {
-    let text =
-        std::fs::read_to_string(path).with_context(|| format!("cannot read {}", path.display()))?;
+    let text = std::fs::read_to_string(path).map_err(|source| Error::Io {
+        context: "cannot read",
+        path: path.to_path_buf(),
+        source,
+    })?;
     text.lines()
         .enumerate()
-        .filter(|(_, l)| !l.trim().is_empty())
-        .map(|(i, l)| {
-            serde_json::from_str(l).with_context(|| format!("{}:{}", path.display(), i + 1))
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(index, line)| {
+            serde_json::from_str(line).map_err(|source| Error::Json {
+                location: format!("{}:{}", path.display(), index + 1),
+                source,
+            })
         })
         .collect()
 }
 
 /// FNV-1a, so the split is stable across runs and platforms.
-#[doc(hidden)]
-pub fn fnv1a(text: &str) -> u64 {
+fn fnv1a(text: &str) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in text.as_bytes() {
         h ^= u64::from(*b);

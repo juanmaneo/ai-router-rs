@@ -79,20 +79,24 @@ impl Runner for System {
     }
 }
 
-/// Writes a line to a console stream. A closed pipe must not turn into a task failure.
-pub fn say(out: &mut dyn Write, line: &str) {
-    let _ = writeln!(out, "{line}");
+/// Writes one line to the provided output stream.
+///
+/// # Errors
+///
+/// Returns the writer's I/O error if the line cannot be written.
+pub fn say(out: &mut dyn Write, line: &str) -> io::Result<()> {
+    writeln!(out, "{line}")
 }
 
 /// Announces and runs one command, turning every way it can fail into an [`Error`].
 pub fn step(runner: &mut dyn Runner, out: &mut dyn Write, cmd: &Cmd) -> Result<(), Error> {
-    say(out, &format!("$ {}", cmd.display()));
+    say(out, &format!("$ {}", cmd.display())).map_err(Error::Output)?;
     match runner.run(cmd) {
         Ok(true) => Ok(()),
         Ok(false) => Err(Error::Failure(format!("`{}` failed", cmd.display()))),
-        Err(error) => Err(Error::Failure(format!(
-            "could not run `{}`: {error}",
-            cmd.display()
-        ))),
+        Err(source) => Err(Error::Io {
+            context: format!("could not run `{}`", cmd.display()),
+            source,
+        }),
     }
 }

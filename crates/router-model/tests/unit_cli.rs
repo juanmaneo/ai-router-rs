@@ -1,7 +1,6 @@
 #![allow(clippy::expect_used)]
 //! The `router-model` commands, run as the real binary.
 
-use router_model::command::{init_cmd_with, write_fitted};
 use router_model::data::{Example, is_holdout};
 use router_shared::scorer::Weights;
 use router_shared::{DecisionRecord, Tier};
@@ -15,6 +14,7 @@ impl Dir {
     fn new(name: &str) -> Dir {
         let dir =
             std::env::temp_dir().join(format!("router-model-cli-{}-{name}", std::process::id()));
+        // Remove a previous run's scratch directory; cleanup is best-effort for test setup.
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).expect("test setup failed");
         Dir(dir)
@@ -31,6 +31,7 @@ impl Dir {
 
 impl Drop for Dir {
     fn drop(&mut self) {
+        // Scratch cleanup must not panic during unwinding from a failed assertion.
         std::fs::remove_dir_all(&self.0).ok();
     }
 }
@@ -164,11 +165,7 @@ fn explain_uses_the_given_weights_and_rejects_bad_ones() {
     let d = Dir::new("explain-weights");
     let mut w = Weights::default();
     w.cloud.cloud_keyword = 0.0;
-    std::fs::write(
-        d.file("w.toml"),
-        w.to_toml_string().expect("test setup failed"),
-    )
-    .expect("test setup failed");
+    std::fs::write(d.file("w.toml"), w.to_toml_string()).expect("test setup failed");
     let shown = ok(&[
         "explain",
         "--weights",
@@ -225,6 +222,23 @@ fn review_labels_the_log_with_the_scorers_choice_and_the_result_can_be_evaluated
     let e = fails(&["fit", "--data", &labels, "--out", &d.arg("w.toml")]);
     assert!(e.contains("at least 20"), "{e}");
     assert!(!d.file("w.toml").exists());
+}
+
+#[test]
+fn review_names_a_malformed_log_line_and_writes_no_labels() {
+    let d = Dir::new("review-malformed");
+    std::fs::write(d.file("decisions.jsonl"), "not json\n").expect("test setup failed");
+    let log = d.arg("decisions.jsonl");
+    let labels = d.arg("labels.jsonl");
+    let e = fails(&["review", "--log", &log, "--out", &labels]);
+    assert!(
+        e.contains("decisions.jsonl:1"),
+        "the failure should name the malformed log line, got: {e}"
+    );
+    assert!(
+        !d.file("labels.jsonl").exists(),
+        "no labels file should be written when the log cannot be read"
+    );
 }
 
 #[test]
@@ -483,25 +497,4 @@ fn a_bare_file_name_is_written_to_the_working_directory() {
         .expect("test setup failed");
     assert!(o.status.success(), "{}", err(&o));
     assert!(d.file("weights.toml").exists());
-}
-
-#[test]
-fn a_serializer_failure_is_reported_and_writes_nothing() -> anyhow::Result<()> {
-    let d = Dir::new("serializer-failure");
-    let failing =
-        |_: &Weights| -> anyhow::Result<String> { Err(anyhow::anyhow!("serializer on fire")) };
-
-    let path = d.file("init.toml");
-    let Err(e) = init_cmd_with(Some(path.clone()), false, &failing) else {
-        anyhow::bail!("init should have failed");
-    };
-    assert!(e.to_string().contains("serializer on fire"), "{e}");
-    assert!(!path.exists());
-
-    let Err(e) = write_fitted(&path, &Weights::default(), false, &failing) else {
-        anyhow::bail!("write_fitted should have failed");
-    };
-    assert!(e.to_string().contains("serializer on fire"), "{e}");
-    assert!(!path.exists());
-    Ok(())
 }
