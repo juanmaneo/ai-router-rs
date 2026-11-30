@@ -130,6 +130,8 @@ git config core.hooksPath .githooks
 
 The `router-model` crate provides `init`, `explain`, `review`, `fit`, and `eval` commands for the routing scorer.
 
+`cargo test -p ai-router --test unit_router_safety` checks error handling through the public API: HTTP client construction returns typed errors with their original cause, and a tier without an endpoint is skipped without penalizing backend health. The TLS failure test uses the real rustls provider in an isolated process, not a production test hook.
+
 Test coverage must stay at 100% for every source file, for lines, regions, and functions. Run `cargo xtask coverage` to check; a change that lowers coverage must add tests before it is merged.
 
 If you want to contribute, we recommend using `ai-router-rs` to work on its own codebase.

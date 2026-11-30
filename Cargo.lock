@@ -27,6 +27,7 @@ dependencies = [
  "regex",
  "reqwest",
  "router-shared",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",
