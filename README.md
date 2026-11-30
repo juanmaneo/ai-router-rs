@@ -21,6 +21,8 @@ Set upstream keys in the router process environment, or in the host-local file `
 [keys]
 ANTHROPIC_API_KEY = "your-anthropic-key"
 OPENAI_API_KEY = "your-openai-key"
+GEMINI_API_KEY = "your-gemini-key"
+OPENROUTER_API_KEY = "your-openrouter-key"
 ```
 
 Keep keys private. The host-local file overrides environment variables; explicit `api_key` values in the router config take precedence over both. A missing key skips that provider.
@@ -38,13 +40,13 @@ Start the router, then merge this into your existing `~/.config/zed/settings.jso
         "available_models": [
           { "name": "auto", "display_name": "AI Router (auto)", "max_tokens": 200000,
             "capabilities": { "tools": true, "images": true, "parallel_tool_calls": true, "prompt_cache_key": false } },
+          { "name": "cycle", "display_name": "AI Router (cycle)", "max_tokens": 200000,
+            "capabilities": { "tools": true, "images": true, "parallel_tool_calls": true, "prompt_cache_key": false } },
           { "name": "auto:local", "display_name": "AI Router (LAN only)", "max_tokens": 32768,
             "capabilities": { "tools": true, "images": true, "parallel_tool_calls": true, "prompt_cache_key": false } },
-          { "name": "profile/code", "display_name": "Code pipeline", "max_tokens": 32768,
+          { "name": "auto:cloud", "display_name": "AI Router (cloud first)", "max_tokens": 200000,
             "capabilities": { "tools": true, "images": true, "parallel_tool_calls": true, "prompt_cache_key": false } },
-          { "name": "profile/plan", "display_name": "Plan (Opus 5.5 high, no tools)", "max_tokens": 32768,
-            "capabilities": { "tools": false, "images": true, "parallel_tool_calls": false, "prompt_cache_key": false } },
-          { "name": "profile/sonnet-xhigh", "display_name": "Sonnet 5.5 xhigh (escalation)", "max_tokens": 32768,
+          { "name": "profile/code", "display_name": "Code pipeline", "max_tokens": 32768,
             "capabilities": { "tools": true, "images": true, "parallel_tool_calls": true, "prompt_cache_key": false } }
         ]
       }
@@ -53,7 +55,7 @@ Start the router, then merge this into your existing `~/.config/zed/settings.jso
 }
 ```
 
-Choose **AI Router (auto)** from the model picker for implementation. Choose **Plan** only when you want a plan and no edits. To make `auto` the default for new agent threads, merge this optional setting too:
+Choose **AI Router (auto)** from the model picker for implementation, **AI Router (cycle)** to rotate through `[global].cycling_models_order` one model per request, or **Code pipeline** to run the seven-stage `code` profile. To make `auto` the default for new agent threads, merge this optional setting too:
 
 ```json
 "agent": { "default_model": { "provider": "ai-router", "model": "auto" } }
