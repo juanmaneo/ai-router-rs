@@ -3911,3 +3911,304 @@ async fn public_pinned_walk_resolves_ambiguous_and_missing_provider_endpoints() 
         "the failure should identify the missing pinned endpoint"
     );
 }
+
+#[test]
+fn display_backend_labels_use_https_for_secure_endpoints() {
+    let mut config = cfg();
+    provider_mut(
+        &mut config,
+        "secure",
+        BackendKind::OpenaiCompat,
+        "https://api.example.com/v1",
+    );
+    let app = App::new(config).expect("test setup failed");
+    let definition = app
+        .cfg
+        .provider("secure")
+        .expect("provider definition is present");
+    let (target, _) = app.provider_target(definition, "model".into());
+
+    assert_eq!(
+        app.display_backend_label(&target),
+        "https://api.example.com/v1",
+        "an https endpoint should keep the https scheme in its display label"
+    );
+}
+
+#[test]
+fn display_backend_labels_presume_https_for_unknown_providers() {
+    let app = App::new(cfg()).expect("test setup failed");
+    let target = Target::Compat {
+        tier: Tier::Cloud,
+        quota_fallback: false,
+        provider: "gateway.internal:9000/v1".into(),
+        model: "model".into(),
+    };
+
+    assert_eq!(
+        app.display_backend_label(&target),
+        "https://gateway.internal:9000/v1",
+        "a provider without a configured endpoint should display as an https URL"
+    );
+}
+
+#[test]
+fn tier_model_lists_match_compat_targets_by_model_name() {
+    let app = App::new(cfg()).expect("test setup failed");
+    let step = Step::Tier {
+        tier: Tier::Cloud,
+        models: Some(vec!["gpt-6-luna".into()]),
+    };
+    let target = Target::Compat {
+        tier: Tier::Cloud,
+        quota_fallback: false,
+        provider: "openai".into(),
+        model: "gpt-6-luna".into(),
+    };
+
+    assert!(
+        app.step_matches_target(&step, &target),
+        "a tier step with a model list should match a compat target on the same model"
+    );
+}
+
+#[test]
+fn tier_model_lists_reject_compat_targets_with_other_models() {
+    let app = App::new(cfg()).expect("test setup failed");
+    let step = Step::Tier {
+        tier: Tier::Cloud,
+        models: Some(vec!["gpt-6-luna".into()]),
+    };
+    let target = Target::Compat {
+        tier: Tier::Cloud,
+        quota_fallback: false,
+        provider: "openai".into(),
+        model: "claude-haiku-5-5".into(),
+    };
+
+    assert!(
+        !app.step_matches_target(&step, &target),
+        "a tier step with a model list should not match a compat target on a different model"
+    );
+}
+
+#[tokio::test]
+async fn cycle_marks_remaining_models_skipped_for_a_provider_only_ollama_definition() {
+    let mut config = Config::from_toml_str(CYCLE_EXAMPLE).expect("test setup failed");
+    config
+        .cache
+        .as_mut()
+        .expect("the cycle example has a [cache]")
+        .path
+        .clear();
+    let ollama = config
+        .provider
+        .definition
+        .iter_mut()
+        .find(|provider| provider.name == "ollama")
+        .expect("test setup failed");
+    ollama.hosts = vec!["http://127.0.0.1:1".into()];
+    assert!(config.tier(Tier::Local).is_none());
+    let app = App::new(config).expect("test setup failed");
+
+    let Err(failure) = app
+        .walk_cycle(
+            vec![
+                Step::Tier {
+                    tier: Tier::Local,
+                    models: Some(vec!["lfm3:latest".into()]),
+                },
+                Step::Tier {
+                    tier: Tier::Local,
+                    models: Some(vec!["gemma4:26b".into()]),
+                },
+            ],
+            &Conversation::default(),
+            &CallOpts::default(),
+        )
+        .await
+    else {
+        panic!("the only Ollama host is unreachable, so the cycle must fail");
+    };
+
+    assert_eq!(failure.attempts.len(), 2, "{failure:?}");
+    assert!(
+        failure.attempts[0].contains("127.0.0.1:1") && failure.attempts[0].contains("lfm3:latest"),
+        "the first local step should try the provider's host: {failure:?}"
+    );
+    assert_eq!(
+        failure.attempts[1], "provider ollama: skipped after it was unavailable",
+        "the second local step should be skipped under the Ollama provider's name"
+    );
+}
+
+#[tokio::test]
+async fn auto_failure_error_is_kept_when_the_cycle_walk_has_no_error_of_its_own() {
+    let (host, server) = mock_http(vec![(
+        503,
+        "application/json",
+        r#"{"error":"temporary failure"}"#.into(),
+    )]);
+    let app = App::new(ollama_config(&host, r#"["bad"]"#, None, false)).expect("test setup failed");
+    cache_ollama_state(&app, &host, &["bad:latest"]);
+
+    let Err(failure) = app
+        .walk_auto_with_cycle(
+            "auto:local",
+            vec![Step::Tier {
+                tier: Tier::Local,
+                models: Some(vec!["bad".into()]),
+            }],
+            &Conversation::default(),
+            &CallOpts::default(),
+        )
+        .await
+    else {
+        panic!("the model fails with a 503 and the breaker then blocks the cycle");
+    };
+
+    assert_eq!(failure.attempts.len(), 2, "{failure:?}");
+    assert!(
+        failure.attempts[0].starts_with("auto exhausted all models"),
+        "{failure:?}"
+    );
+    assert!(
+        failure.attempts[1].contains("circuit open"),
+        "the cycle walk should only find the host's open circuit: {failure:?}"
+    );
+    assert!(
+        failure.last_error.is_some(),
+        "the auto walk's 503 error should be kept as the last error"
+    );
+    let requests = server.join().expect("mock server thread");
+    assert_eq!(
+        requests.len(),
+        1,
+        "the open circuit must not retry the host"
+    );
+}
+
+#[tokio::test]
+async fn auto_failure_without_backend_error_stays_error_when_cycle_has_none() {
+    let mut config = cfg();
+    config.tiers.retain(|tier| tier.name != Tier::Local);
+    let key_env = format!("AI_ROUTER_TEST_NO_KEY_{}", uuid::Uuid::new_v4());
+    config.global.cycling_models_order = vec!["cycle-only.model".into()];
+    let provider = provider_mut(
+        &mut config,
+        "cycle-only",
+        BackendKind::OpenaiCompat,
+        "http://127.0.0.1:1/v1",
+    );
+    provider.api_key_env = Some(key_env);
+    provider.models = vec!["model".into()];
+    let app = App::new(config).expect("test setup failed");
+    let conv = Conversation::default();
+    let cycle_steps = app
+        .chain_for("cycle", &conv)
+        .expect("configured cycle selector")
+        .steps;
+    assert!(
+        matches!(
+            cycle_steps.as_slice(),
+            [Step::Provider { name, model }] if name == "cycle-only" && model == "model"
+        ),
+        "unexpected cycle decision: {cycle_steps:?}"
+    );
+
+    let Err(failure) = app
+        .walk_auto_with_cycle(
+            "auto:local",
+            vec![Step::Provider {
+                name: "cycle-only".into(),
+                model: "model".into(),
+            }],
+            &conv,
+            &CallOpts::default(),
+        )
+        .await
+    else {
+        panic!("both walks should skip the provider because no API key is configured");
+    };
+
+    assert!(
+        failure.last_error.is_none(),
+        "skipped candidates should not produce a backend error: {failure:?}"
+    );
+    assert!(
+        failure.attempts[0].starts_with("auto exhausted all models"),
+        "the auto failure should be prepended to the cycle failure: {failure:?}"
+    );
+    assert!(
+        failure
+            .attempts
+            .iter()
+            .any(|attempt| attempt.contains("no API key")),
+        "both routing attempts should report the missing key: {failure:?}"
+    );
+}
+
+#[tokio::test]
+async fn auto_keeps_the_cycle_response_when_the_restart_fails() {
+    let success = concat!(
+        r#"{"message":{"role":"assistant","content":"ok"},"done":false}"#,
+        "\n",
+        r#"{"done":true}"#,
+        "\n"
+    );
+    let (host, server) = mock_http(vec![
+        (
+            503,
+            "application/json",
+            r#"{"error":"temporary failure"}"#.into(),
+        ),
+        (200, "application/x-ndjson", success.into()),
+        (
+            503,
+            "application/json",
+            r#"{"error":"temporary failure"}"#.into(),
+        ),
+    ]);
+    let mut config = ollama_config(&host, r#"["m"]"#, None, false);
+    config.router.breaker_failures = 5;
+    let app = App::new(config).expect("test setup failed");
+    cache_ollama_state(&app, &host, &["m:latest"]);
+
+    let started = app
+        .walk_auto_with_cycle(
+            "auto:local",
+            vec![Step::Tier {
+                tier: Tier::Local,
+                models: Some(vec!["m".into()]),
+            }],
+            &Conversation::default(),
+            &CallOpts::default(),
+        )
+        .await
+        .expect("the cycle should succeed after auto fails and be kept when the restart fails");
+
+    assert_eq!(started.target.model(), "m:latest");
+    assert!(
+        started
+            .skipped
+            .iter()
+            .any(|entry| entry.contains("auto exhausted all models")
+                && entry.contains("restarting auto:local")),
+        "the cycle success should note the restart: {:?}",
+        started.skipped
+    );
+    assert!(
+        started
+            .skipped
+            .iter()
+            .any(|entry| entry.contains("auto:local retry failed; retaining cycle response")),
+        "a failed restart should keep the cycle response: {:?}",
+        started.skipped
+    );
+    let requests = server.join().expect("mock server thread");
+    assert_eq!(
+        requests.len(),
+        3,
+        "auto, cycle and the restart each call the host once"
+    );
+}

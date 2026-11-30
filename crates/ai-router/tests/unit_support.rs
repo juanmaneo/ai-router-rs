@@ -8,6 +8,7 @@ pub mod process;
 
 use ai_router::config::Config;
 use ai_router::router::App;
+use axum::body::Body;
 use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
@@ -39,10 +40,14 @@ pub struct Behavior {
     pub show_status: Option<u16>,
     /// Per-model errors returned on successive requests, then no error.
     pub model_error_sequences: HashMap<String, Vec<(u16, String)>>,
+    /// Per-model outcomes; `None` explicitly allows that request to succeed.
+    pub model_outcome_sequences: HashMap<String, Vec<Option<(u16, String)>>>,
     /// Holds every chat response back for this long (to exercise the first-event timeout).
     pub delay: Option<std::time::Duration>,
     /// Sends this body verbatim with status 200 instead of a reply.
     pub raw: Option<String>,
+    /// Emits a valid answer event followed by an Ollama stream error event.
+    pub stream_error_after_answer: Option<String>,
     pub error_body: String,
     pub reply: Reply,
     pub thinking: Option<String>,
@@ -58,8 +63,10 @@ impl Default for Behavior {
             model_errors: HashMap::new(),
             show_status: None,
             model_error_sequences: HashMap::new(),
+            model_outcome_sequences: HashMap::new(),
             delay: None,
             raw: None,
+            stream_error_after_answer: None,
             error_body: "{}".into(),
             reply: Reply::Echo,
             thinking: None,
@@ -108,6 +115,13 @@ impl Mock {
 }
 
 fn model_error(s: &MockState, behavior: &Behavior, model: &str) -> Option<(u16, String)> {
+    if let Some(sequence) = behavior.model_outcome_sequences.get(model) {
+        let mut calls = s.model_calls.lock().expect("test setup failed");
+        let index = calls.entry(model.to_owned()).or_insert(0);
+        let outcome = sequence.get(*index).cloned().flatten();
+        *index += 1;
+        return outcome;
+    }
     if let Some(sequence) = behavior.model_error_sequences.get(model) {
         let mut calls = s.model_calls.lock().expect("test setup failed");
         let index = calls.entry(model.to_owned()).or_insert(0);
@@ -208,6 +222,19 @@ async fn ollama_chat(State(s): State<Arc<MockState>>, Json(body): Json<Value>) -
             raw.clone(),
         )
             .into_response();
+    }
+    if let Some(message) = b.stream_error_after_answer.clone() {
+        let body = Body::from_stream(async_stream::stream! {
+            let answer = json!({
+                "message": {"role": "assistant", "content": "partial"},
+                "done": false
+            });
+            yield Ok::<_, std::io::Error>(format!("{answer}\n").into_bytes());
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            let failure = json!({"error": message}).to_string();
+            yield Ok::<_, std::io::Error>(format!("{failure}\n").into_bytes());
+        });
+        return ([(header::CONTENT_TYPE, "application/x-ndjson")], body).into_response();
     }
     let model = body["model"].as_str().unwrap_or("").to_owned();
     let mut out = String::new();

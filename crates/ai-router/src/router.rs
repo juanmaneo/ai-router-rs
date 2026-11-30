@@ -1091,9 +1091,7 @@ impl App {
                         failure
                             .attempts
                             .insert(0, format!("auto exhausted all models ({auto_summary})"));
-                        if failure.last_error.is_none() {
-                            failure.last_error = auto_last_error;
-                        }
+                        failure.last_error = failure.last_error.or(auto_last_error);
                         return Err(failure);
                     }
                 };
@@ -2234,11 +2232,9 @@ impl App {
                 let Some(endpoint) = self.endpoint_for_target(target) else {
                     return with_http_scheme(provider, "https");
                 };
-                if provider == strip_scheme(endpoint.base_url.as_ref()) {
-                    with_http_scheme(provider, endpoint_scheme(endpoint.base_url.as_ref()))
-                } else {
-                    provider.clone()
-                }
+                // `endpoint_for_target` only returns an endpoint whose stripped base
+                // URL equals the provider label, so the scheme always comes from it.
+                with_http_scheme(provider, endpoint_scheme(endpoint.base_url.as_ref()))
             }
         }
     }

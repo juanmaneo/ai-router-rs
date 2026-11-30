@@ -479,9 +479,7 @@ async fn collect_events(mut stream: EventStream) -> (Vec<Event>, Option<BackendE
         match item {
             Ok(event) => events.push(event),
             Err(failure) => {
-                if error.is_none() {
-                    error = Some(failure);
-                }
+                error.get_or_insert(failure);
             }
         }
     }
@@ -506,15 +504,22 @@ fn finish_attempt(events: &[Event], error: Option<&BackendError>, mut fin: Final
     drop(fin);
 }
 
-fn keep_progress(events: Vec<Event>) -> Vec<Event> {
+fn keep_progress(events: Vec<Event>) -> Vec<String> {
     events
         .into_iter()
-        .filter(|event| matches!(event, Event::Progress(_)))
+        .filter_map(|event| match event {
+            Event::Progress(text) => Some(text),
+            _ => None,
+        })
         .collect()
 }
 
-fn progress_message(text: impl Into<String>) -> Event {
-    Event::Progress(format!("  {}\n", text.into()))
+fn progress_message(text: impl Into<String>) -> String {
+    format!("  {}\n", text.into())
+}
+
+fn progress_events(events: Vec<String>) -> Vec<Event> {
+    events.into_iter().map(Event::Progress).collect()
 }
 
 async fn run_profile_attempt(
@@ -646,14 +651,6 @@ fn mode_outcome(mut events: Vec<Event>, attempt: ModeAttempt, reason: String) ->
     }
 }
 
-fn attempt_error(attempt: &CollectedAttempt) -> String {
-    attempt
-        .error
-        .as_ref()
-        .map(ToString::to_string)
-        .unwrap_or_else(|| "profile failed without a backend error".into())
-}
-
 async fn run_profile_fallback(
     app: Arc<App>,
     profile: crate::config::ProfileConfig,
@@ -673,11 +670,10 @@ async fn run_profile_fallback(
         finalizers,
     )
     .await;
-    if initial.error.is_none() {
+    let Some(initial_error) = initial.error.as_ref() else {
         return Ok(profile_outcome(&profile, vec![], initial, profile_reason));
-    }
-
-    let first_failure = attempt_error(&initial);
+    };
+    let first_failure = initial_error.to_string();
     let mut history = keep_progress(initial.events);
     history.push(progress_message(format!(
         "profile {} failed ({first_failure}); switching to auto",
@@ -715,10 +711,16 @@ async fn run_profile_fallback(
                     finalizers,
                 )
                 .await;
-                if retry.error.is_none() {
+                if let Some(retry_error) = retry.error.as_ref() {
+                    let retry_failure = retry_error.to_string();
+                    history.extend(keep_progress(retry.events));
+                    history.push(progress_message(format!(
+                        "profile retry failed ({retry_failure}); retaining the auto response"
+                    )));
+                } else {
                     return Ok(profile_outcome(
                         &profile,
-                        history,
+                        progress_events(history),
                         retry,
                         format!(
                             "{}; recovered after auto selected a profile-stage model",
@@ -726,30 +728,12 @@ async fn run_profile_fallback(
                         ),
                     ));
                 }
-                let retry_failure = attempt_error(&retry);
-                history.extend(keep_progress(retry.events));
-                history.push(progress_message(format!(
-                    "profile retry failed ({retry_failure}); retaining the auto response"
-                )));
             }
-            if auto.collected.error.is_none() {
-                return Ok(mode_outcome(
-                    history,
-                    auto,
-                    format!("profile {} failed; fallback to auto", profile.name),
-                ));
-            }
-            let failure = auto
-                .collected
-                .error
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "auto response failed".into());
-            history.extend(keep_progress(auto.collected.events));
-            history.push(progress_message(format!(
-                "auto failed ({failure}); switching to cycle"
-            )));
-            failure
+            return Ok(mode_outcome(
+                progress_events(history),
+                auto,
+                format!("profile {} failed; fallback to auto", profile.name),
+            ));
         }
         Err(error) => {
             let failure = error.message.clone();
@@ -763,14 +747,9 @@ async fn run_profile_fallback(
     let cycle = run_mode_attempt(Arc::clone(&app), "cycle", &auto_conv, &opts, finalizers).await;
     match cycle {
         Ok(cycle) => {
-            let cycle_model = cycle
-                .collected
-                .target
-                .as_ref()
-                .map(|target| format!("{} {}", target.backend_label(), target.model()))
-                .unwrap_or_else(|| "unknown model".into());
+            let cycle_model = format!("{} {}", cycle.backend, cycle.model_name);
             match run_mode_attempt(Arc::clone(&app), "auto", &auto_conv, &opts, finalizers).await {
-                Ok(auto_retry) if auto_retry.collected.error.is_none() => {
+                Ok(auto_retry) => {
                     if auto_retry
                         .collected
                         .target
@@ -790,10 +769,16 @@ async fn run_profile_fallback(
                             finalizers,
                         )
                         .await;
-                        if retry.error.is_none() {
+                        if let Some(retry_error) = retry.error.as_ref() {
+                            let retry_failure = retry_error.to_string();
+                            history.extend(keep_progress(retry.events));
+                            history.push(progress_message(format!(
+                                "profile retry failed ({retry_failure}); retaining the restarted auto response"
+                            )));
+                        } else {
                             return Ok(profile_outcome(
                                 &profile,
-                                history,
+                                progress_events(history),
                                 retry,
                                 format!(
                                     "{}; recovered after auto restarted following cycle success",
@@ -801,31 +786,14 @@ async fn run_profile_fallback(
                                 ),
                             ));
                         }
-                        let retry_failure = attempt_error(&retry);
-                        history.extend(keep_progress(retry.events));
-                        history.push(progress_message(format!(
-                            "profile retry failed ({retry_failure}); retaining the restarted auto response"
-                        )));
                     }
                     return Ok(mode_outcome(
-                        history,
+                        progress_events(history),
                         auto_retry,
                         format!(
                             "profile and auto failed; cycle found {cycle_model}; restarted auto"
                         ),
                     ));
-                }
-                Ok(auto_retry) => {
-                    let retry_failure = auto_retry
-                        .collected
-                        .error
-                        .as_ref()
-                        .map(ToString::to_string)
-                        .unwrap_or_else(|| "auto retry failed".into());
-                    history.extend(keep_progress(auto_retry.collected.events));
-                    history.push(progress_message(format!(
-                        "auto restart failed ({retry_failure}); retaining cycle response from {cycle_model}"
-                    )));
                 }
                 Err(error) => history.push(progress_message(format!(
                     "auto restart failed ({}); retaining cycle response from {cycle_model}",
@@ -852,10 +820,16 @@ async fn run_profile_fallback(
                     finalizers,
                 )
                 .await;
-                if retry.error.is_none() {
+                if let Some(retry_error) = retry.error.as_ref() {
+                    let retry_failure = retry_error.to_string();
+                    history.extend(keep_progress(retry.events));
+                    history.push(progress_message(format!(
+                        "profile retry failed ({retry_failure}); retaining the cycle response"
+                    )));
+                } else {
                     return Ok(profile_outcome(
                         &profile,
-                        history,
+                        progress_events(history),
                         retry,
                         format!(
                             "{}; recovered after cycle selected a profile-stage model",
@@ -863,41 +837,12 @@ async fn run_profile_fallback(
                         ),
                     ));
                 }
-                let retry_failure = attempt_error(&retry);
-                history.extend(keep_progress(retry.events));
-                history.push(progress_message(format!(
-                    "profile retry failed ({retry_failure}); retaining the cycle response"
-                )));
             }
-            if cycle.collected.error.is_none() {
-                return Ok(mode_outcome(
-                    history,
-                    cycle,
-                    format!("profile and auto failed; fallback to cycle ({auto_failure})"),
-                ));
-            }
-            let cycle_failure = cycle
-                .collected
-                .error
-                .as_ref()
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "cycle response failed".into());
-            history.extend(keep_progress(cycle.collected.events));
-            let mut error = ApiError::from_backend(
-                cycle
-                    .collected
-                    .error
-                    .as_ref()
-                    .unwrap_or(&BackendError::Stream(cycle_failure.clone())),
-            );
-            error.message = format!(
-                "profile failed ({first_failure}); auto failed ({auto_failure}); cycle failed ({cycle_failure})"
-            );
-            let progress = progress_text(&history);
-            if !progress.is_empty() {
-                error.message = format!("{progress}\n{error}", error = error.message);
-            }
-            Err(error)
+            Ok(mode_outcome(
+                progress_events(history),
+                cycle,
+                format!("profile and auto failed; fallback to cycle ({auto_failure})"),
+            ))
         }
         Err(mut error) => {
             let cycle_failure = error.message.clone();
@@ -905,22 +850,14 @@ async fn run_profile_fallback(
                 "profile failed ({first_failure}); auto failed ({auto_failure}); cycle could not start ({cycle_failure})"
             );
             let progress = progress_text(&history);
-            if !progress.is_empty() {
-                error.message = format!("{progress}\n{}", error.message);
-            }
+            error.message = format!("{progress}\n{}", error.message);
             Err(error)
         }
     }
 }
 
-fn progress_text(events: &[Event]) -> String {
-    events
-        .iter()
-        .filter_map(|event| match event {
-            Event::Progress(text) => Some(text.as_str()),
-            _ => None,
-        })
-        .collect()
+fn progress_text(events: &[String]) -> String {
+    events.concat()
 }
 
 fn profile_fallback_sse(
@@ -1274,46 +1211,15 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
 
     let mut writer = ChunkWriter::new(&model_name, app.cfg.server.reasoning_field);
     writer.set_provider(&attribution_backend);
-    let mut response = if req.stream {
-        let sse = async_stream::stream! {
-            let mut s = stream;
-            while let Some(ev) = s.next().await {
-                match ev {
-                    Ok(e) => {
-                        if let Some(v) = writer.chunk(&e) {
-                            yield Ok::<_, Infallible>(SseEvent::default().data(v.to_string()));
-                        }
-                    }
-                    Err(_) => {
-                        // Close the stream like a normal answer so clients do not report a dropped connection.
-                        let text = Event::Text(
-                            "\n\n[ai-router error: backend stream failed; please retry]".into(),
-                        );
-                        for ev in [text, Event::Done(openai::FinishReason::Stop)] {
-                            if let Some(v) = writer.chunk(&ev) {
-                                yield Ok::<_, Infallible>(SseEvent::default().data(v.to_string()));
-                            }
-                        }
-                        break;
-                    }
-                }
-            }
-            yield Ok(SseEvent::default().data("[DONE]"));
-        };
-        Sse::new(sse)
-            .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
-            .into_response()
-    } else {
-        let mut events = Vec::new();
-        let mut s = stream;
-        while let Some(ev) = s.next().await {
-            match ev {
-                Ok(e) => events.push(e),
-                Err(e) => return Err(ApiError::from_backend(&e)),
-            }
+    let mut events = Vec::new();
+    let mut s = stream;
+    while let Some(ev) = s.next().await {
+        match ev {
+            Ok(e) => events.push(e),
+            Err(e) => return Err(ApiError::from_backend(&e)),
         }
-        Json(writer.complete(&events)).into_response()
-    };
+    }
+    let mut response = Json(writer.complete(&events)).into_response();
     add_route_headers(response.headers_mut(), &backend, &tier, &reason, None);
     Ok(response)
 }

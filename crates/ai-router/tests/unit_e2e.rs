@@ -954,6 +954,568 @@ tasks = ["codegen"]
     );
 }
 
+const CYCLE_ONLY_PROFILE: &str = r#"
+[[profiles]]
+name = "rust"
+languages = ["rust"]
+tasks = ["codegen"]
+  [[profiles.stages]]
+  name = "cycle"
+  tier = "local"
+  model = "cycle-m:latest"
+  prompt = "passthrough"
+"#;
+
+const CYCLE_RETRY_PROFILE: &str = r#"
+[[profiles]]
+name = "rust"
+languages = ["rust"]
+tasks = ["codegen"]
+  [[profiles.stages]]
+  name = "auto"
+  tier = "local"
+  model = "auto-m"
+  prompt = "passthrough"
+  [[profiles.stages]]
+  name = "cycle"
+  tier = "local"
+  model = "cycle-m"
+  prompt = "refine"
+  input = "previous"
+"#;
+
+const CYCLE_RESTART_RETRY_PROFILE: &str = r#"
+[[profiles]]
+name = "rust"
+languages = ["rust"]
+tasks = ["codegen"]
+  [[profiles.stages]]
+  name = "missing"
+  tier = "local"
+  model = "not-pulled"
+  prompt = "passthrough"
+  [[profiles.stages]]
+  name = "auto"
+  tier = "local"
+  model = "auto-m"
+  prompt = "refine"
+  input = "previous"
+"#;
+
+const PROFILE_CYCLE_MISMATCH: &str = r#"
+[[profiles]]
+name = "rust"
+languages = ["rust"]
+tasks = ["codegen"]
+  [[profiles.stages]]
+  name = "profile"
+  tier = "local"
+  model = "auto-m:latest"
+  prompt = "passthrough"
+"#;
+
+const PROFILE_MISSING_STAGE: &str = r#"
+[[profiles]]
+name = "rust"
+languages = ["rust"]
+tasks = ["codegen"]
+  [[profiles.stages]]
+  name = "missing"
+  tier = "local"
+  model = "not-pulled"
+  prompt = "passthrough"
+"#;
+
+async fn cycle_retry_world(profile: &str) -> (Mock, Mock, Harness) {
+    let auto_host = if profile == CYCLE_ONLY_PROFILE {
+        spawn_ollama(&["auto-m:latest", "cycle-m:latest"], &[QWEN]).await
+    } else if profile == PROFILE_CYCLE_MISMATCH {
+        spawn_ollama(&["auto-m:latest", "profile-m:latest"], &[QWEN]).await
+    } else {
+        spawn_ollama(&["auto-m:latest"], &[QWEN]).await
+    };
+    let cycle_host = spawn_ollama(&["cycle-m:latest"], &[QWEN]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    let remote = dead_url().await;
+    let remote_tier = format!(
+        "[[tiers]]\nname = \"remote\"\nbackend = \"ollama\"\nhosts = [\"{remote}\"]\nmodels = [\"{QWEN}\"]\nnum_ctx = 32768\n"
+    );
+    let single_host = format!("hosts = [\"{}\"]", auto_host.url);
+    let both_hosts = format!("hosts = [\"{}\", \"{}\"]", auto_host.url, cycle_host.url);
+    let tier_models = if profile == CYCLE_ONLY_PROFILE {
+        "models = [\"auto-m:latest\", \"cycle-m:latest\"]"
+    } else if profile == PROFILE_CYCLE_MISMATCH {
+        "models = [\"auto-m:latest\", \"profile-m:latest\"]"
+    } else {
+        "models = [\"auto-m:latest\"]"
+    };
+    let toml = config(&auto_host.url, &remote, &cloud.url, &gem.url, profile)
+        .replace(&remote_tier, "")
+        .replace("breaker_failures = 1", "breaker_failures = 20")
+        .replace(&single_host, &both_hosts)
+        .replace(&format!("models = [\"{QWEN}\"]"), tier_models);
+    let toml = format!(
+        "{toml}\n[global]\ncycling_models_order = [\"ollama.cycle\"]\n\
+         [[provider.definition]]\nname = \"ollama\"\nenabled = true\nbackend = \"ollama\"\n\
+         hosts = [\"{}\", \"{}\"]\nmodels = [\"auto-m:latest\", \"cycle-m:latest\"]\n\
+         aliases = {{ cycle = \"cycle-m:latest\" }}\n\
+         [[provider.definition]]\nname = \"openai_compat\"\nbackend = \"openai_compat\"\n\
+         base_url = \"https://api.openai.com/v1\"\nenabled = false\n",
+        auto_host.url, cycle_host.url
+    );
+    let h = start(&toml).await;
+    (auto_host, cycle_host, h)
+}
+
+#[tokio::test]
+async fn a_failed_profile_retry_retains_the_successful_auto_response() {
+    let extra = format!(
+        r#"
+[[profiles]]
+name = "rust"
+languages = ["rust"]
+tasks = ["codegen"]
+  [[profiles.stages]]
+  name = "missing"
+  tier = "local"
+  model = "not-pulled"
+  prompt = "passthrough"
+  [[profiles.stages]]
+  name = "main"
+  tier = "local"
+  model = "{QWEN}"
+  prompt = "refine"
+  input = "previous"
+"#
+    );
+    let local = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    let remote_tier = format!(
+        "[[tiers]]\nname = \"remote\"\nbackend = \"ollama\"\nhosts = [\"{}\"]\nmodels = [\"{QWEN}\"]\nnum_ctx = 32768\n",
+        remote.url
+    );
+    let restricted = config(&local.url, &remote.url, &cloud.url, &gem.url, &extra)
+        .replace(&remote_tier, "")
+        .replace("breaker_failures = 1", "breaker_failures = 5");
+    let no_compat_auto = format!(
+        "{restricted}\n[[provider.definition]]\nname = \"openai_compat\"\nbackend = \"openai_compat\"\nbase_url = \"https://api.openai.com/v1\"\nenabled = false\n"
+    );
+    let h = start(&no_compat_auto).await;
+
+    let response = h.chat("auto:local", user(ASK), false).await;
+
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(
+        response.json()["choices"][0]["message"]["content"],
+        format!("reply from {QWEN}")
+    );
+    assert!(
+        response.body.contains("profile retry failed"),
+        "the retry failure should be reported while preserving the auto answer: {}",
+        response.body
+    );
+    assert!(
+        response
+            .header("x-ai-router-reason")
+            .contains("fallback to auto"),
+        "the successful auto result should be selected: {}",
+        response.header("x-ai-router-reason")
+    );
+}
+
+#[tokio::test]
+async fn profile_stream_error_falls_back_to_an_unmatched_cycle_after_auto_start_failures() {
+    let (auto_host, cycle_host, h) = cycle_retry_world(PROFILE_CYCLE_MISMATCH).await;
+    auto_host.set(|behavior| {
+        behavior.stream_error_after_answer = Some("stream broke".into());
+    });
+
+    let response = h.chat("auto", user(ASK), false).await;
+
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(
+        response.json()["choices"][0]["message"]["content"],
+        "reply from cycle-m:latest",
+        "the cycle answer should survive the started profile and auto stream failures"
+    );
+    assert!(
+        response
+            .body
+            .contains("profile rust failed (stream error: stream broke)")
+            && response.body.contains("auto could not start ("),
+        "the profile stream error and auto routing failure should be retained in history: {}",
+        response.body
+    );
+    assert!(
+        !response.body.contains("partial"),
+        "non-progress answer events from the failed profile attempt should not be copied into history: {}",
+        response.body
+    );
+    assert!(
+        response.body.contains("auto restart failed ("),
+        "the restarted auto stream failure should be retained: {}",
+        response.body
+    );
+    assert!(
+        !response.body.contains("retaining the cycle response"),
+        "cycle target profile retry should be skipped when the selected cycle model is outside the profile: {}",
+        response.body
+    );
+    assert_eq!(
+        cycle_host.count("/api/chat"),
+        1,
+        "an unmatched cycle target should not trigger a profile retry"
+    );
+}
+
+#[tokio::test]
+async fn cycle_response_is_kept_after_auto_and_profile_stream_retries_fail() {
+    let (auto_host, _cycle_host, h) = cycle_retry_world(CYCLE_RETRY_PROFILE).await;
+    auto_host.set(|behavior| {
+        behavior.raw = Some(
+            "{\"message\":{\"role\":\"assistant\",\"content\":\"partial\"},\"done\":false}\nnot json\n"
+                .into(),
+        );
+    });
+
+    let response = h.chat("auto", user(ASK), false).await;
+
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(
+        response.json()["choices"][0]["message"]["content"],
+        "reply from cycle-m:latest",
+        "the successful cycle response should survive failed retries"
+    );
+    assert!(
+        response.body.contains("auto restart failed"),
+        "the failed auto stream restart should be recorded: {}",
+        response.body
+    );
+    assert!(
+        response.body.contains("retaining the cycle response"),
+        "the failed profile retry should leave the cycle answer intact: {}",
+        response.body
+    );
+    assert!(
+        response
+            .header("x-ai-router-reason")
+            .contains("fallback to cycle"),
+        "the cycle fallback should be identified: {}",
+        response.header("x-ai-router-reason")
+    );
+}
+
+#[tokio::test]
+async fn cycle_response_is_kept_when_auto_cannot_start_again() {
+    let (auto_host, _cycle_host, h) = cycle_retry_world(CYCLE_RETRY_PROFILE).await;
+    auto_host.set(|behavior| {
+        behavior.model_errors.insert(
+            "auto-m:latest".into(),
+            (503, "{\"error\":\"unavailable\"}".into()),
+        );
+    });
+
+    let response = h.chat("auto", user(ASK), false).await;
+
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(
+        response.json()["choices"][0]["message"]["content"],
+        "reply from cycle-m:latest",
+        "the cycle answer should be returned after auto routing fails"
+    );
+    assert!(
+        response.body.contains("auto could not start"),
+        "the initial auto routing failure should be explained: {}",
+        response.body
+    );
+    assert!(
+        response.body.contains("auto restart failed"),
+        "the repeated auto routing failure should be explained: {}",
+        response.body
+    );
+    assert!(
+        response
+            .header("x-ai-router-reason")
+            .contains("fallback to cycle"),
+        "the cycle fallback should be identified: {}",
+        response.header("x-ai-router-reason")
+    );
+}
+
+#[tokio::test]
+async fn auto_stream_errors_fall_back_to_a_successful_cycle_response() {
+    let (auto_host, _cycle_host, harness) = cycle_retry_world(PROFILE_MISSING_STAGE).await;
+    auto_host.set(|behavior| {
+        behavior.stream_error_after_answer = Some("auto stream broke".into());
+    });
+
+    let response = harness.chat("auto", user(ASK), false).await;
+
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(
+        response.json()["choices"][0]["message"]["content"],
+        "reply from cycle-m:latest",
+        "the successful cycle result should be retained after auto stream failures"
+    );
+    assert!(
+        response.body.contains("auto could not start")
+            && response.body.contains("auto restart failed")
+            && response.body.contains("auto stream broke"),
+        "both auto stream failures should be reported before the cycle answer: {}",
+        response.body
+    );
+}
+
+#[tokio::test]
+async fn cycle_stream_error_is_reported_after_auto_and_profile_fail() {
+    let (auto_host, cycle_host, harness) = cycle_retry_world(PROFILE_MISSING_STAGE).await;
+    auto_host.set(|behavior| {
+        behavior.model_errors.insert(
+            "auto-m:latest".into(),
+            (503, "{\"error\":\"auto unavailable\"}".into()),
+        );
+    });
+    cycle_host.set(|behavior| {
+        behavior.stream_error_after_answer = Some("cycle stream broke".into());
+    });
+
+    let response = harness.chat("auto", user(ASK), false).await;
+
+    assert_eq!(response.status, 502, "{}", response.body);
+    assert!(
+        response.body.contains("auto could not start")
+            && response.body.contains("cycle could not start")
+            && response.body.contains("cycle stream broke"),
+        "the combined error should preserve the auto and cycle failures: {}",
+        response.body
+    );
+    assert!(
+        response.body.contains("switching to cycle"),
+        "progress from the initial profile failure should accompany the cycle error: {}",
+        response.body
+    );
+}
+
+#[tokio::test]
+async fn cycle_start_failure_keeps_prior_progress_in_the_api_error() {
+    let (auto_host, cycle_host, harness) = cycle_retry_world(PROFILE_MISSING_STAGE).await;
+    auto_host.set(|behavior| {
+        behavior.model_errors.insert(
+            "auto-m:latest".into(),
+            (503, "{\"error\":\"auto unavailable\"}".into()),
+        );
+    });
+    cycle_host.set(|behavior| {
+        behavior.status = Some(503);
+        behavior.error_body = "{\"error\":\"cycle unavailable\"}".into();
+    });
+
+    let response = harness.chat("auto", user(ASK), false).await;
+
+    assert_eq!(response.status, 502, "{}", response.body);
+    assert!(
+        response.body.contains("switching to auto")
+            && response.body.contains("switching to cycle")
+            && response.body.contains("cycle could not start"),
+        "the route error should include fallback progress and the cycle failure: {}",
+        response.body
+    );
+}
+
+#[tokio::test]
+async fn restarted_auto_is_retained_when_its_profile_retry_fails() {
+    let (auto_host, _cycle_host, h) = cycle_retry_world(CYCLE_RESTART_RETRY_PROFILE).await;
+    auto_host.set(|behavior| {
+        behavior.model_error_sequences.insert(
+            "auto-m:latest".into(),
+            vec![(503, "{\"error\":\"temporary failure\"}".into())],
+        );
+    });
+
+    let response = h.chat("auto", user(ASK), false).await;
+
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(
+        response.json()["choices"][0]["message"]["content"],
+        "reply from auto-m:latest",
+        "the restarted auto answer should be retained after the profile retry fails"
+    );
+    assert!(
+        response.body.contains("profile retry failed")
+            && response
+                .body
+                .contains("retaining the restarted auto response"),
+        "the profile retry failure should be reported: {}",
+        response.body
+    );
+    assert!(
+        response
+            .header("x-ai-router-reason")
+            .contains("restarted auto"),
+        "the restarted auto attempt should be selected: {}",
+        response.header("x-ai-router-reason")
+    );
+}
+
+#[tokio::test]
+async fn cycle_retry_profile_is_retried_after_cycle_selects_its_stage() {
+    let (auto_host, cycle_host, h) = cycle_retry_world(CYCLE_ONLY_PROFILE).await;
+    auto_host.set(|behavior| {
+        behavior.model_errors.insert(
+            "auto-m:latest".into(),
+            (503, "{\"error\":\"auto unavailable\"}".into()),
+        );
+        behavior.model_errors.insert(
+            "cycle-m:latest".into(),
+            (
+                503,
+                "{\"error\":\"profile stage unavailable on auto host\"}".into(),
+            ),
+        );
+    });
+    cycle_host.set(|behavior| {
+        behavior.model_outcome_sequences.insert(
+            "cycle-m:latest".into(),
+            vec![
+                Some((503, "{\"error\":\"initial profile failure\"}".into())),
+                Some((503, "{\"error\":\"auto profile-stage failure\"}".into())),
+                None,
+                Some((503, "{\"error\":\"auto restart failure\"}".into())),
+                None,
+            ],
+        );
+    });
+
+    let response = h.chat("auto", user(ASK), false).await;
+
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(
+        response.header("x-ai-router-profile"),
+        "rust",
+        "the successful profile retry should be selected; response={} reason={}",
+        response.body,
+        response.header("x-ai-router-reason")
+    );
+    assert!(
+        response
+            .header("x-ai-router-reason")
+            .contains("recovered after cycle selected a profile-stage model"),
+        "the cycle-based profile retry should be identified: {}",
+        response.header("x-ai-router-reason")
+    );
+}
+
+#[tokio::test]
+async fn a_streaming_cycle_failure_returns_the_combined_fallback_error() {
+    let (auto_host, cycle_host, h) = cycle_retry_world(CYCLE_RETRY_PROFILE).await;
+    auto_host.set(|behavior| {
+        behavior.model_errors.insert(
+            "auto-m:latest".into(),
+            (503, "{\"error\":\"unavailable\"}".into()),
+        );
+    });
+    cycle_host.set(|behavior| {
+        behavior.raw = Some(
+            "{\"message\":{\"role\":\"assistant\",\"content\":\"partial\"},\"done\":false}\nnot json\n"
+                .into(),
+        );
+    });
+
+    let response = h.chat("auto", user(ASK), false).await;
+
+    assert_eq!(response.status, 502, "{}", response.body);
+    assert!(
+        response.body.contains("auto could not start")
+            && response.body.contains("cycle could not start"),
+        "the API error should describe both failed fallback routes: {}",
+        response.body
+    );
+    assert!(
+        response.body.contains("switching to cycle"),
+        "profile fallback progress should precede the combined error: {}",
+        response.body
+    );
+}
+
+#[tokio::test]
+async fn profile_fallback_stream_encodes_cycle_failure() {
+    let (auto_host, cycle_host, h) = cycle_retry_world(CYCLE_RETRY_PROFILE).await;
+    auto_host.set(|behavior| {
+        behavior.model_errors.insert(
+            "auto-m:latest".into(),
+            (503, "{\"error\":\"unavailable\"}".into()),
+        );
+    });
+    cycle_host.set(|behavior| {
+        behavior.raw = Some(
+            "{\"message\":{\"role\":\"assistant\",\"content\":\"partial\"},\"done\":false}\nnot json\n"
+                .into(),
+        );
+    });
+
+    let response = h.chat("auto", user(ASK), true).await;
+
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(
+        response
+            .sse_text("content")
+            .contains("cycle could not start"),
+        "the streamed fallback should include the cycle failure: {}",
+        response.body
+    );
+    assert!(
+        response.body.contains("[DONE]"),
+        "the streamed error should still terminate the SSE response: {}",
+        response.body
+    );
+}
+
+#[tokio::test]
+async fn profile_auto_fallback_includes_auto_selection_reason() {
+    let extra = r#"
+[[profiles]]
+name = "rust"
+languages = ["rust"]
+tasks = ["codegen"]
+  [[profiles.stages]]
+  name = "missing"
+  tier = "local"
+  model = "not-pulled"
+  prompt = "passthrough"
+"#;
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    let local_url = dead_url().await;
+    let h = start(&config(
+        &local_url,
+        &remote.url,
+        &cloud.url,
+        &gem.url,
+        extra,
+    ))
+    .await;
+
+    let response = h.chat("auto", user(ASK), false).await;
+
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(
+        matches!(
+            response.header("x-ai-router-tier").as_str(),
+            "remote" | "cloud"
+        ),
+        "auto should choose an available fallback tier: {}",
+        response.header("x-ai-router-tier")
+    );
+    assert!(
+        response
+            .header("x-ai-router-reason")
+            .contains("auto: scorer:"),
+        "the fallback reason should include the auto selection decision: {}",
+        response.header("x-ai-router-reason")
+    );
+}
+
 #[tokio::test]
 async fn a_failed_profile_uses_a_cycle_response_then_restarts_auto() {
     let extra = r#"
