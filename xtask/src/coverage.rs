@@ -83,10 +83,7 @@ pub fn run(
         source,
     })?;
     let merged = merge(&parse_export(&json)?, root);
-    let sources = find_sources(root).map_err(|source| Error::Io {
-        context: "cannot list source files".into(),
-        source,
-    })?;
+    let sources = find_sources(root)?;
 
     let mut files = Vec::new();
     let mut missing = Vec::new();
@@ -151,6 +148,7 @@ pub fn preflight(runner: &mut dyn Runner) -> Result<(), Error> {
 
 /// The commands to run, in order. The JSON export is always written: it is what the gate
 /// reads, and it holds the region records the summary would otherwise hide.
+#[must_use]
 pub fn plan(options: &CoverageOptions) -> Vec<Cmd> {
     let mut steps = Vec::new();
     if !options.report_only {
@@ -177,6 +175,7 @@ pub fn plan(options: &CoverageOptions) -> Vec<Cmd> {
 }
 
 /// Builds a `cargo llvm-cov report` command.
+#[must_use]
 pub fn report(args: &[&str]) -> Cmd {
     let mut all = vec!["llvm-cov", "report"];
     all.extend_from_slice(args);
@@ -212,6 +211,8 @@ pub struct Function {
 
 /// `[line_start, col_start, line_end, col_end, count, file_id, expanded_file_id, kind]`. The
 /// expanded file id is part of the record but the gate has no use for it.
+// The expanded file id (field 6) must be deserialized to keep the tuple positions right, but
+// nothing reads it, which `dead_code` would otherwise reject.
 #[allow(dead_code)]
 #[derive(Debug, Deserialize)]
 pub struct Region(u64, u64, u64, u64, u64, usize, usize, u8);
@@ -246,6 +247,7 @@ pub struct Merged {
 
 /// Merges every copy of every function into one view per source file, keyed by the file's
 /// path relative to `root` (with `/` separators).
+#[must_use]
 pub fn merge(export: &Export, root: &Path) -> BTreeMap<String, Merged> {
     let mut files: BTreeMap<String, Merged> = BTreeMap::new();
     for function in export.data.iter().flat_map(|d| &d.functions) {
@@ -254,14 +256,13 @@ pub fn merge(export: &Export, root: &Path) -> BTreeMap<String, Merged> {
             if region.7 != CODE_REGION {
                 continue;
             }
-            let Some(file) = function.filenames.get(region.5) else {
+            let Some(reported) = function.filenames.get(region.5) else {
                 continue;
             };
-            let file = slashed(
-                Path::new(file)
-                    .strip_prefix(root)
-                    .unwrap_or(Path::new(file)),
-            );
+            let reported_path = Path::new(reported);
+            // Not an error: a file outside `root` (a dependency, the standard library) is kept
+            // under its reported path.
+            let file = slashed(reported_path.strip_prefix(root).unwrap_or(reported_path));
             let span = (region.0, region.1, region.2, region.3);
             let count = files
                 .entry(file.clone())
@@ -286,6 +287,7 @@ pub fn merge(export: &Export, root: &Path) -> BTreeMap<String, Merged> {
 }
 
 /// Converts platform path separators to `/` for report keys.
+#[must_use]
 pub fn slashed(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
@@ -296,28 +298,33 @@ pub fn slashed(path: &Path) -> String {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Metric {
     /// Number of executable items.
-    pub count: u64,
+    pub count: usize,
     /// Number of executable items that ran.
-    pub covered: u64,
+    pub covered: usize,
 }
 
 impl Metric {
     /// Returns the number of uncovered items.
-    pub fn missed(self) -> u64 {
+    #[must_use]
+    pub fn missed(self) -> usize {
         self.count.saturating_sub(self.covered)
     }
 
     /// Returns whether every counted item is covered.
+    #[must_use]
     pub fn complete(self) -> bool {
         self.missed() == 0
     }
 
     /// Truncated, never rounded up, so that anything short of 100% cannot print as 100.00.
+    #[must_use]
     pub fn percent(self) -> f64 {
         if self.count == 0 {
             return 100.0;
         }
-        // Floating-point arithmetic is used for the two-decimal report; large counts need not be exactly representable.
+        // Float math for the two-decimal report only: counts above 2^52 would lose precision,
+        // far beyond any source tree, and the gate itself compares the exact integer counts.
+        #[allow(clippy::cast_precision_loss)] // display-only float math, see above
         let percent = self.covered as f64 * 100.0 / self.count as f64;
         (percent * 100.0).floor() / 100.0
     }
@@ -362,6 +369,7 @@ pub struct FileCoverage {
 
 impl FileCoverage {
     /// Returns the line, region, and function metrics in report order.
+    #[must_use]
     pub fn metrics(&self) -> [(&'static str, Metric); 3] {
         [
             ("lines", self.lines),
@@ -371,12 +379,14 @@ impl FileCoverage {
     }
 
     /// Returns whether all three coverage metrics are complete.
+    #[must_use]
     pub fn complete(&self) -> bool {
         self.metrics().iter().all(|(_, metric)| metric.complete())
     }
 }
 
 /// A line is executable when a region starts on it; it is covered when such a region ran.
+#[must_use]
 pub fn coverage_of(path: &str, merged: &Merged, source: &str) -> FileCoverage {
     let mut lines: BTreeMap<u64, bool> = BTreeMap::new();
     let mut missed = Vec::new();
@@ -394,29 +404,27 @@ pub fn coverage_of(path: &str, merged: &Merged, source: &str) -> FileCoverage {
     FileCoverage {
         path: path.to_owned(),
         lines: Metric {
-            count: u64::try_from(lines.len()).unwrap_or(u64::MAX),
-            covered: u64::try_from(lines.values().filter(|hit| **hit).count()).unwrap_or(u64::MAX),
+            count: lines.len(),
+            covered: lines.values().filter(|hit| **hit).count(),
         },
         regions: Metric {
-            count: u64::try_from(merged.spans.len()).unwrap_or(u64::MAX),
-            covered: u64::try_from(merged.spans.values().filter(|count| **count > 0).count())
-                .unwrap_or(u64::MAX),
+            count: merged.spans.len(),
+            covered: merged.spans.values().filter(|count| **count > 0).count(),
         },
         functions: Metric {
-            count: u64::try_from(merged.functions.len()).unwrap_or(u64::MAX),
+            count: merged.functions.len(),
             covered: merged
                 .functions
                 .values()
                 .filter(|count| **count > 0)
-                .count()
-                .try_into()
-                .unwrap_or(u64::MAX),
+                .count(),
         },
         missed,
     }
 }
 
 /// The source line a missed region starts on, shortened for the report.
+#[must_use]
 pub fn snippet(source: &str, line: u64) -> String {
     let mut remaining = line.saturating_sub(1);
     let mut text = "";
@@ -442,22 +450,34 @@ pub fn snippet(source: &str, line: u64) -> String {
 ///
 /// # Errors
 ///
-/// Returns the first filesystem or UTF-8 decoding error encountered.
-pub fn find_sources(root: &Path) -> io::Result<BTreeMap<String, String>> {
+/// Returns [`Error::Io`] naming the directory that cannot be listed, the entry whose
+/// metadata cannot be read, or the source file that cannot be read as UTF-8.
+pub fn find_sources(root: &Path) -> Result<BTreeMap<String, String>, Error> {
     let mut sources = BTreeMap::new();
-    let mut pending = vec![PathBuf::new()];
-    while let Some(dir) = pending.pop() {
-        let entries = fs::read_dir(root.join(&dir))
-            .and_then(|entries| entries.collect::<io::Result<Vec<_>>>())?;
+    let mut pending = vec![(root.to_path_buf(), PathBuf::new())];
+    while let Some((listed, dir)) = pending.pop() {
+        let entries = fs::read_dir(&listed)
+            .and_then(|entries| entries.collect::<io::Result<Vec<_>>>())
+            .map_err(|source| Error::Io {
+                context: format!("cannot list {}", listed.display()),
+                source,
+            })?;
         for entry in entries {
             let relative = dir.join(entry.file_name());
-            let path = root.join(&relative);
-            if fs::metadata(&path)?.is_dir() {
+            let path = listed.join(entry.file_name());
+            let metadata = fs::metadata(&path).map_err(|source| Error::Io {
+                context: format!("cannot inspect {}", path.display()),
+                source,
+            })?;
+            if metadata.is_dir() {
                 if !is_skipped_dir(&entry.file_name().to_string_lossy()) {
-                    pending.push(relative);
+                    pending.push((path, relative));
                 }
             } else if is_product_source(&relative) {
-                let text = fs::read_to_string(&path)?;
+                let text = fs::read_to_string(&path).map_err(|source| Error::Io {
+                    context: format!("cannot read {}", path.display()),
+                    source,
+                })?;
                 if !only_declarations(&text) {
                     sources.insert(slashed(&relative), text);
                 }
@@ -468,12 +488,14 @@ pub fn find_sources(root: &Path) -> io::Result<BTreeMap<String, String>> {
 }
 
 /// Returns whether source discovery should skip a directory name.
+#[must_use]
 pub fn is_skipped_dir(name: &str) -> bool {
     name == "target" || name.starts_with('.')
 }
 
 /// A `.rs` file under a `src` directory that cargo-llvm-cov does not leave out: not in
 /// `tests`, `examples` or `benches`, and not a `tests.rs` / `*_tests.rs` test module.
+#[must_use]
 pub fn is_product_source(relative: &Path) -> bool {
     let names: Vec<String> = relative
         .components()
@@ -493,6 +515,7 @@ pub fn is_product_source(relative: &Path) -> bool {
 /// True for a file that only declares modules and imports, such as a `lib.rs` that lists
 /// `pub mod ...;`. It has no executable code, so llvm-cov never reports it and there is
 /// nothing to cover.
+#[must_use]
 pub fn only_declarations(source: &str) -> bool {
     const DECLARATIONS: [&str; 6] = [
         "mod ",
@@ -522,6 +545,7 @@ pub(crate) fn summary(below_files: usize, missing_sources: usize) -> String {
 }
 
 /// Coverage results for reported files and source files absent from the report.
+#[derive(Debug)]
 pub struct Verdict {
     /// Coverage metrics for files present in the report.
     pub files: Vec<FileCoverage>,
@@ -530,12 +554,14 @@ pub struct Verdict {
 }
 
 /// Creates a verdict from covered and missing source files.
+#[must_use]
 pub fn verify(files: Vec<FileCoverage>, missing: Vec<String>) -> Verdict {
     Verdict { files, missing }
 }
 
 impl Verdict {
     /// Sums one selected metric across all reported files.
+    #[must_use]
     pub fn total(&self, pick: fn(&FileCoverage) -> Metric) -> Metric {
         self.files
             .iter()
@@ -543,21 +569,25 @@ impl Verdict {
     }
 
     /// Returns files that are incomplete in at least one metric.
+    #[must_use]
     pub fn below(&self) -> Vec<&FileCoverage> {
         self.files.iter().filter(|file| !file.complete()).collect()
     }
 
     /// Counts incomplete files and missing source files.
+    #[must_use]
     pub fn problems(&self) -> usize {
         self.below().len() + self.missing.len()
     }
 
     /// Formats the compact failure message for this verdict.
+    #[must_use]
     pub fn summary(&self) -> String {
         summary(self.below().len(), self.missing.len())
     }
 
     /// Formats the detailed coverage report.
+    #[must_use]
     pub fn render(&self) -> Vec<String> {
         let mut lines = vec![format!(
             "coverage over {} source files",

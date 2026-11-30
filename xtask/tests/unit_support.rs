@@ -1,4 +1,9 @@
+//! Test helpers shared by the `unit_*` test files, which include this file with `#[path]`.
+//! Cargo also builds it as a test target of its own, with no tests in it.
+
+// Tests are the exception to the no-`expect` rule: `expect("...")` is the assertion.
 #![allow(clippy::expect_used)]
+// Each including test file uses only some of the helpers; the rest are dead code there.
 #![allow(dead_code)]
 
 use std::collections::VecDeque;
@@ -7,30 +12,45 @@ use std::io::{self, Write};
 
 use xtask::{Captured, Cmd, Error, Runner};
 
+/// The display text of the error `result` must hold.
+///
+/// # Panics
+///
+/// Panics when `result` is `Ok`.
 pub fn error_message<T: Debug>(result: Result<T, Error>) -> String {
     result.expect_err("test setup failed").to_string()
 }
 
+/// A [`Runner`] that records every command and answers with queued results.
 #[derive(Default)]
 pub struct Fake {
+    /// Commands passed to [`Runner::run`], rendered, in order.
     pub ran: Vec<String>,
+    /// Commands passed to [`Runner::capture`], rendered, in order.
     pub captured: Vec<String>,
     run_results: VecDeque<io::Result<bool>>,
     capture_results: VecDeque<io::Result<Captured>>,
 }
 
 impl Fake {
+    /// Queues the result of the next unanswered `run`. Without one, `run` succeeds.
+    #[must_use]
     pub fn run_returns(mut self, result: io::Result<bool>) -> Self {
         self.run_results.push_back(result);
         self
     }
 
+    /// Queues the result of the next unanswered `capture`. Without one, `capture` succeeds
+    /// with output listing llvm-tools.
+    #[must_use]
     pub fn capture_returns(mut self, result: io::Result<Captured>) -> Self {
         self.capture_results.push_back(result);
         self
     }
 }
 
+/// A captured command result.
+#[must_use]
 pub fn captured(success: bool, stdout: &str) -> Captured {
     Captured {
         success,
@@ -40,11 +60,14 @@ pub fn captured(success: bool, stdout: &str) -> Captured {
 
 /// Keeps the first `limit` bytes it is given, then fails the way a closed pipe does.
 pub struct FailAfter {
+    /// The bytes accepted before the failure.
     pub written: Vec<u8>,
     limit: usize,
 }
 
 impl FailAfter {
+    /// A writer that accepts `limit` bytes.
+    #[must_use]
     pub fn new(limit: usize) -> Self {
         Self {
             written: Vec::new(),

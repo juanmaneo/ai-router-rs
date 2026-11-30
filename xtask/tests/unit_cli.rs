@@ -1,7 +1,9 @@
-#![allow(clippy::expect_used)]
 //! Runs the real `xtask` binary. Only tasks that spawn nothing are exercised here: the
 //! ones that would start `cargo llvm-cov` or `cargo test` recursively are covered by the
 //! unit tests through a fake runner.
+
+// Tests are the exception to the no-`expect` rule: `expect("...")` is the assertion.
+#![allow(clippy::expect_used)]
 
 use std::process::{Command, Output};
 

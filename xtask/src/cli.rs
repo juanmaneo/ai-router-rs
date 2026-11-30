@@ -23,6 +23,7 @@ coverage options:
 
 /// A parsed workspace task and its options.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Task {
     /// Print usage information.
     Help,

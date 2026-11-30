@@ -1,4 +1,9 @@
+//! The coverage task through its public API: the command plan, the tool preflight, export
+//! parsing and merging, per-file metrics, source discovery and the gate itself.
+
+// Tests are the exception to the no-`expect` rule: `expect("...")` is the assertion.
 #![allow(clippy::expect_used)]
+
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -33,7 +38,7 @@ fn function(root: &Path, file: &str, count: u64, regions: &[(u64, u64)]) -> Valu
     })
 }
 
-fn export(functions: Vec<Value>) -> String {
+fn export(functions: &[Value]) -> String {
     json!({"data": [{"functions": functions}]}).to_string()
 }
 
@@ -268,7 +273,7 @@ fn parse_export_rejects_unusable_input() {
 #[test]
 fn merge_keeps_the_highest_count_of_each_copy_of_a_region() {
     let root = Path::new("/work/repo");
-    let export = parse_export(&export(vec![
+    let export = parse_export(&export(&[
         function(root, "crates/a/src/lib.rs", 0, &[(3, 0), (4, 2)]),
         function(root, "crates/a/src/lib.rs", 5, &[(3, 5)]),
     ]))
@@ -292,8 +297,7 @@ fn merge_ignores_regions_that_are_not_code_and_files_it_cannot_place() {
         "regions": [[9, 1, 9, 5, 1, 4, 0, 0]],
     });
     let no_code = json!({"name": "g", "count": 1, "filenames": [], "regions": []});
-    let export =
-        parse_export(&export(vec![expansion, dangling, no_code])).expect("test setup failed");
+    let export = parse_export(&export(&[expansion, dangling, no_code])).expect("test setup failed");
     assert!(merge(&export, root).is_empty());
 }
 
@@ -305,7 +309,7 @@ fn merge_keys_files_relative_to_the_root_and_keeps_outsiders_by_their_path() {
         "filenames": ["/elsewhere/outside.rs"],
         "regions": [[1, 1, 1, 2, 1, 0, 0, 0]],
     });
-    let export = parse_export(&export(vec![
+    let export = parse_export(&export(&[
         function(root, "crates/b/src/z.rs", 1, &[(1, 1)]),
         outside,
     ]))
@@ -326,7 +330,7 @@ fn slashed_normalizes_separators() {
 #[test]
 fn coverage_of_counts_lines_regions_and_functions() {
     let root = Path::new("/work/repo");
-    let export = parse_export(&export(vec![
+    let export = parse_export(&export(&[
         function(root, "src/a.rs", 2, &[(1, 2), (2, 0)]),
         function(root, "src/a.rs", 0, &[(2, 0)]),
     ]))
@@ -365,7 +369,7 @@ fn coverage_of_counts_lines_regions_and_functions() {
 #[test]
 fn a_line_is_covered_when_any_region_starting_on_it_ran() {
     let root = Path::new("/work/repo");
-    let export = parse_export(&export(vec![function(
+    let export = parse_export(&export(&[function(
         root,
         "src/a.rs",
         1,
@@ -506,9 +510,20 @@ fn find_sources_leaves_out_files_that_only_declare_modules() {
 }
 
 #[test]
-fn find_sources_fails_for_a_missing_root() {
+fn find_sources_fails_for_a_missing_root_naming_it() {
     let workspace = Workspace::new(&[]);
-    assert!(find_sources(&workspace.root().join("does-not-exist")).is_err());
+    let missing = workspace.root().join("does-not-exist");
+    let error = find_sources(&missing).expect_err("a missing root should fail the listing");
+    assert!(
+        error
+            .to_string()
+            .starts_with(&format!("cannot list {}: ", missing.display())),
+        "the error should name the directory that cannot be listed: {error}"
+    );
+    assert!(
+        std::error::Error::source(&error).is_some(),
+        "the io::Error should be kept as the source"
+    );
 }
 
 // ---- the gate --------------------------------------------------------------------------
@@ -516,7 +531,7 @@ fn find_sources_fails_for_a_missing_root() {
 #[test]
 fn run_passes_when_every_region_ran_and_every_source_is_reported() {
     let workspace = Workspace::new(&["crates/a/src/lib.rs", "crates/a/src/b.rs"]);
-    workspace.write_export(&export(vec![
+    workspace.write_export(&export(&[
         function(workspace.root(), "crates/a/src/lib.rs", 3, &[(1, 3)]),
         function(workspace.root(), "crates/a/src/b.rs", 1, &[(1, 1)]),
     ]));
@@ -543,7 +558,7 @@ fn run_fails_naming_each_file_and_listing_its_uncovered_regions() {
         "crates/a/src/b.rs",
         "fn b() {\n    if false {\n        panic!();\n    }\n}\n",
     );
-    workspace.write_export(&export(vec![
+    workspace.write_export(&export(&[
         function(workspace.root(), "crates/a/src/lib.rs", 1, &[(1, 1)]),
         function(workspace.root(), "crates/a/src/b.rs", 1, &[(1, 1), (3, 0)]),
     ]));
@@ -572,7 +587,7 @@ fn run_fails_naming_each_file_and_listing_its_uncovered_regions() {
 #[test]
 fn run_fails_for_a_source_file_that_is_absent_from_the_report() {
     let workspace = Workspace::new(&["crates/a/src/lib.rs", "crates/a/src/b.rs"]);
-    workspace.write_export(&export(vec![function(
+    workspace.write_export(&export(&[function(
         workspace.root(),
         "crates/a/src/lib.rs",
         1,
@@ -601,7 +616,7 @@ fn run_fails_for_a_source_file_that_is_absent_from_the_report() {
 #[test]
 fn run_announces_the_reports_it_was_asked_for() {
     let workspace = Workspace::new(&[]);
-    workspace.write_export(&export(vec![]));
+    workspace.write_export(&export(&[]));
     let all = CoverageOptions {
         report_only: true,
         html: true,
@@ -624,7 +639,7 @@ fn run_announces_the_reports_it_was_asked_for() {
 #[test]
 fn run_stops_before_the_gate_when_a_command_fails() {
     let workspace = Workspace::new(&["crates/a/src/lib.rs"]);
-    workspace.write_export(&export(vec![]));
+    workspace.write_export(&export(&[]));
     let mut fake = Fake::default().run_returns(Ok(true)).run_returns(Ok(false));
 
     let (result, _) = run_in(&workspace, &options(), &mut fake);
@@ -699,8 +714,8 @@ fn run_reports_a_missing_or_broken_export() {
     );
 
     workspace.write_export("{");
-    let (result, _) = run_in(&workspace, &options(), &mut Fake::default());
-    assert!(error_message(result).starts_with("cannot parse "));
+    let (broken, _) = run_in(&workspace, &options(), &mut Fake::default());
+    assert!(error_message(broken).starts_with("cannot parse "));
 }
 
 #[test]
@@ -815,12 +830,13 @@ fn find_sources_never_reads_files_outside_the_product_sources() {
 fn run_reports_a_source_tree_it_cannot_list() {
     let workspace = Workspace::new(&["crates/a/src/lib.rs"]);
     dangling_link(&workspace, "crates/a/src/gone.rs");
-    workspace.write_export(&export(vec![]));
+    workspace.write_export(&export(&[]));
     let (result, _) = run_in(&workspace, &options(), &mut Fake::default());
     let message = error_message(result);
+    let gone = workspace.root().join("crates/a/src/gone.rs");
     assert!(
-        message.starts_with("cannot list source files: "),
-        "an unreadable source entry should be reported as a listing failure: {message}"
+        message.starts_with(&format!("cannot inspect {}: ", gone.display())),
+        "an unreadable source entry should be reported by its path: {message}"
     );
 }
 
@@ -828,19 +844,20 @@ fn run_reports_a_source_tree_it_cannot_list() {
 fn run_reports_a_source_file_it_cannot_read() {
     let workspace = Workspace::new(&["crates/a/src/lib.rs"]);
     workspace.write("crates/a/src/bytes.rs", b"\xff\xfe");
-    workspace.write_export(&export(vec![]));
+    workspace.write_export(&export(&[]));
     let (result, _) = run_in(&workspace, &options(), &mut Fake::default());
     let message = error_message(result);
+    let bytes = workspace.root().join("crates/a/src/bytes.rs");
     assert!(
-        message.starts_with("cannot list source files: "),
-        "an unreadable source file should be reported as a listing failure: {message}"
+        message.starts_with(&format!("cannot read {}: ", bytes.display())),
+        "an unreadable source file should be reported by its path: {message}"
     );
 }
 
 #[test]
 fn run_reports_output_that_closes_while_printing_the_verdict() {
     let workspace = Workspace::new(&["crates/a/src/lib.rs"]);
-    workspace.write_export(&export(vec![function(
+    workspace.write_export(&export(&[function(
         workspace.root(),
         "crates/a/src/lib.rs",
         1,
@@ -866,7 +883,7 @@ fn run_reports_output_that_closes_while_printing_the_verdict() {
 #[test]
 fn run_reports_output_that_closes_while_announcing_a_report() {
     let workspace = Workspace::new(&[]);
-    workspace.write_export(&export(vec![]));
+    workspace.write_export(&export(&[]));
     let html = CoverageOptions {
         report_only: true,
         html: true,

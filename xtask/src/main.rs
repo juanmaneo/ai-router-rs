@@ -1,3 +1,5 @@
+//! `cargo xtask` binary: forwards the command line to [`xtask::main`].
+
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
 fn main() -> std::process::ExitCode {

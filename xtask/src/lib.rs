@@ -9,7 +9,6 @@ pub mod cli;
 pub mod coverage;
 pub mod runner;
 
-use std::fmt;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -20,16 +19,22 @@ use cli::Task;
 use runner::{say, step};
 
 /// An error that determines the task's process exit status.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     /// The command line was wrong. Exit status 2.
+    #[error("{0}")]
     Usage(String),
     /// A command completed unsuccessfully.
+    #[error("`{command}` failed")]
     CommandFailed {
         /// Rendered command that returned a nonzero status.
         command: String,
     },
     /// A required cargo subcommand is not installed.
+    #[error(
+        "cargo {subcommand} is not installed. Install it with:\n  cargo install --locked {package}"
+    )]
     MissingSecurityTool {
         /// Cargo subcommand that was probed.
         subcommand: String,
@@ -37,6 +42,7 @@ pub enum Error {
         package: String,
     },
     /// Coverage did not reach 100% for all reported source files.
+    #[error("{}", crate::coverage::summary(*.below_files, *.missing_sources))]
     CoverageIncomplete {
         /// Reported files below the coverage threshold.
         below_files: usize,
@@ -44,27 +50,35 @@ pub enum Error {
         missing_sources: usize,
     },
     /// cargo-llvm-cov is not installed.
+    #[error("{}", crate::coverage::MISSING_TOOL)]
     MissingCoverageTool,
     /// The llvm-tools rustup component is not installed.
+    #[error("{}", crate::coverage::MISSING_COMPONENT)]
     MissingLlvmTools,
     /// The coverage export contains no data.
+    #[error("{} contains no coverage data", crate::coverage::EXPORT_JSON)]
     EmptyCoverageExport,
     /// A file or command could not be read, written or spawned. Exit status 1.
+    #[error("{context}: {source}")]
     Io {
         /// Operation context shown before the underlying I/O error.
         context: String,
         /// The original filesystem or process error.
+        #[source]
         source: io::Error,
     },
     /// A file did not hold the JSON the task expects. Exit status 1.
+    #[error("{context}: {source}")]
     Parse {
         /// Parsing context shown before the underlying JSON error.
         context: String,
         /// The original JSON parsing error.
+        #[source]
         source: serde_json::Error,
     },
     /// Writing task output failed.
-    Output(io::Error),
+    #[error("cannot write task output: {0}")]
+    Output(#[from] io::Error),
 }
 
 impl PartialEq for Error {
@@ -131,31 +145,9 @@ impl PartialEq for Error {
 
 impl Eq for Error {}
 
-impl std::error::Error for Error {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Error::Io { source, .. } => Some(source),
-            Error::Parse { source, .. } => Some(source),
-            Error::Output(error) => Some(error),
-            Error::Usage(_)
-            | Error::CommandFailed { .. }
-            | Error::MissingSecurityTool { .. }
-            | Error::CoverageIncomplete { .. }
-            | Error::MissingCoverageTool
-            | Error::MissingLlvmTools
-            | Error::EmptyCoverageExport => None,
-        }
-    }
-}
-
-impl From<io::Error> for Error {
-    fn from(error: io::Error) -> Self {
-        Error::Output(error)
-    }
-}
-
 impl Error {
     /// Returns the I/O error kind when output failed.
+    #[must_use]
     pub fn kind(&self) -> Option<io::ErrorKind> {
         match self {
             Error::Output(error) => Some(error.kind()),
@@ -172,6 +164,7 @@ impl Error {
     }
 
     /// Returns the raw operating-system error when output failed and one is available.
+    #[must_use]
     pub fn raw_os_error(&self) -> Option<i32> {
         match self {
             Error::Output(error) => error.raw_os_error(),
@@ -188,6 +181,7 @@ impl Error {
     }
 
     /// Returns the process exit code associated with this error.
+    #[must_use]
     pub fn exit_code(&self) -> u8 {
         match self {
             Error::Usage(_) => 2,
@@ -204,41 +198,12 @@ impl Error {
     }
 }
 
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::Usage(message) => f.write_str(message),
-            Error::CommandFailed { command } => write!(f, "`{command}` failed"),
-            Error::MissingSecurityTool {
-                subcommand,
-                package,
-            } => write!(
-                f,
-                "cargo {subcommand} is not installed. Install it with:\n  cargo install --locked {package}"
-            ),
-            Error::CoverageIncomplete {
-                below_files,
-                missing_sources,
-            } => f.write_str(&crate::coverage::summary(*below_files, *missing_sources)),
-            Error::MissingCoverageTool => f.write_str(crate::coverage::MISSING_TOOL),
-            Error::MissingLlvmTools => f.write_str(crate::coverage::MISSING_COMPONENT),
-            Error::EmptyCoverageExport => {
-                write!(
-                    f,
-                    "{} contains no coverage data",
-                    crate::coverage::EXPORT_JSON
-                )
-            }
-            Error::Io { context, source } => write!(f, "{context}: {source}"),
-            Error::Parse { context, source } => write!(f, "{context}: {source}"),
-            Error::Output(error) => write!(f, "cannot write task output: {error}"),
-        }
-    }
-}
-
 /// The workspace root: the parent of this crate's manifest directory.
+#[must_use]
 pub fn workspace_root() -> PathBuf {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // Not an error: an absolute manifest directory always has a parent; the fallback only
+    // keeps this total for a manifest at the filesystem root.
     manifest.parent().unwrap_or(manifest).to_path_buf()
 }
 
@@ -268,6 +233,8 @@ pub fn execute(
         Ok(()) => 0,
         Err(error) => {
             let code = error.exit_code();
+            // This is the edge: the report is going to stderr, so a failed write has nowhere
+            // left to be reported. The exit status 1 is all that remains to signal it.
             if say(err, &format!("error: {error}")).is_err() {
                 return 1;
             }

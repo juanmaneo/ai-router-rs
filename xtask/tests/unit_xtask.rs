@@ -1,4 +1,9 @@
+//! Task dispatch, argument parsing, commands, the system runner and the step helper, through
+//! the library API with a fake runner.
+
+// Tests are the exception to the no-`expect` rule: `expect("...")` is the assertion.
 #![allow(clippy::expect_used)]
+
 use std::io::{self, Write};
 use std::path::Path;
 use xtask::cli::{CoverageOptions, HELP, Task, parse};
@@ -158,15 +163,14 @@ fn ci_stops_at_the_first_failing_check() {
     assert!(!out.contains("all checks passed"));
 }
 
-fn parsed(args: &[&str]) -> Result<Task, Error> {
-    let args: Vec<String> = args.iter().map(ToString::to_string).collect();
-    parse(&args)
+fn parsed(list: &[&str]) -> Result<Task, Error> {
+    parse(&args(list))
 }
 
 #[test]
 fn no_arguments_and_help_spellings_show_help() {
-    for args in [&[][..], &["help"], &["-h"], &["--help"]] {
-        assert_eq!(parsed(args), Ok(Task::Help), "{args:?}");
+    for spelling in [&[][..], &["help"], &["-h"], &["--help"]] {
+        assert_eq!(parsed(spelling), Ok(Task::Help), "{spelling:?}");
     }
 }
 
@@ -326,19 +330,19 @@ fn step_distinguishes_success_failure_and_spawn_errors() {
     let cmd = Cmd::cargo(&["test"]);
     let mut out = Vec::new();
 
-    let mut fake = Fake::default();
-    assert_eq!(step(&mut fake, &mut out, &cmd), Ok(()));
+    let mut passes = Fake::default();
+    assert_eq!(step(&mut passes, &mut out, &cmd), Ok(()));
 
-    let mut fake = Fake::default().run_returns(Ok(false));
+    let mut fails = Fake::default().run_returns(Ok(false));
     assert_eq!(
-        step(&mut fake, &mut out, &cmd),
+        step(&mut fails, &mut out, &cmd),
         Err(Error::CommandFailed {
             command: "cargo test".into(),
         })
     );
 
-    let mut fake = Fake::default().run_returns(Err(io::ErrorKind::NotFound.into()));
-    let message = error_message(step(&mut fake, &mut out, &cmd));
+    let mut cannot_spawn = Fake::default().run_returns(Err(io::ErrorKind::NotFound.into()));
+    let message = error_message(step(&mut cannot_spawn, &mut out, &cmd));
     assert!(message.starts_with("could not run `cargo test`: "));
 
     assert!(

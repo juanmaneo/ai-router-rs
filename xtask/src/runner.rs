@@ -18,6 +18,7 @@ pub struct Cmd {
 
 impl Cmd {
     /// Builds a command from borrowed program and argument strings.
+    #[must_use]
     pub fn new(program: &str, args: &[&str]) -> Self {
         Self {
             program: program.to_string(),
@@ -26,11 +27,13 @@ impl Cmd {
     }
 
     /// `cargo <args...>`.
+    #[must_use]
     pub fn cargo(args: &[&str]) -> Self {
         Self::new("cargo", args)
     }
 
     /// Shell-style rendering, for logs and error messages.
+    #[must_use]
     pub fn display(&self) -> String {
         let mut parts = vec![self.program.as_str()];
         parts.extend(self.args.iter().map(String::as_str));
@@ -64,12 +67,14 @@ pub trait Runner {
 }
 
 /// Spawns real processes from a fixed working directory (the workspace root).
+#[derive(Debug)]
 pub struct System {
     dir: PathBuf,
 }
 
 impl System {
     /// Creates a process runner rooted at `dir`.
+    #[must_use]
     pub fn new(dir: PathBuf) -> Self {
         Self { dir }
     }
@@ -104,6 +109,7 @@ pub fn say(out: &mut dyn Write, line: &str) -> io::Result<()> {
 }
 
 /// Announces and runs one command, turning every way it can fail into an [`Error`].
+///
 /// # Errors
 ///
 /// Returns an output, process, or command-failure error.
