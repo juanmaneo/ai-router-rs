@@ -1660,6 +1660,27 @@ fn cycle_pool_appends_unlisted_level_models_after_the_listed_ones() {
 }
 
 #[test]
+fn cycle_skips_selectors_naming_an_unknown_provider_without_openrouter() {
+    let mut config = example_cfg();
+    config
+        .provider
+        .definition
+        .retain(|definition| definition.name != "openrouter");
+    config.global.cycling_models_order = vec!["nowhere.model".into(), "openai.luna".into()];
+    let app = App::new(config).expect("test setup failed");
+    let names = pool_names(
+        &app.chain_for("cycle", &Conversation::default())
+            .expect("cycle should route")
+            .steps,
+    );
+    assert_eq!(
+        names,
+        ["openai/gpt-6-luna", "anthropic/claude-haiku-5-5"],
+        "a selector whose provider is not configured should be skipped, not sent to OpenRouter"
+    );
+}
+
+#[test]
 fn cycle_without_an_order_rotates_over_the_standard_level() {
     let mut config = example_cfg();
     config.global.cycling_models_order.clear();
