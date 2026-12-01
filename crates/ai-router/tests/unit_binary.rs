@@ -556,23 +556,34 @@ fn the_listen_flag_overrides_the_config_file() {
 }
 
 #[test]
-fn exposed_servers_warn_unless_they_require_a_token() {
-    for (name, token, warned) in [
-        ("exposed-open", "", true),
-        ("exposed-token", "auth_token = \"t\"\n", false),
+fn exposed_servers_warn_unless_they_require_authentication() {
+    for (name, auth_setting, has_secret, warned) in [
+        ("exposed-open", "", false, true),
+        (
+            "exposed-auth",
+            "auth_secret_env = \"AI_ROUTER_AUTH_SECRET\"\n",
+            true,
+            false,
+        ),
     ] {
         let scratch = Scratch::new(name);
+        if has_secret {
+            scratch.write(
+                ".ai-router-rs/apikeys.toml",
+                "[keys]\nAI_ROUTER_AUTH_SECRET = \"test-master-secret\"\n",
+            );
+        }
         let port = free_port();
         let config = scratch.write(
             "config.toml",
-            &serve_toml(&format!("0.0.0.0:{port}"), token),
+            &serve_toml(&format!("0.0.0.0:{port}"), auth_setting),
         );
         let server = Server::start(ai_router(&scratch).arg("--config").arg(&config), &scratch);
         wait_healthy(port);
         let (status, err) = server.stop();
         assert!(status.success(), "{err}");
         assert_eq!(
-            err.contains("without [server].auth_token"),
+            err.contains("without [server].auth_secret_env"),
             warned,
             "{name}: {err}"
         );

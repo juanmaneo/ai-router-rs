@@ -120,6 +120,10 @@ name = "unit_artifacts"
 path = "tests/unit_artifacts.rs"
 
 [[test]]
+name = "unit_auth_storage"
+path = "tests/unit_auth_storage.rs"
+
+[[test]]
 name = "unit_backend_anthropic"
 path = "tests/unit_backend_anthropic.rs"
 

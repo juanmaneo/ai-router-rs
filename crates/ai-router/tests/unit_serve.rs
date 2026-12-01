@@ -107,24 +107,22 @@ async fn serves_until_shutdown_then_returns_ok() {
 }
 
 #[tokio::test]
-async fn exposed_without_a_token_is_still_served() {
+async fn exposed_without_authentication_is_still_served() {
     // The warning is only a log line; the server must still come up on every interface.
-    for extra in ["", "auth_token = \"secret\"\n"] {
-        let port = free_port();
-        let (stop, stopped) = oneshot::channel::<()>();
-        let server = tokio::spawn(server::run(
-            cfg(&format!("0.0.0.0:{port}"), extra),
-            async move {
-                stopped
-                    .await
-                    .expect("the test signals the stop before dropping the sender");
-            },
-        ));
-        wait_healthy(port).await;
-        stop.send(()).expect("test setup failed");
-        server
-            .await
-            .expect("test setup failed")
-            .expect("test setup failed");
-    }
+    let port = free_port();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let server = tokio::spawn(server::run(
+        cfg(&format!("0.0.0.0:{port}"), ""),
+        async move {
+            stopped
+                .await
+                .expect("the test signals the stop before dropping the sender");
+        },
+    ));
+    wait_healthy(port).await;
+    stop.send(()).expect("test setup failed");
+    server
+        .await
+        .expect("test setup failed")
+        .expect("test setup failed");
 }

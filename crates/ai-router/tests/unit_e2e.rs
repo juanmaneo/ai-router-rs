@@ -2381,29 +2381,6 @@ async fn completions_without_config_is_404() {
 }
 
 #[tokio::test]
-async fn bearer_token_is_enforced_except_for_health() {
-    let w = world("\n[server]\nauth_token = \"secret\"\n").await;
-    assert_eq!(w.h.get("/health").await.status, 200);
-    assert_eq!(w.h.get("/v1/models").await.status, 401);
-    let ok =
-        w.h.client
-            .get(format!("{}/v1/models", w.h.base))
-            .bearer_auth("secret")
-            .send()
-            .await
-            .expect("test setup failed");
-    assert_eq!(ok.status().as_u16(), 200);
-    let bad =
-        w.h.client
-            .get(format!("{}/v1/models", w.h.base))
-            .bearer_auth("nope")
-            .send()
-            .await
-            .expect("test setup failed");
-    assert_eq!(bad.status().as_u16(), 401);
-}
-
-#[tokio::test]
 async fn models_and_status_describe_the_setup() {
     let plan_profile = r#"
 [[profiles]]
