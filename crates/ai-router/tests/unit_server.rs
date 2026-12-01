@@ -473,6 +473,9 @@ async fn cycle_attempts_each_standard_level_model_once_and_reports_every_attempt
     anthropic.base_url = Some(dead_url().await);
     anthropic.api_key = Some("test-key".into());
     provider(&mut config, "openai").api_key_env = Some("AI_ROUTER_CYCLE_TEST_MISSING_KEY".into());
+    provider(&mut config, "ollama").enabled = false;
+    provider(&mut config, "gemini").enabled = false;
+    config.global.cycling_models_order = vec!["openai.luna".into(), "anthropic.haiku".into()];
     let base = serve(config).await;
 
     let response = reqwest::Client::new()
@@ -514,8 +517,9 @@ async fn post_chat(base: &str, model: &str) -> reqwest::Response {
 async fn serve_with_empty_standard_level() -> String {
     let mut config =
         Config::from_toml_str(EXAMPLE).expect("the example configuration should parse");
-    provider(&mut config, "openai").enabled = false;
-    provider(&mut config, "anthropic").enabled = false;
+    for name in ["openai", "anthropic", "ollama", "gemini"] {
+        provider(&mut config, name).enabled = false;
+    }
     serve(config).await
 }
 
