@@ -556,14 +556,14 @@ fn the_listen_flag_overrides_the_config_file() {
 }
 
 #[test]
-fn exposed_servers_warn_unless_they_require_authentication() {
-    for (name, auth_setting, has_secret, warned) in [
-        ("exposed-open", "", false, true),
+fn exposed_servers_require_authentication() {
+    for (name, auth_setting, has_secret, accepted) in [
+        ("exposed-open", "", false, false),
         (
             "exposed-auth",
             "auth_secret_env = \"AI_ROUTER_AUTH_SECRET\"\n",
             true,
-            false,
+            true,
         ),
     ] {
         let scratch = Scratch::new(name);
@@ -573,20 +573,18 @@ fn exposed_servers_warn_unless_they_require_authentication() {
                 "[keys]\nAI_ROUTER_AUTH_SECRET = \"test-master-secret\"\n",
             );
         }
-        let port = free_port();
-        let config = scratch.write(
-            "config.toml",
-            &serve_toml(&format!("0.0.0.0:{port}"), auth_setting),
+        let config = scratch.write("config.toml", &serve_toml("0.0.0.0:8787", auth_setting));
+        let (status, _, err) = run(
+            ai_router(&scratch)
+                .arg("--config")
+                .arg(&config)
+                .arg("--check"),
+            &scratch,
         );
-        let server = Server::start(ai_router(&scratch).arg("--config").arg(&config), &scratch);
-        wait_healthy(port);
-        let (status, err) = server.stop();
-        assert!(status.success(), "{err}");
-        assert_eq!(
-            err.contains("without [server].auth_secret_env"),
-            warned,
-            "{name}: {err}"
-        );
+        assert_eq!(status.success(), accepted, "{name}: {err}");
+        if !accepted {
+            assert!(err.contains("server.auth_secret_env"), "{name}: {err}");
+        }
     }
 }
 
