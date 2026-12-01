@@ -131,9 +131,9 @@ async fn a_stop_list_is_sent_and_a_stop_of_another_shape_is_ignored() {
     );
 }
 
-#[tokio::test]
-async fn a_completion_tier_missing_from_the_config_is_a_503()
--> Result<(), Box<dyn std::error::Error>> {
+#[test]
+fn a_completion_tier_missing_from_the_config_is_rejected() -> Result<(), Box<dyn std::error::Error>>
+{
     let toml = r#"
 [router]
 log_decisions = ""
@@ -143,6 +143,14 @@ name = "local"
 backend = "ollama"
 hosts = ["http://127.0.0.1:1"]
 models = ["qwen3.6:35b-a3b"]
+
+[[provider.definition]]
+name = "enabled"
+enabled = true
+priority = 1
+backend = "ollama"
+hosts = ["http://127.0.0.1:1"]
+models = [{ id = "m" }]
 
 [completion]
 tier = "local"
@@ -160,17 +168,15 @@ model = "autocomplete"
         ))
         .display()
         .to_string();
-    let app = App::new(cfg)?;
-    let req: CompletionRequest = serde_json::from_value(json!({"prompt": "fn a() {"}))?;
-    match complete(&app, &req).await {
-        Ok(_) => Err("a completion without its tier must not succeed".into()),
-        Err(error) => {
-            assert_eq!(error.status(), 503, "a missing tier should be a 503");
-            let message = error.to_string();
-            assert!(message.contains("`local` is not configured"), "{message}");
-            Ok(())
-        }
-    }
+    let Err(error) = App::new(cfg) else {
+        return Err("a completion tier missing from the config must be rejected".into());
+    };
+    let message = error.to_string();
+    assert!(
+        message.contains("completion.tier `local` is not a configured tier"),
+        "{message}"
+    );
+    Ok(())
 }
 
 #[test]
