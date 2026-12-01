@@ -6,6 +6,7 @@
 //! (model presence, API reachability) is checked here, so the router starts
 //! even when Ollama or the internet is down.
 
+use crate::effort::EffortLevel;
 use crate::{lang, prompts};
 use router_shared::Tier;
 use router_shared::scorer::Scorer;
@@ -692,11 +693,6 @@ pub struct GlobalConfig {
     #[serde(default)]
     /// Model identifiers excluded from routing across all providers.
     pub deny_models: Vec<String>,
-    /// Ordered model candidates for cycle mode. Each request starts at the next unique model;
-    /// repeated selectors weight how often a model starts. Bare model IDs remain OpenRouter
-    /// selectors for compatibility.
-    #[serde(default, alias = "cyling_models_order")]
-    pub cycling_models_order: Vec<String>,
 }
 
 /// The `[[provider.definition]]` list: every provider, built-in or not, is
@@ -1227,38 +1223,6 @@ impl Config {
         self.openrouter_definition().filter(|d| d.enabled)
     }
 
-    /// Whether a cycle selector refers to a provider that is configured but disabled.
-    /// Bare selectors retain their historic meaning as OpenRouter models.
-    pub(crate) fn cycle_selector_provider_disabled(&self, selector: &str) -> bool {
-        let name = selector
-            .split_once('.')
-            .filter(|(name, _)| self.provider(name).is_some())
-            .map(|(name, _)| name)
-            .unwrap_or("openrouter");
-        self.provider(name)
-            .is_some_and(|provider| !provider.enabled)
-    }
-
-    /// Resolves a cycle selector as `<provider>.<model-or-alias>`. Bare selectors
-    /// retain their historic meaning as OpenRouter models.
-    #[must_use]
-    pub fn resolve_cycle_selector<'a>(
-        &'a self,
-        selector: &'a str,
-    ) -> Option<(&'a ProviderDefinition, std::borrow::Cow<'a, str>)> {
-        let (name, requested) = selector
-            .split_once('.')
-            .filter(|(name, _)| self.provider(name).is_some())
-            .unwrap_or(("openrouter", selector));
-        let provider = self.provider(name).filter(|provider| provider.enabled)?;
-        if provider.backend == BackendKind::Ollama && provider.name != "ollama" {
-            return None;
-        }
-        let model = provider.resolve_model(requested)?;
-        self.model_allowed(name, &model)
-            .then_some((provider, model))
-    }
-
     /// Whether `model` is allowed for the provider named `provider`.
     /// Global denials take precedence over per-provider whitelists.
     #[must_use]
@@ -1372,16 +1336,6 @@ impl Config {
                 return invalid("provider `openrouter`: models must not be empty");
             }
             d.validate_models()?;
-        }
-        for selector in &self.global.cycling_models_order {
-            if self.cycle_selector_provider_disabled(selector) {
-                continue;
-            }
-            if self.resolve_cycle_selector(selector).is_none() {
-                return invalid(format!(
-                    "global.cycling_models_order entry `{selector}` must resolve to an enabled provider and allowed model; use `<provider>.<model-or-alias>`"
-                ));
-            }
         }
         if self.coverage.attempts_per_rung == 0 {
             return invalid("coverage.attempts_per_rung must be positive");
@@ -1591,6 +1545,31 @@ impl Config {
             let mut stage_names: HashSet<&str> = HashSet::new();
             for (i, s) in p.stages.iter().enumerate() {
                 self.validate_stage(pn, i, s, &mut stage_names)?;
+            }
+        }
+        for level in EffortLevel::ALL {
+            let Some(profile) = self
+                .profiles
+                .iter()
+                .find(|p| p.name == level.profile_name())
+            else {
+                return invalid(format!(
+                    "auto effort needs a profile named `{}` ([[profiles]] name = \"{}\")",
+                    level.profile_name(),
+                    level.profile_name()
+                ));
+            };
+            if !profile.languages.is_empty() || !profile.tasks.is_empty() {
+                return invalid(format!(
+                    "profile `{}` is an auto effort level and must not declare languages or tasks",
+                    profile.name
+                ));
+            }
+            if profile.stages.iter().any(|s| s.provider.is_none()) {
+                return invalid(format!(
+                    "profile `{}` is an auto effort level and every stage must name a provider",
+                    profile.name
+                ));
             }
         }
         Ok(())

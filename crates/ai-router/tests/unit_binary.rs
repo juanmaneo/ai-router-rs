@@ -21,7 +21,9 @@ base_url = "https://example.invalid/v1"
 api_key_env = "AI_ROUTER_TEST_KEY"
 {api_key_line}
 models = ["model"]
-"#
+{}
+"#,
+        common::DISABLED_LEVEL_PROFILES
     )
 }
 
@@ -49,8 +51,9 @@ async fn assert_runtime_api_key(
              hosts = [\"http://127.0.0.1:9\"]\nmodels = [\"m\"]\n\n\
              [[tiers]]\nname = \"cloud\"\nbackend = \"anthropic\"\n\
              base_url = \"{}/v1\"\napi_key_env = \"AI_ROUTER_TEST_KEY\"\n\
-             {literal_line}models = [\"claude-haiku-5-5\"]\n",
-            native.url
+             {literal_line}models = [\"claude-haiku-5-5\"]\n{}",
+            native.url,
+            common::DISABLED_LEVEL_PROFILES
         ),
     );
     let mut command = ai_router(&scratch);
@@ -89,7 +92,8 @@ fn serve_toml(listen: &str, server_extra: &str) -> String {
         "[server]\nlisten = \"{listen}\"\n{server_extra}\n\
          [router]\nlog_decisions = \"\"\n\n\
          [[tiers]]\nname = \"local\"\nbackend = \"ollama\"\n\
-         hosts = [\"http://127.0.0.1:9\"]\nmodels = [\"m\"]\n"
+         hosts = [\"http://127.0.0.1:9\"]\nmodels = [\"m\"]\n{}",
+        common::DISABLED_LEVEL_PROFILES
     )
 }
 
@@ -223,7 +227,10 @@ models = ["gemini-flash-latest"]
 #[test]
 fn check_summarizes_every_section_and_says_ok() {
     let scratch = Scratch::new("check-full");
-    let config = scratch.write("config.toml", FULL);
+    let config = scratch.write(
+        "config.toml",
+        &format!("{FULL}{}", common::DISABLED_LEVEL_PROFILES),
+    );
     let (status, out, err) = run(
         ai_router(&scratch)
             .arg("--config")
@@ -252,7 +259,10 @@ fn check_summarizes_every_section_and_says_ok() {
 #[test]
 fn check_warns_about_missing_keys_and_missing_local_ollama_config() {
     let scratch = Scratch::new("check-missing");
-    let config = scratch.write("config.toml", MISSING_KEYS);
+    let config = scratch.write(
+        "config.toml",
+        &format!("{MISSING_KEYS}{}", common::DISABLED_LEVEL_PROFILES),
+    );
     let (status, _, err) = run(
         ai_router(&scratch)
             .arg("--config")
@@ -284,7 +294,8 @@ fn check_does_not_warn_when_an_ollama_provider_is_configured_without_a_tier() {
     let scratch = Scratch::new("check-provider-ollama");
     let config = scratch.write(
         "config.toml",
-        r#"
+        &format!(
+            r#"
 [router]
 log_decisions = ""
 
@@ -294,7 +305,9 @@ enabled = true
 priority = 10
 backend = "ollama"
 hosts = ["http://127.0.0.1:11434"]
-"#,
+{}"#,
+            common::DISABLED_LEVEL_PROFILES
+        ),
     );
     let (status, _, err) = run(
         ai_router(&scratch)
@@ -324,13 +337,13 @@ fn check_of_a_minimal_config_prints_only_what_is_configured() {
     assert!(status.success(), "{err}");
     assert!(out.contains("config OK: "), "{out}");
     assert!(err.contains("tier local: ollama"), "{err}");
-    for absent in [
-        "openai fallback",
-        "fallback",
-        "profile ",
-        "autocomplete",
-        "no `local`",
-    ] {
+    for level in ["standard", "extra", "max"] {
+        assert!(
+            err.contains(&format!("profile {level}: ")),
+            "the auto effort level profile `{level}` is configured, so it should be printed:\n{err}"
+        );
+    }
+    for absent in ["openai fallback", "fallback", "autocomplete", "no `local`"] {
         assert!(!err.contains(absent), "unexpected `{absent}` in:\n{err}");
     }
 }

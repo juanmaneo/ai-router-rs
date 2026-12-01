@@ -72,6 +72,26 @@ async fn wait_for(log: &Captured, needle: &str) {
 const COMPLETION: &str =
     "\n[completion]\ntier = \"local\"\nmodel = \"mellum\"\nfallback_tiers = [\"remote\"]\n";
 
+/// Auto effort draws from the level profiles. The `standard` pool holds the local Ollama,
+/// whose capability probe fails, and then the remote one, so a request has to get past the
+/// failed probe. `extra` and `max` reuse the same two providers.
+fn probe_levels(local: &str, remote: &str) -> String {
+    let providers = format!(
+        "[[provider.definition]]\nname = \"local-ollama\"\nbackend = \"ollama\"\nhosts = [\"{local}\"]\nmodels = [{{ id = \"{QWEN}\" }}]\n\n[[provider.definition]]\nname = \"remote-ollama\"\nbackend = \"ollama\"\nhosts = [\"{remote}\"]\nmodels = [{{ id = \"{QWEN}\" }}]\n"
+    );
+    let stage = |level: &str| {
+        format!(
+            "[[profiles]]\nname = \"{level}\"\n\n[[profiles.stages]]\nname = \"{level}-local\"\nprovider = \"local-ollama\"\nmodel = \"{QWEN}\"\nprompt = \"draft\"\n\n[[profiles.stages]]\nname = \"{level}-remote\"\nprovider = \"remote-ollama\"\nmodel = \"{QWEN}\"\nprompt = \"draft\"\n"
+        )
+    };
+    format!(
+        "{providers}{}{}{}",
+        stage("standard"),
+        stage("extra"),
+        stage("max")
+    )
+}
+
 const RUST_PROFILE: &str = r#"
 [[profiles]]
 name = "rust"
@@ -158,7 +178,16 @@ async fn a_failed_capability_probe_does_not_block_auto_routing() {
     local.set(|b| b.show_status = Some(500));
     let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
     let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
-    let h = start(&config(&local.url, &remote.url, &cloud.url, &gem.url, "")).await;
+    let levels = probe_levels(&local.url, &remote.url);
+    let h = start(&config_with_levels(
+        &local.url,
+        &remote.url,
+        &cloud.url,
+        &gem.url,
+        &levels,
+        "",
+    ))
+    .await;
     let r = h
         .post(
             "/v1/chat/completions",

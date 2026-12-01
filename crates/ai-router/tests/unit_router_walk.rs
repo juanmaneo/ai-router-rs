@@ -8,11 +8,12 @@ use ai_router::cache::Key;
 use ai_router::config::{
     BackendKind, CacheConfig, Config, Dialect, LadderProvider, LadderRung, ProfileProvider,
 };
+use ai_router::effort::EffortLevel;
 use ai_router::ir::{Conversation, Image, Message, Role};
 use ai_router::ollama_catalog::OllamaModelInfo;
 use ai_router::openai::{Event, FinishReason};
 use ai_router::router::{
-    App, CallOpts, Restrict, Started, Step, Sticky, Target, auto_chain, is_private_host,
+    App, CallOpts, Started, Step, Sticky, Target, auto_chain, is_private_host,
 };
 use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
@@ -36,6 +37,64 @@ ollama_catalog_refresh_seconds = 0
 [router.timeout_estimator]
 enabled = false
 "#;
+
+/// Auto effort levels over a provider that is never reachable, for configs that never route
+/// through auto or cycle. It is Ollama rather than OpenAI-compatible, so its loopback host
+/// does not shadow the loopback mocks.
+const STANDBY: &str = r#"
+[[provider.definition]]
+name = "idle"
+backend = "ollama"
+hosts = ["http://127.0.0.1:1"]
+models = [{ id = "idle-model" }]
+[[profiles]]
+name = "standard"
+[[profiles.stages]]
+name = "idle-model"
+provider = "idle"
+model = "idle-model"
+prompt = "draft"
+[[profiles]]
+name = "extra"
+[[profiles.stages]]
+name = "idle-model"
+provider = "idle"
+model = "idle-model"
+prompt = "draft"
+[[profiles]]
+name = "max"
+[[profiles.stages]]
+name = "idle-model"
+provider = "idle"
+model = "idle-model"
+prompt = "draft"
+"#;
+
+/// The three auto effort levels, each with one stage per model on `provider`.
+fn levels(provider: &str, models: &[&str]) -> String {
+    levels_with(
+        provider,
+        [("standard", models), ("extra", models), ("max", models)],
+    )
+}
+
+/// Effort levels with one pool per level; every model of a pool needs a unique name.
+fn levels_with<const N: usize>(provider: &str, pools: [(&str, &[&str]); N]) -> String {
+    pools
+        .iter()
+        .map(|(level, models)| {
+            let stages: String = models
+                .iter()
+                .map(|model| {
+                    format!(
+                        "[[profiles.stages]]\nname = \"{model}\"\nprovider = \"{provider}\"\nmodel = \"{model}\"\nprompt = \"draft\"\n"
+                    )
+                })
+                .collect();
+            format!("\n[[profiles]]\nname = \"{level}\"\n{stages}")
+        })
+        .collect()
+}
 
 fn config(text: &str) -> Config {
     let fallback = format!(
@@ -79,19 +138,23 @@ fn provider_step(name: &str, model: &str) -> Step {
 }
 
 fn ollama_toml(host: &str, models: &[&str], provider_only: bool) -> String {
-    let definition = if provider_only {
-        "[[provider.definition]]\nname = \"ollama\""
+    if provider_only {
+        let level_models = if models.is_empty() {
+            &["unused"][..]
+        } else {
+            models
+        };
+        format!(
+            "{SETTINGS}\n[[provider.definition]]\nname = \"ollama\"\nbackend = \"ollama\"\nhosts = [{host:?}]\nmodels = {}\n{}",
+            provider_models_toml(models),
+            levels("ollama", level_models)
+        )
     } else {
-        "[[tiers]]\nname = \"local\""
-    };
-    let model_list = if provider_only {
-        provider_models_toml(models)
-    } else {
-        json!(models).to_string()
-    };
-    format!(
-        "{SETTINGS}\n{definition}\nbackend = \"ollama\"\nhosts = [{host:?}]\nmodels = {model_list}\n"
-    )
+        format!(
+            "{SETTINGS}{STANDBY}\n[[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [{host:?}]\nmodels = {}\n",
+            json!(models)
+        )
+    }
 }
 
 fn compat_root(host: &str) -> &str {
@@ -167,12 +230,9 @@ fn sorted_tiers(steps: &[Step]) -> Vec<&str> {
         .iter()
         .map(|step| match step {
             Step::Tier { tier, .. } => tier.as_str(),
-            Step::QuotaOpenaiFallback { .. } => "openai",
             Step::QuotaFallback { .. } => "cloud-fallback",
-            Step::OpenRouter { .. } => "openrouter",
             Step::Provider { name, .. } => name.as_str(),
             Step::ProfileProvider { provider, .. } => provider.as_str(),
-            Step::Pinned(_) => "pinned",
         })
         .collect();
     labels.sort_unstable();
@@ -209,21 +269,26 @@ models = ["remote-model"]
 "#
     ));
     settings.provider = Default::default();
-    settings.global.cycling_models_order.clear();
     settings.cache = None;
     let router = App::new(settings).expect("the example scorer should load");
     let conversation = user("is this deadlock real?");
     let decision = router
         .chain_for("auto", &conversation)
-        .expect("auto should classify the request");
-    assert_eq!(decision.min_tier, Some(Tier::Cloud));
+        .expect("auto should use the standard effort level");
     assert_eq!(
-        decision.reason,
-        "auto: scorer: cloud (cloud_keyword `deadlock` +10.0) -> min cloud"
+        decision.min_tier, None,
+        "auto no longer applies the tier scorer"
     );
-    assert_eq!(
-        sorted_tiers(&decision.steps),
-        ["cloud", "cloud-fallback", "local", "openai", "remote"]
+    assert_eq!(decision.effort, Some(EffortLevel::Standard));
+    assert_eq!(decision.reason, "auto: auto effort standard");
+    assert!(
+        !decision.steps.is_empty()
+            && decision
+                .steps
+                .iter()
+                .all(|step| matches!(step, Step::Provider { .. } | Step::ProfileProvider { .. })),
+        "auto should walk only the standard level pool: {:?}",
+        decision.steps
     );
     let local = router
         .chain_for("auto:local", &conversation)
@@ -239,7 +304,7 @@ models = ["remote-model"]
         .expect("cloud-first auto should classify");
     assert_eq!(cloud.min_tier, None);
     assert_eq!(
-        sorted_tiers(&auto_chain(&router.cfg, Tier::Local, Restrict::LanOnly)),
+        sorted_tiers(&auto_chain(&router.cfg, Tier::Local)),
         ["local", "remote"]
     );
 }
@@ -321,8 +386,9 @@ fn private_host_classification_and_public_target_labels() {
 async fn http_route_headers_display_compat_and_ollama_backends() {
     let compat = spawn_compat().await;
     let compat_harness = start(&format!(
-        "{SETTINGS}{}",
-        compat_definition("custom", &compat.url, &["m"])
+        "{SETTINGS}{}{}",
+        compat_definition("custom", &compat.url, &["m"]),
+        levels("custom", &["m"])
     ))
     .await;
     let compat_response = compat_harness.chat("custom.m", messages(), false).await;
@@ -350,8 +416,9 @@ async fn http_route_headers_display_compat_and_ollama_backends() {
 #[test]
 fn explicit_provider_errors_are_reported_by_chain_for() {
     let router = app(&format!(
-        "{SETTINGS}{}",
-        compat_definition("openrouter", "http://127.0.0.1:1", &["m"])
+        "{SETTINGS}{}{}",
+        compat_definition("openrouter", "http://127.0.0.1:1", &["m"]),
+        levels("openrouter", &["m"])
     ));
     let alias = router
         .chain_for("openrouter.no-such-alias", &Conversation::default())
@@ -362,7 +429,8 @@ fn explicit_provider_errors_are_reported_by_chain_for() {
             .contains("unknown model or alias `no-such-alias`")
     );
     let no_hosts = app(&format!(
-        "{SETTINGS}\n[[provider.definition]]\nname = \"ollama\"\nbackend = \"ollama\"\nenabled = false\nmodels = [{{ id = \"m:latest\" }}]"
+        "{SETTINGS}\n[[provider.definition]]\nname = \"ollama\"\nbackend = \"ollama\"\nenabled = false\nmodels = [{{ id = \"m:latest\" }}]{}",
+        levels("ollama", &["m:latest"])
     ));
     assert!(
         no_hosts
@@ -381,81 +449,116 @@ fn explicit_provider_errors_are_reported_by_chain_for() {
 }
 
 #[test]
-fn cycle_selectors_weight_starts_and_append_local_fallback() {
-    let text = format!(
-        "{}\n[global]\ncycling_models_order = [\"openrouter.a\", \"openrouter.a\", \"openrouter.b\"]\n{}",
-        ollama_toml("http://127.0.0.1:1", &["local"], false),
-        compat_definition("openrouter", "http://127.0.0.1:2", &["a", "b"])
-    );
-    let router = app(&text);
-    let expected = ["a", "a", "b", "local"];
-    for model in expected {
+fn cycle_round_robins_the_standard_level_models() {
+    let router = app(&format!(
+        "{SETTINGS}{}{}",
+        compat_definition("custom", "http://127.0.0.1:1", &["a", "b"]),
+        levels("custom", &["a", "b"])
+    ));
+    for expected in ["a", "b", "a", "b"] {
         let decision = router
             .chain_for("cycle", &Conversation::default())
-            .expect("cycle should resolve configured selectors");
+            .expect("cycle should walk the standard level pool");
+        assert_eq!(decision.reason, "cycle: auto effort standard, round-robin");
+        assert_eq!(decision.effort, Some(EffortLevel::Standard));
         assert_eq!(
             decision.steps.len(),
-            3,
-            "duplicate selectors weight starts, not attempts"
+            2,
+            "each model of the level is its own cycle step"
         );
-        assert_eq!(decision.reason, "cycle: configured model order");
-        match decision
-            .steps
-            .first()
-            .expect("cycle should have a first step")
-        {
-            Step::OpenRouter { model: selected } => assert_eq!(selected, model),
-            Step::Tier {
-                models: Some(selected),
-                ..
-            } => assert_eq!(selected, &[model]),
-            unexpected => panic!("unexpected first cycle step: {unexpected:?}"),
-        }
+        assert_eq!(
+            decision.steps.first(),
+            Some(&provider_step("custom", expected)),
+            "each cycle call should start at the next model of the pool"
+        );
     }
 }
 
 #[test]
-fn cycle_handles_aliases_disabled_selectors_and_missing_models() {
+fn cycle_reports_an_empty_level_when_its_models_are_disabled() {
+    let mut settings = config(&format!(
+        "{SETTINGS}{}{}",
+        compat_definition("custom", "http://127.0.0.1:1", &["a"]),
+        levels("custom", &["a"])
+    ));
+    settings.provider.definition[0].enabled = false;
+    let disabled = App::new(settings).expect("a disabled provider should still configure");
+    assert_eq!(
+        disabled
+            .chain_for("cycle", &Conversation::default())
+            .expect_err("a level with only disabled models should fail")
+            .to_string(),
+        "auto effort level `standard` has no enabled model"
+    );
+}
+
+#[test]
+fn level_stage_alias_resolves_to_the_provider_model() {
+    let router = app(&format!(
+        "{SETTINGS}\n[[provider.definition]]\nname = \"custom\"\nbackend = \"openai_compat\"\nbase_url = \"http://127.0.0.1:1/v1\"\napi_key = \"mock-key\"\nmodels = [{{ id = \"real-model\", alias = \"short\" }}]\n{}",
+        levels("custom", &["short"])
+    ));
+    let decision = router
+        .chain_for("cycle", &Conversation::default())
+        .expect("the level stage should resolve through the model alias");
+    assert_eq!(decision.steps, [provider_step("custom", "real-model")]);
+}
+
+#[test]
+fn auto_walks_only_the_standard_level_pool() {
+    let router = app(&format!(
+        "{SETTINGS}{}{}",
+        compat_definition("custom", "http://127.0.0.1:1", &["a", "b", "c", "d"]),
+        levels_with(
+            "custom",
+            [
+                ("standard", &["a", "b"][..]),
+                ("extra", &["c"][..]),
+                ("max", &["d"][..]),
+            ]
+        )
+    ));
+    let decision = router
+        .chain_for("auto", &Conversation::default())
+        .expect("auto should walk the standard level pool");
+    assert_eq!(decision.effort, Some(EffortLevel::Standard));
+    let mut models: Vec<String> = decision
+        .steps
+        .iter()
+        .map(|step| match step {
+            Step::Provider { model, .. } | Step::ProfileProvider { model, .. } => model.clone(),
+            unexpected => panic!("auto should step only through level pools: {unexpected:?}"),
+        })
+        .collect();
+    models.sort();
+    assert_eq!(
+        models,
+        ["a", "b"],
+        "extra and max models must not join the standard walk"
+    );
+}
+
+#[test]
+fn auto_local_steps_contain_no_level_pool_providers() {
     let text = format!(
-        "{SETTINGS}\n[[provider.definition]]\nname = \"ollama\"\nbackend = \"ollama\"\nhosts = [\"http://127.0.0.1:1\"]\nmodels = [{{ id = \"m:latest\", alias = \"local\" }}]\n[global]\ncycling_models_order = [\"ollama.local\"]"
+        "{SETTINGS}\n[[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"http://127.0.0.1:1\"]\nmodels = [\"m\"]\n{}{}",
+        compat_definition("custom", "http://127.0.0.1:2", &["c"]),
+        levels("custom", &["c"])
     );
     let router = app(&text);
     let decision = router
-        .chain_for("cycle", &Conversation::default())
-        .expect("the Ollama alias should resolve");
-    assert_eq!(
-        decision.steps,
-        [Step::Tier {
-            tier: Tier::Local,
-            models: Some(vec!["m:latest".into()])
-        }]
-    );
-    let mut disabled = config(&text);
-    disabled.provider.definition[0].enabled = false;
-    let disabled_app = App::new(disabled).expect("disabled config should load");
-    assert_eq!(
-        disabled_app
-            .chain_for("cycle", &Conversation::default())
-            .expect_err("all disabled candidates should fail")
-            .to_string(),
-        "cycle mode has no enabled configured models"
-    );
-    let mut unresolved = config(&ollama_toml("http://127.0.0.1:1", &["m"], true));
-    unresolved.global.cycling_models_order = vec!["missing.alias".into()];
-    let unresolved_app = App::new(unresolved).expect("mutable config should initialize");
+        .chain_for("auto:local", &Conversation::default())
+        .expect("LAN-only auto should classify");
+    assert_eq!(decision.effort, None);
     assert!(
-        unresolved_app
-            .chain_for("cycle", &Conversation::default())
-            .expect_err("missing selector should fail")
-            .to_string()
-            .contains("does not resolve to an enabled model")
+        decision.reason.ends_with("(LAN only)"),
+        "{}",
+        decision.reason
     );
     assert_eq!(
-        app(SETTINGS)
-            .chain_for("cycle", &Conversation::default())
-            .expect_err("empty cycle should fail")
-            .to_string(),
-        "cycle mode has no enabled configured models"
+        sorted_tiers(&decision.steps),
+        ["local"],
+        "auto:local must not reach the cloud level pool"
     );
 }
 
@@ -472,7 +575,7 @@ models = ["claude-test"]
 name = "ollama"
 backend = "ollama"
 hosts = ["http://127.0.0.1:2"]
-"#
+{STANDBY}"#
         ));
         if dialect_only {
             let legacy = settings
@@ -523,7 +626,7 @@ hosts = ["http://127.0.0.1:2"]
         );
         assert!(escalated.reason.contains("rung 2 of 2"));
     }
-    let mut missing = config(SETTINGS);
+    let mut missing = config(&format!("{SETTINGS}{STANDBY}"));
     missing.coverage.ladder = vec![LadderRung {
         provider: LadderProvider::Anthropic,
         model: "legacy".into(),
@@ -546,14 +649,13 @@ async fn normal_walk_keeps_an_output_limited_answer() {
     let mock = spawn_compat().await;
     mock.set(|behavior| behavior.raw = Some("data: {\"choices\":[{\"delta\":{\"content\":\"truncated\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n".into()));
     let router = app(&format!(
-        "{SETTINGS}{}",
-        compat_definition("openrouter", &mock.url, &["first"])
+        "{SETTINGS}{}{}",
+        compat_definition("openrouter", &mock.url, &["first"]),
+        levels("openrouter", &["first"])
     ));
     let started = router
         .walk(
-            vec![Step::OpenRouter {
-                model: "first".into(),
-            }],
+            vec![provider_step("openrouter", "first")],
             &Conversation::default(),
             &CallOpts::default(),
         )
@@ -636,14 +738,15 @@ async fn stream_start_replays_reasoning_before_the_answer() {
 
 #[tokio::test]
 async fn walk_skips_unconfigured_and_disabled_steps() {
-    let router = app(SETTINGS);
+    let router = app(&format!("{SETTINGS}{STANDBY}"));
     let failed = failure(
         &router,
         vec![
             provider_step("missing", "m"),
-            Step::OpenRouter { model: "m".into() },
-            Step::QuotaOpenaiFallback { model: "m".into() },
-            Step::QuotaFallback { model: "m".into() },
+            Step::QuotaFallback {
+                model: "m".into(),
+                provider: "quota-fallback".into(),
+            },
             Step::ProfileProvider {
                 provider: ProfileProvider::Anthropic,
                 model: "m".into(),
@@ -686,9 +789,10 @@ backend = "{kind}"
 base_url = "{}/v1"
 enabled = false
 models = [{{ id = "m" }}]
-"#,
+{}"#,
             compat_root(&mock.url),
-            compat_root(&mock.url)
+            compat_root(&mock.url),
+            levels("openai", &["m"])
         );
         let disabled = app(&text);
         let rejected = failure(
@@ -800,16 +904,6 @@ async fn ollama_discovery_and_missing_requested_models_have_distinct_results() {
             .as_ref(),
         ["found:latest"]
     );
-    assert_eq!(
-        catalog_app
-            .chain_for("cycle", &Conversation::default())
-            .expect("cycle should discover cached models")
-            .steps,
-        [Step::Tier {
-            tier: Tier::Local,
-            models: Some(vec!["found:latest".into()])
-        }]
-    );
 }
 
 #[tokio::test]
@@ -846,8 +940,9 @@ async fn image_and_context_gates_skip_without_chat_requests() {
     assert_eq!(mock.count("/api/chat"), 0);
     let compat = spawn_compat().await;
     let compat_app = app(&format!(
-        "{SETTINGS}{}",
-        compat_definition("plain", &compat.url, &["m"])
+        "{SETTINGS}{}{}",
+        compat_definition("plain", &compat.url, &["m"]),
+        levels("plain", &["m"])
     ));
     let rejected = failure(
         &compat_app,
@@ -879,23 +974,20 @@ async fn pinned_walk_resolves_unique_ambiguous_and_missing_endpoints() {
             compat_definition("pinned", &mock.url, &["m"]),
             compat_root(&mock.url)
         );
+        text.push_str(&levels("pinned", &["m"]));
         if duplicate {
             text.push_str(&compat_definition("duplicate", &mock.url, &["m"]));
         }
         let router = app(&text);
         let target = compat_target(&mock.url, "m");
         let started = router
-            .walk(
-                vec![Step::Pinned(target.clone())],
-                &user("hello"),
-                &CallOpts::default(),
-            )
+            .walk_sticky(Some(&target), vec![], &user("hello"), &CallOpts::default())
             .await
             .expect("the pinned endpoint should resolve");
         assert_eq!(started.target, target);
         assert_eq!(mock.count("/v1/chat/completions"), 1);
     }
-    let router = app(SETTINGS);
+    let router = app(&format!("{SETTINGS}{STANDBY}"));
     for quota_fallback in [false, true] {
         let target = Target::Compat {
             tier: Tier::Cloud,
@@ -903,13 +995,16 @@ async fn pinned_walk_resolves_unique_ambiguous_and_missing_endpoints() {
             provider: "missing.invalid".into(),
             model: "m".into(),
         };
-        let rejected = failure(
-            &router,
-            vec![Step::Pinned(target)],
-            &Conversation::default(),
-            &CallOpts::default(),
-        )
-        .await;
+        let rejected = router
+            .walk_sticky(
+                Some(&target),
+                vec![],
+                &Conversation::default(),
+                &CallOpts::default(),
+            )
+            .await
+            .err()
+            .expect("no candidate should start a response");
         assert!(rejected.message().contains("no endpoint is configured"));
     }
 }
@@ -918,8 +1013,10 @@ async fn pinned_walk_resolves_unique_ambiguous_and_missing_endpoints() {
 async fn provider_context_participates_in_real_cached_responses() {
     let mock = spawn_ollama(&["m:latest"], &[]).await;
     let text = format!(
-        "{}\nnum_ctx = 8192\n[cache]\npath = \"\"",
-        ollama_toml(&mock.url, &["m"], true)
+        "{SETTINGS}\n[[provider.definition]]\nname = \"ollama\"\nbackend = \"ollama\"\nhosts = [{:?}]\nmodels = {}\nnum_ctx = 8192\n{}\n[cache]\npath = \"\"",
+        mock.url,
+        provider_models_toml(&["m"]),
+        levels("ollama", &["m"])
     );
     let router = app(&text);
     let conversation = user("repeatable prompt");
@@ -959,8 +1056,9 @@ async fn provider_context_participates_in_real_cached_responses() {
 #[tokio::test]
 async fn cached_network_state_prevents_the_public_probe() {
     let router = app(&format!(
-        "{SETTINGS}{}",
-        compat_definition("offline", "http://router-walk.invalid", &["m"])
+        "{SETTINGS}{}{}",
+        compat_definition("offline", "http://router-walk.invalid", &["m"]),
+        levels("offline", &["m"])
     ));
     router.health.store_net("router-walk.invalid", false);
     let rejected = failure(
@@ -982,29 +1080,19 @@ async fn cached_network_state_prevents_the_public_probe() {
 }
 
 #[tokio::test]
-async fn cycle_http_skips_the_remaining_models_of_an_unavailable_provider() {
-    for provider_only in [false, true] {
-        let mock = ProbeServer::spawn(&[], &[], StatusCode::SERVICE_UNAVAILABLE, false).await;
-        let harness = start(&ollama_toml(&mock.url, &["first", "second"], provider_only)).await;
-        let response = harness.chat("cycle", messages(), false).await;
-        assert_eq!(response.status, 503, "{}", response.body);
-        assert!(
-            response
-                .body
-                .contains("cycle exhausted after one full circle"),
-            "{}",
-            response.body
-        );
-        assert!(
-            response
-                .body
-                .contains("provider ollama: skipped after it was unavailable"),
-            "{}",
-            response.body
-        );
-        assert_eq!(mock.seen("/api/tags").len(), 1);
-        assert!(mock.seen("/api/chat").is_empty());
-    }
+async fn cycle_skips_each_unavailable_model_separately() {
+    let mock = ProbeServer::spawn(&[], &[], StatusCode::SERVICE_UNAVAILABLE, false).await;
+    let harness = start(&ollama_toml(&mock.url, &["first", "second"], true)).await;
+    let response = harness.chat("cycle", messages(), false).await;
+    assert_eq!(response.status, 503, "{}", response.body);
+    assert!(
+        response
+            .body
+            .contains("cycle exhausted after one full circle"),
+        "{}",
+        response.body
+    );
+    assert!(mock.seen("/api/chat").is_empty());
 }
 
 #[tokio::test]
@@ -1019,8 +1107,8 @@ async fn auto_cycle_retries_a_host_after_auto_opens_its_breaker() {
             ],
         );
     });
-    let harness = start(&ollama_toml(&mock.url, &["bad"], false)).await;
-    let response = harness.chat("auto:local", messages(), false).await;
+    let harness = start(&ollama_toml(&mock.url, &["bad"], true)).await;
+    let response = harness.chat("auto", messages(), false).await;
     assert_eq!(response.status, 502, "{}", response.body);
     assert!(response.body.contains("auto exhausted all models"));
     assert!(response.body.contains("cycle failure"));
@@ -1045,17 +1133,17 @@ async fn auto_cycle_success_restarts_auto_and_retains_cycle_on_retry_failure() {
                 ],
             );
         });
-        let harness = start(&ollama_toml(&mock.url, &["m"], false)).await;
-        let response = harness.chat("auto:local", messages(), false).await;
+        let harness = start(&ollama_toml(&mock.url, &["m"], true)).await;
+        let response = harness.chat("auto", messages(), false).await;
         assert_eq!(response.status, 200, "{}", response.body);
         assert_eq!(
             response.json()["choices"][0]["message"]["content"],
             "reply from m:latest"
         );
         let reason = response.header("x-ai-router-reason");
-        assert!(reason.contains("restarting auto:local"), "{reason}");
+        assert!(reason.contains("restarting auto"), "{reason}");
         assert_eq!(
-            reason.contains("auto:local retry failed; retaining cycle response"),
+            reason.contains("auto retry failed; retaining cycle response"),
             retry_fails,
             "{reason}"
         );
@@ -1065,34 +1153,24 @@ async fn auto_cycle_success_restarts_auto_and_retains_cycle_on_retry_failure() {
 
 #[tokio::test]
 async fn auto_failure_preserves_skips_when_cycle_cannot_supply_a_backend() {
-    // A custom provider feeds auto but never cycle, which only rotates Ollama and OpenRouter.
-    let no_cycle_config = format!(
-        "{SETTINGS}{}",
-        compat_definition("dead", "http://127.0.0.1:1", &["m"])
-    );
-    let no_cycle = start(&no_cycle_config).await;
-    let empty = no_cycle.chat("auto:cloud", messages(), false).await;
-    assert_eq!(empty.status, 502, "{}", empty.body);
-    assert!(empty.body.contains("auto failed"), "{}", empty.body);
+    let disabled = start(&format!(
+        "{SETTINGS}\n[[provider.definition]]\nname = \"dead\"\nbackend = \"openai_compat\"\nbase_url = \"http://127.0.0.1:1/v1\"\napi_key = \"mock-key\"\nenabled = false\nmodels = [{{ id = \"m\" }}]\n[[provider.definition]]\nname = \"idle\"\nbackend = \"ollama\"\nhosts = [\"http://127.0.0.1:1\"]\nmodels = [{{ id = \"idle-model\" }}]\n{}",
+        levels("dead", &["m"])
+    ))
+    .await;
+    let empty = disabled.chat("auto:cloud", messages(), false).await;
+    assert_eq!(empty.status, 404, "{}", empty.body);
     assert!(
         empty
             .body
-            .contains("cycle mode has no enabled configured models"),
+            .contains("auto effort level `standard` has no enabled model"),
         "{}",
         empty.body
     );
     let missing_key = format!("ROUTER_WALK_MISSING_{}", uuid::Uuid::new_v4().simple());
     let text = format!(
-        r#"{SETTINGS}
-[global]
-cycling_models_order = ["cycle-only.model"]
-[[provider.definition]]
-name = "cycle-only"
-backend = "openai_compat"
-base_url = "http://127.0.0.1:1/v1"
-api_key_env = "{missing_key}"
-models = [{{ id = "model" }}]
-"#
+        "{SETTINGS}\n[[provider.definition]]\nname = \"keyless\"\nbackend = \"openai_compat\"\nbase_url = \"http://127.0.0.1:1/v1\"\napi_key_env = \"{missing_key}\"\nmodels = [{{ id = \"model\" }}]\n{}",
+        levels("keyless", &["model"])
     );
     let no_key = start(&text).await;
     let skipped = no_key.chat("auto", messages(), false).await;
@@ -1101,14 +1179,19 @@ models = [{{ id = "model" }}]
     assert!(skipped.body.contains("no API key"));
 }
 
+fn repeated_batches(count: usize) -> Value {
+    let mut history = vec![json!({"role": "user", "content": "inspect"})];
+    for batch in 1..=count {
+        history.push(json!({"role": "assistant", "content": "", "tool_calls": [{"id": format!("call-{batch}"), "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"a\"}"}}]}));
+        history.push(
+            json!({"role": "tool", "tool_call_id": format!("call-{batch}"), "content": "result"}),
+        );
+    }
+    Value::Array(history)
+}
+
 fn repeated_messages() -> Value {
-    json!([
-        {"role": "user", "content": "inspect"},
-        {"role": "assistant", "content": "", "tool_calls": [{"id": "call-1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"a\"}"}}]},
-        {"role": "tool", "tool_call_id": "call-1", "content": "result"},
-        {"role": "assistant", "content": "", "tool_calls": [{"id": "call-2", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"a\"}"}}]},
-        {"role": "tool", "tool_call_id": "call-2", "content": "result"}
-    ])
+    repeated_batches(2)
 }
 
 fn pin(harness: &Harness, target: Target) {
@@ -1127,49 +1210,6 @@ fn requested_models(mock: &Mock, path: &str) -> Vec<String> {
         .collect()
 }
 
-/// Discovered Ollama models keep the catalog order, so the loop advances to the model
-/// after the active one and wraps to the earlier one when that fails.
-#[tokio::test]
-async fn sticky_compat_target_without_a_matching_endpoint_uses_safe_https_label() {
-    let mock = spawn_compat().await;
-    let harness = start(&format!("{SETTINGS}{}", cloud_tier_definition(&mock.url))).await;
-    pin(
-        &harness,
-        Target::Compat {
-            tier: Tier::Cloud,
-            quota_fallback: false,
-            provider: "ftp://fallback.invalid/v1".into(),
-            model: "active".into(),
-        },
-    );
-    let response = harness
-        .chat(
-            "auto:cloud",
-            json!([
-                {"role": "user", "content": "inspect"},
-                {"role": "assistant", "content": "", "tool_calls": [{"id": "call-1", "type": "function", "function": {"name": "read_file", "arguments": "{}"}}]},
-                {"role": "tool", "tool_call_id": "call-1", "content": "result"}
-            ]),
-            false,
-        )
-        .await;
-    assert_eq!(response.status, 200, "{}", response.body);
-    assert_eq!(
-        response.header("x-ai-router-backend"),
-        "ftp://fallback.invalid/v1",
-        "the routing header should retain the sticky target's backend identifier"
-    );
-    let body = response.json();
-    let citation = body["choices"][0]["message"]["reasoning_content"]
-        .as_str()
-        .expect("the response should include its backend citation");
-    assert!(
-        citation.contains("Provider: https://fallback.invalid/v1"),
-        "an unmatched sticky endpoint citation should use the safe HTTPS default: {citation}"
-    );
-    assert_eq!(mock.count("/v1/chat/completions"), 1);
-}
-
 /// A tier target is labelled by its host only; when an enabled provider definition
 /// names the same host, the citation takes the scheme from that definition.
 #[tokio::test]
@@ -1186,7 +1226,7 @@ backend = "openai_compat"
 base_url = "https://{host}/v1"
 api_key = "mock-key"
 models = [{{ id = "active" }}]
-"#,
+{STANDBY}"#,
         cloud_tier_definition(&mock.url)
     );
     let harness = start(&config).await;
@@ -1212,8 +1252,9 @@ models = [{{ id = "active" }}]
 async fn empty_cached_answer_is_treated_as_a_miss_by_the_public_walk() {
     let mock = spawn_compat().await;
     let text = format!(
-        "{SETTINGS}{}",
-        compat_definition("openrouter", &mock.url, &["r"])
+        "{SETTINGS}{}{}",
+        compat_definition("openrouter", &mock.url, &["r"]),
+        levels("openrouter", &["r"])
     );
     let mut settings = config(&text);
     settings.cache = Some(CacheConfig::default());
@@ -1246,11 +1287,7 @@ async fn empty_cached_answer_is_treated_as_a_miss_by_the_public_walk() {
         .expect("the configured response cache should be available")
         .put(Key::of(&material), &Vec::<Event>::new());
     let started = router
-        .walk(
-            vec![Step::OpenRouter { model: "r".into() }],
-            &conversation,
-            &opts,
-        )
+        .walk(vec![provider_step("openrouter", "r")], &conversation, &opts)
         .await
         .expect("an empty cached record should fall through to the backend");
     assert_eq!(started.target.model(), "r");
@@ -1263,31 +1300,31 @@ async fn empty_cached_answer_is_treated_as_a_miss_by_the_public_walk() {
     );
 }
 
+/// Discovered Ollama models keep the catalog order, so the loop advances to the model
+/// after the active one and wraps to the earlier one when that fails.
 #[tokio::test]
 async fn repeated_loop_advances_and_wraps_discovered_ollama_models() {
-    for provider_only in [false, true] {
-        let mock = spawn_ollama(&["before:latest", "active:latest", "after:latest"], &[]).await;
-        mock.set(|behavior| {
-            behavior.model_errors.insert(
-                "after:latest".into(),
-                (400, "{\"error\":\"bad model\"}".into()),
-            );
-        });
-        let harness = start(&ollama_toml(&mock.url, &[], provider_only)).await;
-        pin(&harness, ollama_target(&mock.url, "active:latest"));
-        let response = harness.chat("auto:local", repeated_messages(), false).await;
-        assert_eq!(response.status, 200, "{}", response.body);
-        assert_eq!(response.json()["model"], "before:latest");
-        assert!(
-            response
-                .header("x-ai-router-reason")
-                .starts_with("loop-of-death detected; advancing")
+    let mock = spawn_ollama(&["before:latest", "active:latest", "after:latest"], &[]).await;
+    mock.set(|behavior| {
+        behavior.model_errors.insert(
+            "after:latest".into(),
+            (400, "{\"error\":\"bad model\"}".into()),
         );
-        assert_eq!(
-            requested_models(&mock, "/api/chat"),
-            ["after:latest", "before:latest"]
-        );
-    }
+    });
+    let harness = start(&ollama_toml(&mock.url, &[], false)).await;
+    pin(&harness, ollama_target(&mock.url, "active:latest"));
+    let response = harness.chat("auto:local", repeated_messages(), false).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["model"], "before:latest");
+    assert!(
+        response
+            .header("x-ai-router-reason")
+            .starts_with("stuck after 2 identical tool-call batches")
+    );
+    assert_eq!(
+        requested_models(&mock, "/api/chat"),
+        ["after:latest", "before:latest"]
+    );
 }
 
 /// Asserts that a loop-of-death continuation was answered by exactly one request to a
@@ -1297,7 +1334,7 @@ fn assert_advanced_past_active(response: &support::Resp, requested: &[String], a
     assert!(
         response
             .header("x-ai-router-reason")
-            .starts_with("loop-of-death detected; advancing")
+            .starts_with("stuck after 2 identical tool-call batches")
     );
     assert_eq!(requested.len(), 1, "{requested:?}");
     assert_ne!(requested[0], active, "the active model must not be retried");
@@ -1359,50 +1396,6 @@ fn cloud_tier_definition(host: &str) -> String {
     )
 }
 
-/// The active model is recognised whether it came from an OpenRouter step, a generic
-/// provider step or a cloud tier step, and is never the one retried.
-#[tokio::test]
-async fn repeated_loop_matches_openrouter_generic_provider_and_cloud_tier_targets() {
-    for kind in ["openrouter", "custom", "tier"] {
-        let mock = spawn_compat().await;
-        let definition = if kind == "tier" {
-            cloud_tier_definition(&mock.url)
-        } else {
-            compat_definition(kind, &mock.url, &["before", "active", "after"])
-        };
-        let harness = start(&format!("{SETTINGS}{definition}")).await;
-        pin(&harness, compat_target(&mock.url, "active"));
-        let response = harness.chat("auto:cloud", repeated_messages(), false).await;
-        assert_advanced_past_active(
-            &response,
-            &requested_models(&mock, "/v1/chat/completions"),
-            "active",
-        );
-    }
-}
-
-/// When no tier model passes the allowlist the auto step carries no model list, so the
-/// loop advances through the configured tier models instead; all of them being denied,
-/// the advanced chain is non-empty yet nothing is called.
-#[tokio::test]
-async fn repeated_loop_advances_through_configured_tier_models_when_the_step_lists_none() {
-    let mock = spawn_compat().await;
-    let text = format!(
-        "{SETTINGS}{}[global]\ndeny_models = [\"before\", \"active\", \"after\"]\n",
-        cloud_tier_definition(&mock.url)
-    );
-    let harness = start(&text).await;
-    pin(&harness, compat_target(&mock.url, "active"));
-    let response = harness.chat("auto:cloud", repeated_messages(), false).await;
-    assert_eq!(response.status, 503, "{}", response.body);
-    assert!(
-        !response.body.contains("no later configured model"),
-        "{}",
-        response.body
-    );
-    assert_eq!(mock.count("/v1/chat/completions"), 0);
-}
-
 #[tokio::test]
 async fn cycle_http_rotates_during_repeated_tool_loops_instead_of_pinning() {
     let mock = spawn_ollama(&["first:latest", "active:latest", "last:latest"], &[]).await;
@@ -1415,13 +1408,74 @@ async fn cycle_http_rotates_during_repeated_tool_loops_instead_of_pinning() {
         assert!(
             response
                 .header("x-ai-router-reason")
-                .starts_with("cycle: round-robin")
+                .starts_with("cycle: auto effort extra, round-robin")
         );
     }
     assert_eq!(
         requested_models(&mock, "/api/chat"),
         ["first:latest", "active:latest", "last:latest"]
     );
+}
+
+#[tokio::test]
+async fn cycle_timeout_on_one_model_does_not_skip_its_sibling_on_the_same_host() {
+    let mock = ProbeServer::spawn(
+        &["first:latest", "second:latest"],
+        &[],
+        StatusCode::OK,
+        false,
+    )
+    .await;
+    mock.stall_model("first:latest");
+    let harness = start(&ollama_toml(&mock.url, &["first", "second"], true)).await;
+    let response = harness.chat("cycle", messages(), false).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(
+        response.json()["model"],
+        "second:latest",
+        "a timed-out model should not skip its sibling on the same host"
+    );
+    let attempts = mock.seen("/api/chat");
+    assert_eq!(attempts.len(), 2, "{attempts:?}");
+    assert_eq!(attempts[0]["model"], "first:latest");
+    assert_eq!(attempts[1]["model"], "second:latest");
+    mock.stop().await;
+}
+
+#[tokio::test]
+async fn auto_escalates_to_the_extra_and_max_pools_after_repeated_tool_batches() {
+    for (batches, level, model) in [
+        (1, "standard", "std"),
+        (2, "extra", "ext"),
+        (3, "max", "max"),
+    ] {
+        let mock = spawn_compat().await;
+        let harness = start(&format!(
+            "{SETTINGS}{}{}",
+            compat_definition("custom", &mock.url, &["std", "ext", "max"]),
+            levels_with(
+                "custom",
+                [
+                    ("standard", &["std"][..]),
+                    ("extra", &["ext"][..]),
+                    ("max", &["max"][..]),
+                ]
+            )
+        ))
+        .await;
+        let response = harness.chat("auto", repeated_batches(batches), false).await;
+        assert_eq!(response.status, 200, "{}", response.body);
+        let reason = response.header("x-ai-router-reason");
+        assert!(
+            reason.contains(&format!("auto effort {level}")),
+            "{batches} repeated batches should select the {level} pool: {reason}"
+        );
+        assert_eq!(
+            requested_models(&mock, "/v1/chat/completions"),
+            [model],
+            "{batches} repeated batches should answer from the {level} pool"
+        );
+    }
 }
 
 // This backend models endpoints not configurable in unit_support: loaded models,
@@ -1431,6 +1485,7 @@ struct ProbeState {
     loaded: Vec<String>,
     tags_status: StatusCode,
     stall: bool,
+    stalled_model: Mutex<Option<String>>,
     requests: Mutex<Vec<(String, Value)>>,
 }
 
@@ -1452,6 +1507,7 @@ impl ProbeServer {
             loaded: loaded.iter().map(|name| (*name).to_owned()).collect(),
             tags_status,
             stall,
+            stalled_model: Mutex::new(None),
             requests: Mutex::new(Vec::new()),
         });
         let service = Router::new()
@@ -1473,6 +1529,14 @@ impl ProbeServer {
             state,
             task,
         }
+    }
+
+    fn stall_model(&self, model: &str) {
+        *self
+            .state
+            .stalled_model
+            .lock()
+            .expect("stalled model should not be poisoned") = Some(model.to_owned());
     }
 
     fn set_installed(&self, installed: &[&str]) {
@@ -1516,6 +1580,13 @@ async fn probe_request(State(state): State<Arc<ProbeState>>, request: Request) -
     } else {
         serde_json::from_slice(&bytes).expect("the router should send JSON")
     };
+    let stalls = state.stall
+        || state
+            .stalled_model
+            .lock()
+            .expect("stalled model should not be poisoned")
+            .as_deref()
+            .is_some_and(|model| body["model"] == model);
     state
         .requests
         .lock()
@@ -1536,10 +1607,15 @@ async fn probe_request(State(state): State<Arc<ProbeState>>, request: Request) -
         "/api/ps" => Json(json!({"models": state.loaded.iter().map(|name| json!({"name": name})).collect::<Vec<_>>()})).into_response(),
         "/api/show" => Json(json!({"capabilities": ["completion", "thinking"]})).into_response(),
         "/api/generate" => Json(json!({"response": "", "done": true})).into_response(),
-        "/api/chat" if state.stall => {
+        "/api/chat" if stalls => {
             let stream = futures_util::stream::once(async { Ok::<_, std::io::Error>("{\"message\":{\"thinking\":\"hmm\"},\"done\":false}\n") }).chain(futures_util::stream::pending());
             ([("content-type", "application/x-ndjson")], Body::from_stream(stream)).into_response()
         }
+        "/api/chat" => (
+            [("content-type", "application/x-ndjson")],
+            "{\"message\":{\"role\":\"assistant\",\"content\":\"answer\"},\"done\":true,\"done_reason\":\"stop\"}\n",
+        )
+            .into_response(),
         _ => (StatusCode::NOT_FOUND, "unexpected request").into_response(),
     }
 }
@@ -1603,7 +1679,13 @@ async fn background_catalog_persists_and_skips_an_already_loaded_model() {
 
 #[tokio::test]
 async fn background_handles_no_hosts_disabled_ollama_and_catalog_failures() {
-    Arc::new(app(SETTINGS)).run_ollama_background().await;
+    Arc::new(app(&format!(
+        "{SETTINGS}{}{}",
+        compat_definition("custom", "http://127.0.0.1:1", &["c"]),
+        levels("custom", &["c"])
+    )))
+    .run_ollama_background()
+    .await;
     let mock =
         ProbeServer::spawn(&["m:latest"], &[], StatusCode::INTERNAL_SERVER_ERROR, false).await;
     let mut disabled = config(&ollama_toml(&mock.url, &["m"], true));
@@ -1664,24 +1746,23 @@ async fn background_warms_only_the_first_allowed_installed_model() {
 }
 
 #[tokio::test]
-async fn background_host_precedence_and_cycle_models_control_warmup() {
-    for cycle_override in [false, true] {
-        let primary = ProbeServer::spawn(
-            &["provider:latest", "tier:latest", "cycle:latest"],
-            &[],
-            StatusCode::OK,
-            false,
-        )
-        .await;
-        let remote = ProbeServer::spawn(
-            &["provider:latest", "tier:latest", "cycle:latest"],
-            &[],
-            StatusCode::OK,
-            false,
-        )
-        .await;
-        let mut text = format!(
-            r#"{}
+async fn background_host_precedence_controls_warmup() {
+    let primary = ProbeServer::spawn(
+        &["provider:latest", "tier:latest"],
+        &[],
+        StatusCode::OK,
+        false,
+    )
+    .await;
+    let remote = ProbeServer::spawn(
+        &["provider:latest", "tier:latest"],
+        &[],
+        StatusCode::OK,
+        false,
+    )
+    .await;
+    let text = format!(
+        r#"{}
 [[tiers]]
 name = "local"
 backend = "ollama"
@@ -1693,37 +1774,27 @@ backend = "ollama"
 hosts = [{:?}]
 models = []
 "#,
-            ollama_toml(&primary.url, &["provider", "tier", "cycle"], true),
-            remote.url
-        );
-        if cycle_override {
-            text.push_str("\n[global]\ncycling_models_order = [\"ollama.cycle\"]\n");
-        }
-        Arc::new(app(&text)).run_ollama_background().await;
-        assert_eq!(
-            primary.seen("/api/tags").len(),
-            1,
-            "duplicate tier/provider hosts should be refreshed once"
-        );
-        assert_eq!(
-            primary.seen("/api/generate")[0]["model"],
-            if cycle_override {
-                "cycle:latest"
-            } else {
-                "tier:latest"
-            }
-        );
-        assert_eq!(
-            remote.seen("/api/generate")[0]["model"],
-            if cycle_override {
-                "cycle:latest"
-            } else {
-                "provider:latest"
-            }
-        );
-        primary.stop().await;
-        remote.stop().await;
-    }
+        ollama_toml(&primary.url, &["provider", "tier"], true),
+        remote.url
+    );
+    Arc::new(app(&text)).run_ollama_background().await;
+    assert_eq!(
+        primary.seen("/api/tags").len(),
+        1,
+        "duplicate tier/provider hosts should be refreshed once"
+    );
+    assert_eq!(
+        primary.seen("/api/generate")[0]["model"],
+        "tier:latest",
+        "the local tier model should win on the shared host"
+    );
+    assert_eq!(
+        remote.seen("/api/generate")[0]["model"],
+        "provider:latest",
+        "the remote tier host should warm its first provider model"
+    );
+    primary.stop().await;
+    remote.stop().await;
 }
 
 #[tokio::test]
@@ -1773,7 +1844,7 @@ async fn catalog_refresh_covers_empty_duplicate_host_and_changed_background_snap
     let mut settings = config(&text);
     settings.router.ollama_catalog_refresh_seconds = 1;
     let router = Arc::new(App::new(settings).expect("duplicate-host config should initialize"));
-    let _ = router
+    router
         .ollama_catalog
         .update(
             &mock.url,
@@ -1813,50 +1884,7 @@ async fn catalog_refresh_covers_empty_duplicate_host_and_changed_background_snap
 }
 
 #[tokio::test]
-async fn loop_advancement_compares_legacy_quota_fallback_steps() {
-    let cloud = spawn_compat().await;
-    let openai_fallback = spawn_compat().await;
-    let quota_fallback = spawn_compat().await;
-    let text = format!(
-        "{SETTINGS}{}\n[cloud.openai_fallback]\nbase_url = \"{}/v1\"\napi_key = \"key\"\nmodels = [\"gpt-6-luna\"]\n[cloud.quota_fallback]\nbackend = \"anthropic\"\nbase_url = \"{}/v1\"\napi_key = \"key\"\nmodels = [\"claude\"]\n",
-        cloud_tier_definition(&cloud.url),
-        compat_root(&openai_fallback.url),
-        compat_root(&quota_fallback.url)
-    );
-    for active in [
-        Target::Compat {
-            tier: Tier::Cloud,
-            quota_fallback: true,
-            provider: format!(
-                "{}/v1",
-                compat_root(&openai_fallback.url).trim_start_matches("http://")
-            ),
-            model: "gpt-6-luna".into(),
-        },
-        Target::Compat {
-            tier: Tier::Cloud,
-            quota_fallback: true,
-            provider: "anthropic".into(),
-            model: "claude".into(),
-        },
-    ] {
-        let harness = start(&text).await;
-        pin(&harness, active);
-        let response = harness.chat("auto:cloud", repeated_messages(), false).await;
-        assert_eq!(response.status, 200, "{}", response.body);
-        assert!(
-            response
-                .header("x-ai-router-reason")
-                .starts_with("loop-of-death detected; advancing")
-        );
-    }
-    assert_eq!(cloud.count("/v1/chat/completions"), 2);
-    assert!(openai_fallback.seen("/v1/chat/completions").is_empty());
-    assert!(quota_fallback.seen("/v1/chat/completions").is_empty());
-}
-
-#[tokio::test]
-async fn auto_retries_profile_provider_stage_after_selecting_legacy_openai_fallback() {
+async fn auto_retries_profile_provider_stage_after_auto_selects_it() {
     let mock = spawn_compat().await;
     mock.set(|behavior| {
         behavior.model_error_sequences.insert(
@@ -1865,27 +1893,19 @@ async fn auto_retries_profile_provider_stage_after_selecting_legacy_openai_fallb
         );
     });
     let text = format!(
-        r#"{SETTINGS}
-[[provider.definition]]
-name = "ollama"
-backend = "ollama"
-hosts = ["http://127.0.0.1:1"]
-models = []
-[cloud.openai_fallback]
-base_url = "{}/v1"
-api_key = "key"
-models = ["gpt-6-luna"]
+        r#"{SETTINGS}{}
 [[profiles]]
 name = "rust"
 languages = ["rust"]
 tasks = ["codegen"]
   [[profiles.stages]]
   name = "main"
-  provider = "openai"
+  provider = "custom"
   model = "gpt-6-luna"
   prompt = "passthrough"
-"#,
-        compat_root(&mock.url)
+{}"#,
+        compat_definition("custom", &mock.url, &["gpt-6-luna"]),
+        levels("custom", &["gpt-6-luna"])
     );
     let harness = start(&text).await;
     let response = harness
@@ -1906,125 +1926,45 @@ tasks = ["codegen"]
     assert_eq!(mock.seen("/v1/chat/completions").len(), 3);
 }
 
-#[tokio::test]
-async fn cycle_fallback_deduplicates_repeated_local_models() {
-    let mock = spawn_compat().await;
+#[test]
+fn cycle_deduplicates_repeated_level_models() {
     let text = format!(
-        "{SETTINGS}\n[[provider.definition]]\nname = \"ollama\"\nbackend = \"ollama\"\nhosts = [\"http://127.0.0.1:1\"]\nmodels = [{{ id = \"m\" }}]\n[[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nmodels = [\"m\", \"m\"]\n{}\n[global]\ncycling_models_order = [\"custom.c\"]\n",
-        compat_definition("custom", &mock.url, &["c"])
+        "{SETTINGS}{}\n[[profiles]]\nname = \"standard\"\n[[profiles.stages]]\nname = \"first\"\nprovider = \"custom\"\nmodel = \"c\"\nprompt = \"draft\"\n[[profiles.stages]]\nname = \"second\"\nprovider = \"custom\"\nmodel = \"c\"\nprompt = \"draft\"\n{}",
+        compat_definition("custom", "http://127.0.0.1:1", &["c"]),
+        levels_with("custom", [("extra", &["c"][..]), ("max", &["c"][..])])
     );
     let decision = app(&text)
         .chain_for("cycle", &user("hello"))
-        .expect("the custom provider selector should resolve");
+        .expect("the standard level pool should resolve for cycle");
     assert_eq!(
         decision.steps,
-        [
-            provider_step("custom", "c"),
-            Step::Tier {
-                tier: Tier::Local,
-                models: Some(vec!["m".into()]),
-            },
-        ],
-        "the local fallback should contain one copy of each duplicate model"
+        [provider_step("custom", "c")],
+        "a model repeated across the stages of one level should be cycled once"
     );
 }
 
 #[tokio::test]
-async fn auto_profile_tier_stage_matches_its_selected_compat_target() {
-    let mock = spawn_compat().await;
-    mock.set(|behavior| {
-        behavior.model_error_sequences.insert(
-            "gpt-6-luna".into(),
-            vec![(400, "{\"error\":\"first stage failure\"}".into())],
-        );
-    });
-    let text = format!(
-        r#"{SETTINGS}
-[[tiers]]
-name = "cloud"
-backend = "openai_compat"
-base_url = "{}/v1"
-api_key = "key"
-models = ["gpt-6-luna"]
-[[profiles]]
-name = "rust"
-languages = ["rust"]
-tasks = ["codegen"]
-  [[profiles.stages]]
-  name = "main"
-  tier = "cloud"
-  model = "gpt-6-luna"
-  prompt = "passthrough"
-"#,
-        compat_root(&mock.url)
-    );
-    let harness = start(&text).await;
-    let response = harness
-        .chat(
-            "auto",
-            json!([{"role":"user","content":"Write a function in Rust that adds two numbers"}]),
-            false,
-        )
-        .await;
-    assert_eq!(response.status, 200, "{}", response.body);
-    assert_eq!(response.header("x-ai-router-profile"), "rust");
-    assert!(
-        response
-            .header("x-ai-router-reason")
-            .contains("recovered after auto selected a profile-stage model"),
-        "the auto-selected tier target should match the profile stage"
-    );
-    assert_eq!(mock.count("/v1/chat/completions"), 3);
-}
-
-#[tokio::test]
-async fn cycle_deduplicates_steps_discovers_provider_hosts_and_walks_compat_endpoints() {
-    let ollama = ProbeServer::spawn(&["m:latest"], &[], StatusCode::OK, false).await;
-    let text = format!(
-        "{}\n[global]\ncycling_models_order = [\"ollama.m\"]\n",
-        ollama_toml(&ollama.url, &["m"], true)
-    );
-    let configured = app(&text);
-    let decision = configured
-        .chain_for("cycle", &user("hello"))
-        .expect("configured cycle should resolve");
-    assert_eq!(
-        decision.steps,
-        [Step::Tier {
-            tier: Tier::Local,
-            models: Some(vec!["m".into()])
-        }],
-        "the fallback pass should not duplicate an already preferred local step"
-    );
-
-    let provider_only_text = ollama_toml(&ollama.url, &[], true);
-    let provider_only = app(&provider_only_text);
-    provider_only
-        .health
-        .store_tags(&ollama.url, Ok(vec!["discovered:latest".into()].into()));
-    let discovered = provider_only
-        .chain_for("cycle", &user("hello"))
-        .expect("provider-only cycle should use cached installed models");
-    assert!(discovered.steps.contains(&Step::Tier {
-        tier: Tier::Local,
-        models: Some(vec!["discovered:latest".into()])
-    }));
-
+async fn cycle_walks_compat_and_openrouter_level_pools() {
     let compat = spawn_compat().await;
-    let compat_text = format!(
-        "{SETTINGS}\n[[provider.definition]]\nname = \"ollama\"\nbackend = \"ollama\"\nhosts = [{:?}]\nmodels = []\n[[tiers]]\nname = \"local\"\nbackend = \"openai_compat\"\nbase_url = \"{}/v1\"\napi_key = \"test\"\nmodels = [\"m\"]\n",
-        ollama.url,
-        compat_root(&compat.url)
-    );
-    let compat_harness = start(&compat_text).await;
+    let compat_harness = start(&format!(
+        "{SETTINGS}{}{}",
+        compat_definition("custom", &compat.url, &["m"]),
+        levels("custom", &["m"])
+    ))
+    .await;
     let compat_response = compat_harness.chat("cycle", messages(), false).await;
     assert_eq!(compat_response.status, 200, "{}", compat_response.body);
-    assert_eq!(compat.seen("/v1/chat/completions").len(), 1);
+    assert_eq!(
+        compat.seen("/v1/chat/completions").len(),
+        1,
+        "the cycle should reach the custom level pool"
+    );
 
     let openrouter = spawn_compat().await;
     let openrouter_harness = start(&format!(
-        "{SETTINGS}{}",
-        compat_definition("openrouter", &openrouter.url, &["r"])
+        "{SETTINGS}{}{}",
+        compat_definition("openrouter", &openrouter.url, &["r"]),
+        levels("openrouter", &["r"])
     ))
     .await;
     let openrouter_response = openrouter_harness.chat("cycle", messages(), false).await;
@@ -2033,6 +1973,9 @@ async fn cycle_deduplicates_steps_discovers_provider_hosts_and_walks_compat_endp
         "{}",
         openrouter_response.body
     );
-    assert_eq!(openrouter.seen("/v1/chat/completions").len(), 1);
-    ollama.stop().await;
+    assert_eq!(
+        openrouter.seen("/v1/chat/completions").len(),
+        1,
+        "the cycle should reach the openrouter level pool"
+    );
 }

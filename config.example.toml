@@ -2,10 +2,12 @@
 # (or pass --config). Providers are defined once; profile stages select a
 # provider and model directly. No routing tiers are needed for this setup.
 #
-# `auto` scores the request and tries configured candidates by provider priority,
-# falling back after errors.
-# `cycle` rotates enabled providers and tries each provider's models in order.
-# OpenAI and Anthropic are also configured directly for profile stages.
+# Auto effort: `auto` and `cycle` run on the `standard` level profile. A conversation
+# stuck on repeated identical tool calls escalates to `extra`, then `max`, and drops
+# back to `standard` once unstuck. Each level profile must exist and holds its models.
+# `auto` draws a weighted random model, weighted by provider priority; `cycle` takes
+# the next model in turn, one per request. A failing model is skipped for that request
+# and retried on the next circle; a request fails only when a full circle fails.
 
 [server]
 listen = "127.0.0.1:8787"
@@ -46,21 +48,6 @@ max_stage_timeout_seconds = 180
 
 [global]
 deny_models = ["claude-sonnet-5-5", "claude-fable-5-2"]
-# Provider-qualified selectors set model order within providers. Duplicate entries
-# weight which provider starts successive requests; duplicates are removed per request.
-cycling_models_order = [
-    "ollama.lfm",
-    "openrouter.free",
-    "gemini.hydrogen",
-    "openai.luna",
-    "anthropic.haiku",
-    "openrouter.glm-flash",
-    "openrouter.luna",
-    "openrouter.haiku",
-    "openrouter.hydrogen",
-    "openrouter.le-chonk",
-    "openrouter.auto",
-]
 
 
 # Coverage-goal requests advance through the configured providers in order.
@@ -118,7 +105,11 @@ enabled = true
 priority = 100
 backend = "openai"
 api_key_env = "OPENAI_API_KEY"
-models = [{ id = "gpt-6-luna", alias = "luna", support_image = true }]
+models = [
+    { id = "gpt-6-luna", alias = "luna", support_image = true },
+    { id = "gpt-6-sol", alias = "sol", support_image = true },
+    { id = "gpt-6-astra", alias = "astra", support_image = true },
+]
 
 [[provider.definition]]
 name = "anthropic"
@@ -130,6 +121,7 @@ models = [
     { id = "claude-haiku-5-5", alias = "haiku", support_image = true },
     { id = "claude-opus-5-5", alias = "opus", support_image = true },
     { id = "claude-sonnet-5-5", alias = "sonnet", support_image = true },
+    { id = "claude-fable-5-1", alias = "fable", support_image = true },
 ]
 
 [[provider.definition]]
@@ -157,6 +149,68 @@ models = [{ id = "gemini-4-hydrogen", alias = "hydrogen", support_image = true }
 #           by more than 2x or unbalances brackets (use it on small cleanup models)
 # prompt:   "passthrough" (forward conversation as is; first stage only), a
 #           key under [prompts], or one of draft/refine/cleanup/optimize/plan/docs.
+
+# Auto effort levels. These three profiles are required, are selected only by
+# `profile/<name>` (or by auto effort), declare no languages or tasks, and name a
+# provider on every stage. Their models are the candidates for `auto` and `cycle`.
+# Each stage's thinking effort is set by its level: standard xhigh, extra high,
+# max medium. Stages of a level run in order, as a pipeline when selected explicitly.
+[[profiles]]
+name = "standard"
+
+  [[profiles.stages]]
+  name = "standard-luna"
+  provider = "openai"
+  model = "gpt-6-luna"
+  prompt = "passthrough"
+  input = "request"
+  timeout_seconds = 120
+
+  [[profiles.stages]]
+  name = "standard-haiku"
+  provider = "anthropic"
+  model = "claude-haiku-5-5"
+  prompt = "refine"
+  input = "request+previous"
+  timeout_seconds = 120
+
+[[profiles]]
+name = "extra"
+
+  [[profiles.stages]]
+  name = "extra-opus"
+  provider = "anthropic"
+  model = "claude-opus-5-5"
+  prompt = "passthrough"
+  input = "request"
+  timeout_seconds = 120
+
+  [[profiles.stages]]
+  name = "extra-sol"
+  provider = "openai"
+  model = "gpt-6-sol"
+  prompt = "refine"
+  input = "request+previous"
+  timeout_seconds = 120
+
+[[profiles]]
+name = "max"
+
+  [[profiles.stages]]
+  name = "max-fable"
+  provider = "anthropic"
+  model = "claude-fable-5-1"
+  prompt = "passthrough"
+  input = "request"
+  timeout_seconds = 120
+
+  [[profiles.stages]]
+  name = "max-astra"
+  provider = "openai"
+  model = "gpt-6-astra"
+  prompt = "refine"
+  input = "request+previous"
+  timeout_seconds = 120
 
 # Multi-stage pipeline example. The second stage reviews the first stage's result.
 [[profiles]]

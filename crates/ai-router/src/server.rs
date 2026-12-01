@@ -5,10 +5,10 @@ use crate::backends::{BackendError, EventStream};
 use crate::classify;
 use crate::completion::{self, CompletionRequest};
 use crate::config::{BackendKind, Config};
-
+use crate::effort::EffortLevel;
 use crate::openai::{self, ChatRequest, ChunkWriter, Event};
 use crate::profiles;
-use crate::router::{App, AppError, CallOpts, RouteFailure, Step, Target};
+use crate::router::{App, AppError, CallOpts, RouteFailure, Target};
 use crate::sync::lock;
 use crate::{debug, info, warn};
 
@@ -608,18 +608,19 @@ async fn run_mode_attempt(
     app: Arc<App>,
     mode: &str,
     conv: &crate::ir::Conversation,
-    opts: &CallOpts,
+    base_opts: &CallOpts,
     finalizers: &FinalizerContext,
 ) -> Result<ModeAttempt, ApiError> {
     let decision = app
         .chain_for(mode, conv)
         .map_err(|error| ApiError::new(404, "model_not_found", error.to_string()))?;
+    let opts = decision.call_opts(base_opts);
     let min_tier = decision.min_tier;
     let mut reason = decision.reason;
     let started = if mode == "cycle" {
-        app.walk_cycle(decision.steps, conv, opts).await
+        app.walk_cycle(decision.steps, conv, &opts).await
     } else {
-        app.walk_auto(decision.steps, conv, opts).await
+        app.walk_auto(None, decision.steps, conv, &opts).await
     }
     .map_err(ApiError::from_failure)?;
     if !started.skipped.is_empty() {
@@ -1016,13 +1017,11 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     apply_request_style(&mut conv, &requested);
 
     // A coverage goal moves up its ladder, so it is never held to the sticky backend.
-    let repeated_tool_loop = conv.has_repeated_tool_call_loop()
-        && is_auto_or_profile(&requested)
-        && !classify::coverage_goal(&requested, &conv);
-    let pinned = if conv.in_tool_loop()
-        && is_auto_or_profile(&requested)
-        && !classify::coverage_goal(&requested, &conv)
-    {
+    // Auto effort escalates while the newest tool-call batch keeps repeating.
+    let auto_routed = is_auto_or_profile(&requested) && !classify::coverage_goal(&requested, &conv);
+    let stuck = auto_routed
+        && EffortLevel::for_stuck(conv.trailing_tool_repeats()) != EffortLevel::Standard;
+    let pinned = if auto_routed && conv.in_tool_loop() {
         app.sticky.get(thread_key)
     } else {
         None
@@ -1031,7 +1030,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     // 1. profile (never inside a tool loop that is already pinned to a model)
     let mut profile_note = None;
     let mut selection = None;
-    if pinned.is_none() && !repeated_tool_loop {
+    if pinned.is_none() && !stuck {
         match profiles::select(&app.cfg, &requested, &conv) {
             Err(error) => {
                 return Err(ApiError::new(404, "model_not_found", error.to_string()));
@@ -1106,48 +1105,63 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         &requested
     };
     let cycle_mode = fallback_model == "cycle";
-    let retry_on_output_limit = matches!(fallback_model, "auto" | "auto:local" | "auto:cloud");
+    // `auto:local` stays on the LAN: its cycle fallback would reach cloud models.
+    let retry_on_output_limit = matches!(fallback_model, "auto" | "auto:cloud");
     let decision = app
         .chain_for(fallback_model, &conv)
         .map_err(|error| ApiError::new(404, "model_not_found", error.to_string()))?;
     let min_tier = decision.min_tier;
-    let (mut steps, mut reason) = (decision.steps, decision.reason);
-    if cycle_mode {
-        // Each cycle request takes its scheduled turn, even during tool exchanges.
-        // Textualizing the pending exchange keeps it portable to the next model.
-        conv.textualize_pending_tool_loop();
-    } else if repeated_tool_loop {
-        if let Some(active) = pinned.as_ref() {
-            steps = app.advance_chain_after_target(steps, active).await;
-        }
-        if steps.is_empty() {
-            return Err(ApiError::new(
-                503,
-                "no_backend_available",
-                "repeated tool-call loop detected; no later configured model is available",
-            ));
-        }
-        conv.textualize_pending_tool_loop();
-        reason =
-            format!("loop-of-death detected; advancing to the next configured model; {reason}");
-    } else if let Some(target) = pinned {
-        reason = format!(
-            "tool loop: sticky to {} {}; {reason}",
-            target.backend_label(),
-            target.model()
-        );
-        steps.insert(0, Step::Pinned(target));
-    }
-    if let Some(note) = profile_note {
-        reason = format!("{note}; {reason}");
-    }
-    let opts = CallOpts {
+    let base_opts = CallOpts {
         params,
         num_ctx: None,
         keep_alive: None,
         effort: None,
         with_tools: true,
     };
+    let opts = decision.call_opts(&base_opts);
+    let (mut steps, mut reason) = (decision.steps, decision.reason);
+    let stuck_batches = conv.trailing_tool_repeats();
+    let mut sticky: Option<Target> = None;
+    if cycle_mode {
+        // Each cycle request takes its scheduled turn, even during tool exchanges.
+        // Textualizing the pending exchange keeps it portable to the next model.
+        conv.textualize_pending_tool_loop();
+    } else if let Some(target) = pinned.as_ref().filter(|target| {
+        !stuck
+            && steps
+                .iter()
+                .any(|step| app.step_matches_target(step, target))
+    }) {
+        reason = format!(
+            "tool loop: sticky to {} {}; {reason}",
+            target.backend_label(),
+            target.model()
+        );
+        sticky = Some(target.clone());
+    } else if stuck || pinned.is_some() {
+        // The chain moves to another model, so the pending exchange is textualized to stay portable.
+        conv.textualize_pending_tool_loop();
+        if stuck {
+            reason = format!("stuck after {stuck_batches} identical tool-call batches; {reason}");
+        }
+        // No level model runs on the LAN, so LAN-only `auto:local` advances past the stuck model.
+        if let Some(active) = pinned
+            .as_ref()
+            .filter(|_| stuck && decision.effort.is_none())
+        {
+            steps = app.advance_chain_after_target(steps, active).await;
+            if steps.is_empty() {
+                return Err(ApiError::new(
+                    503,
+                    "no_backend_available",
+                    "repeated tool-call loop detected; no later configured model is available",
+                ));
+            }
+        }
+    }
+    if let Some(note) = profile_note {
+        reason = format!("{note}; {reason}");
+    }
     if req.stream {
         // Return the SSE response before waiting for the backend's first event. In
         // particular, a cold Ollama model may need time to load into memory; without
@@ -1160,6 +1174,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         let stream_cycle_mode = cycle_mode;
         let stream_retry_on_output_limit = retry_on_output_limit;
         let stream_auto_mode = fallback_model.to_owned();
+        let stream_sticky = sticky;
         let stream_target_cell = Arc::clone(&target_cell);
         let stream_finalizers = finalizers;
         let mut response = Sse::new(async_stream::stream! {
@@ -1168,10 +1183,18 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
                 stream_app.walk_cycle(steps, &stream_conv, &stream_opts).await
             } else if stream_retry_on_output_limit {
                 stream_app
-                    .walk_auto_with_cycle(&stream_auto_mode, steps, &stream_conv, &stream_opts)
+                    .walk_auto_with_cycle(
+                        &stream_auto_mode,
+                        stream_sticky.as_ref(),
+                        steps,
+                        &stream_conv,
+                        &stream_opts,
+                    )
                     .await
             } else {
-                stream_app.walk(steps, &stream_conv, &stream_opts).await
+                stream_app
+                    .walk_sticky(stream_sticky.as_ref(), steps, &stream_conv, &stream_opts)
+                    .await
             } {
                 Ok(started) => started,
                 Err(error) => {
@@ -1228,10 +1251,10 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     let started = if cycle_mode {
         app.walk_cycle(steps, &conv, &opts).await
     } else if retry_on_output_limit {
-        app.walk_auto_with_cycle(fallback_model, steps, &conv, &opts)
+        app.walk_auto_with_cycle(fallback_model, sticky.as_ref(), steps, &conv, &opts)
             .await
     } else {
-        app.walk(steps, &conv, &opts).await
+        app.walk_sticky(sticky.as_ref(), steps, &conv, &opts).await
     }
     .map_err(ApiError::from_failure)?;
     if !started.skipped.is_empty() {

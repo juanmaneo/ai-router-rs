@@ -96,8 +96,9 @@ models = ["{}"]
 [completion]
 tier = "local"
 model = "mellum"
-"#,
-        support::QWEN
+{}"#,
+        support::QWEN,
+        support::DISABLED_LEVEL_PROFILES
     )
 }
 
@@ -147,7 +148,10 @@ models = ["qwen3.6:35b-a3b"]
 tier = "local"
 model = "autocomplete"
 "#;
-    let mut cfg = ai_router::config::Config::from_toml_str(toml)?;
+    let mut cfg = ai_router::config::Config::from_toml_str(&format!(
+        "{toml}{}",
+        support::DISABLED_LEVEL_PROFILES
+    ))?;
     cfg.tiers.clear();
     cfg.router.ollama_catalog_path = std::env::temp_dir()
         .join(format!(

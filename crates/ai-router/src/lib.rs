@@ -11,6 +11,7 @@ pub mod code_rules;
 pub mod completion;
 pub mod config;
 pub mod decisions;
+pub mod effort;
 pub mod health;
 pub mod ir;
 pub mod lang;

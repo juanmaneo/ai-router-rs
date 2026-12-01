@@ -104,6 +104,35 @@ name = "local"
 backend = "ollama"
 hosts = ["http://127.0.0.1:9"]
 models = ["m"]
+
+[[provider.definition]]
+name = "unused"
+enabled = false
+backend = "openai"
+
+[[profiles]]
+name = "standard"
+
+  [[profiles.stages]]
+  name = "standard-disabled"
+  provider = "unused"
+  model = "gpt-6-luna"
+
+[[profiles]]
+name = "extra"
+
+  [[profiles.stages]]
+  name = "extra-disabled"
+  provider = "unused"
+  model = "gpt-6-luna"
+
+[[profiles]]
+name = "max"
+
+  [[profiles.stages]]
+  name = "max-disabled"
+  provider = "unused"
+  model = "gpt-6-luna"
 "#,
     )
     .expect("the minimal configuration should be valid");

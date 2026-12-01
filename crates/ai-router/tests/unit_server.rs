@@ -30,15 +30,32 @@ async fn world(extra: &str) -> World {
     let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
     let cloud = spawn_compat().await;
     let gem = spawn_compat().await;
-    let h = start(&config(
+    let h = start(&config_with_levels(
         &local.url,
         &remote.url,
         &cloud.url,
         &gem.url,
+        &effort_levels(&cloud.url),
         extra,
     ))
     .await;
     World { local, remote, h }
+}
+
+/// The three auto effort levels. Each has one stage on the `gateway` provider, and its
+/// model is named after the level, so an answer shows which level served it.
+fn effort_levels(gateway: &str) -> String {
+    let stage = |level: &str| {
+        format!(
+            "[[profiles]]\nname = \"{level}\"\n[[profiles.stages]]\nname = \"{level}-stage\"\nprovider = \"gateway\"\nmodel = \"{level}-model\"\n"
+        )
+    };
+    format!(
+        "[[provider.definition]]\nname = \"gateway\"\nbackend = \"openai_compat\"\nbase_url = \"{gateway}\"\napi_key = \"gateway-key\"\nmodels = [{{ id = \"standard-model\" }}, {{ id = \"extra-model\" }}, {{ id = \"max-model\" }}]\n{}{}{}",
+        stage("standard"),
+        stage("extra"),
+        stage("max")
+    )
 }
 
 /// The system and user texts of the last request the local Ollama received.
@@ -401,6 +418,80 @@ async fn an_explicit_docs_profile_gets_no_router_instruction() {
     );
 }
 
+// ------------------------------------------------------------ auto effort
+
+/// A conversation whose user turn is followed by `count` identical tool-call batches.
+fn tool_batches(count: usize) -> Value {
+    let mut messages = vec![json!({"role": "user", "content": "fix the build"})];
+    for n in 0..count {
+        messages.push(json!({
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{
+                "id": format!("call-{n}"),
+                "type": "function",
+                "function": {"name": "run_build", "arguments": "{}"}
+            }]
+        }));
+        messages.push(json!({
+            "role": "tool",
+            "tool_call_id": format!("call-{n}"),
+            "content": "build failed"
+        }));
+    }
+    Value::Array(messages)
+}
+
+#[tokio::test]
+async fn a_fresh_auto_request_is_served_by_the_standard_level() {
+    let w = world("").await;
+    let response = w.h.chat("auto", user("hello"), false).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(
+        response.answer().contains("standard-model"),
+        "a fresh auto request should use the standard level: {}",
+        response.answer()
+    );
+    assert!(
+        response
+            .header("x-ai-router-reason")
+            .contains("auto effort standard"),
+        "{}",
+        response.header("x-ai-router-reason")
+    );
+}
+
+#[tokio::test]
+async fn two_identical_tool_call_batches_escalate_auto_to_the_extra_level() {
+    let w = world("").await;
+    let response = w.h.chat("auto", tool_batches(2), false).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(
+        response.answer().contains("extra-model"),
+        "two identical tool-call batches should escalate to the extra level: {}",
+        response.answer()
+    );
+    assert!(
+        response
+            .header("x-ai-router-reason")
+            .starts_with("stuck after 2 identical tool-call batches"),
+        "{}",
+        response.header("x-ai-router-reason")
+    );
+}
+
+#[tokio::test]
+async fn three_identical_tool_call_batches_escalate_auto_to_the_max_level() {
+    let w = world("").await;
+    let response = w.h.chat("auto", tool_batches(3), false).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(
+        response.answer().contains("max-model"),
+        "three identical tool-call batches should escalate to the max level: {}",
+        response.answer()
+    );
+}
+
 // ------------------------------------------------- example configuration
 
 /// Serves `cfg` with its own Ollama catalog file and returns the base URL.
@@ -437,26 +528,13 @@ fn provider<'a>(
 }
 
 #[tokio::test]
-async fn cycle_skips_the_rest_of_an_unavailable_provider_and_reports_every_attempt() {
+async fn cycle_attempts_each_standard_level_model_once_and_reports_every_attempt() {
     let mut config =
         Config::from_toml_str(EXAMPLE).expect("the example configuration should parse");
-    provider(&mut config, "ollama").enabled = false;
-    let openrouter = provider(&mut config, "openrouter");
-    openrouter.base_url = Some(dead_url().await);
-    openrouter.api_key = Some("test-key".into());
-    let openai = provider(&mut config, "openai");
-    openai.enabled = true;
-    openai.models = vec![ai_router::config::ModelDefinition {
-        id: "gpt-6-luna".into(),
-        alias: None,
-        support_image: false,
-    }];
-    openai.api_key_env = Some("AI_ROUTER_CYCLE_TEST_MISSING_KEY".into());
-    config.global.cycling_models_order =
-        ["openrouter.luna", "openrouter.haiku", "openai.gpt-6-luna"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
+    let anthropic = provider(&mut config, "anthropic");
+    anthropic.base_url = Some(dead_url().await);
+    anthropic.api_key = Some("test-key".into());
+    provider(&mut config, "openai").api_key_env = Some("AI_ROUTER_CYCLE_TEST_MISSING_KEY".into());
     let base = serve(config).await;
 
     let response = reqwest::Client::new()
@@ -479,13 +557,63 @@ async fn cycle_skips_the_rest_of_an_unavailable_provider_and_reports_every_attem
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    assert_eq!(attempts.len(), 3, "{attempts:#?}");
-    assert!(attempts[0].contains("luna"), "{attempts:#?}");
-    assert!(
-        attempts[1].contains("skipped after it was unavailable"),
-        "{attempts:#?}"
+    assert_eq!(attempts.len(), 2, "{attempts:#?}");
+    assert!(attempts[0].contains("gpt-6-luna"), "{attempts:#?}");
+    assert!(attempts[0].contains("no API key"), "{attempts:#?}");
+    assert!(attempts[1].contains("claude-haiku-5-5"), "{attempts:#?}");
+    assert!(!attempts[1].contains("no API key"), "{attempts:#?}");
+}
+
+async fn post_chat(base: &str, model: &str) -> reqwest::Response {
+    reqwest::Client::new()
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({"model": model, "messages": user("hello")}))
+        .send()
+        .await
+        .expect("the router should answer")
+}
+
+async fn serve_with_empty_standard_level() -> String {
+    let mut config =
+        Config::from_toml_str(EXAMPLE).expect("the example configuration should parse");
+    provider(&mut config, "openai").enabled = false;
+    provider(&mut config, "anthropic").enabled = false;
+    serve(config).await
+}
+
+#[tokio::test]
+async fn cycle_reports_a_missing_level_model_when_the_standard_pool_is_empty() {
+    let base = serve_with_empty_standard_level().await;
+    let response = post_chat(&base, "cycle").await;
+    assert_eq!(response.status(), 404, "no level model can serve cycle");
+    let body: Value = response
+        .json()
+        .await
+        .expect("the error body should be JSON");
+    assert_eq!(
+        body["error"]["message"], "auto effort level `standard` has no enabled model",
+        "{body}"
     );
-    assert!(attempts[2].contains("no API key"), "{attempts:#?}");
+}
+
+#[tokio::test]
+async fn a_profile_level_with_an_empty_pool_reports_the_missing_level_model() {
+    let base = serve_with_empty_standard_level().await;
+    let response = post_chat(&base, "profile/standard").await;
+    let status = response.status();
+    let body: Value = response
+        .json()
+        .await
+        .expect("the error body should be JSON");
+    assert_eq!(status, 404, "{body}");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains(
+                "auto could not start (auto effort level `standard` has no enabled model)"
+            )),
+        "the failed fallback to auto should name the empty level: {body}"
+    );
 }
 
 #[tokio::test]

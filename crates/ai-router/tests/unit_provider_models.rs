@@ -20,6 +20,29 @@ enabled = false
 name = "openai"
 backend = "openai"
 {provider_fields}
+[[profiles]]
+name = "standard"
+
+  [[profiles.stages]]
+  name = "standard-haiku"
+  provider = "anthropic"
+  model = "claude-haiku-5-5"
+
+[[profiles]]
+name = "extra"
+
+  [[profiles.stages]]
+  name = "extra-haiku"
+  provider = "anthropic"
+  model = "claude-haiku-5-5"
+
+[[profiles]]
+name = "max"
+
+  [[profiles.stages]]
+  name = "max-haiku"
+  provider = "anthropic"
+  model = "claude-haiku-5-5"
 "#
     )
 }
@@ -250,66 +273,16 @@ models = [{ id = "different", alias = "short" }, { id = "shared" }]
     );
     let config = Config::from_toml_str(&text)
         .expect("different providers may reuse model IDs and alias names");
-    for (selector, name, id) in [
-        ("openai.short", "openai", "shared"),
-        ("mistral.short", "mistral", "different"),
-    ] {
-        let (provider, resolved) = config
-            .resolve_cycle_selector(selector)
-            .expect("a provider-scoped alias should resolve");
-        assert_eq!((provider.name.as_str(), resolved.as_ref()), (name, id));
+    for (name, id) in [("openai", "shared"), ("mistral", "different")] {
+        let provider = config
+            .provider(name)
+            .expect("each provider should be defined");
+        assert_eq!(
+            provider.resolve_model("short").as_deref(),
+            Some(id),
+            "{name}: a provider-scoped alias should resolve to its own model"
+        );
     }
-}
-
-#[test]
-fn cycle_selectors_resolve_inline_aliases_and_keep_configured_order() {
-    let text = format!(
-        "{}\n{}",
-        config_text(r#"models = [{ id = "m", alias = "short" }]"#),
-        r#"
-[[provider.definition]]
-name = "openrouter"
-backend = "openai_compat"
-models = [{ id = "vendor/model", alias = "remote" }]
-[global]
-cycling_models_order = ["openai.short", "openrouter.remote", "openai.m", "vendor/model", "openai.short"]
-"#
-    );
-    let config =
-        Config::from_toml_str(&text).expect("inline aliases should be valid cycle selectors");
-    assert_eq!(
-        config.global.cycling_models_order,
-        [
-            "openai.short",
-            "openrouter.remote",
-            "openai.m",
-            "vendor/model",
-            "openai.short"
-        ],
-        "cycle order and repeated weighting entries should be preserved"
-    );
-    let resolved: Vec<_> = config
-        .global
-        .cycling_models_order
-        .iter()
-        .map(|selector| {
-            let (provider, model) = config
-                .resolve_cycle_selector(selector)
-                .expect("every configured cycle selector should resolve");
-            (provider.name.as_str(), model.into_owned())
-        })
-        .collect();
-    assert_eq!(
-        resolved,
-        [
-            ("openai", "m".to_owned()),
-            ("openrouter", "vendor/model".to_owned()),
-            ("openai", "m".to_owned()),
-            ("openrouter", "vendor/model".to_owned()),
-            ("openai", "m".to_owned()),
-        ]
-    );
-    assert!(config.resolve_cycle_selector("openai.unknown").is_none());
 }
 
 #[test]
@@ -322,15 +295,6 @@ fn a_denied_model_cannot_be_selected_through_its_alias() {
         Config::from_toml_str(&text).expect("allowlisted models may also be globally denied");
     assert!(!config.model_allowed("openai", "blocked"));
     assert!(config.model_allowed("openai", "allowed"));
-    assert!(config.resolve_cycle_selector("openai.blocked").is_none());
-    assert!(config.resolve_cycle_selector("openai.short").is_none());
-    let cycle_error =
-        Config::from_toml_str(&format!("{text}cycling_models_order = [\"openai.short\"]"))
-            .expect_err("a cycle alias must not bypass denial of its resolved ID");
-    assert!(
-        cycle_error.to_string().contains("cycling_models_order"),
-        "{cycle_error}"
-    );
     let profile_error = Config::from_toml_str(&format!(
         "{text}\n[[profiles]]\nname = \"blocked-profile\"\nprovider = \"openai\"\nmodel = \"short\"\nprompt = \"passthrough\""
     )).expect_err("a profile alias must not bypass denial of its resolved ID");
@@ -349,7 +313,12 @@ fn profile_stages_accept_inline_aliases_but_reject_unlisted_models() {
         );
         let config = Config::from_toml_str(&text)
             .expect("profile stages should accept either the inline alias or exact ID");
-        let stage = &config.profiles[0].stages[0];
+        let writer = config
+            .profiles
+            .iter()
+            .find(|profile| profile.name == "writer")
+            .expect("the writer profile should be defined");
+        let stage = &writer.stages[0];
         assert_eq!(stage.provider.as_deref(), Some("openai"));
         assert_eq!(
             stage.model, model,

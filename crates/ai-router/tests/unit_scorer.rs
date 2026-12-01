@@ -33,34 +33,32 @@ async fn a_weights_file_changes_the_route_and_the_log_keeps_the_sizes() {
 
     let r = h
         .chat(
-            "auto",
+            "auto:local",
             json!([{"role": "user", "content": "rename foo in src/lib.rs"}]),
             false,
         )
         .await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert!(
-        ["local", "remote", "cloud", "cloud-fallback"]
-            .contains(&r.header("x-ai-router-tier").as_str()),
-        "auto should choose from the enabled candidate set: {}",
+        ["local", "remote"].contains(&r.header("x-ai-router-tier").as_str()),
+        "auto:local should choose a LAN tier: {}",
         r.header("x-ai-router-tier")
     );
     assert_eq!(
         r.header("x-ai-router-reason"),
-        "auto: scorer: remote (many_files +2.0) -> min remote"
+        "auto:local: scorer: remote (many_files +2.0) -> min remote (LAN only)"
     );
 
     let small_rename = h
         .chat(
-            "auto",
+            "auto:local",
             json!([{"role": "user", "content": "rename foo"}]),
             false,
         )
         .await;
     assert!(
-        ["local", "remote", "cloud", "cloud-fallback"]
-            .contains(&small_rename.header("x-ai-router-tier").as_str()),
-        "auto should choose from the enabled candidate set: {}",
+        ["local", "remote"].contains(&small_rename.header("x-ai-router-tier").as_str()),
+        "auto:local should choose a LAN tier: {}",
         small_rename.header("x-ai-router-tier")
     );
 

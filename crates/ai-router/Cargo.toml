@@ -223,3 +223,23 @@ path = "tests/unit_server.rs"
 [[test]]
 name = "unit_router_walk"
 path = "tests/unit_router_walk.rs"
+
+[[test]]
+name = "unit_router_sticky"
+path = "tests/unit_router_sticky.rs"
+
+[[test]]
+name = "unit_levels_config"
+path = "tests/unit_levels_config.rs"
+
+[[test]]
+name = "unit_levels_server"
+path = "tests/unit_levels_server.rs"
+
+[[test]]
+name = "unit_levels_router"
+path = "tests/unit_levels_router.rs"
+
+[[test]]
+name = "unit_levels_router_walk"
+path = "tests/unit_levels_router_walk.rs"

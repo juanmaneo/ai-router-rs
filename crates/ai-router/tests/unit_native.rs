@@ -9,6 +9,10 @@ use common::*;
 use serde_json::{Value, json};
 
 fn native_config(local: &str, cloud: &str, gemini: &str) -> String {
+    native_config_with_levels(local, cloud, gemini, DISABLED_LEVEL_PROFILES)
+}
+
+fn native_config_with_levels(local: &str, cloud: &str, gemini: &str, levels: &str) -> String {
     format!(
         r#"
 [server]
@@ -39,6 +43,84 @@ base_url = "{gemini}/v1beta"
 api_key = "gemini-key"
 models = ["gemini-x"]
 thinking_level = "low"
+{levels}"#
+    )
+}
+
+/// Level profiles for auto effort. `standard` runs `standard_stages` over `providers`, and
+/// `extra` and `max` use the disabled `unused` provider.
+fn level_profiles(providers: &str, standard_stages: &str) -> String {
+    format!(
+        r#"{providers}
+[[provider.definition]]
+name = "unused"
+enabled = false
+backend = "openai"
+
+[[profiles]]
+name = "standard"
+{standard_stages}
+[[profiles]]
+name = "extra"
+
+  [[profiles.stages]]
+  name = "extra-disabled"
+  provider = "unused"
+  model = "gpt-6-luna"
+
+[[profiles]]
+name = "max"
+
+  [[profiles.stages]]
+  name = "max-disabled"
+  provider = "unused"
+  model = "gpt-6-luna"
+"#
+    )
+}
+
+/// A `claude-cloud` provider definition: the native Anthropic endpoint at `base`.
+fn claude_provider(base: &str) -> String {
+    format!(
+        r#"
+[[provider.definition]]
+name = "claude-cloud"
+backend = "anthropic"
+base_url = "{base}/v1"
+api_key = "anthropic-key"
+models = [{{ id = "claude-haiku-5-5" }}]
+"#
+    )
+}
+
+/// A `lan` provider definition: the Ollama host `local`, serving `QWEN`.
+fn lan_provider(local: &str) -> String {
+    format!(
+        r#"
+[[provider.definition]]
+name = "lan"
+backend = "ollama"
+hosts = ["{local}"]
+models = [{{ id = "{QWEN}" }}]
+"#
+    )
+}
+
+const CLAUDE_STAGE: &str = r#"
+[[profiles.stages]]
+name = "claude"
+provider = "claude-cloud"
+model = "claude-haiku-5-5"
+"#;
+
+fn lan_stage() -> String {
+    format!(
+        r#"
+[[profiles.stages]]
+name = "lan"
+provider = "lan"
+model = "{QWEN}"
+prompt = "draft"
 "#
     )
 }
@@ -156,7 +238,7 @@ name = "chat"
   provider = "anthropic"
   model = "claude-haiku-5-5"
   prompt = "passthrough"
-"#,
+{DISABLED_LEVEL_PROFILES}"#,
         openai.url, anthropic.url
     );
     let h = start(&config).await;
@@ -188,22 +270,16 @@ enabled = false
 [cache]
 path = ""
 
-[[provider.definition]]
-name = "anthropic"
-enabled = true
-backend = "anthropic"
-base_url = "{}/v1"
-api_key = "anthropic-key"
-models = [{{ id = "claude-haiku-5-5" }}]
-
 [[profiles]]
 name = "code"
-tasks = ["codegen"]
-provider = "anthropic"
-model = "claude-haiku-5-5"
-prompt = "passthrough"
-"#,
-        anthropic.url
+
+  [[profiles.stages]]
+  name = "claude"
+  provider = "claude-cloud"
+  model = "claude-haiku-5-5"
+  prompt = "passthrough"
+{}"#,
+        level_profiles(&claude_provider(&anthropic.url), CLAUDE_STAGE)
     );
     let h = start(&config).await;
     let first = h
@@ -282,7 +358,7 @@ name = "sonnet-xhigh"
   model = "claude-sonnet-5-5"
   effort = "xhigh"
   prompt = "draft"
-"#,
+{DISABLED_LEVEL_PROFILES}"#,
         openai.url, anthropic.url
     );
     let h = start(&config).await;
@@ -478,38 +554,95 @@ async fn gemini_streams_thoughts_and_gets_its_signatures_back() {
 }
 
 #[tokio::test]
-async fn an_overloaded_claude_is_retried_once_then_gemini_answers() {
-    let (local, cloud, h) = world().await;
-    local.set(|behavior| behavior.status = Some(503));
+async fn an_overloaded_claude_is_retried_once_and_the_retry_answers() {
+    let cloud = spawn_native().await;
     let overloaded =
         r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
     cloud.reply(529, overloaded);
-    cloud.reply(529, overloaded);
-    cloud.reply(200, gemini_text("from gemini"));
+    cloud.reply(200, claude_text("retried answer"));
+    let local = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let levels = level_profiles(&claude_provider(&cloud.url), CLAUDE_STAGE);
+    let h = start(&native_config_with_levels(
+        &local.url, &cloud.url, &cloud.url, &levels,
+    ))
+    .await;
     let r = h.chat("auto:cloud", user("hi"), false).await;
-    assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(r.json()["choices"][0]["message"]["content"], "from gemini");
-    assert_eq!(cloud.calls("/v1/messages").len(), 2);
+    assert_eq!(
+        r.status, 200,
+        "an overloaded claude is retried once, and the retry answers: {}",
+        r.body
+    );
+    assert_eq!(
+        cloud.calls("/v1/messages").len(),
+        2,
+        "an overloaded claude is called once, then retried once: {}",
+        r.body
+    );
 }
 
 #[tokio::test]
-async fn out_of_quota_cloud_candidate_falls_through_to_lan() {
-    let (_, cloud, h) = world().await;
+async fn an_overloaded_claude_that_fails_again_is_reported_as_upstream_error() {
+    let cloud = spawn_native().await;
+    let overloaded =
+        r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
+    // The auto walk and the cycle walk each try the only candidate, and each try retries it once.
+    for _ in 0..4 {
+        cloud.reply(529, overloaded);
+    }
+    let local = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let levels = level_profiles(&claude_provider(&cloud.url), CLAUDE_STAGE);
+    let h = start(&native_config_with_levels(
+        &local.url, &cloud.url, &cloud.url, &levels,
+    ))
+    .await;
+    let r = h.chat("auto:cloud", user("hi"), false).await;
+    assert_eq!(
+        r.status, 502,
+        "an overloaded claude with no other candidate is an upstream error: {}",
+        r.body
+    );
+    assert!(r.body.contains("upstream_error"), "{}", r.body);
+}
+
+#[tokio::test]
+async fn an_out_of_quota_claude_is_a_429_when_it_is_the_only_candidate() {
+    let cloud = spawn_native().await;
+    let quota = r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#;
+    // The auto walk and the cycle walk each try the only candidate once.
+    cloud.reply(429, quota);
+    cloud.reply(429, quota);
+    let local = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let levels = level_profiles(&claude_provider(&cloud.url), CLAUDE_STAGE);
+    let h = start(&native_config_with_levels(
+        &local.url, &cloud.url, &cloud.url, &levels,
+    ))
+    .await;
+    let r = h.chat("auto:cloud", user("hi"), false).await;
+    assert_eq!(r.status, 429, "{}", r.body);
+    assert!(r.body.contains("rate_limit_exceeded"), "{}", r.body);
+}
+
+#[tokio::test]
+async fn a_quota_exhausted_cloud_candidate_does_not_block_a_lan_answer() {
+    let cloud = spawn_native().await;
     cloud.reply(
         429,
         r#"{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}"#,
     );
-    cloud.reply(429, r#"[{"error":{"code":429,"message":"Resource has been exhausted","status":"RESOURCE_EXHAUSTED"}}]"#);
+    let local = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let providers = format!(
+        "{}{}",
+        claude_provider(&cloud.url),
+        lan_provider(&local.url)
+    );
+    let levels = level_profiles(&providers, &format!("{CLAUDE_STAGE}{}", lan_stage()));
+    let h = start(&native_config_with_levels(
+        &local.url, &cloud.url, &cloud.url, &levels,
+    ))
+    .await;
     let r = h.chat("auto:cloud", user("hi"), false).await;
     assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(r.header("x-ai-router-tier"), "local");
-    if !cloud.calls("/v1/messages").is_empty() {
-        assert!(
-            r.header("x-ai-router-reason").contains("slow down"),
-            "a tried quota-exhausted cloud candidate should be reported: {}",
-            r.header("x-ai-router-reason")
-        );
-    }
+    assert_eq!(r.header("x-ai-router-tier"), "local", "{}", r.body);
 }
 
 #[tokio::test]
@@ -540,11 +673,20 @@ async fn streams_that_stop_early_are_errors() {
 }
 
 #[tokio::test]
-async fn auto_cloud_can_use_lan_when_native_endpoints_are_unreachable() {
+async fn auto_cloud_answers_from_a_lan_provider_when_the_cloud_candidate_is_unreachable() {
     let local = spawn_ollama(&[QWEN], &[QWEN]).await;
-    let (dead_a, dead_g) = (dead_url().await, dead_url().await);
-    let h = start(&native_config(&local.url, &dead_a, &dead_g)).await;
+    let dead = dead_url().await;
+    let providers = format!("{}{}", claude_provider(&dead), lan_provider(&local.url));
+    let levels = level_profiles(&providers, &format!("{CLAUDE_STAGE}{}", lan_stage()));
+    let h = start(&native_config_with_levels(
+        &local.url, &dead, &dead, &levels,
+    ))
+    .await;
     let r = h.chat("auto:cloud", user("hi"), false).await;
-    assert_eq!(r.status, 200, "the walk degrades to the LAN: {}", r.body);
+    assert_eq!(
+        r.status, 200,
+        "the walk degrades to the LAN provider: {}",
+        r.body
+    );
     assert_eq!(r.header("x-ai-router-tier"), "local", "{}", r.body);
 }

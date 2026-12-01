@@ -612,9 +612,55 @@ pub struct Harness {
 
 pub const QWEN: &str = "qwen3.6:35b-a3b";
 
-/// A config with the four standard backends. `extra` is appended verbatim
-/// (profiles, completion, ...).
+/// Auto effort needs one profile per level. These stages name a provider that is
+/// disabled, so the level pools stay empty and no test reaches a real endpoint.
+pub const DISABLED_LEVEL_PROFILES: &str = r#"
+[[provider.definition]]
+name = "unused"
+enabled = false
+backend = "openai"
+
+[[profiles]]
+name = "standard"
+
+  [[profiles.stages]]
+  name = "standard-disabled"
+  provider = "unused"
+  model = "gpt-6-luna"
+
+[[profiles]]
+name = "extra"
+
+  [[profiles.stages]]
+  name = "extra-disabled"
+  provider = "unused"
+  model = "gpt-6-luna"
+
+[[profiles]]
+name = "max"
+
+  [[profiles.stages]]
+  name = "max-disabled"
+  provider = "unused"
+  model = "gpt-6-luna"
+"#;
+
+/// A config with the four standard backends and disabled level profiles. `extra` is
+/// appended verbatim (profiles, completion, ...). Use `config_with_levels` when a test
+/// needs real auto effort pools.
 pub fn config(local: &str, remote: &str, cloud: &str, gemini: &str, extra: &str) -> String {
+    config_with_levels(local, remote, cloud, gemini, DISABLED_LEVEL_PROFILES, extra)
+}
+
+/// Like `config`, with `levels` supplying the `standard`, `extra` and `max` profiles.
+pub fn config_with_levels(
+    local: &str,
+    remote: &str,
+    cloud: &str,
+    gemini: &str,
+    levels: &str,
+    extra: &str,
+) -> String {
     format!(
         r#"
 [router]
@@ -656,6 +702,7 @@ api_key = "gemini-key"
 models = ["gemini-flash-latest"]
 image_models = ["gemini-flash-latest"]
 
+{levels}
 {extra}
 "#
     )

@@ -7,12 +7,65 @@ mod common;
 use common::*;
 use serde_json::{Value, json};
 
-const NO_OLLAMA_AUTO: &str = r#"
-[[provider.definition]]
-name = "ollama"
-backend = "ollama"
-enabled = false
-"#;
+/// A `[[provider.definition]]` for an OpenAI-compatible mock. Mock `base_url`s already end in `/v1`.
+fn compat_provider(name: &str, base_url: &str, model: &str) -> String {
+    format!(
+        "\n[[provider.definition]]\nname = \"{name}\"\nenabled = true\nbackend = \"openai_compat\"\nbase_url = \"{base_url}\"\napi_key = \"test-key\"\nmodels = [{{ id = \"{model}\", support_image = true }}]\n"
+    )
+}
+
+/// A `[[provider.definition]]` for an Ollama mock that serves `models`.
+fn ollama_provider(name: &str, host: &str, models: &[&str]) -> String {
+    let ids: Vec<String> = models
+        .iter()
+        .map(|model| format!("{{ id = \"{model}\" }}"))
+        .collect();
+    format!(
+        "\n[[provider.definition]]\nname = \"{name}\"\nenabled = true\nbackend = \"ollama\"\nhosts = [\"{host}\"]\nnum_ctx = 32768\nmodels = [{}]\n",
+        ids.join(", ")
+    )
+}
+
+/// The `standard`, `extra` and `max` profiles, each holding the same `(provider, model)`
+/// stages. Stuck escalation can move a request up a level, so every level needs the pool.
+fn pool(stages: &[(&str, &str)]) -> String {
+    let mut levels = String::new();
+    for level in ["standard", "extra", "max"] {
+        levels.push_str(&format!("\n[[profiles]]\nname = \"{level}\"\n"));
+        for (i, (provider, model)) in stages.iter().enumerate() {
+            levels.push_str(&format!(
+                "\n  [[profiles.stages]]\n  name = \"{level}-{i}\"\n  provider = \"{provider}\"\n  model = \"{model}\"\n  prompt = \"draft\"\n"
+            ));
+        }
+    }
+    levels
+}
+
+/// The `x-ai-router-backend` of a pool OpenAI-compatible provider: its base URL without the scheme.
+fn compat_backend(mock: &Mock) -> &str {
+    mock.url.trim_start_matches("http://")
+}
+
+/// Starts the router with `stages` as the level pool. `providers` defines the providers
+/// those stages name.
+async fn start_pool(
+    local: &str,
+    remote: &str,
+    cloud: &str,
+    gemini: &str,
+    stages: &[(&str, &str)],
+    providers: &str,
+) -> Harness {
+    start(&config_with_levels(
+        local,
+        remote,
+        cloud,
+        gemini,
+        &pool(stages),
+        providers,
+    ))
+    .await
+}
 
 fn user(t: &str) -> Value {
     json!([{"role": "user", "content": t}])
@@ -31,13 +84,19 @@ async fn world(extra: &str) -> World {
     let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
     let cloud = spawn_compat().await;
     let gem = spawn_compat().await;
-    let h = start(&config(
+    let providers = format!(
+        "{}{}{extra}",
+        ollama_provider("local_pool", &local.url, &[QWEN]),
+        ollama_provider("remote_pool", &remote.url, &[QWEN])
+    );
+    let h = start_pool(
         &local.url,
         &remote.url,
         &cloud.url,
         &gem.url,
-        extra,
-    ))
+        &[("local_pool", QWEN), ("remote_pool", QWEN)],
+        &providers,
+    )
     .await;
     World {
         local,
@@ -56,39 +115,24 @@ async fn cycle_advances_each_prompt_and_retries_previously_failed_models() {
             .model_errors
             .insert("gpt-6-luna".into(), (503, "temporarily unavailable".into()));
     });
-    let extra = format!(
-        r#"
-[global]
-cycling_models_order = ["luna.gpt-6-luna", "haiku.claude-haiku-5-5"]
-
-[[provider.definition]]
-name = "luna"
-enabled = true
-backend = "openai_compat"
-base_url = "{}"
-api_key = "test-key"
-models = [{{ id = "gpt-6-luna" }}]
-
-[[provider.definition]]
-name = "haiku"
-enabled = true
-backend = "openai_compat"
-base_url = "{}"
-api_key = "test-key"
-models = [{{ id = "claude-haiku-5-5" }}]
-{NO_OLLAMA_AUTO}
-"#,
-        luna.url, haiku.url
+    // Cycle starts each request at the next model of the standard pool, so request 1
+    // starts at Luna, request 2 at Haiku, and request 3 back at Luna.
+    let providers = format!(
+        "{}{}",
+        compat_provider("luna", &luna.url, "gpt-6-luna"),
+        compat_provider("haiku", &haiku.url, "claude-haiku-5-5")
     );
+    let levels = pool(&[("luna", "gpt-6-luna"), ("haiku", "claude-haiku-5-5")]);
     let local = spawn_ollama(&[QWEN], &[QWEN]).await;
     let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
     let gem = spawn_compat().await;
-    let h = start(&config(
+    let h = start(&config_with_levels(
         &local.url,
         &remote.url,
         &luna.url,
         &gem.url,
-        &extra,
+        &levels,
+        &providers,
     ))
     .await;
 
@@ -148,23 +192,23 @@ models = [{{ id = "claude-haiku-5-5" }}]
 async fn cycle_advances_during_tool_followups_and_repeated_tool_loops() {
     let models = ["first:latest", "second:latest", "third:latest"];
     let local = spawn_ollama(&models, &models).await;
-    let toml = format!(
-        r#"
-[router]
-log_decisions = ""
-[router.timeout_estimator]
-enabled = false
-[global]
-cycling_models_order = ["ollama.first", "ollama.second", "ollama.third"]
-[[provider.definition]]
-name = "ollama"
-backend = "ollama"
-hosts = ["{}"]
-models = [{{ id = "first:latest", alias = "first" }}, {{ id = "second:latest", alias = "second" }}, {{ id = "third:latest", alias = "third" }}]
-"#,
-        local.url
-    );
-    let harness = start(&toml).await;
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    let levels = pool(&[
+        ("local_pool", "first:latest"),
+        ("local_pool", "second:latest"),
+        ("local_pool", "third:latest"),
+    ]);
+    let providers = ollama_provider("local_pool", &local.url, &models);
+    let harness = start(&config_with_levels(
+        &local.url,
+        &remote.url,
+        &cloud.url,
+        &gem.url,
+        &levels,
+        &providers,
+    ))
+    .await;
     local.set(|behavior| {
         behavior.reply = Reply::ToolCall {
             name: "ls".into(),
@@ -403,7 +447,20 @@ async fn image_requests_skip_ollama_without_vision_and_use_an_allowed_cloud_mode
     let local = spawn_ollama_with_vision(&[QWEN], &[QWEN], &[QWEN], &[]).await;
     let remote = spawn_ollama_with_vision(&[QWEN], &[QWEN], &[QWEN], &[]).await;
     let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
-    let h = start(&config(&local.url, &remote.url, &cloud.url, &gem.url, "")).await;
+    let providers = format!(
+        "{}{}",
+        ollama_provider("local_pool", &local.url, &[QWEN]),
+        compat_provider("cloud_a", &cloud.url, "claude-haiku-5-5")
+    );
+    let h = start_pool(
+        &local.url,
+        &remote.url,
+        &cloud.url,
+        &gem.url,
+        &[("local_pool", QWEN), ("cloud_a", "claude-haiku-5-5")],
+        &providers,
+    )
+    .await;
     let request = json!([{
         "role": "user",
         "content": [
@@ -413,7 +470,7 @@ async fn image_requests_skip_ollama_without_vision_and_use_an_allowed_cloud_mode
     }]);
     let r = h.chat("auto", request, false).await;
     assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(r.header("x-ai-router-tier"), "cloud");
+    assert_eq!(r.header("x-ai-router-backend"), compat_backend(&cloud));
     assert_eq!(local.count("/api/chat") + remote.count("/api/chat"), 0);
     assert_eq!(cloud.count("/v1/chat/completions"), 1);
     assert!(
@@ -425,95 +482,129 @@ async fn image_requests_skip_ollama_without_vision_and_use_an_allowed_cloud_mode
 
 #[tokio::test]
 async fn oversized_prompt_skips_lan_tiers_by_hard_rule() {
-    let w = world("").await;
+    let (local, remote, cloud, gem) = (
+        spawn_ollama(&[QWEN], &[QWEN]).await,
+        spawn_ollama(&[QWEN], &[QWEN]).await,
+        spawn_compat().await,
+        spawn_compat().await,
+    );
+    let providers = format!(
+        "{}{}{}",
+        ollama_provider("local_pool", &local.url, &[QWEN]),
+        ollama_provider("remote_pool", &remote.url, &[QWEN]),
+        compat_provider("cloud_a", &cloud.url, "claude-haiku-5-5")
+    );
+    let h = start_pool(
+        &local.url,
+        &remote.url,
+        &cloud.url,
+        &gem.url,
+        &[
+            ("local_pool", QWEN),
+            ("remote_pool", QWEN),
+            ("cloud_a", "claude-haiku-5-5"),
+        ],
+        &providers,
+    )
+    .await;
     let big = "x ".repeat(70_000); // ~35k tokens > num_ctx 32768
-    let r = w.h.chat("auto", user(&big), false).await;
+    // Cycle starts at the local pool model, so the LAN hard rule is what skips it.
+    let r = h.chat("cycle", user(&big), false).await;
     assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(r.header("x-ai-router-tier"), "cloud");
+    assert_eq!(r.header("x-ai-router-backend"), compat_backend(&cloud));
 
-    assert_eq!(w.local.count("/api/chat") + w.remote.count("/api/chat"), 0);
+    assert_eq!(
+        local.count("/api/chat") + remote.count("/api/chat"),
+        0,
+        "an oversized prompt must not reach a LAN model"
+    );
 }
 
 #[tokio::test]
 async fn openai_cloud_primary_falls_back_to_the_configured_anthropic_model() {
     let (openai, anthropic) = (spawn_compat().await, spawn_compat().await);
     openai.set(|b| b.status = Some(503));
-    let config = format!(
-        r#"
-[router]
-log_decisions = ""
-breaker_failures = 1
-[router.timeout_estimator]
-enabled = false
-
-[[tiers]]
-name = "cloud"
-backend = "openai_compat"
-dialect = "openai"
-base_url = "{}"
-api_key = "openai-key"
-models = ["gpt-6-luna"]
-
-[cloud.quota_fallback]
-backend = "openai_compat"
-base_url = "{}"
-api_key = "anthropic-key"
-models = ["claude-haiku-5-5"]
-"#,
-        openai.url, anthropic.url
-    ) + NO_OLLAMA_AUTO;
-    let h = start(&config).await;
-    let r = h.chat("auto", user("hi"), false).await;
+    let providers = format!(
+        "{}{}",
+        compat_provider("openai_pool", &openai.url, "gpt-6-luna"),
+        compat_provider("anthropic_pool", &anthropic.url, "claude-haiku-5-5")
+    );
+    let h = start_pool(
+        &dead_url().await,
+        &dead_url().await,
+        &dead_url().await,
+        &dead_url().await,
+        &[
+            ("openai_pool", "gpt-6-luna"),
+            ("anthropic_pool", "claude-haiku-5-5"),
+        ],
+        &providers,
+    )
+    .await;
+    // Cycle starts at the OpenAI model, which is unavailable, so the Anthropic model answers.
+    let r = h.chat("cycle", user("hi"), false).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(
         r.json()["choices"][0]["message"]["content"],
         "reply from claude-haiku-5-5"
     );
-    assert_eq!(r.header("x-ai-router-tier"), "cloud-fallback");
+    // A 503 from a cloud model is retried once on the same model, so it is hit twice.
     assert_eq!(
-        openai.seen("/v1/chat/completions")[0]["model"],
-        "gpt-6-luna"
+        openai.count("/v1/chat/completions"),
+        2,
+        "the OpenAI model should be tried once and retried once after its 503"
     );
     assert_eq!(
-        anthropic.seen("/v1/chat/completions")[0]["model"],
-        "claude-haiku-5-5"
+        anthropic.count("/v1/chat/completions"),
+        1,
+        "the Anthropic model should answer once"
     );
 }
 
 #[tokio::test]
-async fn anthropic_quota_goes_to_gemini_and_stays_there_during_cooldown() {
-    let w = world(NO_OLLAMA_AUTO).await;
-    w.cloud.set(|b| {
+async fn cycle_starts_the_next_request_past_a_rate_limited_provider() {
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    cloud.set(|b| {
         b.status = Some(429);
         b.error_body = r#"{"type":"error","error":{"type":"rate_limit_error","message":"usage limit reached"}}"#.into();
     });
-    let r = w.h.chat("auto:cloud", user("hi"), false).await;
-    assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(r.header("x-ai-router-backend"), "gemini");
-    assert_eq!(r.header("x-ai-router-tier"), "cloud-fallback");
-    assert_eq!(
-        r.json()["choices"][0]["message"]["content"],
-        "reply from gemini-flash-latest"
+    let providers = format!(
+        "{}{}",
+        compat_provider("cloud_a", &cloud.url, "claude-haiku-5-5"),
+        compat_provider("gem", &gem.url, "gemini-flash-latest")
     );
+    let h = start_pool(
+        &dead_url().await,
+        &dead_url().await,
+        &cloud.url,
+        &gem.url,
+        &[
+            ("cloud_a", "claude-haiku-5-5"),
+            ("gem", "gemini-flash-latest"),
+        ],
+        &providers,
+    )
+    .await;
 
-    let r2 = w.h.chat("auto:cloud", user("again"), false).await;
-    assert_eq!(r2.header("x-ai-router-backend"), "gemini");
+    // Request 1 starts at cloud_a, which is rate limited, so gem answers. Request 2 starts
+    // at gem because the cycle cursor has moved on, so cloud_a is not called again.
+    let first = h.chat("cycle", user("hi"), false).await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert_eq!(first.header("x-ai-router-backend"), compat_backend(&gem));
+    let second = h.chat("cycle", user("again"), false).await;
+    assert_eq!(second.status, 200, "{}", second.body);
+    assert_eq!(second.header("x-ai-router-backend"), compat_backend(&gem));
     assert_eq!(
-        w.cloud.count("/v1/chat/completions"),
+        cloud.count("/v1/chat/completions"),
         1,
-        "Anthropic must not be hammered during the cooldown"
+        "cycle should not start the second request at the rate-limited provider"
     );
-    assert_eq!(w.gem.count("/v1/chat/completions"), 2);
-
-    let st = w.h.get("/v1/router/status").await.json();
-    assert_eq!(st["anthropic_quota"]["exhausted"], true);
+    assert_eq!(gem.count("/v1/chat/completions"), 2);
 }
 
 #[tokio::test]
-async fn anthropic_quota_uses_a_weighted_configured_fallback() {
-    let (local, remote, cloud, openai, gemini) = (
-        spawn_ollama(&[QWEN], &[QWEN]).await,
-        spawn_ollama(&[QWEN], &[QWEN]).await,
+async fn a_rate_limited_cloud_is_replaced_by_one_of_the_fallbacks() {
+    let (cloud, openai, gemini) = (
         spawn_compat().await,
         spawn_compat().await,
         spawn_compat().await,
@@ -522,49 +613,39 @@ async fn anthropic_quota_uses_a_weighted_configured_fallback() {
         b.status = Some(429);
         b.error_body = r#"{"type":"error","error":{"type":"rate_limit_error","message":"usage limit reached"}}"#.into();
     });
-    let extra = format!(
-        r#"[cloud.openai_fallback]
-base_url = "{}"
-api_key = "test-openai-key"
-models = ["gpt-6-luna"]"#,
-        openai.url
-    ) + NO_OLLAMA_AUTO;
-    let h = start(&config(
-        &local.url,
-        &remote.url,
+    let providers = format!(
+        "{}{}{}",
+        compat_provider("cloud_a", &cloud.url, "claude-haiku-5-5"),
+        compat_provider("openai_pool", &openai.url, "gpt-6-luna"),
+        compat_provider("gem", &gemini.url, "gemini-flash-latest")
+    );
+    let h = start_pool(
+        &dead_url().await,
+        &dead_url().await,
         &cloud.url,
         &gemini.url,
-        &extra,
-    ))
+        &[
+            ("cloud_a", "claude-haiku-5-5"),
+            ("openai_pool", "gpt-6-luna"),
+            ("gem", "gemini-flash-latest"),
+        ],
+        &providers,
+    )
     .await;
 
+    // The fallback order is weighted at random, so either fallback may answer.
     let response = h.chat("auto:cloud", user("hi"), false).await;
     assert_eq!(response.status, 200, "{}", response.body);
-    assert_eq!(response.header("x-ai-router-tier"), "cloud-fallback");
-    let backend = response.header("x-ai-router-backend");
-    if backend == openai.url.trim_start_matches("http://") {
-        assert_eq!(
-            response.json()["choices"][0]["message"]["content"],
-            "reply from gpt-6-luna"
-        );
-        assert_eq!(openai.count("/v1/chat/completions"), 1);
-        assert_eq!(gemini.count("/v1/chat/completions"), 0);
-    } else {
-        assert_eq!(backend, "gemini");
-        assert_eq!(
-            response.json()["choices"][0]["message"]["content"],
-            "reply from gemini-flash-latest"
-        );
-        assert_eq!(openai.count("/v1/chat/completions"), 0);
-        assert_eq!(gemini.count("/v1/chat/completions"), 1);
-    }
+    assert_eq!(
+        openai.count("/v1/chat/completions") + gemini.count("/v1/chat/completions"),
+        1,
+        "exactly one fallback should answer the rate-limited request"
+    );
 }
 
 #[tokio::test]
 async fn unsupported_parameter_rejection_uses_a_configured_fallback() {
-    let (local, remote, cloud, openai, gemini) = (
-        spawn_ollama(&[QWEN], &[QWEN]).await,
-        spawn_ollama(&[QWEN], &[QWEN]).await,
+    let (cloud, openai, gemini) = (
         spawn_compat().await,
         spawn_compat().await,
         spawn_compat().await,
@@ -573,102 +654,129 @@ async fn unsupported_parameter_rejection_uses_a_configured_fallback() {
         b.status = Some(400);
         b.error_body = r#"{"error":{"message":"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead."}}"#.into();
     });
-    let extra = format!(
-        r#"[cloud.openai_fallback]
-base_url = "{}"
-api_key = "test-openai-key"
-models = ["gpt-6-luna"]"#,
-        openai.url
-    ) + NO_OLLAMA_AUTO;
-    let h = start(&config(
-        &local.url,
-        &remote.url,
+    let providers = format!(
+        "{}{}{}",
+        compat_provider("cloud_a", &cloud.url, "claude-haiku-5-5"),
+        compat_provider("openai_pool", &openai.url, "gpt-6-luna"),
+        compat_provider("gem", &gemini.url, "gemini-flash-latest")
+    );
+    let h = start_pool(
+        &dead_url().await,
+        &dead_url().await,
         &cloud.url,
         &gemini.url,
-        &extra,
-    ))
+        &[
+            ("cloud_a", "claude-haiku-5-5"),
+            ("openai_pool", "gpt-6-luna"),
+            ("gem", "gemini-flash-latest"),
+        ],
+        &providers,
+    )
     .await;
 
-    let response = h.chat("auto:cloud", user("hi"), false).await;
+    // Cycle starts at cloud_a, which rejects the parameter, so the next model answers.
+    let response = h.chat("cycle", user("hi"), false).await;
     assert_eq!(response.status, 200, "{}", response.body);
-    assert_eq!(response.header("x-ai-router-tier"), "cloud-fallback");
-    let backend = response.header("x-ai-router-backend");
-    if backend == openai.url.trim_start_matches("http://") {
-        assert_eq!(
-            openai.seen("/v1/chat/completions")[0]["model"],
-            "gpt-6-luna"
-        );
-        assert_eq!(openai.count("/v1/chat/completions"), 1);
-        assert_eq!(gemini.count("/v1/chat/completions"), 0);
-    } else {
-        assert_eq!(backend, "gemini");
-        assert_eq!(gemini.count("/v1/chat/completions"), 1);
-        assert_eq!(openai.count("/v1/chat/completions"), 0);
-    }
+    assert_eq!(
+        response.header("x-ai-router-backend"),
+        compat_backend(&openai)
+    );
+    assert_eq!(
+        openai.seen("/v1/chat/completions")[0]["model"],
+        "gpt-6-luna"
+    );
+    assert_eq!(openai.count("/v1/chat/completions"), 1);
+    assert_eq!(gemini.count("/v1/chat/completions"), 0);
     assert_eq!(cloud.count("/v1/chat/completions"), 1);
 }
 
 #[tokio::test]
 async fn a_failed_cloud_fallback_still_uses_an_available_provider() {
-    let (local, remote, cloud, openai, gemini) = (
-        spawn_ollama(&[QWEN], &[QWEN]).await,
-        spawn_ollama(&[QWEN], &[QWEN]).await,
+    let (cloud_a, cloud_b, gem) = (
         spawn_compat().await,
         spawn_compat().await,
         spawn_compat().await,
     );
-    cloud.set(|b| {
+    cloud_a.set(|b| {
         b.status = Some(429);
         b.error_body = r#"{"type":"error","error":{"type":"rate_limit_error","message":"usage limit reached"}}"#.into();
     });
-    openai.set(|b| {
+    cloud_b.set(|b| {
         b.status = Some(503);
         b.error_body = r#"{"error":{"message":"unavailable"}}"#.into();
     });
-    let extra = format!(
-        r#"[cloud.openai_fallback]
-base_url = "{}"
-api_key = "test-openai-key"
-models = ["gpt-6-luna"]"#,
-        openai.url
-    ) + NO_OLLAMA_AUTO;
-    let h = start(&config(
-        &local.url,
-        &remote.url,
-        &cloud.url,
-        &gemini.url,
-        &extra,
-    ))
+    let providers = format!(
+        "{}{}{}",
+        compat_provider("cloud_a", &cloud_a.url, "claude-haiku-5-5"),
+        compat_provider("cloud_b", &cloud_b.url, "gpt-6-luna"),
+        compat_provider("gem", &gem.url, "gemini-flash-latest")
+    );
+    let h = start_pool(
+        &dead_url().await,
+        &dead_url().await,
+        &cloud_a.url,
+        &gem.url,
+        &[
+            ("cloud_a", "claude-haiku-5-5"),
+            ("cloud_b", "gpt-6-luna"),
+            ("gem", "gemini-flash-latest"),
+        ],
+        &providers,
+    )
     .await;
 
-    let response = h.chat("auto:cloud", user("hi"), false).await;
+    // Cycle starts at cloud_a, then cloud_b, then gem: both failures must be walked past.
+    let response = h.chat("cycle", user("hi"), false).await;
     assert_eq!(response.status, 200, "{}", response.body);
-    assert_eq!(response.header("x-ai-router-backend"), "gemini");
-    assert!(
-        [0, 2].contains(&openai.count("/v1/chat/completions")),
-        "weighted selection either skipped OpenAI or tried both endpoint checks"
+    assert_eq!(response.header("x-ai-router-backend"), compat_backend(&gem));
+    assert_eq!(
+        cloud_a.count("/v1/chat/completions"),
+        1,
+        "cloud_a should be tried once"
     );
-    assert_eq!(gemini.count("/v1/chat/completions"), 1);
+    // A 503 from a cloud model is retried once on the same model, so it is hit twice.
+    assert_eq!(
+        cloud_b.count("/v1/chat/completions"),
+        2,
+        "cloud_b should be tried once and retried once after its 503"
+    );
+    assert_eq!(
+        gem.count("/v1/chat/completions"),
+        1,
+        "gem should answer once"
+    );
 }
 
 #[tokio::test]
 async fn anthropic_offline_goes_to_gemini() {
-    let (local, remote, gem) = (
-        spawn_ollama(&[QWEN], &[QWEN]).await,
-        spawn_ollama(&[QWEN], &[QWEN]).await,
-        spawn_compat().await,
-    );
+    let gem = spawn_compat().await;
     let dead = format!("{}/v1", dead_url().await);
-    let h = start(&config(
-        &local.url,
-        &remote.url,
+    let providers = format!(
+        "{}{}",
+        compat_provider("cloud_a", &dead, "claude-haiku-5-5"),
+        compat_provider("gem", &gem.url, "gemini-flash-latest")
+    );
+    let h = start_pool(
+        &dead_url().await,
+        &dead_url().await,
         &dead,
         &gem.url,
-        NO_OLLAMA_AUTO,
-    ))
+        &[
+            ("cloud_a", "claude-haiku-5-5"),
+            ("gem", "gemini-flash-latest"),
+        ],
+        &providers,
+    )
     .await;
-    let r = h.chat("auto:cloud", user("hi"), false).await;
-    assert_eq!(r.header("x-ai-router-backend"), "gemini", "{}", r.body);
+    // Cycle starts at the offline cloud_a, so the request must move on to gem.
+    let r = h.chat("cycle", user("hi"), false).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        r.header("x-ai-router-backend"),
+        compat_backend(&gem),
+        "{}",
+        r.body
+    );
 }
 
 #[tokio::test]
@@ -678,35 +786,102 @@ async fn anthropic_and_gemini_offline_degrade_to_the_lan() {
         format!("{}/v1", dead_url().await),
         format!("{}/v1", dead_url().await),
     );
-    let dead_local = dead_url().await;
-    let h = start(&config(&dead_local, &remote.url, &dead_a, &dead_g, "")).await;
+    let providers = format!(
+        "{}{}{}",
+        compat_provider("cloud_a", &dead_a, "claude-haiku-5-5"),
+        compat_provider("gem", &dead_g, "gemini-flash-latest"),
+        ollama_provider("remote_pool", &remote.url, &[QWEN])
+    );
+    let h = start_pool(
+        &dead_url().await,
+        &remote.url,
+        &dead_a,
+        &dead_g,
+        &[
+            ("cloud_a", "claude-haiku-5-5"),
+            ("gem", "gemini-flash-latest"),
+            ("remote_pool", QWEN),
+        ],
+        &providers,
+    )
+    .await;
     let r = h.chat("auto:cloud", user("hi"), false).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(
-        r.header("x-ai-router-tier"),
-        "remote",
-        "cloud tiers failed, remote is the first LAN tier after them"
+        remote.count("/api/chat"),
+        1,
+        "the LAN model should answer once both cloud providers are offline"
     );
 }
 
 #[tokio::test]
 async fn a_request_anthropic_rejection_falls_back_to_the_next_provider() {
-    let w = world(NO_OLLAMA_AUTO).await;
-    w.cloud.set(|b| {
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    cloud.set(|b| {
         b.status = Some(400);
         b.error_body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"tools.0: bad schema"}}"#.into();
     });
-    let r = w.h.chat("auto:cloud", user("hi"), false).await;
+    let providers = format!(
+        "{}{}",
+        compat_provider("cloud_a", &cloud.url, "claude-haiku-5-5"),
+        compat_provider("gem", &gem.url, "gemini-flash-latest")
+    );
+    // Cycle starts at cloud_a, which rejects the request, so gem must answer.
+    let h = start_pool(
+        &dead_url().await,
+        &dead_url().await,
+        &cloud.url,
+        &gem.url,
+        &[
+            ("cloud_a", "claude-haiku-5-5"),
+            ("gem", "gemini-flash-latest"),
+        ],
+        &providers,
+    )
+    .await;
+    let r = h.chat("cycle", user("hi"), false).await;
     assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(w.gem.count("/v1/chat/completions"), 1);
+    assert_eq!(
+        gem.count("/v1/chat/completions"),
+        1,
+        "gem should answer after cloud_a rejects the request"
+    );
 }
 
 #[tokio::test]
 async fn gemini_is_never_used_while_anthropic_is_healthy() {
-    let w = world(NO_OLLAMA_AUTO).await;
-    let r = w.h.chat("auto:cloud", user("hi"), false).await;
-    assert_eq!(r.header("x-ai-router-backend"), "anthropic");
-    assert_eq!(w.gem.count("/v1/chat/completions"), 0);
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    let providers = format!(
+        "{}{}",
+        compat_provider("cloud_a", &cloud.url, "claude-haiku-5-5"),
+        compat_provider("gem", &gem.url, "gemini-flash-latest")
+    );
+    // Cycle's first request starts at the first model of the pool, so the healthy cloud
+    // model answers before gem is reached.
+    let h = start_pool(
+        &dead_url().await,
+        &dead_url().await,
+        &cloud.url,
+        &gem.url,
+        &[
+            ("cloud_a", "claude-haiku-5-5"),
+            ("gem", "gemini-flash-latest"),
+        ],
+        &providers,
+    )
+    .await;
+    let r = h.chat("cycle", user("hi"), false).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        r.header("x-ai-router-backend"),
+        compat_backend(&cloud),
+        "the healthy cloud model should answer"
+    );
+    assert_eq!(
+        gem.count("/v1/chat/completions"),
+        0,
+        "gemini should not be used while the cloud model is healthy"
+    );
 }
 
 #[tokio::test]
@@ -835,9 +1010,11 @@ async fn tool_loop_is_sticky_and_a_forced_switch_is_textualized() {
     let third = w.h.post("/v1/chat/completions", body(&history)).await;
     assert_eq!(third.status, 200, "{}", third.body);
     assert!(
-        ["remote", "cloud", "cloud-fallback"].contains(&third.header("x-ai-router-tier").as_str()),
-        "{}",
-        third.header("x-ai-router-tier")
+        third
+            .header("x-ai-router-backend")
+            .contains(w.remote.url.trim_start_matches("http://")),
+        "the exchange should move to the remote pool model once local fails: {}",
+        third.header("x-ai-router-backend")
     );
     let remote_sent = w.remote.seen("/api/chat").pop();
     let cloud_sent = w.cloud.seen("/v1/chat/completions").pop();
@@ -951,13 +1128,19 @@ async fn pipeline_world(extra: &str) -> (Mock, Harness) {
     .await;
     let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
     let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
-    let h = start(&config(
+    // The level pool is the local QWEN model, so `auto` fallbacks have a model to run.
+    let providers = format!(
+        "{}{extra}",
+        ollama_provider("local_pool", &local.url, &[QWEN])
+    );
+    let h = start_pool(
         &local.url,
         &remote.url,
         &cloud.url,
         &gem.url,
-        extra,
-    ))
+        &[("local_pool", QWEN)],
+        &providers,
+    )
     .await;
     (local, h)
 }
@@ -1191,19 +1374,22 @@ tasks = ["codegen"]
 "#
     );
     let local = spawn_ollama(&[QWEN], &[QWEN]).await;
-    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let remote = dead_url().await;
     let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
-    let remote_tier = format!(
-        "[[tiers]]\nname = \"remote\"\nbackend = \"ollama\"\nhosts = [\"{}\"]\nmodels = [\"{QWEN}\"]\nnum_ctx = 32768\n",
-        remote.url
+    let providers = format!(
+        "{}{extra}",
+        ollama_provider("local_pool", &local.url, &[QWEN])
     );
-    let restricted_config = config(&local.url, &remote.url, &cloud.url, &gem.url, &extra)
-        .replace(&remote_tier, "")
-        .replace("breaker_failures = 1", "breaker_failures = 5");
-    let no_compat_auto = format!(
-        "{restricted_config}\n[[provider.definition]]\nname = \"openai_compat\"\nbackend = \"openai_compat\"\nbase_url = \"https://api.openai.com/v1\"\nenabled = false\n"
-    );
-    let h = start(&no_compat_auto).await;
+    let toml = config_with_levels(
+        &local.url,
+        &remote,
+        &cloud.url,
+        &gem.url,
+        &pool(&[("local_pool", QWEN)]),
+        &providers,
+    )
+    .replace("breaker_failures = 1", "breaker_failures = 5");
+    let h = start(&toml).await;
     local.set(|behavior| {
         behavior.model_error_sequences.insert(
             QWEN.into(),
@@ -1318,11 +1504,6 @@ async fn cycle_retry_world(profile: &str) -> (Mock, Mock, Harness) {
     let cycle_host = spawn_ollama(&["cycle-m:latest"], &[QWEN]).await;
     let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
     let remote = dead_url().await;
-    let remote_tier = format!(
-        "[[tiers]]\nname = \"remote\"\nbackend = \"ollama\"\nhosts = [\"{remote}\"]\nmodels = [\"{QWEN}\"]\nnum_ctx = 32768\n"
-    );
-    let single_host = format!("hosts = [\"{}\"]", auto_host.url);
-    let both_hosts = format!("hosts = [\"{}\", \"{}\"]", auto_host.url, cycle_host.url);
     let tier_models = if profile == CYCLE_ONLY_PROFILE {
         "models = [\"auto-m:latest\", \"cycle-m:latest\"]"
     } else if profile == PROFILE_CYCLE_MISMATCH {
@@ -1330,20 +1511,25 @@ async fn cycle_retry_world(profile: &str) -> (Mock, Mock, Harness) {
     } else {
         "models = [\"auto-m:latest\"]"
     };
-    let base_toml = config(&auto_host.url, &remote, &cloud.url, &gem.url, profile)
-        .replace(&remote_tier, "")
-        .replace("breaker_failures = 1", "breaker_failures = 20")
-        .replace(&single_host, &both_hosts)
-        .replace(&format!("models = [\"{QWEN}\"]"), tier_models);
-    let toml = format!(
-        "{base_toml}\n[global]\ncycling_models_order = [\"ollama.cycle\"]\n\
-         [[provider.definition]]\nname = \"ollama\"\nenabled = true\nbackend = \"ollama\"\n\
-         hosts = [\"{}\", \"{}\"]\nmodels = [{{ id = \"auto-m:latest\" }}, {{ id = \"cycle-m:latest\", alias = \"cycle\" }}]\n\
-         [[provider.definition]]\nname = \"openai_compat\"\nbackend = \"openai_compat\"\n\
-         base_url = \"https://api.openai.com/v1\"\nenabled = false\n",
+    let base_toml = config_with_levels(
+        &auto_host.url,
+        &remote,
+        &cloud.url,
+        &gem.url,
+        &pool(&[("pool", "auto-m:latest"), ("pool", "cycle-m:latest")]),
+        "",
+    )
+    .replace("breaker_failures = 1", "breaker_failures = 20")
+    .replace(
+        &format!("hosts = [\"{}\"]", auto_host.url),
+        &format!("hosts = [\"{}\", \"{}\"]", auto_host.url, cycle_host.url),
+    )
+    .replace(&format!("models = [\"{QWEN}\"]"), tier_models);
+    let pool_provider = format!(
+        "\n[[provider.definition]]\nname = \"pool\"\nenabled = true\nbackend = \"ollama\"\nhosts = [\"{}\", \"{}\"]\nnum_ctx = 32768\nmodels = [{{ id = \"auto-m:latest\" }}, {{ id = \"cycle-m:latest\" }}]\n",
         auto_host.url, cycle_host.url
     );
-    let h = start(&toml).await;
+    let h = start(&format!("{base_toml}{pool_provider}{profile}")).await;
     (auto_host, cycle_host, h)
 }
 
@@ -1406,6 +1592,16 @@ async fn profile_stream_error_falls_back_to_an_unmatched_cycle_after_auto_start_
     auto_host.set(|behavior| {
         behavior.stream_error_after_answer = Some("stream broke".into());
     });
+    cycle_host.set(|behavior| {
+        behavior.model_outcome_sequences.insert(
+            "cycle-m:latest".into(),
+            vec![
+                Some((503, "unavailable".into())),
+                None,
+                Some((503, "unavailable".into())),
+            ],
+        );
+    });
 
     let response = h.chat("auto", user(ASK), false).await;
 
@@ -1440,8 +1636,8 @@ async fn profile_stream_error_falls_back_to_an_unmatched_cycle_after_auto_start_
     );
     assert_eq!(
         cycle_host.count("/api/chat"),
-        1,
-        "an unmatched cycle target should not trigger a profile retry"
+        3,
+        "auto start, the cycle walk, and the restarted auto should each reach cycle-m once, and an unmatched cycle target should not trigger a profile retry"
     );
 }
 
@@ -1511,9 +1707,19 @@ async fn an_unavailable_auto_profile_stage_is_skipped_to_the_cycle_stage() {
 
 #[tokio::test]
 async fn auto_stream_errors_fall_back_to_a_successful_cycle_response() {
-    let (auto_host, _cycle_host, harness) = cycle_retry_world(PROFILE_MISSING_STAGE).await;
+    let (auto_host, cycle_host, harness) = cycle_retry_world(PROFILE_MISSING_STAGE).await;
     auto_host.set(|behavior| {
         behavior.stream_error_after_answer = Some("auto stream broke".into());
+    });
+    cycle_host.set(|behavior| {
+        behavior.model_outcome_sequences.insert(
+            "cycle-m:latest".into(),
+            vec![
+                Some((503, "unavailable".into())),
+                None,
+                Some((503, "unavailable".into())),
+            ],
+        );
     });
 
     let response = harness.chat("auto", user(ASK), false).await;
@@ -1591,11 +1797,18 @@ async fn cycle_start_failure_keeps_prior_progress_in_the_api_error() {
 
 #[tokio::test]
 async fn a_successful_auto_model_retries_the_profile_after_a_stage_failure() {
-    let (auto_host, _cycle_host, h) = cycle_retry_world(CYCLE_RESTART_RETRY_PROFILE).await;
+    let (auto_host, cycle_host, h) = cycle_retry_world(CYCLE_RESTART_RETRY_PROFILE).await;
     auto_host.set(|behavior| {
         behavior.model_error_sequences.insert(
             "auto-m:latest".into(),
             vec![(503, "{\"error\":\"temporary failure\"}".into())],
+        );
+    });
+    // Auto candidate order is random; pin cycle-m to fail so auto always lands on auto-m.
+    cycle_host.set(|behavior| {
+        behavior.model_errors.insert(
+            "cycle-m:latest".into(),
+            (503, "{\"error\":\"cycle unavailable\"}".into()),
         );
     });
 
@@ -1751,12 +1964,17 @@ tasks = ["codegen"]
     let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
     let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
     let local_url = dead_url().await;
-    let h = start(&config(
+    let providers = format!(
+        "{}{extra}",
+        ollama_provider("remote_pool", &remote.url, &[QWEN])
+    );
+    let h = start(&config_with_levels(
         &local_url,
         &remote.url,
         &cloud.url,
         &gem.url,
-        extra,
+        &pool(&[("remote_pool", QWEN)]),
+        &providers,
     ))
     .await;
 
@@ -1764,18 +1982,17 @@ tasks = ["codegen"]
 
     assert_eq!(response.status, 200, "{}", response.body);
     assert!(
-        matches!(
-            response.header("x-ai-router-tier").as_str(),
-            "remote" | "cloud"
-        ),
-        "auto should choose an available fallback tier: {}",
-        response.header("x-ai-router-tier")
+        response
+            .header("x-ai-router-backend")
+            .contains(remote.url.trim_start_matches("http://")),
+        "auto should be served by the remote pool model: {}",
+        response.header("x-ai-router-backend")
     );
     assert!(
         response
             .header("x-ai-router-reason")
-            .contains("auto: scorer:"),
-        "the fallback reason should include the auto selection decision: {}",
+            .contains("auto effort standard"),
+        "the reason should include the auto effort level it ran at: {}",
         response.header("x-ai-router-reason")
     );
 }
@@ -1803,9 +2020,19 @@ tasks = ["codegen"]
     let remote = dead_url().await;
     let cloud = format!("{}/v1", dead_url().await);
     let gem = format!("{}/v1", dead_url().await);
-    let full_extra = format!("{extra}\n[cache]\npath = \"\"\n");
-    let toml = config(&local.url, &remote, &cloud, &gem, &full_extra)
-        .replace("breaker_failures = 1", "breaker_failures = 5");
+    let providers = format!(
+        "{}{extra}\n[cache]\npath = \"\"\n",
+        ollama_provider("local_pool", &local.url, &[QWEN])
+    );
+    let toml = config_with_levels(
+        &local.url,
+        &remote,
+        &cloud,
+        &gem,
+        &pool(&[("local_pool", QWEN)]),
+        &providers,
+    )
+    .replace("breaker_failures = 1", "breaker_failures = 5");
     let h = start(&toml).await;
 
     let response = h.chat("auto", user(ASK), false).await;
@@ -1830,10 +2057,11 @@ tasks = ["codegen"]
         "{}",
         response.header("x-ai-router-reason")
     );
+
     assert_eq!(
         local.count("/api/chat"),
         2,
-        "the cycle response should be reused by restarted auto"
+        "the cycle response should be reused by restarted auto from the cache"
     );
 }
 
@@ -1859,7 +2087,28 @@ async fn a_stage_the_backend_cut_off_is_passed_on_as_it_is() {
 
 #[tokio::test]
 async fn a_profile_stage_stream_error_falls_back_to_auto() {
-    let (local, h) = pipeline_world(RUST_PIPELINE).await;
+    let local = spawn_ollama(
+        &[QWEN, "draft-m:latest", "refine-m:latest", "opt-m:latest"],
+        &[QWEN],
+    )
+    .await;
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    let providers = format!(
+        "{}{}{RUST_PIPELINE}",
+        ollama_provider("local_pool", &local.url, &[QWEN]),
+        ollama_provider("remote_pool", &remote.url, &[QWEN])
+    );
+    // The broken local stream fails every local model, so auto must fall back to the remote pool model.
+    let h = start_pool(
+        &local.url,
+        &remote.url,
+        &cloud.url,
+        &gem.url,
+        &[("local_pool", QWEN), ("remote_pool", QWEN)],
+        &providers,
+    )
+    .await;
     local.set(|b| {
         b.raw = Some(
             "{\"message\":{\"role\":\"assistant\",\"content\":\"half\"},\"done\":false}\nnot json\n"
@@ -1888,13 +2137,18 @@ async fn tools_restrict_a_profile_to_tool_capable_last_stages() {
     let local = spawn_ollama(&[QWEN, "glm-m:latest"], &[QWEN]).await; // glm-m has no tools
     let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
     let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
-    let h = start(&config(
+    let providers = format!(
+        "{}{JS_PROFILE}",
+        ollama_provider("local_pool", &local.url, &[QWEN])
+    );
+    let h = start_pool(
         &local.url,
         &remote.url,
         &cloud.url,
         &gem.url,
-        JS_PROFILE,
-    ))
+        &[("local_pool", QWEN)],
+        &providers,
+    )
     .await;
     let ask = "how does array.map work in javascript?";
 
@@ -2228,13 +2482,23 @@ async fn nothing_reachable_is_a_503_with_the_attempts() {
     let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
     cloud.set(|b| b.status = Some(503));
     gem.set(|b| b.status = Some(503));
-    let h = start(&config(
-        &dead_url().await,
-        &dead_url().await,
+    let providers = format!(
+        "{}{}",
+        compat_provider("cloud_a", &cloud.url, "claude-haiku-5-5"),
+        compat_provider("gem", &gem.url, "gemini-flash-latest")
+    );
+    let (local, remote) = (dead_url().await, dead_url().await);
+    let h = start_pool(
+        &local,
+        &remote,
         &cloud.url,
         &gem.url,
-        "",
-    ))
+        &[
+            ("cloud_a", "claude-haiku-5-5"),
+            ("gem", "gemini-flash-latest"),
+        ],
+        &providers,
+    )
     .await;
     let r = h.chat("auto", user("hi"), false).await;
     assert!(
@@ -2284,54 +2548,67 @@ async fn decisions_are_logged_with_the_prompt() {
 }
 
 #[tokio::test]
-async fn auto_local_recovers_when_cycle_succeeds_and_restarts_auto() {
+async fn auto_local_does_not_cycle_to_the_cloud_pool_when_local_fails() {
     let local = spawn_ollama(&[QWEN], &[QWEN]).await;
     local.set(|behavior| {
-        behavior.model_error_sequences.insert(
+        behavior.model_errors.insert(
             QWEN.into(),
-            vec![(503, "{\"error\":\"temporary failure\"}".into())],
+            (503, "{\"error\":\"temporary failure\"}".into()),
         );
     });
     let remote_url = dead_url().await;
     let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
-    let toml = config(&local.url, &remote_url, &cloud.url, &gem.url, "")
-        .replace("breaker_failures = 1", "breaker_failures = 5");
+    let providers = compat_provider("cloud_a", &cloud.url, "claude-haiku-5-5");
+    let toml = config_with_levels(
+        &local.url,
+        &remote_url,
+        &cloud.url,
+        &gem.url,
+        &pool(&[("cloud_a", "claude-haiku-5-5")]),
+        &providers,
+    )
+    .replace("breaker_failures = 1", "breaker_failures = 5");
     let h = start(&toml).await;
 
     let response = h.chat("auto:local", user("hi"), false).await;
 
-    assert_eq!(response.status, 200, "{}", response.body);
     assert_eq!(
-        response.json()["choices"][0]["message"]["content"],
-        format!("reply from {QWEN}")
+        response.status, 502,
+        "auto:local stays on the LAN and should fail with 502 when local fails: {}",
+        response.body
     );
-    assert!(
-        response
-            .header("x-ai-router-reason")
-            .contains("auto exhausted all models"),
-        "{}",
-        response.header("x-ai-router-reason")
+    assert_eq!(
+        cloud.count("/v1/chat/completions"),
+        0,
+        "auto:local must not reach the cloud pool"
     );
 }
 
 #[tokio::test]
 async fn failed_profile_and_auto_report_when_cycle_has_no_candidates() {
-    let w = world(&format!(
-        "{NO_OLLAMA_AUTO}\n[[profiles]]\nname = \"javascript\"\nlanguages = [\"javascript\"]\n  [[profiles.stages]]\n  name = \"main\"\n  tier = \"cloud\"\n  model = \"claude-haiku-5-5\"\n  prompt = \"passthrough\"\n"
+    let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
+    cloud.set(|behavior| behavior.status = Some(503));
+    gem.set(|behavior| behavior.status = Some(503));
+    // `config` leaves the standard level without an enabled model, so auto and cycle have no candidates.
+    let extra = "\n[[profiles]]\nname = \"javascript\"\nlanguages = [\"javascript\"]\n  [[profiles.stages]]\n  name = \"main\"\n  tier = \"cloud\"\n  model = \"claude-haiku-5-5\"\n  prompt = \"passthrough\"\n";
+    let h = start(&config(
+        &dead_url().await,
+        &dead_url().await,
+        &cloud.url,
+        &gem.url,
+        extra,
     ))
     .await;
-    w.cloud.set(|behavior| behavior.status = Some(503));
-    w.gem.set(|behavior| behavior.status = Some(503));
 
-    let response =
-        w.h.chat("auto", user("write a javascript function"), false)
-            .await;
+    let response = h
+        .chat("auto", user("write a javascript function"), false)
+        .await;
 
     assert_eq!(response.status, 404, "{}", response.body);
     assert!(
         response
             .body
-            .contains("cycle could not start (cycle mode has no enabled configured models)"),
+            .contains("cycle could not start (auto effort level `standard` has no enabled model)"),
         "{}",
         response.body
     );

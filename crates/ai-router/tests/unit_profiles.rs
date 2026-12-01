@@ -374,7 +374,7 @@ fn the_most_specific_matching_profile_wins_whatever_the_order() {
         [&codegen, &docs, &any, &rust],
     ] {
         let text = format!(
-            "{base}{}",
+            "{base}{}{DISABLED_LEVEL_PROFILES}",
             order.iter().map(|p| p.as_str()).collect::<String>()
         );
         let cfg = Config::from_toml_str(&text).expect("test setup failed");

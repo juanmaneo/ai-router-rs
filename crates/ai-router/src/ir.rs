@@ -8,7 +8,7 @@
 //! that wrote it, attached only when the next request goes to that same provider.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -145,44 +145,6 @@ impl Conversation {
     #[must_use]
     pub fn in_tool_loop(&self) -> bool {
         matches!(self.messages.last(), Some(m) if m.role == Role::Tool)
-    }
-
-    /// Detects a repeated assistant tool-call batch in the current user turn.
-    #[must_use]
-    pub fn has_repeated_tool_call_loop(&self) -> bool {
-        if !self.in_tool_loop() {
-            return false;
-        }
-        let Some(start) = self
-            .messages
-            .iter()
-            .rposition(|message| message.role == Role::User)
-        else {
-            return false;
-        };
-        let mut previous: Option<Vec<(&str, Cow<'_, str>)>> = None;
-        let mut consecutive = 0;
-        for message in &self.messages[start + 1..] {
-            if message.role != Role::Assistant {
-                continue;
-            }
-            if message.tool_calls.is_empty() {
-                previous = None;
-                consecutive = 0;
-                continue;
-            }
-            let signature = tool_call_signature(&message.tool_calls);
-            if previous.as_ref() == Some(&signature) {
-                consecutive += 1;
-            } else {
-                previous = Some(signature);
-                consecutive = 1;
-            }
-            if consecutive >= 2 {
-                return true;
-            }
-        }
-        false
     }
 
     /// Number of identical tool-call batches at the end of the current user turn.
@@ -325,4 +287,27 @@ fn tool_call_signature(calls: &[ToolCall]) -> Vec<(&str, Cow<'_, str>)> {
 #[must_use]
 pub fn new_tool_call_id() -> String {
     format!("rt_{}", uuid::Uuid::new_v4().simple())
+}
+
+/// Model-written tool arguments as the JSON object every provider requires in history.
+///
+/// Empty text is a tool without arguments and is replayed as `{}` silently. Malformed or
+/// non-object text is also replayed as `{}` so the provider accepts the history, but it is
+/// logged, because the model's call was not what it meant to send.
+#[must_use]
+pub fn tool_arguments_object(raw: &str) -> Value {
+    if raw.trim().is_empty() {
+        return json!({});
+    }
+    match serde_json::from_str::<Value>(raw) {
+        Ok(value) if value.is_object() => value,
+        Ok(_) => {
+            crate::warn!("tool call arguments are not a JSON object; replaying {{}}");
+            json!({})
+        }
+        Err(error) => {
+            crate::warn!("tool call arguments are not valid JSON ({error}); replaying {{}}");
+            json!({})
+        }
+    }
 }

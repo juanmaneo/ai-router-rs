@@ -13,14 +13,10 @@ use std::process::Command;
 
 const UNRESOLVABLE_CLOUD: &str = "https://api.anthropic.invalid/v1";
 
-/// Local Ollama, an unresolvable Anthropic endpoint, and Gemini (a mock). Asks for `auto:cloud`.
-async fn start_child(
-    scratch: &Scratch,
-    env: &[(&str, &str)],
-    unset: &[&str],
-) -> (Server, u16, Mock) {
+/// Local Ollama and an unresolvable Anthropic endpoint. The `standard` pool holds only the
+/// cloud model, so `auto:cloud` can reach nothing but that endpoint.
+async fn start_child(scratch: &Scratch, env: &[(&str, &str)], unset: &[&str]) -> (Server, u16) {
     let local = spawn_ollama(&[QWEN], &[QWEN]).await;
-    let gem = spawn_compat().await;
     let port = free_port();
     let config = scratch.write(
         "config.toml",
@@ -28,12 +24,17 @@ async fn start_child(
             "[server]\nlisten = \"127.0.0.1:{port}\"\n\n\
              [router]\nlog_decisions = \"\"\n\n\
              [[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"{local}\"]\nmodels = [\"not-pulled\"]\n\n\
-             [[tiers]]\nname = \"cloud\"\nbackend = \"openai_compat\"\ndialect = \"anthropic\"\n\
-             base_url = \"{UNRESOLVABLE_CLOUD}\"\napi_key = \"anthropic-key\"\nmodels = [\"claude-haiku-5-5\"]\n\n\
-             [cloud.quota_fallback]\nbackend = \"openai_compat\"\ndialect = \"gemini\"\n\
-             base_url = \"{gem}\"\napi_key = \"gemini-key\"\nmodels = [\"gemini-flash-latest\"]\n",
+             [[provider.definition]]\nname = \"cloud\"\nbackend = \"openai_compat\"\n\
+             base_url = \"{UNRESOLVABLE_CLOUD}\"\napi_key = \"anthropic-key\"\n\
+             models = [{{ id = \"claude-haiku-5-5\" }}]\n\n\
+             [[provider.definition]]\nname = \"unused\"\nenabled = false\nbackend = \"openai\"\n\n\
+             [[profiles]]\nname = \"standard\"\n\n\
+             [[profiles.stages]]\nname = \"cloud\"\nprovider = \"cloud\"\nmodel = \"claude-haiku-5-5\"\n\n\
+             [[profiles]]\nname = \"extra\"\n\n\
+             [[profiles.stages]]\nname = \"extra-disabled\"\nprovider = \"unused\"\nmodel = \"gpt-6-luna\"\n\n\
+             [[profiles]]\nname = \"max\"\n\n\
+             [[profiles.stages]]\nname = \"max-disabled\"\nprovider = \"unused\"\nmodel = \"gpt-6-luna\"\n",
             local = local.url,
-            gem = gem.url,
         ),
     );
     let mut cmd: Command = ai_router(scratch);
@@ -46,7 +47,7 @@ async fn start_child(
     }
     let server = Server::start(&mut cmd, scratch);
     wait_healthy(port);
-    (server, port, gem)
+    (server, port)
 }
 
 async fn ask_cloud(port: u16) -> reqwest::Response {
@@ -61,24 +62,10 @@ async fn ask_cloud(port: u16) -> reqwest::Response {
         .expect("test setup failed")
 }
 
-async fn ask_cloud_until_fallback(port: u16) -> reqwest::Response {
-    for _ in 0..64 {
-        let response = ask_cloud(port).await;
-        assert_eq!(
-            response.status(),
-            200,
-            "auto:cloud should find a working candidate"
-        );
-        if response
-            .headers()
-            .get("x-ai-router-tier")
-            .is_some_and(|tier| tier == "cloud-fallback")
-        {
-            return response;
-        }
-        response.bytes().await.expect("test setup failed");
-    }
-    panic!("auto:cloud should eventually select the configured cloud fallback");
+/// The routing attempts that the error body of a failed request lists.
+async fn attempts_of(response: reqwest::Response) -> String {
+    let body: serde_json::Value = response.json().await.expect("test setup failed");
+    body["error"]["attempts"].to_string()
 }
 
 const PROXY_VARS: [&str; 4] = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"];
@@ -86,20 +73,32 @@ const PROXY_VARS: [&str; 4] = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_p
 #[tokio::test]
 async fn without_a_proxy_a_direct_probe_finds_the_internet_down() {
     let scratch = Scratch::new("net-direct");
-    let (server, port, gem) = start_child(&scratch, &[], &PROXY_VARS).await;
+    let (server, port) = start_child(&scratch, &[], &PROXY_VARS).await;
 
-    let r = ask_cloud_until_fallback(port).await;
-    assert_eq!(r.headers()["x-ai-router-tier"], "cloud-fallback");
-    let reason = r.headers()["x-ai-router-reason"]
-        .to_str()
-        .expect("test setup failed")
-        .to_owned();
-    assert!(reason.contains("offline"), "{reason}");
+    let r = ask_cloud(port).await;
+    assert_eq!(
+        r.status(),
+        503,
+        "the only auto:cloud candidate should be skipped, so no backend serves the request"
+    );
+    let attempts = attempts_of(r).await;
+    assert!(
+        attempts.contains("skipped (offline)"),
+        "the direct probe should mark the cloud host offline: {attempts}"
+    );
 
-    // The second request reuses the cached probe result.
-    let again = ask_cloud_until_fallback(port).await;
-    assert_eq!(again.headers()["x-ai-router-tier"], "cloud-fallback");
-    assert_eq!(gem.count("/v1/chat/completions"), 2);
+    // The second request gets the same answer from the cached probe result.
+    let again = ask_cloud(port).await;
+    assert_eq!(
+        again.status(),
+        503,
+        "the cloud host should still be skipped on the next request"
+    );
+    let again_attempts = attempts_of(again).await;
+    assert!(
+        again_attempts.contains("skipped (offline)"),
+        "{again_attempts}"
+    );
 
     let (status, stderr) = server.stop();
     assert!(status.success(), "{stderr}");
@@ -109,24 +108,25 @@ async fn without_a_proxy_a_direct_probe_finds_the_internet_down() {
 async fn a_proxy_in_the_environment_replaces_the_direct_probe() {
     let scratch = Scratch::new("net-proxy");
     // Nothing listens on port 9, so the request through the proxy fails to connect.
-    let (server, port, _gem) = start_child(
+    let (server, port) = start_child(
         &scratch,
         &[("HTTPS_PROXY", "http://127.0.0.1:9")],
         &PROXY_VARS,
     )
     .await;
 
-    let r = ask_cloud_until_fallback(port).await;
-    assert_eq!(r.headers()["x-ai-router-tier"], "cloud-fallback");
-    let reason = r.headers()["x-ai-router-reason"]
-        .to_str()
-        .expect("test setup failed")
-        .to_owned();
-    assert!(
-        !reason.contains("offline"),
-        "the proxy is trusted, so no direct probe: {reason}"
+    let r = ask_cloud(port).await;
+    assert_eq!(
+        r.status(),
+        502,
+        "a refused proxy connection should fail the only candidate as an upstream error"
     );
-    assert!(reason.contains("unreachable"), "{reason}");
+    let attempts = attempts_of(r).await;
+    assert!(
+        !attempts.contains("offline"),
+        "the proxy is trusted, so no direct probe: {attempts}"
+    );
+    assert!(attempts.contains("unreachable"), "{attempts}");
 
     let (status, stderr) = server.stop();
     assert!(status.success(), "{stderr}");

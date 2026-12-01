@@ -20,10 +20,48 @@ fn cloud_tier(base_url: &str) -> String {
     )
 }
 
+/// An OpenAI-compatible provider definition named `name`, serving `claude-haiku-5-5`.
+fn compat_provider(name: &str, base_url: &str) -> String {
+    format!(
+        "\n[[provider.definition]]\nname = \"{name}\"\nbackend = \"openai_compat\"\n\
+         base_url = \"{base_url}\"\napi_key = \"key-{name}\"\nmodels = [{{ id = \"claude-haiku-5-5\" }}]\n"
+    )
+}
+
+/// Level profiles whose `standard` and `extra` pools list the named providers in order.
+/// `max` uses the same pool as `extra`.
+fn level_profiles(standard: &[&str], extra: &[&str]) -> String {
+    // Only a profile's first stage may forward the conversation (the citation default), so
+    // later stages use a template prompt. Level pools read the providers and ignore prompts.
+    let stages = |names: &[&str]| -> String {
+        names
+            .iter()
+            .enumerate()
+            .map(|(idx, name)| {
+                let prompt = if idx == 0 { "citation" } else { "draft" };
+                format!(
+                    "\n  [[profiles.stages]]\n  name = \"{name}\"\n  provider = \"{name}\"\n  model = \"claude-haiku-5-5\"\n  prompt = \"{prompt}\"\n"
+                )
+            })
+            .collect()
+    };
+    format!(
+        "\n[[profiles]]\nname = \"standard\"\n{}\n[[profiles]]\nname = \"extra\"\n{}\n[[profiles]]\nname = \"max\"\n{}",
+        stages(standard),
+        stages(extra),
+        stages(extra)
+    )
+}
+
 #[tokio::test]
 async fn the_model_list_offers_gemini_only_when_it_is_configured() {
     let cloud = spawn_compat().await;
-    let without = format!("{}{}", router_section(), cloud_tier(&cloud.url));
+    let without = format!(
+        "{}{}{}",
+        router_section(),
+        cloud_tier(&cloud.url),
+        DISABLED_LEVEL_PROFILES
+    );
     let h = start(&without).await;
     let ids: Vec<String> = h.get("/v1/models").await.json()["data"]
         .as_array()
@@ -37,10 +75,11 @@ async fn the_model_list_offers_gemini_only_when_it_is_configured() {
     let gem = spawn_compat().await;
     let with = format!(
         "{}{}\n[cloud.quota_fallback]\nbackend = \"openai_compat\"\ndialect = \"gemini\"\n\
-         base_url = \"{}\"\napi_key = \"g\"\nmodels = [\"gemini-flash-latest\"]\n",
+         base_url = \"{}\"\napi_key = \"g\"\nmodels = [\"gemini-flash-latest\"]\n{}",
         router_section(),
         cloud_tier(&cloud.url),
-        gem.url
+        gem.url,
+        DISABLED_LEVEL_PROFILES
     );
     let with_quota_fallback = start(&with).await;
     let body = with_quota_fallback.get("/v1/models").await.body;
@@ -54,9 +93,10 @@ async fn the_status_page_names_the_decision_log_when_there_is_one() {
     let local = spawn_ollama(&[QWEN], &[QWEN]).await;
     let toml = format!(
         "[router]\nlog_decisions = \"{}\"\n\n[[tiers]]\nname = \"local\"\nbackend = \"ollama\"\n\
-         hosts = [\"{}\"]\nmodels = [\"{QWEN}\"]\n",
+         hosts = [\"{}\"]\nmodels = [\"{QWEN}\"]\n{}",
         log.display(),
-        local.url
+        local.url,
+        DISABLED_LEVEL_PROFILES
     );
     let h = start(&toml).await;
     let status = h.get("/v1/router/status").await.json();
@@ -75,9 +115,10 @@ async fn the_status_page_names_the_decision_log_when_there_is_one() {
 async fn a_request_whose_messages_all_drop_out_is_rejected() {
     let local = spawn_ollama(&[QWEN], &[QWEN]).await;
     let toml = format!(
-        "{}\n[[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"{}\"]\nmodels = [\"{QWEN}\"]\n",
+        "{}\n[[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"{}\"]\nmodels = [\"{QWEN}\"]\n{}",
         router_section(),
-        local.url
+        local.url,
+        DISABLED_LEVEL_PROFILES
     );
     let h = start(&toml).await;
     let r = h
@@ -99,9 +140,10 @@ async fn an_unreadable_completion_body_is_a_bad_request() {
     let local = spawn_ollama(&[QWEN, "mellum:latest"], &[QWEN]).await;
     let toml = format!(
         "{}\n[[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"{}\"]\nmodels = [\"{QWEN}\"]\n\n\
-         [completion]\ntier = \"local\"\nmodel = \"mellum\"\n",
+         [completion]\ntier = \"local\"\nmodel = \"mellum\"\n{}",
         router_section(),
-        local.url
+        local.url,
+        DISABLED_LEVEL_PROFILES
     );
     let h = start(&toml).await;
     let r = h
@@ -120,9 +162,10 @@ async fn a_streamed_completion_is_one_event_and_done() {
     let local = spawn_ollama(&[QWEN, "mellum:latest"], &[QWEN]).await;
     let toml = format!(
         "{}\n[[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"{}\"]\nmodels = [\"{QWEN}\"]\n\n\
-         [completion]\ntier = \"local\"\nmodel = \"mellum\"\n",
+         [completion]\ntier = \"local\"\nmodel = \"mellum\"\n{}",
         router_section(),
-        local.url
+        local.url,
+        DISABLED_LEVEL_PROFILES
     );
     let h = start(&toml).await;
     let r = h
@@ -152,11 +195,11 @@ async fn when_every_backend_is_out_of_quota_the_answer_is_429() {
         b.error_body = r#"{"error":{"message":"RESOURCE_EXHAUSTED"}}"#.into();
     });
     let toml = format!(
-        "{}{}\n[cloud.quota_fallback]\nbackend = \"openai_compat\"\ndialect = \"gemini\"\n\
-         base_url = \"{}\"\napi_key = \"g\"\nmodels = [\"gemini-flash-latest\"]\n",
+        "{}{}{}{}",
         router_section(),
-        cloud_tier(&cloud.url),
-        gem.url
+        compat_provider("cloud-mock", &cloud.url),
+        compat_provider("gem-mock", &gem.url),
+        level_profiles(&["cloud-mock", "gem-mock"], &["gem-mock"])
     );
     let h = start(&toml).await;
     let r = h
@@ -171,7 +214,7 @@ async fn when_every_backend_is_out_of_quota_the_answer_is_429() {
 }
 
 /// A conversation whose current turn repeats the same assistant tool call twice in a row,
-/// so the last message is a tool result and the loop-of-death rule applies.
+/// so the last message is a tool result and the auto effort escalation rule applies.
 fn tool_loop_messages(user_text: &str) -> Value {
     let call = json!([{"id": "call_1", "type": "function",
                       "function": {"name": "ls", "arguments": "{\"path\":\".\"}"}}]);
@@ -185,14 +228,15 @@ fn tool_loop_messages(user_text: &str) -> Value {
 }
 
 #[tokio::test]
-async fn a_repeated_tool_loop_advances_auto_to_a_later_configured_model() -> std::io::Result<()> {
-    let local = spawn_ollama(&[QWEN], &[QWEN]).await;
-    let cloud = spawn_compat().await;
+async fn a_repeated_tool_loop_escalates_auto_to_the_extra_level() -> std::io::Result<()> {
+    let standard = spawn_compat().await;
+    let extra = spawn_compat().await;
     let toml = format!(
-        "{}\n[[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"{}\"]\nmodels = [\"{QWEN}\"]\n{}",
+        "{}{}{}{}",
         router_section(),
-        local.url,
-        cloud_tier(&cloud.url)
+        compat_provider("standard-mock", &standard.url),
+        compat_provider("extra-mock", &extra.url),
+        level_profiles(&["standard-mock"], &["extra-mock"])
     );
     let h = start(&toml).await;
     let r = h
@@ -200,29 +244,45 @@ async fn a_repeated_tool_loop_advances_auto_to_a_later_configured_model() -> std
         .await;
     assert_eq!(r.status, 200, "{}", r.body);
     let reason = r.header("x-ai-router-reason");
-    assert!(reason.contains("loop-of-death detected"), "{reason}");
+    assert!(
+        reason.contains("stuck after 2 identical tool-call batches"),
+        "{reason}"
+    );
+    assert!(reason.contains("auto effort extra"), "{reason}");
+    assert_eq!(
+        standard.count("/v1/chat/completions"),
+        0,
+        "a stuck request should not be sent to the standard pool"
+    );
+    assert_eq!(
+        extra.count("/v1/chat/completions"),
+        1,
+        "the stuck request should be answered by the extra pool"
+    );
     Ok(())
 }
 
 #[tokio::test]
-async fn a_repeated_tool_loop_with_no_later_model_is_a_503() -> std::io::Result<()> {
+async fn a_repeated_tool_loop_on_lan_only_auto_with_no_later_model_is_a_503() -> std::io::Result<()>
+{
     let local = spawn_ollama(&[QWEN], &[QWEN]).await;
     let toml = format!(
-        "{}\n[[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"{}\"]\nmodels = [\"{QWEN}\"]\n",
+        "{}\n[[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"{}\"]\nmodels = [\"{QWEN}\"]\n{}",
         router_section(),
-        local.url
+        local.url,
+        DISABLED_LEVEL_PROFILES
     );
     let h = start(&toml).await;
     let first = h
         .chat(
-            "auto",
+            "auto:local",
             json!([{"role": "user", "content": "list the files"}]),
             false,
         )
         .await;
     assert_eq!(first.status, 200, "{}", first.body);
     let r = h
-        .chat("auto", tool_loop_messages("list the files"), false)
+        .chat("auto:local", tool_loop_messages("list the files"), false)
         .await;
     assert_eq!(r.status, 503, "{}", r.body);
     assert!(
@@ -234,24 +294,35 @@ async fn a_repeated_tool_loop_with_no_later_model_is_a_503() -> std::io::Result<
 }
 
 #[tokio::test]
-async fn a_repeated_tool_loop_on_a_profile_falls_back_to_auto() -> std::io::Result<()> {
-    let local = spawn_ollama(&[QWEN], &[QWEN]).await;
-    let cloud = spawn_compat().await;
+async fn a_stuck_profile_request_falls_back_to_auto_at_the_extra_level() -> std::io::Result<()> {
+    let standard = spawn_compat().await;
+    let extra = spawn_compat().await;
     let toml = format!(
-        "{}\n[[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"{}\"]\nmodels = [\"{QWEN}\"]\n{}",
+        "{}{}{}{}",
         router_section(),
-        local.url,
-        cloud_tier(&cloud.url)
+        compat_provider("standard-mock", &standard.url),
+        compat_provider("extra-mock", &extra.url),
+        level_profiles(&["standard-mock"], &["extra-mock"])
     );
     let h = start(&toml).await;
     let r = h
         .chat(
-            "profile/default",
+            "profile/standard",
             tool_loop_messages("list the files"),
             false,
         )
         .await;
-    assert_ne!(r.status, 404, "{}", r.body);
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(
+        r.header("x-ai-router-reason").contains("auto effort extra"),
+        "a stuck profile request should fall back to auto at the extra level: {}",
+        r.body
+    );
+    assert_eq!(
+        standard.count("/v1/chat/completions"),
+        0,
+        "a stuck profile request should not be sent to the standard pool"
+    );
     Ok(())
 }
 
@@ -259,9 +330,10 @@ async fn a_repeated_tool_loop_on_a_profile_falls_back_to_auto() -> std::io::Resu
 async fn a_coverage_goal_is_not_held_to_loop_advancement() -> std::io::Result<()> {
     let local = spawn_ollama(&[QWEN], &[QWEN]).await;
     let toml = format!(
-        "{}\n[[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"{}\"]\nmodels = [\"{QWEN}\"]\n",
+        "{}\n[[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"{}\"]\nmodels = [\"{QWEN}\"]\n{}",
         router_section(),
-        local.url
+        local.url,
+        DISABLED_LEVEL_PROFILES
     );
     let h = start(&toml).await;
     let r = h
@@ -272,7 +344,7 @@ async fn a_coverage_goal_is_not_held_to_loop_advancement() -> std::io::Result<()
         )
         .await;
     assert!(
-        !r.header("x-ai-router-reason").contains("loop-of-death"),
+        !r.header("x-ai-router-reason").contains("stuck after"),
         "{}",
         r.body
     );
@@ -286,7 +358,12 @@ async fn an_upstream_that_rejects_the_request_is_passed_back_as_a_400() {
         b.status = Some(400);
         b.error_body = r#"{"error":{"message":"bad field"}}"#.into();
     });
-    let toml = format!("{}{}", router_section(), cloud_tier(&cloud.url));
+    let toml = format!(
+        "{}{}{}",
+        router_section(),
+        cloud_tier(&cloud.url),
+        DISABLED_LEVEL_PROFILES
+    );
     let h = start(&toml).await;
     let r = h
         .chat(
@@ -303,7 +380,12 @@ async fn an_upstream_that_rejects_the_request_is_passed_back_as_a_400() {
 async fn a_cloud_that_is_too_slow_with_nothing_else_to_try_is_a_504() {
     let cloud = spawn_compat().await;
     cloud.set(|b| b.delay = Some(Duration::from_secs(3)));
-    let toml = format!("{}{}", router_section(), cloud_tier(&cloud.url));
+    let toml = format!(
+        "{}{}{}",
+        router_section(),
+        cloud_tier(&cloud.url),
+        DISABLED_LEVEL_PROFILES
+    );
     let h = start(&toml).await;
     let r = h
         .chat(

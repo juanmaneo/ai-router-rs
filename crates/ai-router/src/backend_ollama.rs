@@ -7,7 +7,7 @@ use super::{
     BackendError, EventStream, ThinkSplitter, classify_http_error, from_reqwest, lines,
     read_error_body,
 };
-use crate::ir::{Conversation, Role, ToolCall, new_tool_call_id};
+use crate::ir::{Conversation, Role, ToolCall, new_tool_call_id, tool_arguments_object};
 use crate::ollama_catalog::OllamaModelInfo;
 use crate::openai::{Event, FinishReason, Params, render_tools};
 use crate::{debug, warn};
@@ -357,8 +357,7 @@ pub fn chat_body(conv: &Conversation, opts: &ChatOptions<'_>) -> Value {
                 .iter()
                 .map(|c| {
                     names.insert(c.id.as_str(), c.name.as_str());
-                    let args: Value =
-                        serde_json::from_str(&c.arguments).unwrap_or_else(|_| json!({}));
+                    let args = tool_arguments_object(&c.arguments);
                     json!({"id": c.id, "function": {"name": c.name, "arguments": args}})
                 })
                 .collect();

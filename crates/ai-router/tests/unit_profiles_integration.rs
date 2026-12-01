@@ -29,10 +29,47 @@ tasks = ["codegen"]
   prompt = "draft"
 "#;
 
+/// The `standard`, `extra` and `max` profiles that auto effort needs. Each has one stage
+/// that calls `model` on `provider`, so every level draws from that same model.
+fn level_profiles(provider: &str, model: &str) -> String {
+    ["standard", "extra", "max"]
+        .iter()
+        .map(|level| {
+            format!(
+                r#"
+[[profiles]]
+name = "{level}"
+
+  [[profiles.stages]]
+  name = "{level}-model"
+  provider = "{provider}"
+  model = "{model}"
+  prompt = "passthrough"
+"#
+            )
+        })
+        .collect()
+}
+
+/// An `ollama` provider serving `model` at `hosts` (a TOML line, or empty to use the
+/// local tier's hosts), followed by the auto effort level profiles that draw from it.
+fn ollama_pool(hosts: &str, model: &str) -> String {
+    format!(
+        r#"
+[[provider.definition]]
+name = "ollama"
+backend = "ollama"
+{hosts}
+models = [{{ id = "{model}" }}]
+{}"#,
+        level_profiles("ollama", model)
+    )
+}
+
 #[tokio::test]
 async fn a_profile_is_retried_when_auto_recovers_on_its_stage_model() {
     let local = spawn_ollama(&["draft-m"], &["draft-m"]).await;
-    let toml = format!(
+    let mut toml = format!(
         r#"
 [router]
 log_decisions = ""
@@ -62,6 +99,7 @@ tasks = ["codegen"]
 "#,
         local.url
     );
+    toml.push_str(&ollama_pool("", "draft-m"));
     let h = start(&toml).await;
     local.set(|behavior| {
         behavior.model_error_sequences.insert(
@@ -95,7 +133,7 @@ tasks = ["codegen"]
 async fn a_failed_intermediate_stage_is_skipped_and_the_pipeline_continues() {
     let draft = spawn_compat().await;
     let final_stage = spawn_compat().await;
-    let toml = format!(
+    let mut toml = format!(
         r#"
 [router]
 log_decisions = ""
@@ -137,6 +175,7 @@ tasks = ["codegen"]
 "#,
         draft.url, final_stage.url
     );
+    toml.push_str(DISABLED_LEVEL_PROFILES);
     let harness = start(&toml).await;
     draft.set(|behavior| {
         behavior.model_errors.insert(
@@ -178,7 +217,7 @@ async fn auto_stream_failure_falls_back_to_cycle() {
     let auto_local = spawn_ollama(&["auto-model:latest"], &["auto-model:latest"]).await;
     let stage_url = stage_cloud.url.clone();
     let auto_url = auto_local.url.clone();
-    let toml = format!(
+    let mut toml = format!(
         r#"
 [router]
 log_decisions = ""
@@ -205,9 +244,6 @@ hosts = ["{}"]
 models = [{{ id = "auto-model:latest" }}]
 priority = 3
 
-[global]
-cycling_models_order = ["ollama.auto-model:latest"]
-
 [[profiles]]
 name = "rust"
 languages = ["rust"]
@@ -221,6 +257,7 @@ tasks = ["codegen"]
 "#,
         stage_url, auto_url
     );
+    toml.push_str(&level_profiles("ollama", "auto-model:latest"));
     let harness = start(&toml).await;
     stage_cloud.set(|behavior| {
         behavior
@@ -251,7 +288,10 @@ tasks = ["codegen"]
     assert!(
         response
             .header("x-ai-router-reason")
-            .contains("cycle found ollama@"),
+            .contains("cycle found ollama@")
+            && response
+                .header("x-ai-router-reason")
+                .contains("auto-model:latest; restarted auto"),
         "cycle should find the candidate and restart auto: {}",
         response.header("x-ai-router-reason")
     );
@@ -262,10 +302,11 @@ tasks = ["codegen"]
         auto_local.seen("/api/chat")
     );
 }
+
 #[tokio::test]
 async fn auto_failure_falls_back_to_cycle_and_retries_the_matching_profile() {
     let local = spawn_ollama(&["draft-m:latest"], &["draft-m:latest"]).await;
-    let toml = format!(
+    let mut toml = format!(
         r#"
 [router]
 log_decisions = ""
@@ -288,9 +329,6 @@ backend = "ollama"
 hosts = ["{}"]
 models = [{{ id = "draft-m:latest" }}]
 
-[global]
-cycling_models_order = ["ollama.draft-m:latest"]
-
 [[profiles]]
 name = "rust"
 languages = ["rust"]
@@ -304,6 +342,7 @@ tasks = ["codegen"]
 "#,
         local.url, local.url
     );
+    toml.push_str(&level_profiles("ollama", "draft-m:latest"));
     let h = start(&toml).await;
     local.set(|behavior| {
         behavior.model_error_sequences.insert(
@@ -333,6 +372,7 @@ tasks = ["codegen"]
 /// One local model serving the profile, auto and cycle, so the outcome sequence of that model
 /// scripts the whole fallback chain: profile, auto, cycle, restarted auto, profile retry.
 fn single_model_fallback_config(url: &str) -> String {
+    let levels = level_profiles("ollama", "draft-m:latest");
     format!(
         r#"
 [router]
@@ -355,10 +395,7 @@ name = "ollama"
 backend = "ollama"
 hosts = ["{url}"]
 models = [{{ id = "draft-m:latest" }}]
-
-[global]
-cycling_models_order = ["ollama.draft-m:latest"]
-{RUST_ONE_STAGE}"#
+{RUST_ONE_STAGE}{levels}"#
     )
 }
 
@@ -454,14 +491,22 @@ async fn the_estimated_deadline_covers_the_final_stage_model_call() {
     let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
     let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
     cloud.set(|behavior| behavior.reply = Reply::Text("1".into()));
-    let profile = RUST_ONE_STAGE.replace(
+    let profile = RUST_ONE_STAGE.replace("draft-m", QWEN).replace(
         "prompt = \"draft\"",
         "prompt = \"draft\"\ntimeout_seconds = 5",
     );
-    let mut toml = config(&local.url, &remote.url, &cloud.url, &gem.url, &profile);
+    let pool = ollama_pool(&format!("hosts = [\"{}\"]", remote.url), QWEN);
+    let mut toml = config_with_levels(
+        &local.url,
+        &remote.url,
+        &cloud.url,
+        &gem.url,
+        &pool,
+        &profile,
+    );
     toml = toml.replace(
-        "enabled = false",
-        "enabled = true\nmodel = \"claude-haiku-5-5\"\ntimeout_seconds = 1\nmin_stage_timeout_seconds = 1\nmax_stage_timeout_seconds = 5",
+        "[router.timeout_estimator]\nenabled = false",
+        "[router.timeout_estimator]\nenabled = true\nmodel = \"claude-haiku-5-5\"\ntimeout_seconds = 1\nmin_stage_timeout_seconds = 1\nmax_stage_timeout_seconds = 5",
     );
     let h = start(&toml).await;
     local.set(|behavior| behavior.delay = Some(Duration::from_millis(1500)));
@@ -494,8 +539,8 @@ async fn a_slow_timeout_estimator_is_stopped_by_its_fixed_deadline() {
     );
     let mut toml = config(&local.url, &remote.url, &cloud.url, &gem.url, &profile);
     toml = toml.replace(
-        "enabled = false",
-        "enabled = true\nmodel = \"claude-haiku-5-5\"\ntimeout_seconds = 1\nmin_stage_timeout_seconds = 1\nmax_stage_timeout_seconds = 5",
+        "[router.timeout_estimator]\nenabled = false",
+        "[router.timeout_estimator]\nenabled = true\nmodel = \"claude-haiku-5-5\"\ntimeout_seconds = 1\nmin_stage_timeout_seconds = 1\nmax_stage_timeout_seconds = 5",
     );
     let h = start(&toml).await;
 
@@ -518,8 +563,8 @@ async fn an_unparseable_timeout_estimate_uses_the_hard_cap() {
     );
     let mut toml = config(&local.url, &remote.url, &cloud.url, &gem.url, &profile);
     toml = toml.replace(
-        "enabled = false",
-        "enabled = true\nmodel = \"claude-haiku-5-5\"\ntimeout_seconds = 1\nmin_stage_timeout_seconds = 1\nmax_stage_timeout_seconds = 5",
+        "[router.timeout_estimator]\nenabled = false",
+        "[router.timeout_estimator]\nenabled = true\nmodel = \"claude-haiku-5-5\"\ntimeout_seconds = 1\nmin_stage_timeout_seconds = 1\nmax_stage_timeout_seconds = 5",
     );
     let h = start(&toml).await;
 
@@ -544,8 +589,8 @@ async fn a_failing_timeout_estimator_falls_back_to_the_hard_cap() {
         RUST_ONE_STAGE,
     );
     toml = toml.replace(
-        "enabled = false",
-        "enabled = true\nmodel = \"claude-haiku-5-5\"\ntimeout_seconds = 1",
+        "[router.timeout_estimator]\nenabled = false",
+        "[router.timeout_estimator]\nenabled = true\nmodel = \"claude-haiku-5-5\"\ntimeout_seconds = 1",
     );
     let h = start(&toml).await;
 
@@ -644,8 +689,8 @@ async fn the_gpt6_luna_timeout_estimator_uses_the_openai_fallback_connection() {
     );
     let mut toml = config(&local.url, &remote.url, &cloud.url, &gem.url, &extra);
     toml = toml.replace(
-        "enabled = false",
-        "enabled = true\nmodel = \"gpt-6-luna\"\ntimeout_seconds = 1",
+        "[router.timeout_estimator]\nenabled = false",
+        "[router.timeout_estimator]\nenabled = true\nmodel = \"gpt-6-luna\"\ntimeout_seconds = 1",
     );
     let h = start(&toml).await;
 
@@ -860,7 +905,7 @@ tasks = ["codegen"]
 #[tokio::test]
 async fn a_named_ollama_profile_is_retried_when_auto_recovers_on_its_stage_model() {
     let local = spawn_ollama(&["draft-m"], &["draft-m"]).await;
-    let extra = format!(
+    let mut extra = format!(
         r#"
 [router]
 log_decisions = ""
@@ -895,6 +940,7 @@ tasks = ["codegen"]
 "#,
         local.url, local.url
     );
+    extra.push_str(&level_profiles("private-ollama", "draft-m"));
     let harness = start(&extra).await;
     local.set(|behavior| {
         behavior.model_error_sequences.insert(
@@ -916,7 +962,7 @@ tasks = ["codegen"]
 #[tokio::test]
 async fn a_named_ollama_profile_uses_local_tier_hosts_when_retried() {
     let local = spawn_ollama(&["draft-m"], &["draft-m"]).await;
-    let extra = format!(
+    let mut extra = format!(
         r#"
 [router]
 log_decisions = ""
@@ -950,6 +996,7 @@ tasks = ["codegen"]
 "#,
         local.url
     );
+    extra.push_str(&level_profiles("private-ollama", "draft"));
     let harness = start(&extra).await;
     local.set(|behavior| {
         behavior.model_error_sequences.insert(

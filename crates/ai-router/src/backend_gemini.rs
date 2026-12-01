@@ -18,7 +18,7 @@ use super::{
 };
 use crate::artifacts::{Artifacts, Finished};
 use crate::config::Dialect;
-use crate::ir::{Conversation, Message, Role, ToolCall, new_tool_call_id};
+use crate::ir::{Conversation, Message, Role, ToolCall, new_tool_call_id, tool_arguments_object};
 use crate::openai::{Event, FinishReason, Params};
 use crate::render::{self, GEMINI_UNSIGNED_CALL};
 use futures_util::StreamExt;
@@ -265,12 +265,7 @@ fn model_parts(m: &Message) -> Vec<Value> {
         parts.push(json!({"text": m.text}));
     }
     for (i, c) in m.tool_calls.iter().enumerate() {
-        // Model-written arguments may be malformed; Gemini requires an object, so an
-        // unparsable or non-object value is replayed as `{}`.
-        let args: Value = serde_json::from_str(&c.arguments)
-            .ok()
-            .filter(Value::is_object)
-            .unwrap_or_else(|| json!({}));
+        let args = tool_arguments_object(&c.arguments);
         let mut part = json!({"functionCall": {"name": c.name, "args": args}});
         // Gemini 3 rejects unsigned calls in the history; as in its own answers, only
         // the first call of a turn carries the signature

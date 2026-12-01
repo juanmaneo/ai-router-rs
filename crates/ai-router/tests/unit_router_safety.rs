@@ -2,13 +2,16 @@
 // Test setup failures should explain the failed precondition rather than continue.
 #![allow(clippy::expect_used)]
 
+#[path = "unit_support.rs"]
+mod common;
+
 use ai_router::config::{BackendKind, Config};
 use ai_router::ir::Conversation;
 use ai_router::router::{App, AppError, CallOpts, Step};
 use router_shared::Tier;
 
 fn config() -> Config {
-    Config::from_toml_str(
+    Config::from_toml_str(&format!(
         r#"
 [router]
 log_decisions = ""
@@ -18,8 +21,9 @@ name = "cloud"
 backend = "openai"
 base_url = "https://api.openai.com/v1"
 models = ["test-model"]
-"#,
-    )
+{}"#,
+        common::DISABLED_LEVEL_PROFILES
+    ))
     .expect("a cloud tier with an explicit endpoint should be valid")
 }
 

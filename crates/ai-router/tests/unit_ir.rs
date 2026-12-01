@@ -29,7 +29,7 @@ fn last_user_text_and_tool_loop() {
 }
 
 #[test]
-fn repeated_tool_call_loop_ignores_ids_and_json_spacing() {
+fn trailing_repeats_reset_at_a_new_user_turn() {
     let mut c = Conversation::default();
     c.messages.push(Message::text(Role::User, "inspect this"));
     let mut first = Message::text(Role::Assistant, "");
@@ -42,15 +42,15 @@ fn repeated_tool_call_loop_ignores_ids_and_json_spacing() {
     second.tool_calls.push(repeated);
     c.messages.push(second);
     c.messages.push(Message::text(Role::Tool, "result two"));
-    assert!(c.has_repeated_tool_call_loop());
+    assert_eq!(c.trailing_tool_repeats(), 2);
 
     c.messages.push(Message::text(Role::User, "new request"));
     c.messages.push(Message::text(Role::Tool, "not a loop"));
-    assert!(!c.has_repeated_tool_call_loop());
+    assert_eq!(c.trailing_tool_repeats(), 0);
 }
 
 #[test]
-fn repeated_tool_call_loop_skips_non_assistant_and_resets_on_plain_replies() {
+fn trailing_repeats_skip_non_assistant_messages_and_stop_at_plain_replies() {
     let mut c = Conversation::default();
     c.messages.push(Message::text(Role::User, "inspect this"));
     let mut first = Message::text(Role::Assistant, "");
@@ -63,23 +63,11 @@ fn repeated_tool_call_loop_skips_non_assistant_and_resets_on_plain_replies() {
     second.tool_calls.push(call("rt_2"));
     c.messages.push(second);
     c.messages.push(Message::text(Role::Tool, "result two"));
-    assert!(!c.has_repeated_tool_call_loop());
+    assert_eq!(c.trailing_tool_repeats(), 1);
 }
 
 #[test]
-fn repeated_tool_call_loop_without_user_turn_is_false() {
-    let mut c = Conversation::default();
-    for id in ["rt_1", "rt_2"] {
-        let mut batch = Message::text(Role::Assistant, "");
-        batch.tool_calls.push(call(id));
-        c.messages.push(batch);
-        c.messages.push(Message::text(Role::Tool, "result"));
-    }
-    assert!(!c.has_repeated_tool_call_loop());
-}
-
-#[test]
-fn repeated_tool_call_loop_compares_malformed_arguments_verbatim() {
+fn trailing_repeats_compare_malformed_arguments_verbatim() {
     let mut c = Conversation::default();
     c.messages.push(Message::text(Role::User, "inspect this"));
     for id in ["rt_1", "rt_2"] {
@@ -90,11 +78,11 @@ fn repeated_tool_call_loop_compares_malformed_arguments_verbatim() {
         c.messages.push(batch);
         c.messages.push(Message::text(Role::Tool, "result"));
     }
-    assert!(c.has_repeated_tool_call_loop());
+    assert_eq!(c.trailing_tool_repeats(), 2);
 }
 
 #[test]
-fn repeated_tool_call_loop_requires_identical_consecutive_batches_and_tool_result() {
+fn trailing_repeats_require_identical_consecutive_batches() {
     let mut c = Conversation::default();
     c.messages.push(Message::text(Role::User, "inspect this"));
     let mut first = Message::text(Role::Assistant, "");
@@ -107,9 +95,9 @@ fn repeated_tool_call_loop_requires_identical_consecutive_batches_and_tool_resul
     second.tool_calls.push(different);
     c.messages.push(second);
     c.messages.push(Message::text(Role::Tool, "result two"));
-    assert!(!c.has_repeated_tool_call_loop());
+    assert_eq!(c.trailing_tool_repeats(), 1);
     c.messages.push(Message::text(Role::Assistant, "done"));
-    assert!(!c.has_repeated_tool_call_loop());
+    assert_eq!(c.trailing_tool_repeats(), 0);
 }
 
 #[test]
@@ -288,4 +276,27 @@ fn trailing_repeats_stops_at_a_text_only_assistant_reply() {
         .push(Message::text(Role::Assistant, "still working"));
     push_batch(&mut c, "rt_2", "{}");
     assert_eq!(c.trailing_tool_repeats(), 1);
+}
+
+#[test]
+fn empty_tool_arguments_replay_as_an_empty_object() {
+    assert_eq!(tool_arguments_object("  "), serde_json::json!({}));
+}
+
+#[test]
+fn object_tool_arguments_replay_unchanged() {
+    assert_eq!(
+        tool_arguments_object(r#"{"path": "a"}"#),
+        serde_json::json!({"path": "a"})
+    );
+}
+
+#[test]
+fn non_object_tool_arguments_replay_as_an_empty_object() {
+    assert_eq!(tool_arguments_object("[1, 2]"), serde_json::json!({}));
+}
+
+#[test]
+fn malformed_tool_arguments_replay_as_an_empty_object() {
+    assert_eq!(tool_arguments_object("{\"path\": "), serde_json::json!({}));
 }

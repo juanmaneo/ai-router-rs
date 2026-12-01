@@ -1,6 +1,7 @@
 #![allow(clippy::expect_used)]
 //! Public configuration parsing, validation, defaults, and file behavior.
 use ai_router::config::*;
+use ai_router::effort::EffortLevel;
 use router_shared::Tier;
 use std::path::PathBuf;
 use std::process::Command;
@@ -14,16 +15,48 @@ fn err(text: &str) -> String {
     }
 }
 
+fn profile_named<'a>(config: &'a Config, name: &str) -> &'a ProfileConfig {
+    config
+        .profiles
+        .iter()
+        .find(|p| p.name == name)
+        .expect("test setup failed")
+}
+
 const MIN: &str = r#"
 [[tiers]]
 name = "local"
 backend = "ollama"
 hosts = ["http://127.0.0.1:11434"]
 models = ["m"]
+
+[[profiles]]
+name = "standard"
+
+  [[profiles.stages]]
+  name = "standard-luna"
+  provider = "openai"
+  model = "gpt-6-luna"
+
+[[profiles]]
+name = "extra"
+
+  [[profiles.stages]]
+  name = "extra-luna"
+  provider = "openai"
+  model = "gpt-6-luna"
+
+[[profiles]]
+name = "max"
+
+  [[profiles.stages]]
+  name = "max-luna"
+  provider = "openai"
+  model = "gpt-6-luna"
 "#;
 
 #[test]
-fn example_enables_configured_providers_and_cycle_alias_order() {
+fn example_enables_configured_providers_and_model_aliases() {
     let config = Config::from_toml_str(EXAMPLE).expect("config.example.toml must stay valid");
     for provider in ["ollama", "openrouter", "openai", "anthropic", "gemini"] {
         assert!(
@@ -49,22 +82,7 @@ fn example_enables_configured_providers_and_cycle_alias_order() {
             "granite4.2:latest"
         ]
     );
-    assert_eq!(
-        config.global.cycling_models_order,
-        [
-            "ollama.lfm",
-            "openrouter.free",
-            "gemini.hydrogen",
-            "openai.luna",
-            "anthropic.haiku",
-            "openrouter.glm-flash",
-            "openrouter.luna",
-            "openrouter.haiku",
-            "openrouter.hydrogen",
-            "openrouter.le-chonk",
-            "openrouter.auto"
-        ]
-    );
+
     assert_eq!(
         config.router.timeout_estimator.model,
         TimeoutEstimatorModel::Haiku55
@@ -72,8 +90,7 @@ fn example_enables_configured_providers_and_cycle_alias_order() {
     let with_local_tier = format!("{EXAMPLE}\n[[tiers]]\nname = \"local\"\nbackend = \"ollama\"\n");
     Config::from_toml_str(&with_local_tier)
         .expect("the local tier inherits its hosts from provider.definition");
-    let typo_key = EXAMPLE.replace("cycling_models_order", "cyling_models_order");
-    Config::from_toml_str(&typo_key).expect("the earlier misspelled key remains accepted");
+
     assert_eq!(
         config
             .provider("openrouter")
@@ -92,46 +109,12 @@ fn example_enables_configured_providers_and_cycle_alias_order() {
     );
     assert_eq!(
         config
-            .resolve_cycle_selector("openrouter.le-chonk")
-            .map(|(_, model)| model.into_owned()),
-        Some("mistralai/mistral-large-4-0".to_owned())
+            .provider("openrouter")
+            .expect("test setup failed")
+            .resolve_model("le-chonk")
+            .as_deref(),
+        Some("mistralai/mistral-large-4-0")
     );
-}
-
-#[test]
-fn cycle_order_accepts_provider_scoped_models_and_aliases() {
-    let mut config = Config::from_toml_str(EXAMPLE).expect("example parses");
-    config
-        .provider
-        .definition
-        .iter_mut()
-        .find(|provider| provider.name == "openai")
-        .expect("test setup failed")
-        .enabled = true;
-    config
-        .provider
-        .definition
-        .iter_mut()
-        .find(|provider| provider.name == "anthropic")
-        .expect("test setup failed")
-        .enabled = true;
-    config.global.cycling_models_order = ["openai.gpt-6-luna", "anthropic.haiku"]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    config
-        .validate()
-        .expect("provider-scoped cycle order is valid");
-    let (openai, openai_model) = config
-        .resolve_cycle_selector("openai.gpt-6-luna")
-        .expect("OpenAI model selector");
-    assert_eq!(openai.name, "openai");
-    assert_eq!(openai_model, "gpt-6-luna");
-    let (anthropic, anthropic_model) = config
-        .resolve_cycle_selector("anthropic.haiku")
-        .expect("Anthropic alias selector");
-    assert_eq!(anthropic.name, "anthropic");
-    assert_eq!(anthropic_model, "claude-haiku-5-5");
 }
 
 #[test]
@@ -158,7 +141,7 @@ fn example_config_parses_and_matches_the_decisions() {
             .iter()
             .map(|model| model.id.as_str())
             .collect::<Vec<_>>(),
-        ["gpt-6-luna"]
+        ["gpt-6-luna", "gpt-6-sol", "gpt-6-astra"]
     );
     assert!(c.model_allowed("anthropic", "claude-haiku-5-5"));
     assert!(c.model_allowed("anthropic", "claude-opus-5-5"));
@@ -200,9 +183,11 @@ fn example_config_parses_and_matches_the_decisions() {
     );
     assert_eq!(code.tasks, [Task::Codegen]);
     assert_eq!(code.languages, Vec::<String>::new());
-    assert!(
-        c.profiles.len() == 1,
-        "the example should define only the code profile"
+    let names: Vec<_> = c.profiles.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["standard", "extra", "max", "code"],
+        "the example should define the three auto effort levels and the code pipeline"
     );
     assert_eq!(code.stages[0].provider.as_deref(), Some("ollama"));
     assert_eq!(code.stages[1].provider.as_deref(), Some("gemini"));
@@ -375,7 +360,9 @@ fn minimal_config_gets_defaults() {
     assert_eq!(c.router.ollama_catalog_refresh_seconds, 86_400);
     assert_eq!(c.router.ollama_startup_keep_alive, "30m");
     assert_eq!(c.server.reasoning_field, ReasoningField::Citation);
-    assert!(c.profiles.is_empty() && c.completion.is_none());
+    let names: Vec<_> = c.profiles.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(names, ["standard", "extra", "max"]);
+    assert!(c.completion.is_none());
 }
 
 #[test]
@@ -460,7 +447,7 @@ fn inline_single_stage_profiles_are_normalized_and_cannot_mix_with_stages() {
         "{MIN}\n[[profiles]]\nname = \"one\"\ntier = \"local\"\nmodel = \"m\"\nprompt = \"passthrough\"\n"
     );
     let config = Config::from_toml_str(&text).expect("test setup failed");
-    let stage = &config.profiles[0].stages[0];
+    let stage = &profile_named(&config, "one").stages[0];
     assert_eq!(stage.name, "one");
     assert_eq!(stage.model, "m");
     assert_eq!(stage.prompt, "passthrough");
@@ -489,7 +476,7 @@ fn stage_count_is_free() {
             ));
         }
         let c = Config::from_toml_str(&t).unwrap_or_else(|e| panic!("{n} stages: {e}"));
-        assert_eq!(c.profiles[0].stages.len(), n);
+        assert_eq!(profile_named(&c, "p").stages.len(), n);
     }
 }
 
@@ -513,8 +500,11 @@ fn base_urls_carry_no_credentials() {
     ] {
         assert!(err(&cloud(url)).contains("base_url"), "{url}");
     }
-    Config::from_toml_str(&cloud("https://api.example/v1?api-version=2024-06-01"))
-        .expect("non-credential query parameters stay allowed");
+    Config::from_toml_str(&format!(
+        "{MIN}{}",
+        cloud("https://api.example/v1?api-version=2024-06-01")
+    ))
+    .expect("non-credential query parameters stay allowed");
 }
 
 #[test]
@@ -529,12 +519,7 @@ fn rejects_duplicate_and_incomplete_tiers() {
         err("[[tiers]]\nname=\"cloud\"\nbackend=\"openai_compat\"\nmodels=[\"m\"]")
             .contains("base_url")
     );
-    assert!(
-        Config::from_toml_str(
-            "[[tiers]]\nname=\"local\"\nbackend=\"ollama\"\nhosts=[\"http://h\"]"
-        )
-        .is_ok()
-    );
+    assert!(Config::from_toml_str(MIN).is_ok());
 }
 
 #[test]
@@ -551,7 +536,7 @@ fn profile(extra: &str) -> String {
 
 fn example_with_stage(stage: &str) -> String {
     format!(
-        "{EXAMPLE}\n[[profiles]]\nname = \"extra\"\nlanguages = [\"rust\"]\n[[profiles.stages]]\nname = \"s\"\n{stage}\n"
+        "{EXAMPLE}\n[[profiles]]\nname = \"custom\"\nlanguages = [\"rust\"]\n[[profiles.stages]]\nname = \"s\"\n{stage}\n"
     )
 }
 
@@ -792,11 +777,9 @@ fn a_profile_stage_can_select_a_provider_without_a_tier() {
         "[[profiles.stages]]\nname=\"a\"\nprovider=\"openai\"\nmodel=\"gpt-6-luna\"\n",
     ))
     .expect("test setup failed");
-    assert_eq!(
-        config.profiles[0].stages[0].provider.as_deref(),
-        Some("openai")
-    );
-    assert_eq!(config.profiles[0].stages[0].tier, None);
+    let stage = &profile_named(&config, "p").stages[0];
+    assert_eq!(stage.provider.as_deref(), Some("openai"));
+    assert_eq!(stage.tier, None);
 }
 
 #[test]
@@ -872,7 +855,7 @@ input = "request+previous"
     ))
     .expect("every provider definition should be selectable from a profile stage");
     assert_eq!(
-        config.profiles[0]
+        profile_named(&config, "providers")
             .stages
             .iter()
             .map(|stage| stage.provider.as_deref())
@@ -1158,20 +1141,18 @@ fn profile_stage_inline_settings_cannot_mix_with_explicit_stages() {
 
 #[test]
 fn an_ollama_backend_under_another_name_is_not_routable() {
-    let config = Config::from_toml_str(EXAMPLE).expect("test setup failed");
-    let renamed_toml = EXAMPLE
-        .replace("name = \"ollama\"", "name = \"local-ollama\"")
-        .replace("provider = \"ollama\"", "provider = \"local-ollama\"")
-        .replace("    \"ollama.lfm\",\n", "")
-        .replace("    \"ollama.nemotron\",\n", "")
-        .replace("    \"ollama.gemma\",\n", "");
-    let renamed = Config::from_toml_str(&renamed_toml).expect("test setup failed");
-    assert!(config.resolve_cycle_selector("ollama.gemma").is_some());
+    let renamed_definition = EXAMPLE.replace("name = \"ollama\"", "name = \"local-ollama\"");
+    let error = err(&renamed_definition);
     assert!(
-        renamed
-            .resolve_cycle_selector("local-ollama.gemma")
-            .is_none()
+        error.contains("provider `ollama` is not defined under [[provider.definition]]"),
+        "{error}"
     );
+    let renamed =
+        renamed_definition.replace("provider = \"ollama\"", "provider = \"local-ollama\"");
+    let config = Config::from_toml_str(&renamed)
+        .expect("a renamed Ollama definition is valid when every stage uses its new name");
+    assert!(config.provider("ollama").is_none());
+    assert!(config.provider("local-ollama").is_some());
 }
 
 #[test]
@@ -1328,36 +1309,25 @@ fn provider_validation_rejects_invalid_definitions_and_aliases() {
 }
 
 #[test]
-fn provider_cycle_resolution_and_global_validation_cover_rejections() {
-    let mut config = Config::from_toml_str(EXAMPLE).expect("cycle example parses");
-    assert!(config.resolve_cycle_selector("openrouter.luna").is_some());
-    assert!(config.resolve_cycle_selector("missing.model").is_none());
+fn provider_and_global_validation_cover_rejections() {
+    let mut config = Config::from_toml_str(EXAMPLE).expect("example parses");
+    config.global.deny_models = ["claude-opus-5-5".into()].into();
+    let message = config
+        .validate()
+        .expect_err("a denied model used by a level profile must fail validation")
+        .to_string();
+    assert!(
+        message.contains("extra-opus") && message.contains("claude-opus-5-5"),
+        "{message}"
+    );
 
-    let openrouter = config
-        .provider
-        .definition
-        .iter_mut()
-        .find(|provider| provider.name == "openrouter")
-        .expect("cycle example defines OpenRouter");
-    openrouter.enabled = false;
-    assert!(config.resolve_cycle_selector("openrouter.luna").is_none());
-    config
-        .provider
-        .definition
-        .iter_mut()
-        .find(|provider| provider.name == "openrouter")
-        .expect("cycle example defines OpenRouter")
-        .enabled = true;
-    config.global.cycling_models_order = ["unknown.model".into()].into();
-    assert!(config.validate().is_err());
-
-    let mut ollama_without_hosts = Config::from_toml_str(EXAMPLE).expect("cycle example parses");
+    let mut ollama_without_hosts = Config::from_toml_str(EXAMPLE).expect("example parses");
     let ollama = ollama_without_hosts
         .provider
         .definition
         .iter_mut()
         .find(|provider| provider.name == "ollama")
-        .expect("cycle example defines Ollama");
+        .expect("example defines Ollama");
     ollama.hosts.clear();
     assert!(ollama_without_hosts.validate().is_err());
 }
@@ -1377,35 +1347,34 @@ fn timeout_estimator_provider_requirements_are_checked() {
     config.router.timeout_estimator.model = TimeoutEstimatorModel::Haiku55;
     assert!(config.validate().is_err());
 
-    let mut no_legacy_local = Config::from_toml_str(EXAMPLE).expect("cycle example parses");
+    let mut no_legacy_local = Config::from_toml_str(EXAMPLE).expect("example parses");
     no_legacy_local.router.timeout_estimator.model = TimeoutEstimatorModel::Nemotron35Lightning;
     assert!(no_legacy_local.validate().is_err());
 
-    let mut openrouter = Config::from_toml_str(EXAMPLE).expect("cycle example parses");
+    let mut openrouter = Config::from_toml_str(EXAMPLE).expect("example parses");
     openrouter.router.timeout_estimator.model = TimeoutEstimatorModel::OpenRouterHaiku;
     let openrouter_definition = openrouter
         .provider
         .definition
         .iter_mut()
         .find(|provider| provider.name == "openrouter")
-        .expect("cycle example defines OpenRouter");
+        .expect("example defines OpenRouter");
     openrouter_definition.models.clear();
     openrouter.global.deny_models = ["anthropic/claude-haiku-5.5".into()].into();
     assert!(openrouter.validate().is_err());
 
-    let mut luna = Config::from_toml_str(EXAMPLE).expect("cycle example parses");
+    let mut luna = Config::from_toml_str(EXAMPLE).expect("example parses");
     luna.router.timeout_estimator.model = TimeoutEstimatorModel::OpenRouterLuna;
     let luna_definition = luna
         .provider
         .definition
         .iter_mut()
         .find(|definition| definition.name == "openrouter")
-        .expect("cycle example defines OpenRouter");
+        .expect("example defines OpenRouter");
     luna_definition.models.clear();
     assert!(luna.validate().is_err());
 
-    let mut denied_haiku = Config::from_toml_str(EXAMPLE).expect("cycle example parses");
-    denied_haiku.global.cycling_models_order.clear();
+    let mut denied_haiku = Config::from_toml_str(EXAMPLE).expect("example parses");
     denied_haiku.router.timeout_estimator.model = TimeoutEstimatorModel::OpenRouterHaiku;
     denied_haiku
         .global
@@ -1413,8 +1382,7 @@ fn timeout_estimator_provider_requirements_are_checked() {
         .push("anthropic/claude-haiku-5.5".into());
     assert!(denied_haiku.validate().is_err());
 
-    let mut denied_luna = Config::from_toml_str(EXAMPLE).expect("cycle example parses");
-    denied_luna.global.cycling_models_order.clear();
+    let mut denied_luna = Config::from_toml_str(EXAMPLE).expect("example parses");
     denied_luna.router.timeout_estimator.model = TimeoutEstimatorModel::OpenRouterLuna;
     denied_luna
         .global
@@ -1422,13 +1390,13 @@ fn timeout_estimator_provider_requirements_are_checked() {
         .push("openai/gpt-6-luna".into());
     assert!(denied_luna.validate().is_err());
 
-    let mut disabled_provider = Config::from_toml_str(EXAMPLE).expect("cycle example parses");
+    let mut disabled_provider = Config::from_toml_str(EXAMPLE).expect("example parses");
     disabled_provider
         .provider
         .definition
         .iter_mut()
         .find(|definition| definition.name == "openrouter")
-        .expect("cycle example defines OpenRouter")
+        .expect("example defines OpenRouter")
         .enabled = false;
     disabled_provider.router.timeout_estimator.model = TimeoutEstimatorModel::OpenRouterLuna;
     assert!(
@@ -1443,4 +1411,143 @@ fn a_profile_stage_must_select_a_provider_or_legacy_tier() {
         "{MIN}\n[[profiles]]\nname=\"p\"\nlanguages=[\"rust\"]\n[[profiles.stages]]\nname=\"s\"\nmodel=\"m\"\n"
     );
     assert!(err(&invalid).contains("define a provider (or a legacy tier)"));
+}
+
+#[test]
+fn each_auto_effort_level_needs_its_profile() {
+    for level in EffortLevel::ALL {
+        let name = level.profile_name();
+        let text = MIN.replace(&format!("name = \"{name}\""), "name = \"renamed\"");
+        let message = err(&text);
+        assert!(
+            message.contains(&format!("auto effort needs a profile named `{name}`")),
+            "without the `{name}` profile validation must fail: {message}"
+        );
+    }
+}
+
+#[test]
+fn auto_effort_levels_declare_no_languages_or_tasks() {
+    for level in EffortLevel::ALL {
+        let name = level.profile_name();
+        for declaration in ["languages = [\"rust\"]", "tasks = [\"codegen\"]"] {
+            let text = MIN.replace(
+                &format!("name = \"{name}\"\n"),
+                &format!("name = \"{name}\"\n{declaration}\n"),
+            );
+            let message = err(&text);
+            assert!(
+                message.contains(&format!(
+                    "profile `{name}` is an auto effort level and must not declare languages or tasks"
+                )),
+                "`{declaration}` on `{name}` must fail validation: {message}"
+            );
+        }
+    }
+}
+
+#[test]
+fn auto_effort_level_stages_must_name_a_provider() {
+    let text = MIN.replacen("provider = \"openai\"", "tier = \"local\"", 1);
+    let message = err(&text);
+    assert!(
+        message.contains(
+            "profile `standard` is an auto effort level and every stage must name a provider"
+        ),
+        "a level stage without a provider must fail validation: {message}"
+    );
+}
+
+#[test]
+fn a_profile_cannot_take_an_auto_effort_level_name() {
+    for header in [
+        "[[profiles]]\nname = \"max\"\n",
+        "[[profiles]]\nname = \"max\"\nlanguages = [\"rust\"]\n",
+    ] {
+        let text = format!(
+            "{MIN}\n{header}\n  [[profiles.stages]]\n  name = \"dup\"\n  tier = \"local\"\n  model = \"m\"\n"
+        );
+        let message = err(&text);
+        assert!(
+            message.contains("profile `max` is defined twice"),
+            "{header}: a user profile must not reuse a level name: {message}"
+        );
+    }
+}
+
+#[test]
+fn a_config_with_all_three_auto_effort_levels_loads() {
+    let config = Config::from_toml_str(MIN)
+        .expect("one provider stage per auto effort level should be a valid config");
+    for level in EffortLevel::ALL {
+        let profile = profile_named(&config, level.profile_name());
+        assert!(
+            profile.languages.is_empty(),
+            "`{}` must not claim languages",
+            profile.name
+        );
+        assert!(
+            profile.tasks.is_empty(),
+            "`{}` must not claim tasks",
+            profile.name
+        );
+        let providers: Vec<_> = profile
+            .stages
+            .iter()
+            .map(|stage| stage.provider.as_deref())
+            .collect();
+        assert_eq!(
+            providers,
+            [Some("openai")],
+            "`{}` stages should name their provider",
+            profile.name
+        );
+    }
+}
+
+#[test]
+fn cycling_models_order_is_rejected_as_an_unknown_global_key() {
+    let text = format!("{MIN}\n[global]\ncycling_models_order = [\"openai.luna\"]\n");
+    let error = Config::from_toml_str(&text)
+        .expect_err("cycling_models_order was removed and must not deserialize");
+    assert!(matches!(error, ConfigError::Parse(_)), "{error}");
+    assert!(
+        error.to_string().contains("cycling_models_order"),
+        "{error}"
+    );
+}
+
+#[test]
+fn model_definitions_are_inline_tables_with_id_alias_and_support_image() {
+    let text = format!(
+        "{MIN}\n[[provider.definition]]\nname = \"openai\"\nbackend = \"openai\"\nmodels = [{{ id = \"gpt-6-luna\", alias = \"luna\", support_image = true }}, {{ id = \"gpt-6-sol\" }}]\n"
+    );
+    let config = Config::from_toml_str(&text).expect("inline model tables should parse");
+    let models: &[ModelDefinition] = config.provider_models("openai");
+    assert_eq!(models.len(), 2, "both model tables should be kept");
+    assert_eq!(models[0].id, "gpt-6-luna");
+    assert_eq!(models[0].alias.as_deref(), Some("luna"));
+    assert!(models[0].support_image, "explicit true should be kept");
+    assert_eq!(models[1].id, "gpt-6-sol");
+    assert_eq!(models[1].alias, None, "an alias is optional");
+    assert!(!models[1].support_image, "image support defaults to false");
+}
+
+#[test]
+fn model_entries_must_be_inline_tables_with_known_keys() {
+    for (models, expected) in [
+        ("[\"gpt-6-luna\"]", "invalid type"),
+        (
+            "[{ id = \"gpt-6-luna\", support_images = true }]",
+            "unknown field `support_images`",
+        ),
+    ] {
+        let text = format!(
+            "{MIN}\n[[provider.definition]]\nname = \"openai\"\nbackend = \"openai\"\nmodels = {models}\n"
+        );
+        let error = Config::from_toml_str(&text)
+            .expect_err("a model string or an unknown model key must not deserialize");
+        assert!(matches!(error, ConfigError::Parse(_)), "{models}: {error}");
+        assert!(error.to_string().contains(expected), "{models}: {error}");
+    }
 }

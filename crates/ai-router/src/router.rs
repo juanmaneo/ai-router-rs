@@ -18,6 +18,7 @@ use crate::config::{
     QuotaFallback, TierConfig,
 };
 use crate::decisions::DecisionLog;
+use crate::effort::EffortLevel;
 use crate::health::{Health, month_index, now_unix};
 use crate::ir::{Conversation, ToolCall, ToolDef, new_tool_call_id};
 use crate::ollama_catalog::OllamaCatalog;
@@ -145,13 +146,13 @@ fn endpoint_scheme(url: &str) -> &'static str {
     }
 }
 
+/// Config validation admits only `http://` or `https://` hosts and endpoints, so an explicit
+/// scheme is always one of those two and only a bare host takes `default_scheme`.
 fn with_http_scheme(url: &str, default_scheme: &str) -> String {
-    if let Some((scheme, rest)) = url.split_once("://")
-        && (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
-    {
-        return format!("{}://{rest}", scheme.to_ascii_lowercase());
+    match url.split_once("://") {
+        Some((scheme, rest)) => format!("{}://{rest}", scheme.to_ascii_lowercase()),
+        None => format!("{default_scheme}://{}", strip_scheme(url)),
     }
-    format!("{default_scheme}://{}", strip_scheme(url))
 }
 
 /// The chain for one request and why it was chosen.
@@ -164,13 +165,25 @@ pub struct Decision {
     /// Minimum tier from the scorer; `None` for explicit model ids and
     /// `auto:cloud`.
     pub min_tier: Option<Tier>,
+    /// Auto effort level the chain runs at; `None` for explicit model ids.
+    pub effort: Option<EffortLevel>,
+}
+
+impl Decision {
+    /// The call options for this chain: the base options, with the level's thinking effort.
+    #[must_use]
+    pub fn call_opts(&self, base: &CallOpts) -> CallOpts {
+        let mut opts = base.clone();
+        if let Some(level) = self.effort {
+            opts.effort = Some(level.thinking().to_owned());
+        }
+        opts
+    }
 }
 
 /// One entry of a routing chain, resolved lazily during the walk.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
-    /// The backend that served the previous turn of this thread.
-    Pinned(Target),
     /// A tier; `models` overrides the tier's configured model list.
     Tier {
         /// Tier to resolve.
@@ -178,16 +191,7 @@ pub enum Step {
         /// Candidate models overriding the configured list when present.
         models: Option<Vec<String>>,
     },
-    /// OpenAI-compatible fallback from legacy cloud-tier configuration.
-    QuotaOpenaiFallback {
-        /// Candidate model identifier.
-        model: String,
-    },
-    /// One model of the OpenRouter provider definition.
-    OpenRouter {
-        /// Candidate model identifier.
-        model: String,
-    },
+
     /// A model from another configured OpenAI-compatible provider definition.
     Provider {
         /// Configured provider name.
@@ -195,11 +199,12 @@ pub enum Step {
         /// Candidate model identifier.
         model: String,
     },
-    /// Secondary provider from legacy cloud-fallback configuration, unless the chain
-    /// has no cloud step (explicit `gemini/...`).
+    /// Legacy `[cloud.quota_fallback]` provider, used by explicit `gemini/...` requests only.
     QuotaFallback {
         /// Candidate model identifier.
         model: String,
+        /// Provider label the fallback answers under, as a sticky target records it.
+        provider: String,
     },
     /// A built-in provider model, independent of legacy cloud-tier configuration.
     ProfileProvider {
@@ -210,21 +215,10 @@ pub enum Step {
     },
 }
 
-/// Network scope permitted while constructing an automatic routing chain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Restrict {
-    /// Allow candidates from any configured network scope.
-    None,
-    /// Limit candidates to local-network providers.
-    LanOnly,
-    /// Prefer cloud candidates before lower tiers.
-    CloudFirst,
-}
-
-/// Builds an auto chain by taking a priority-weighted random permutation of each
-/// eligible tier group. Lower tiers remain degradation candidates.
+/// Builds the LAN-only chain for `auto:local`: a priority-weighted random
+/// permutation of the LAN tiers at or above the scorer's minimum tier.
 #[must_use]
-pub fn auto_chain(cfg: &Config, min: Tier, restrict: Restrict) -> Vec<Step> {
+pub fn auto_chain(cfg: &Config, min: Tier) -> Vec<Step> {
     let configured = |t: Tier| {
         cfg.tier(t)
             .is_some_and(|tc| cfg.provider_enabled(tc.backend.as_str()))
@@ -274,132 +268,27 @@ pub fn auto_chain(cfg: &Config, min: Tier, restrict: Restrict) -> Vec<Step> {
     } else {
         min
     };
-    let mut steps = Vec::new();
-    match restrict {
-        Restrict::LanOnly => {
-            let lan_floor = floor.min(Tier::Remote);
-            let mut candidates = Vec::new();
-            for t in [Tier::Local, Tier::Remote]
-                .into_iter()
-                .filter(|t| *t >= lan_floor)
-            {
-                if configured(t) {
-                    candidates.push(tier(t));
-                }
-            }
-            if lan_floor == Tier::Remote && configured(Tier::Local) {
-                candidates.push(tier(Tier::Local));
-            }
-            steps.extend(weighted_shuffle_steps(individualize_tier_models(
-                candidates,
-            )));
-        }
-        Restrict::CloudFirst | Restrict::None => {
-            let cloud_floor = if restrict == Restrict::CloudFirst {
-                Tier::Cloud
-            } else {
-                floor
-            };
-            let mut preferred = Vec::new();
-            let mut quota_fallbacks = Vec::new();
-            let mut degraded = Vec::new();
-            for t in Tier::ALL.into_iter().filter(|t| *t >= cloud_floor) {
-                if t == Tier::Cloud {
-                    if let Some(openrouter) = cfg.openrouter() {
-                        preferred.extend(
-                            openrouter
-                                .model_ids()
-                                .filter(|m| cfg.model_allowed("openrouter", m))
-                                .map(|model| Candidate {
-                                    step: Step::OpenRouter {
-                                        model: model.to_owned(),
-                                    },
-                                    provider: "openrouter".to_owned(),
-                                    priority: cfg.openrouter_priority(),
-                                }),
-                        );
-                    }
-                    preferred.extend(
-                        cfg.provider
-                            .definition
-                            .iter()
-                            .filter(|d| {
-                                d.enabled
-                                    && d.backend != BackendKind::Ollama
-                                    && d.name != "openrouter"
-                                    && !d.models.is_empty()
-                            })
-                            .flat_map(|d| {
-                                d.model_ids().filter(|m| cfg.model_allowed(&d.name, m)).map(
-                                    |model| Candidate {
-                                        step: Step::Provider {
-                                            name: d.name.clone(),
-                                            model: model.to_owned(),
-                                        },
-                                        provider: d.name.clone(),
-                                        priority: d.priority,
-                                    },
-                                )
-                            }),
-                    );
-                }
-                if configured(t) {
-                    preferred.push(tier(t));
-                }
-                if t == Tier::Cloud {
-                    if cfg.provider_enabled("openai_compat")
-                        && let Some(fallback) =
-                            cfg.cloud.as_ref().and_then(|c| c.openai_fallback.as_ref())
-                    {
-                        quota_fallbacks.extend(
-                            fallback
-                                .models
-                                .iter()
-                                .filter(|m| cfg.model_allowed("openai_compat", m))
-                                .cloned()
-                                .map(|model| Candidate {
-                                    step: Step::QuotaOpenaiFallback { model },
-                                    provider: fallback.base_url.clone(),
-                                    priority: cfg.compat_host_priority(&fallback.base_url),
-                                }),
-                        );
-                    }
-                    if let Some(qf) = cfg.cloud.as_ref().and_then(|c| c.quota_fallback.as_ref())
-                        && cfg.provider_enabled(qf.backend.as_str())
-                    {
-                        let (provider, priority) = if qf.backend == BackendKind::OpenaiCompat {
-                            (qf.base_url.clone(), cfg.compat_host_priority(&qf.base_url))
-                        } else {
-                            (
-                                qf.backend.as_str().to_owned(),
-                                cfg.provider_priority(qf.backend.as_str()),
-                            )
-                        };
-                        quota_fallbacks.extend(
-                            qf.models
-                                .iter()
-                                .filter(|m| cfg.model_allowed(qf.backend.as_str(), m))
-                                .cloned()
-                                .map(|model| Candidate {
-                                    step: Step::QuotaFallback { model },
-                                    provider: provider.clone(),
-                                    priority,
-                                }),
-                        );
-                    }
-                }
-            }
-            for t in Tier::ALL.into_iter().rev().filter(|t| *t < cloud_floor) {
-                if configured(t) {
-                    degraded.push(tier(t));
-                }
-            }
-            preferred.extend(degraded);
-            steps.extend(weighted_shuffle_steps(individualize_tier_models(preferred)));
-            steps.extend(weighted_shuffle_steps(quota_fallbacks));
+    // `auto:local` never reaches cloud tiers, so the floor is capped at the LAN.
+    let lan_floor = floor.min(Tier::Remote);
+    let mut candidates = Vec::new();
+    for t in [Tier::Local, Tier::Remote]
+        .into_iter()
+        .filter(|t| *t >= lan_floor)
+    {
+        if configured(t) {
+            candidates.push(tier(t));
         }
     }
-    steps
+    if lan_floor == Tier::Remote && configured(Tier::Local) {
+        candidates.push(tier(Tier::Local));
+    }
+    weighted_shuffle_steps(individualize_tier_models(candidates))
+}
+
+/// One attempt of a walk: the request's sticky target, which runs first, or a chain step.
+enum Attempt {
+    Sticky(Target),
+    Step(Step),
 }
 
 /// An auto-chain step with the provider it is weighted under.
@@ -668,15 +557,15 @@ impl WalkPolicy {
     fn check_breaker(self) -> bool {
         self != Self::Cycle
     }
+}
 
-    fn provider_unavailable(self, outcome: &Try) -> bool {
-        match outcome {
-            Try::Skip { unavailable, .. } => *unavailable,
-            Try::Failed(BackendError::Unreachable(_)) => true,
-            // A slow model does not establish a provider-wide outage in cycle mode.
-            Try::Failed(BackendError::Timeout(_)) => self != Self::Cycle,
-            _ => false,
-        }
+/// Whether an outcome shows the whole endpoint is down, so its sibling models
+/// on the same endpoint are not worth trying in this walk.
+fn endpoint_down(outcome: &Try) -> bool {
+    match outcome {
+        Try::Started(_) | Try::Failed(BackendError::Unreachable(_)) => true,
+        Try::Skip { unavailable, .. } => *unavailable,
+        Try::Failed(_) => false,
     }
 }
 
@@ -787,15 +676,12 @@ pub enum ChainError {
         /// The requested model name.
         model: String,
     },
-    /// An entry of `cycling_models_order` does not name an enabled model.
-    #[error("cycle selector `{selector}` does not resolve to an enabled model")]
-    UnresolvedCycleSelector {
-        /// The configured selector.
-        selector: String,
+    /// The level profile holds no enabled model, so the level cannot be served.
+    #[error("auto effort level `{}` has no enabled model", level.profile_name())]
+    NoLevelModels {
+        /// The level that has no models.
+        level: EffortLevel,
     },
-    /// Cycle mode found no enabled model to rotate through.
-    #[error("cycle mode has no enabled configured models")]
-    NoCycleModels,
 }
 
 fn quota_fallback_endpoint(fallback: &QuotaFallback) -> Endpoint<'_> {
@@ -942,25 +828,9 @@ impl App {
         }
         let provider = self.cfg.provider("ollama");
         let provider_hosts = provider.map(|p| p.hosts.as_slice()).unwrap_or_default();
-        let cycle_models: Vec<String> = self
-            .cfg
-            .global
-            .cycling_models_order
-            .iter()
-            .filter_map(|selector| self.cfg.resolve_cycle_selector(selector))
-            .filter(|(definition, _)| {
-                definition.name == "ollama" && definition.backend == BackendKind::Ollama
-            })
-            .map(|(_, model)| model.into_owned())
-            .collect();
-        let has_cycle_models = !cycle_models.is_empty();
-        let startup_models: Arc<[String]> = if has_cycle_models {
-            cycle_models.into()
-        } else {
-            provider
-                .map_or_else(Vec::new, |p| p.model_ids().map(str::to_owned).collect())
-                .into()
-        };
+        let startup_models: Arc<[String]> = provider
+            .map_or_else(Vec::new, |p| p.model_ids().map(str::to_owned).collect())
+            .into();
         let mut hosts: Vec<(Cow<'_, str>, Arc<[String]>)> = provider_hosts
             .iter()
             .map(|host| (Cow::Borrowed(host.as_str()), Arc::clone(&startup_models)))
@@ -978,7 +848,7 @@ impl App {
                 tier.hosts.as_slice()
             };
             for host in tier_hosts {
-                let models = if has_cycle_models || tier.models.is_empty() {
+                let models = if tier.models.is_empty() {
                     Arc::clone(&startup_models)
                 } else {
                     Arc::from(tier.models.as_slice())
@@ -1139,41 +1009,58 @@ impl App {
         conv: &Conversation,
         opts: &CallOpts,
     ) -> Result<Started, RouteFailure> {
-        self.walk_with_policy(steps, conv, opts, WalkPolicy::Standard)
+        self.walk_sticky(None, steps, conv, opts).await
+    }
+
+    /// Walks a chain that first retries `sticky`, the backend that served the previous
+    /// turn of this thread, before the chain's own steps.
+    ///
+    /// # Errors
+    /// Returns a [`RouteFailure`] listing every attempt when no attempt starts a response.
+    pub async fn walk_sticky(
+        &self,
+        sticky: Option<&Target>,
+        steps: Vec<Step>,
+        conv: &Conversation,
+        opts: &CallOpts,
+    ) -> Result<Started, RouteFailure> {
+        self.walk_with_policy(sticky, steps, conv, opts, WalkPolicy::Standard)
             .await
     }
 
     /// Automatic routing also advances when a response is cut off by its output limit.
     pub(crate) async fn walk_auto(
         &self,
+        sticky: Option<&Target>,
         steps: Vec<Step>,
         conv: &Conversation,
         opts: &CallOpts,
     ) -> Result<Started, RouteFailure> {
-        self.walk_with_policy(steps, conv, opts, WalkPolicy::Auto)
+        self.walk_with_policy(sticky, steps, conv, opts, WalkPolicy::Auto)
             .await
     }
 
-    /// Cycle routing visits every model candidate once, marking remaining candidates from an
-    /// unavailable provider skipped while continuing around the rest of the cycle.
+    /// Cycle routing tries each model candidate once, in order, and records every failure.
+    /// The walk does not carry skips into the next request, which starts a fresh circle.
     pub(crate) async fn walk_cycle(
         &self,
         steps: Vec<Step>,
         conv: &Conversation,
         opts: &CallOpts,
     ) -> Result<Started, RouteFailure> {
-        self.walk_with_policy(steps, conv, opts, WalkPolicy::Cycle)
+        self.walk_with_policy(None, steps, conv, opts, WalkPolicy::Cycle)
             .await
     }
 
     pub(crate) async fn walk_auto_with_cycle(
         &self,
         mode: &str,
+        sticky: Option<&Target>,
         steps: Vec<Step>,
         conv: &Conversation,
         opts: &CallOpts,
     ) -> Result<Started, RouteFailure> {
-        match self.walk_auto(steps, conv, opts).await {
+        match self.walk_auto(sticky, steps, conv, opts).await {
             Ok(started) => Ok(started),
             Err(auto_failure) => {
                 let auto_summary = auto_failure.message();
@@ -1210,7 +1097,8 @@ impl App {
                 // A failed retry is not an error: the cycle response already in hand is
                 // kept, and the note below records that the retry did not succeed.
                 if let Ok(retry_decision) = self.chain_for(mode, conv)
-                    && let Ok(mut retry) = self.walk_auto(retry_decision.steps, conv, opts).await
+                    && let Ok(mut retry) =
+                        self.walk_auto(None, retry_decision.steps, conv, opts).await
                 {
                     retry.skipped.extend(cycle.skipped);
                     return Ok(retry);
@@ -1225,6 +1113,7 @@ impl App {
 
     async fn walk_with_policy(
         &self,
+        sticky: Option<&Target>,
         steps: Vec<Step>,
         conv: &Conversation,
         opts: &CallOpts,
@@ -1268,34 +1157,29 @@ impl App {
                 self.health.open_for(&key).map(|_| key)
             })
             .collect();
-        let pinned = matches!(steps.first(), Some(Step::Pinned(_)));
-        let textualized = (pinned && conv.in_tool_loop()).then(|| {
+        let textualized = (sticky.is_some() && conv.in_tool_loop()).then(|| {
             let mut c = conv.clone();
             c.textualize_pending_tool_loop();
             c
         });
+        let attempts_in_order = sticky
+            .map(|target| Attempt::Sticky(target.clone()))
+            .into_iter()
+            .chain(steps.into_iter().map(Attempt::Step));
 
-        let mut unavailable_providers: HashSet<String> = HashSet::new();
-        for (i, step) in steps.into_iter().enumerate() {
-            // Only cycle mode tracks provider availability; the key must be owned
-            // because `step` is consumed below. Auto walks never allocate it.
-            let provider_key =
-                (policy == WalkPolicy::Cycle).then(|| self.cycle_provider_key(&step).into_owned());
-            if let Some(key) = provider_key.as_deref()
-                && unavailable_providers.contains(key)
-            {
-                attempts.push(format!("provider {key}: skipped after it was unavailable"));
-                continue;
-            }
+        for (i, attempt) in attempts_in_order.enumerate() {
             // A forced switch inside a tool loop: the new model gets the pending
             // exchange as text.
             let use_conv = match (&textualized, i) {
                 (Some(t), 1..) => t,
                 _ => conv,
             };
-            let is_openrouter_step = matches!(step, Step::OpenRouter { .. });
-            let tries: Vec<(Target, Try)> = match step {
-                Step::Pinned(t) => {
+            let openrouter_step = matches!(
+                &attempt,
+                Attempt::Step(Step::Provider { name, .. }) if name == "openrouter"
+            );
+            let tries: Vec<(Target, Try)> = match attempt {
+                Attempt::Sticky(t) => {
                     let result = match self.endpoint_for_target(&t) {
                         Some(endpoint) => {
                             self.try_target_with_endpoint(&t, use_conv, opts, &endpoint, policy)
@@ -1305,7 +1189,7 @@ impl App {
                     };
                     vec![(t, result)]
                 }
-                Step::Tier { tier, models } => {
+                Attempt::Step(Step::Tier { tier, models }) => {
                     self.try_tier(
                         tier,
                         models.as_deref(),
@@ -1316,56 +1200,7 @@ impl App {
                     )
                     .await
                 }
-                Step::QuotaOpenaiFallback { model } => {
-                    if !fallback_allowed {
-                        attempts
-                            .push("OpenAI fallback: not used (no primary cloud failure)".into());
-                        continue;
-                    }
-                    let Some((target, endpoint)) = self.openai_fallback_target(model) else {
-                        continue;
-                    };
-                    let fallback_host = crate::config::url_host(&endpoint.base_url);
-                    let allowed = self.cfg.provider_enabled("openai_compat")
-                        && fallback_host.as_deref().is_none_or(|host| {
-                            self.cfg.compat_host_enabled(host)
-                                && self.cfg.compat_model_allowed(host, target.model())
-                        });
-                    let result = if allowed {
-                        self.try_target_with_endpoint(&target, use_conv, opts, &endpoint, policy)
-                            .await
-                    } else {
-                        Try::Skip {
-                            why: format!(
-                                "provider/model `{}` is disabled or not allowed",
-                                target.model()
-                            ),
-                            unavailable: true,
-                        }
-                    };
-                    vec![(target, result)]
-                }
-                Step::OpenRouter { model } => {
-                    let allowed = self.cfg.openrouter_enabled()
-                        && self.cfg.model_allowed("openrouter", &model);
-                    let Some((target, endpoint)) = self.openrouter_target(model) else {
-                        continue;
-                    };
-                    let result = if allowed {
-                        self.try_target_with_endpoint(&target, use_conv, opts, &endpoint, policy)
-                            .await
-                    } else {
-                        Try::Skip {
-                            why: format!(
-                                "OpenRouter model `{}` is disabled or not allowed",
-                                target.model()
-                            ),
-                            unavailable: true,
-                        }
-                    };
-                    vec![(target, result)]
-                }
-                Step::Provider { name, model } => {
+                Attempt::Step(Step::Provider { name, model }) => {
                     let Some(definition) = self.cfg.provider(&name) else {
                         continue;
                     };
@@ -1413,7 +1248,6 @@ impl App {
                                         },
                                         use_conv,
                                         opts,
-                                        policy,
                                     )
                                     .await;
                                 let started = host_outcomes
@@ -1447,7 +1281,7 @@ impl App {
                         vec![(target, result)]
                     }
                 }
-                Step::QuotaFallback { model } => {
+                Attempt::Step(Step::QuotaFallback { model, .. }) => {
                     if !fallback_allowed {
                         attempts
                             .push("provider fallback: not used (no primary cloud failure)".into());
@@ -1484,7 +1318,10 @@ impl App {
                     };
                     vec![(t, result)]
                 }
-                Step::ProfileProvider { provider, model } => {
+                Attempt::Step(Step::ProfileProvider {
+                    provider,
+                    model: requested,
+                }) => {
                     let Some((endpoint, label)) = self.profile_endpoint(provider) else {
                         continue;
                     };
@@ -1492,17 +1329,10 @@ impl App {
                         tier: Tier::Cloud,
                         quota_fallback: false,
                         provider: label,
-                        model,
+                        model: self.profile_model(provider, &requested),
                     };
                     let target_model = target.model();
-                    let endpoint_host = crate::config::url_host(&endpoint.base_url);
-                    let allowed = self.cfg.profile_provider_enabled(provider)
-                        && self.cfg.profile_model_allowed(provider, target_model)
-                        && (endpoint.kind != BackendKind::OpenaiCompat
-                            || endpoint_host.as_deref().is_none_or(|host| {
-                                self.cfg.compat_host_enabled(host)
-                                    && self.cfg.compat_model_allowed(host, target_model)
-                            }));
+                    let allowed = self.profile_step_allowed(provider, &endpoint, target_model);
                     let result = if allowed {
                         self.try_target_with_endpoint(&target, use_conv, opts, &endpoint, policy)
                             .await
@@ -1517,16 +1347,10 @@ impl App {
                     vec![(target, result)]
                 }
             };
-            // A failed host must not suppress models on another reachable host.
-            let mark_provider_unavailable = policy == WalkPolicy::Cycle
-                && !tries.is_empty()
-                && tries
-                    .iter()
-                    .all(|(_, outcome)| policy.provider_unavailable(outcome));
             for (target, outcome) in tries {
                 let label = format!("{} {}", target.backend_label(), target.model());
                 // OpenRouter failures do not unlock the legacy quota-fallback path.
-                let fallback_source = !is_openrouter_step && target.is_cloud_fallback_source();
+                let fallback_source = !openrouter_step && target.is_cloud_fallback_source();
                 match outcome {
                     Try::Started(response) => {
                         let mut started = Started {
@@ -1583,9 +1407,6 @@ impl App {
                         last_error = Some(e);
                     }
                 }
-            }
-            if mark_provider_unavailable && let Some(provider) = provider_key {
-                unavailable_providers.insert(provider);
             }
         }
         Err(RouteFailure {
@@ -1670,7 +1491,6 @@ impl App {
                             },
                             conv,
                             opts,
-                            policy,
                         )
                         .await;
                     let started = outcomes
@@ -1721,22 +1541,13 @@ impl App {
                 model: (*model).to_owned(),
             };
             let result = self.try_target(&target, conv, opts, policy).await;
-            let stop_provider =
-                matches!(&result, Try::Started(_)) || policy.provider_unavailable(&result);
+            let stop_provider = endpoint_down(&result);
             outcomes.push((target, result));
             if stop_provider {
                 break;
             }
         }
         outcomes
-    }
-
-    /// Only called when an enabled `openrouter` definition exists and its steps
-    /// are in the chain.
-    fn openrouter_target(&self, model: String) -> Option<(Target, Endpoint<'_>)> {
-        self.cfg
-            .openrouter_definition()
-            .map(|definition| self.provider_target(definition, model))
     }
 
     fn provider_target<'a>(
@@ -1772,36 +1583,6 @@ impl App {
         (target, endpoint)
     }
 
-    /// Only called when the configured OpenAI fallback has been added to the chain.
-    fn openai_fallback_target(&self, model: String) -> Option<(Target, Endpoint<'_>)> {
-        let fallback = self
-            .cfg
-            .cloud
-            .as_ref()
-            .and_then(|c| c.openai_fallback.as_ref())?;
-        let provider = strip_scheme(&fallback.base_url).to_owned();
-        let target = Target::Compat {
-            tier: Tier::Cloud,
-            quota_fallback: true,
-            provider,
-            model,
-        };
-        let endpoint = Endpoint {
-            kind: BackendKind::OpenaiCompat,
-            base_url: Cow::Borrowed(&fallback.base_url),
-            key_lit: fallback.api_key.as_deref(),
-            key_env: fallback.api_key_env.as_deref().map(Cow::Borrowed),
-            dialect: Dialect::for_openai_base_url(&fallback.base_url),
-            num_ctx: fallback.num_ctx,
-            image_models: ImageSupport::Listed(&fallback.image_models),
-            effort: fallback.effort.as_deref(),
-            thinking_level: None,
-            prompt_cache: PromptCache::Off,
-            max_tokens: fallback.max_tokens,
-        };
-        Some((target, endpoint))
-    }
-
     /// Only called when a fallback is configured and included in the chain.
     fn fallback_target(&self, model: String) -> Option<Target> {
         let qf = self
@@ -1822,7 +1603,6 @@ impl App {
         request: OllamaHostTry<'_>,
         conv: &Conversation,
         opts: &CallOpts,
-        policy: WalkPolicy,
     ) -> Vec<(Target, Try)> {
         let OllamaHostTry {
             tier,
@@ -1932,7 +1712,7 @@ impl App {
             let r = self
                 .call_target_impl(&t, conv, opts, false, None, provider)
                 .await;
-            let stop_host = matches!(&r, Try::Started(_)) || policy.provider_unavailable(&r);
+            let stop_host = endpoint_down(&r);
             outcomes.push((t, r));
             if stop_host {
                 break;
@@ -2565,11 +2345,10 @@ impl App {
         }
     }
 
-    pub(crate) fn step_matches_target(&self, step: &Step, target: &Target) -> bool {
+    /// Reports whether `target` is the model a chain `step` would call, so a tool-loop
+    /// follow-up can stay on the backend that served the previous turn.
+    pub fn step_matches_target(&self, step: &Step, target: &Target) -> bool {
         match step {
-            // Pinned steps are only created when a chain is advanced past an active target
-            // and are never compared against a target again.
-            Step::Pinned(_) => false,
             Step::Tier { tier, models } => {
                 self.tier_matches_target(*tier, target)
                     && models.as_ref().is_none_or(|listed| {
@@ -2585,16 +2364,7 @@ impl App {
                         })
                     })
             }
-            Step::OpenRouter { model } => {
-                self.cfg.openrouter_definition().is_some_and(|definition| {
-                    Self::compat_matches_target(
-                        target,
-                        Tier::Cloud,
-                        strip_scheme(definition.endpoint_url()),
-                        model,
-                    )
-                })
-            }
+
             Step::Provider { name, model } => self.cfg.provider(name).is_some_and(|definition| {
                 let resolved_model = definition.alias_target(model).unwrap_or(model.as_str());
                 if definition.backend == BackendKind::Ollama {
@@ -2620,35 +2390,17 @@ impl App {
                     )
                 }
             }),
-            Step::QuotaOpenaiFallback { model } => self
-                .cfg
-                .cloud
-                .as_ref()
-                .and_then(|cloud| cloud.openai_fallback.as_ref())
-                .is_some_and(|fallback| {
-                    Self::compat_matches_target(
-                        target,
-                        Tier::Cloud,
-                        strip_scheme(&fallback.base_url),
-                        model,
-                    )
-                }),
-            Step::QuotaFallback { model } => self
-                .cfg
-                .cloud
-                .as_ref()
-                .and_then(|cloud| cloud.quota_fallback.as_ref())
-                .is_some_and(|fallback| {
-                    Self::compat_matches_target(
-                        target,
-                        Tier::Cloud,
-                        &provider_label(fallback.backend, fallback.dialect, &fallback.base_url),
-                        model,
-                    )
-                }),
-            Step::ProfileProvider { provider, model } => {
+
+            Step::QuotaFallback { model, provider } => {
+                Self::compat_matches_target(target, Tier::Cloud, provider, model)
+            }
+            Step::ProfileProvider {
+                provider,
+                model: requested,
+            } => {
+                let model = self.profile_model(*provider, requested);
                 self.profile_endpoint(*provider).is_some_and(|(_, label)| {
-                    Self::compat_matches_target(target, Tier::Cloud, &label, model)
+                    Self::compat_matches_target(target, Tier::Cloud, &label, &model)
                 })
             }
         }
@@ -2666,8 +2418,9 @@ impl App {
         )
     }
 
-    /// Advances after a backend produced a repeated tool-call loop. Once the later
-    /// candidates are exhausted, the chain wraps to the earlier ones so no provider is dropped.
+    /// Advances a Tier-only chain (the `auto:local` chain) after a backend produced a repeated
+    /// tool-call loop. Steps after the active model's position are kept; an empty result means
+    /// no later candidate exists or the active model is not in the chain.
     pub(crate) async fn advance_chain_after_target(
         &self,
         steps: Vec<Step>,
@@ -2682,24 +2435,17 @@ impl App {
                 continue;
             }
             match step {
-                Step::Tier { tier, models } => {
-                    if !self.tier_matches_target(tier, active) {
-                        prefix.push(Step::Tier { tier, models });
-                        continue;
-                    }
+                Step::Tier { tier, models } if self.tier_matches_target(tier, active) => {
                     let config = self.cfg.tier(tier);
                     let provider = (tier == Tier::Local)
                         .then(|| self.cfg.provider("ollama"))
                         .flatten();
                     let models_were_explicit = models.is_some();
-                    let mut candidates = models
-                        .map(Cow::Owned)
-                        .or_else(|| {
-                            config.map(|tier_config| Cow::Borrowed(tier_config.models.as_slice()))
-                        })
+                    let mut candidates: Vec<String> = models
+                        .or_else(|| config.map(|tier_config| tier_config.models.clone()))
                         .or_else(|| {
                             provider.map(|definition| {
-                                Cow::Owned(definition.model_ids().map(str::to_owned).collect())
+                                definition.model_ids().map(str::to_owned).collect()
                             })
                         })
                         .unwrap_or_default();
@@ -2709,15 +2455,11 @@ impl App {
                         && let Target::Ollama { host, .. } = active
                         && let Ok(installed) = self.ollama_tags(host).await
                     {
-                        candidates = Cow::Owned(
-                            installed
-                                .iter()
-                                .filter(|model| {
-                                    self.cfg.model_allowed_for(BackendKind::Ollama, model)
-                                })
-                                .cloned()
-                                .collect(),
-                        );
+                        candidates = installed
+                            .iter()
+                            .filter(|model| self.cfg.model_allowed_for(BackendKind::Ollama, model))
+                            .cloned()
+                            .collect();
                     }
                     let active_model = active.model();
                     let model_position = candidates.iter().position(|model| match active {
@@ -2729,25 +2471,16 @@ impl App {
                     let Some(position) = model_position else {
                         // Explicit model lists are never empty (chains individualize them),
                         // so an explicit list is kept as is and an implicit one stays implicit.
-                        let kept_models = models_were_explicit.then(|| candidates.into_owned());
+                        let kept_models = models_were_explicit.then_some(candidates);
                         prefix.push(Step::Tier {
                             tier,
                             models: kept_models,
                         });
                         continue;
                     };
-                    let (earlier, remaining): (Vec<String>, Vec<String>) = match candidates {
-                        Cow::Owned(owned) => {
-                            let mut candidate_models = owned.into_iter();
-                            let earlier = candidate_models.by_ref().take(position).collect();
-                            let remaining = candidate_models.skip(1).collect();
-                            (earlier, remaining)
-                        }
-                        Cow::Borrowed(borrowed) => (
-                            borrowed[..position].to_vec(),
-                            borrowed[position + 1..].to_vec(),
-                        ),
-                    };
+                    let mut candidate_models = candidates.into_iter();
+                    let earlier: Vec<String> = candidate_models.by_ref().take(position).collect();
+                    let remaining: Vec<String> = candidate_models.skip(1).collect();
                     if !earlier.is_empty() {
                         prefix.push(Step::Tier {
                             tier,
@@ -2762,7 +2495,6 @@ impl App {
                     }
                     found = true;
                 }
-                other if self.step_matches_target(&other, active) => found = true,
                 other => prefix.push(other),
             }
         }
@@ -2788,6 +2520,7 @@ impl App {
                 }],
                 reason: format!("explicit {tier}/{m}"),
                 min_tier: None,
+                effort: None,
             })
         };
         if let Some((provider, requested)) = model.split_once('.')
@@ -2815,6 +2548,7 @@ impl App {
                 }],
                 reason,
                 min_tier: None,
+                effort: None,
             });
         }
         if let Some(m) = model.strip_prefix("local/") {
@@ -2850,35 +2584,40 @@ impl App {
                 }],
                 reason: format!("explicit anthropic/{m}"),
                 min_tier: None,
+                effort: None,
             });
         }
         if let Some(m) = model.strip_prefix("gemini/") {
-            let is_gemini = self
+            let fallback = self
                 .cfg
                 .cloud
                 .as_ref()
                 .and_then(|cloud| cloud.quota_fallback.as_ref())
-                .is_some_and(|fallback| {
+                .filter(|fallback| {
                     fallback.backend == BackendKind::Gemini || fallback.dialect == Dialect::Gemini
-                });
-            if !is_gemini {
-                return Err(ChainError::GeminiNotConfigured);
-            }
+                })
+                .ok_or(ChainError::GeminiNotConfigured)?;
             return Ok(Decision {
                 steps: vec![Step::QuotaFallback {
                     model: m.to_owned(),
+                    provider: provider_label(
+                        fallback.backend,
+                        fallback.dialect,
+                        &fallback.base_url,
+                    ),
                 }],
                 reason: format!("explicit gemini/{m}"),
                 min_tier: None,
+                effort: None,
             });
         }
+        let level = EffortLevel::for_stuck(conv.trailing_tool_repeats());
         if model == "cycle" {
-            return self.cycle_decision();
+            return self.cycle_decision(level);
         }
-        let restrict = match model {
-            "auto" => Restrict::None,
-            "auto:local" => Restrict::LanOnly,
-            "auto:cloud" => Restrict::CloudFirst,
+        let lan_only = match model {
+            "auto" | "auto:cloud" => false,
+            "auto:local" => true,
             other => {
                 return Err(ChainError::UnknownModel {
                     model: other.to_owned(),
@@ -2888,249 +2627,162 @@ impl App {
         if classify::coverage_goal(model, conv) {
             return Ok(self.coverage_decision(conv));
         }
-        if restrict == Restrict::CloudFirst {
+        if !lan_only {
             return Ok(Decision {
-                steps: auto_chain(&self.cfg, Tier::Cloud, restrict),
-                reason: format!("{model}: cloud first"),
+                steps: weighted_shuffle_steps(self.level_candidates(level)?),
+                reason: format!("{model}: auto effort {}", level.profile_name()),
                 min_tier: None,
+                effort: Some(level),
             });
         }
         let d = self
             .scorer
             .decide(conv.last_user_text(), conv.estimated_tokens());
-        let reason = if restrict == Restrict::LanOnly {
-            format!(
+        Ok(Decision {
+            steps: auto_chain(&self.cfg, d.tier),
+            reason: format!(
                 "{model}: {} -> min {} (LAN only)",
                 d.reason,
                 d.tier.min(Tier::Remote)
-            )
-        } else {
-            format!("{model}: {} -> min {}", d.reason, d.tier)
-        };
-        Ok(Decision {
-            steps: auto_chain(&self.cfg, d.tier, restrict),
-            reason,
+            ),
             min_tier: Some(d.tier),
+            effort: None,
         })
     }
 }
 
 impl App {
-    fn cycle_ollama_enabled(&self) -> bool {
-        self.cfg.provider_enabled("ollama")
-            && (self.cfg.provider("ollama").is_some_and(|provider| {
-                provider.backend == BackendKind::Ollama && !provider.hosts.is_empty()
-            }) || self
-                .cfg
-                .tier(Tier::Local)
-                .is_some_and(|tier| tier.backend == BackendKind::Ollama))
-    }
-
-    /// Groups cycle steps by the endpoint that serves them so one unavailable endpoint
-    /// skips all of its remaining models. `cycle_decision` only emits local tier,
-    /// OpenRouter and provider steps.
-    fn cycle_provider_key<'a>(&'a self, step: &'a Step) -> Cow<'a, str> {
-        match step {
-            Step::Tier { tier, .. } => match self.cfg.tier(*tier) {
-                Some(config) if config.backend == BackendKind::OpenaiCompat => {
-                    strip_scheme(config.base_url.as_deref().unwrap_or_default()).into()
-                }
-                Some(config) => config.backend.as_str().into(),
-                // Without a tier config the local tier comes from the provider-only
-                // `ollama` definition (see `cycle_ollama_enabled`).
-                None => "ollama".into(),
-            },
-            Step::Provider { name, .. } => Cow::Borrowed(name.as_str()),
-            // Fallback, profile and pinned steps never occur in a cycle; they only need
-            // a key distinct from the tier and provider ones.
-            Step::OpenRouter { .. }
-            | Step::QuotaOpenaiFallback { .. }
-            | Step::QuotaFallback { .. }
-            | Step::ProfileProvider { .. }
-            | Step::Pinned(_) => "openrouter".into(),
-        }
-    }
-
-    fn order_cycle_steps(&self, preferred: Vec<Step>, fallback: Vec<Step>) -> Vec<Step> {
-        let mut steps = Vec::new();
-        let mut weighted_start_order = Vec::new();
-
-        for step in preferred {
-            let index = match steps.iter().position(|existing| existing == &step) {
-                Some(index) => index,
-                None => {
-                    steps.push(step);
-                    steps.len() - 1
-                }
-            };
-            weighted_start_order.push(index);
-        }
-
-        for step in fallback {
-            if steps.contains(&step) {
+    /// The models of a level profile as walk candidates, in stage order. A model whose
+    /// provider is disabled or not allowed is dropped, so a level only lists models a
+    /// request can reach.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChainError::NoLevelModels`] when no model of the level is usable.
+    fn level_candidates(&self, level: EffortLevel) -> Result<Vec<Candidate>, ChainError> {
+        let mut candidates: Vec<Candidate> = Vec::new();
+        let stages = self
+            .cfg
+            .profiles
+            .iter()
+            .filter(|profile| profile.name == level.profile_name())
+            .flat_map(|profile| profile.stages.iter());
+        // Validation requires every level stage to name a provider, so no stage is dropped here.
+        let named_stages = stages.filter_map(|stage| {
+            stage
+                .provider
+                .as_deref()
+                .map(|name| (name, stage.model.as_str()))
+        });
+        for (name, model) in named_stages {
+            let Some(candidate) = self.level_candidate(name, model) else {
                 continue;
+            };
+            if !candidates
+                .iter()
+                .any(|existing| existing.step == candidate.step)
+            {
+                candidates.push(candidate);
             }
-            weighted_start_order.push(steps.len());
-            steps.push(step);
         }
+        if candidates.is_empty() {
+            return Err(ChainError::NoLevelModels { level });
+        }
+        Ok(candidates)
+    }
 
-        // cycle_decision rejects empty candidate lists before ordering them.
-        let ticket = self
+    /// Turns one level stage model into a candidate when the configuration allows it.
+    fn level_candidate(&self, name: &str, model: &str) -> Option<Candidate> {
+        match profiles::built_in_provider(name) {
+            Some(provider) => self.profile_level_candidate(provider, model),
+            None => self.defined_level_candidate(name, model),
+        }
+    }
+
+    fn profile_level_candidate(
+        &self,
+        provider: ProfileProvider,
+        requested: &str,
+    ) -> Option<Candidate> {
+        let (endpoint, _) = self.profile_endpoint(provider)?;
+        let model = self.profile_model(provider, requested);
+        if !self.profile_step_allowed(provider, &endpoint, &model) {
+            return None;
+        }
+        Some(Candidate {
+            step: Step::ProfileProvider { provider, model },
+            provider: provider.as_str().to_owned(),
+            priority: self.cfg.provider_priority(provider.as_str()),
+        })
+    }
+
+    fn defined_level_candidate(&self, name: &str, model: &str) -> Option<Candidate> {
+        let resolved = self.resolve_provider_model(name, model);
+        if !self.cfg.provider_enabled(name) || !self.cfg.model_allowed(name, &resolved) {
+            return None;
+        }
+        Some(Candidate {
+            step: Step::Provider {
+                name: name.to_owned(),
+                model: resolved,
+            },
+            provider: name.to_owned(),
+            priority: self.cfg.provider_priority(name),
+        })
+    }
+
+    /// The model id a provider serves for `requested`. An alias is resolved; an unknown
+    /// name is returned unchanged so that the allow check rejects it.
+    fn resolve_provider_model(&self, name: &str, requested: &str) -> String {
+        self.cfg
+            .provider(name)
+            .and_then(|definition| definition.resolve_model(requested))
+            .map_or_else(|| requested.to_owned(), |resolved| resolved.into_owned())
+    }
+
+    /// The model id a profile stage's provider serves. A stage may name an alias; an
+    /// unknown name is returned unchanged so that the allow check rejects it.
+    fn profile_model(&self, provider: ProfileProvider, requested: &str) -> String {
+        self.resolve_provider_model(provider.as_str(), requested)
+    }
+
+    /// Whether a built-in provider step may run: its provider and model are enabled and
+    /// allowed, and so is the host of an OpenAI-compatible endpoint.
+    fn profile_step_allowed(
+        &self,
+        provider: ProfileProvider,
+        endpoint: &Endpoint<'_>,
+        model: &str,
+    ) -> bool {
+        let host = crate::config::url_host(&endpoint.base_url);
+        self.cfg.profile_provider_enabled(provider)
+            && self.cfg.profile_model_allowed(provider, model)
+            && (endpoint.kind != BackendKind::OpenaiCompat
+                || host.as_deref().is_none_or(|compat_host| {
+                    self.cfg.compat_host_enabled(compat_host)
+                        && self.cfg.compat_model_allowed(compat_host, model)
+                }))
+    }
+
+    /// Cycle tries the level's models in order, one per request. Each request starts at
+    /// the next model of a circle and tries every model once before it gives up.
+    fn cycle_decision(&self, level: EffortLevel) -> Result<Decision, ChainError> {
+        let mut steps: Vec<Step> = self
+            .level_candidates(level)?
+            .into_iter()
+            .map(|candidate| candidate.step)
+            .collect();
+        // `level_candidates` never returns an empty list, so the modulo cannot divide by zero.
+        let start = self
             .cycle_cursor
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            % weighted_start_order.len();
-        steps.rotate_left(weighted_start_order[ticket]);
-
-        steps
-    }
-
-    fn cycle_tier_steps(&self, tier: Tier) -> Vec<Step> {
-        let config = self.cfg.tier(tier);
-        let provider = (tier == Tier::Local)
-            .then(|| self.cfg.provider("ollama"))
-            .flatten()
-            .filter(|definition| definition.backend == BackendKind::Ollama);
-        let configured_models: Cow<'_, [String]> = config
-            .map(|tier_config| Cow::Borrowed(tier_config.models.as_slice()))
-            .filter(|models| !models.is_empty())
-            .or_else(|| {
-                provider.map(|definition| {
-                    Cow::Owned(definition.model_ids().map(str::to_owned).collect())
-                })
-            })
-            .unwrap_or_default();
-        let backend = config
-            .map(|tier_config| tier_config.backend)
-            .or_else(|| provider.map(|definition| definition.backend));
-        let mut discovered_models = Vec::new();
-        if configured_models.is_empty() && backend == Some(BackendKind::Ollama) {
-            let hosts = config
-                .filter(|tier_config| tier_config.backend == BackendKind::Ollama)
-                .map(|tier_config| tier_config.hosts.as_slice())
-                .filter(|hosts| !hosts.is_empty())
-                .or_else(|| provider.map(|definition| definition.hosts.as_slice()))
-                .unwrap_or_default();
-            for host in hosts {
-                // A cached probe failure means the host listed nothing; the persisted
-                // catalog is the fallback for that case.
-                let cached = self
-                    .health
-                    .cached_tags(host)
-                    .and_then(Result::ok)
-                    .or_else(|| self.ollama_catalog.cached_names(host));
-                if let Some(names) = cached {
-                    for model in names.iter() {
-                        if !discovered_models.contains(model) {
-                            discovered_models.push(model.clone());
-                        }
-                    }
-                }
-            }
-        }
-        let models: &[String] = if configured_models.is_empty() {
-            discovered_models.as_slice()
-        } else {
-            &configured_models
-        };
-
-        if models.is_empty() {
-            return vec![Step::Tier { tier, models: None }];
-        }
-        models
-            .iter()
-            .filter(|model| backend.is_none_or(|kind| self.cfg.model_allowed_for(kind, model)))
-            .map(|model| Step::Tier {
-                tier,
-                models: Some(vec![model.clone()]),
-            })
-            .collect()
-    }
-
-    /// A cycle rotates individual model candidates and preserves selector order.
-    /// Duplicate selectors weight starting positions, including during tool-call loops.
-    fn cycle_decision(&self) -> Result<Decision, ChainError> {
-        let configured = !self.cfg.global.cycling_models_order.is_empty();
-        let preferred = if configured {
-            self.cfg
-                .global
-                .cycling_models_order
-                .iter()
-                .map(|selector| {
-                    if self.cfg.cycle_selector_provider_disabled(selector) {
-                        return Ok(None);
-                    }
-                    let (provider, model) =
-                        self.cfg.resolve_cycle_selector(selector).ok_or_else(|| {
-                            ChainError::UnresolvedCycleSelector {
-                                selector: selector.clone(),
-                            }
-                        })?;
-                    let step = if provider.backend == BackendKind::Ollama {
-                        Step::Tier {
-                            tier: Tier::Local,
-                            models: Some(vec![model.into_owned()]),
-                        }
-                    } else if provider.name == "openrouter" {
-                        Step::OpenRouter {
-                            model: model.into_owned(),
-                        }
-                    } else {
-                        Step::Provider {
-                            name: provider.name.clone(),
-                            model: model.into_owned(),
-                        }
-                    };
-                    Ok(Some(step))
-                })
-                .collect::<Result<Vec<_>, ChainError>>()?
-                .into_iter()
-                .flatten()
-                .collect()
-        } else {
-            let mut steps = Vec::new();
-            if self.cycle_ollama_enabled() {
-                steps.extend(self.cycle_tier_steps(Tier::Local));
-            }
-            if let Some(openrouter) = self.cfg.openrouter() {
-                steps.extend(
-                    openrouter
-                        .model_ids()
-                        .filter(|model| self.cfg.model_allowed("openrouter", model))
-                        .map(|model| Step::OpenRouter {
-                            model: model.to_owned(),
-                        }),
-                );
-            }
-            steps
-        };
-
-        let fallback = if configured
-            && self.cycle_ollama_enabled()
-            && !preferred.iter().any(|step| {
-                matches!(
-                    step,
-                    Step::Tier {
-                        tier: Tier::Local,
-                        ..
-                    }
-                )
-            }) {
-            self.cycle_tier_steps(Tier::Local)
-        } else {
-            Vec::new()
-        };
-        if preferred.is_empty() && fallback.is_empty() {
-            return Err(ChainError::NoCycleModels);
-        }
-        let steps = self.order_cycle_steps(preferred, fallback);
+            % steps.len();
+        steps.rotate_left(start);
         Ok(Decision {
             steps,
-            reason: if configured {
-                "cycle: configured model order".into()
-            } else {
-                "cycle: round-robin".into()
-            },
+            reason: format!("cycle: auto effort {}, round-robin", level.profile_name()),
             min_tier: None,
+            effort: Some(level),
         })
     }
 
@@ -3193,6 +2845,7 @@ impl App {
                 rest.first().map_or("", |r| r.model.as_str())
             ),
             min_tier: None,
+            effort: None,
         }
     }
 }

@@ -17,7 +17,9 @@ use super::{
 };
 use crate::artifacts::{Artifacts, Finished};
 use crate::config::{Dialect, PromptCache};
-use crate::ir::{Conversation, Image, Message, Role, ToolCall, new_tool_call_id};
+use crate::ir::{
+    Conversation, Image, Message, Role, ToolCall, new_tool_call_id, tool_arguments_object,
+};
 use crate::openai::{Event, FinishReason, Params};
 use crate::render;
 use futures_util::StreamExt;
@@ -252,12 +254,7 @@ fn assistant_blocks(m: &Message) -> Vec<Value> {
         blocks.push(json!({"type": "text", "text": m.text}));
     }
     for c in &m.tool_calls {
-        // Model-written arguments may be malformed; Anthropic requires an object, so
-        // an unparsable or non-object value is replayed as `{}`.
-        let input: Value = serde_json::from_str(&c.arguments)
-            .ok()
-            .filter(Value::is_object)
-            .unwrap_or_else(|| json!({}));
+        let input = tool_arguments_object(&c.arguments);
         blocks.push(json!({"type": "tool_use", "id": c.id, "name": c.name, "input": input}));
     }
     blocks
@@ -371,7 +368,7 @@ pub fn parse_line(line: &str, st: &mut State) -> Result<Vec<Event>, BackendError
                     "" => "{}".to_owned(),
                     a => a.to_owned(),
                 };
-                block["input"] = serde_json::from_str(&args).unwrap_or_else(|_| json!({}));
+                block["input"] = tool_arguments_object(&args);
                 out.push(Event::ToolCall(ToolCall {
                     id: block["id"].as_str().unwrap_or("").to_owned(),
                     name: block["name"].as_str().unwrap_or("").to_owned(),
