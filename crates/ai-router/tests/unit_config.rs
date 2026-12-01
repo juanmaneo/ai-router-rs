@@ -167,6 +167,21 @@ fn example_config_parses_and_matches_the_decisions() {
         "all configured Gemini models should be available"
     );
     assert_eq!(
+        c.provider_models("openrouter")
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "openrouter/free",
+            "openai/gpt-6-luna",
+            "anthropic/claude-haiku-5.5",
+            "google/gemini-4-hydrogen",
+            "mistralai/mistral-large-4-0",
+            "openrouter/auto-code",
+        ],
+        "OpenRouter models should match the latest configured allowlist"
+    );
+    assert_eq!(
         c.global.cycling_models_order,
         [
             "ollama.lfm",
@@ -186,7 +201,6 @@ fn example_config_parses_and_matches_the_decisions() {
             "gemini.carbon",
             "openai.astra",
             "anthropic.fable",
-            "openrouter.glm-flash",
             "openrouter.luna",
             "openrouter.haiku",
             "openrouter.hydrogen",
