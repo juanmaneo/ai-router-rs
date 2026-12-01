@@ -48,6 +48,15 @@ max_stage_timeout_seconds = 180
 
 [global]
 deny_models = ["claude-sonnet-5-5", "claude-fable-5-2"]
+# Order and start weighting for models in the active auto-effort profile.
+# Selectors accept provider-qualified aliases or model IDs; unlisted models follow
+# profile order, and repeated selectors weight successive cycle starts.
+cycling_models_order = [
+    "openai.luna",
+    "anthropic.haiku",
+    "openai.sol",
+    "openai.astra",
+]
 
 
 # Coverage-goal requests advance through the configured providers in order.

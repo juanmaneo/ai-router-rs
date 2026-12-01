@@ -1514,14 +1514,14 @@ fn a_config_with_all_three_auto_effort_levels_loads() {
 }
 
 #[test]
-fn cycling_models_order_is_rejected_as_an_unknown_global_key() {
-    let text = format!("{MIN}\n[global]\ncycling_models_order = [\"openai.luna\"]\n");
-    let error = Config::from_toml_str(&text)
-        .expect_err("cycling_models_order was removed and must not deserialize");
-    assert!(matches!(error, ConfigError::Parse(_)), "{error}");
-    assert!(
-        error.to_string().contains("cycling_models_order"),
-        "{error}"
+fn cycling_models_order_is_loaded_from_global_config() {
+    let text =
+        format!("{MIN}\n[global]\ncycling_models_order = [\"openai.luna\", \"anthropic.haiku\"]\n");
+    let config = Config::from_toml_str(&text).expect("cycle model order should be accepted");
+    assert_eq!(
+        config.global.cycling_models_order,
+        ["openai.luna", "anthropic.haiku"],
+        "configured cycle selectors should retain their order"
     );
 }
 

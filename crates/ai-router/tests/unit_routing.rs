@@ -121,6 +121,47 @@ async fn idle_levels() -> String {
 }
 
 #[tokio::test]
+async fn cycle_uses_configured_order_aliases_and_duplicate_start_weights() {
+    let cloud = spawn_compat().await;
+    let provider = format!(
+        r#"
+[[provider.definition]]
+name = "gateway"
+enabled = true
+backend = "openai_compat"
+base_url = "{}"
+api_key = "test-key"
+models = [{{ id = "first", alias = "one" }}, {{ id = "second", alias = "two" }}, {{ id = "third", alias = "three" }}]
+"#,
+        cloud.url
+    );
+    let cycle_order = r#"
+[global]
+cycling_models_order = ["gateway.three", "gateway.one", "gateway.one"]
+"#;
+    let models = ["first", "second", "third"];
+    let h = start(&format!(
+        "{}{}{}{}",
+        router_section(20),
+        cycle_order,
+        provider,
+        effort_levels("gateway", &models)
+    ))
+    .await;
+
+    for expected in ["third", "first", "first", "second"] {
+        let response = h.chat("cycle", user(expected), false).await;
+        assert_eq!(response.status, 200, "{}", response.body);
+        assert_eq!(response.json()["model"], expected);
+    }
+    assert_eq!(
+        asked_models(&cloud, "/v1/chat/completions"),
+        ["third", "first", "first", "second"],
+        "cycle should honor selector order, aliases, and duplicate start weighting"
+    );
+}
+
+#[tokio::test]
 async fn cycle_cloud_failures_do_not_suppress_order_or_later_turns() {
     let cloud = spawn_compat().await;
     cloud.set(|b| {

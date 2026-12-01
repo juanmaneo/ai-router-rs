@@ -693,6 +693,11 @@ pub struct GlobalConfig {
     #[serde(default)]
     /// Model identifiers excluded from routing across all providers.
     pub deny_models: Vec<String>,
+    #[serde(default)]
+    /// Ordered `<provider>.<model-or-alias>` selectors for auto-effort cycle candidates.
+    /// Repeated selectors weight which candidate starts successive requests; unlisted
+    /// candidates are appended in profile order.
+    pub cycling_models_order: Vec<String>,
 }
 
 /// The `[[provider.definition]]` list: every provider, built-in or not, is
