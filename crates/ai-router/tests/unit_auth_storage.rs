@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 const AUTH_ENV: &str = "AI_ROUTER_AUTH_SECRET";
 const MASTER_SECRET: &str = "test-only-master-secret";
 const PROMPT: &str = "private-prompt-for-storage-test";
+const LEGACY_SENTINEL: &str = "previously-logged-private-decision";
 
 fn storage_sentinel() -> String {
     let mut sentinel = String::with_capacity(2048);
@@ -270,8 +271,13 @@ async fn authenticated_storage_is_encrypted_and_cache_rows_are_secret_bound() {
     let mock = spawn_ollama(&[QWEN], &[]).await;
     let response_text = storage_sentinel();
     mock.set(|behavior| behavior.reply = common::Reply::Text(response_text.clone()));
-    let log_path = scratch.path("private/decisions.jsonl");
+    let log_path = scratch.path("decisions.jsonl");
     let cache_path = scratch.path("private/cache");
+    std::fs::write(
+        &log_path,
+        format!("{{\"message\":\"{LEGACY_SENTINEL}\"}}\n"),
+    )
+    .expect("a prior plaintext decision log should be written");
 
     write_keys(&scratch, MASTER_SECRET);
     let first_port = free_port();
@@ -294,11 +300,14 @@ async fn authenticated_storage_is_encrypted_and_cache_rows_are_secret_bound() {
     let (first_exit, first_stderr) = first_server.stop();
     assert!(first_exit.success(), "{first_stderr}");
 
+    let encrypted_log = std::fs::read_to_string(&log_path).expect("the decision log should exist");
     assert!(
-        !std::fs::read_to_string(&log_path)
-            .expect("the decision log should exist")
-            .contains(PROMPT),
+        !encrypted_log.contains(PROMPT),
         "authenticated decision logs must not contain the user prompt in plaintext"
+    );
+    assert!(
+        !encrypted_log.contains(LEGACY_SENTINEL),
+        "enabling authentication must encrypt prior plaintext decision-log records too"
     );
     assert!(
         !cache_contains_response(&cache_path, &response_text),
