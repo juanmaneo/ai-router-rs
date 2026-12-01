@@ -86,10 +86,6 @@ pub fn openai_body_with_effort(
     }
     if !shaped.tools.is_empty() {
         body.insert("tools".into(), Value::Array(openai::render_tools(&shaped)));
-        if dialect == Dialect::Openai {
-            // /v1/chat/completions refuses function tools on reasoning models unless effort is "none".
-            body.insert("reasoning_effort".into(), "none".into());
-        }
         if let Some(tc) = &params.tool_choice {
             body.insert("tool_choice".into(), tc.clone());
         }
@@ -98,10 +94,14 @@ pub fn openai_body_with_effort(
         {
             body.insert("parallel_tool_calls".into(), p.into());
         }
-    } else if dialect == Dialect::Openai
-        && let Some(reasoning_level) = effort
-    {
-        body.insert("reasoning_effort".into(), reasoning_level.into());
+    }
+    if dialect == Dialect::Openai {
+        if let Some(reasoning_level) = effort {
+            body.insert("reasoning_effort".into(), reasoning_level.into());
+        } else if !shaped.tools.is_empty() {
+            // Tool calls need an explicit no-reasoning setting only when no stage effort was configured.
+            body.insert("reasoning_effort".into(), "none".into());
+        }
     }
     Value::Object(body)
 }
