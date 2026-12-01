@@ -57,13 +57,15 @@ cycling_models_order = [
     "gemini.hydrogen",
     "openai.luna",
     "anthropic.haiku",
+    "gemini.neon",
     "openai.terra",
     "anthropic.sonnet",
+    "gemini.argon",
     "openai.sol",
     "anthropic.opus",
+    "gemini.carbon",
     "openai.astra",
     "anthropic.fable",
-    "openrouter.glm-flash",
     "openrouter.luna",
     "openrouter.haiku",
     "openrouter.hydrogen",
@@ -115,7 +117,6 @@ models = [
     { id = "anthropic/claude-haiku-5.5", alias = "haiku", support_image = true },
     { id = "google/gemini-4-hydrogen", alias = "hydrogen" },
     { id = "mistralai/mistral-large-4-0", alias = "le-chonk" },
-    { id = "~z-ai/glm-flash-latest", alias = "glm-flash" },
     { id = "openrouter/auto-code", alias = "auto" },
 ]
 
@@ -151,7 +152,12 @@ enabled = true
 priority = 300
 backend = "gemini"
 api_key_env = "GEMINI_API_KEY"
-models = [{ id = "gemini-4-hydrogen", alias = "hydrogen", support_image = true }]
+models = [
+    { id = "gemini-4-hydrogen", alias = "hydrogen", support_image = true },
+    { id = "gemini-4-neon", alias = "neon", support_image = true },
+    { id = "gemini-4-argon", alias = "argon", support_image = true },
+    { id = "gemini-4-carbon", alias = "carbon", support_image = true },
+]
 
 
 # ------------------------------------------------------- profiles / pipelines
