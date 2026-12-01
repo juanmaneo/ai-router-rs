@@ -362,7 +362,7 @@ async fn rust_code_generation_adds_error_handling_and_rust_rules() {
     assert!(
         messages[1]
             .1
-            .starts_with("For Rust code, avoid unwrap() and expect()"),
+            .starts_with("For Rust code, follow the embedded Rust rules exactly"),
         "the Rust error-handling instruction follows the workflow: {messages:?}"
     );
     assert_eq!(messages[2].1, generic_rules(), "generic rules come first");

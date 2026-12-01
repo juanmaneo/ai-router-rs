@@ -729,7 +729,7 @@ async fn router_style_instructions_reach_a_templated_profile_stage() {
     for fragment in [
         "Be concise.",
         "For coding tasks, plan the work before implementation.",
-        "For Rust code, avoid unwrap() and expect()",
+        "For Rust code, follow the embedded Rust rules exactly",
     ] {
         assert!(
             systems.iter().any(|text| text.starts_with(fragment)),

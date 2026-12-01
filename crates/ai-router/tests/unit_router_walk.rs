@@ -1143,9 +1143,14 @@ async fn auto_cycle_success_restarts_auto_and_retains_cycle_on_retry_failure() {
         let reason = response.header("x-ai-router-reason");
         assert!(reason.contains("restarting auto"), "{reason}");
         assert_eq!(
-            reason.contains("auto retry failed; retaining cycle response"),
+            reason.contains("auto retry failed: no backend could serve the request"),
             retry_fails,
             "{reason}"
+        );
+        assert_eq!(
+            reason.contains("retry failure"),
+            retry_fails,
+            "the fallback note should preserve the retry's backend error: {reason}"
         );
         assert_eq!(mock.count("/api/chat"), 3);
     }

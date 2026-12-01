@@ -26,7 +26,7 @@ use crate::openai::{Event, Params};
 use crate::profiles;
 use crate::render;
 use crate::sync::lock;
-use crate::{debug, info};
+use crate::{debug, info, warn};
 use futures_util::StreamExt;
 use rand::RngExt;
 use router_shared::Tier;
@@ -1060,6 +1060,7 @@ impl App {
         conv: &Conversation,
         opts: &CallOpts,
     ) -> Result<Started, RouteFailure> {
+        let retry_steps = steps.clone();
         match self.walk_auto(sticky, steps, conv, opts).await {
             Ok(started) => Ok(started),
             Err(auto_failure) => {
@@ -1094,18 +1095,17 @@ impl App {
                 cycle.skipped.push(format!(
                     "auto exhausted all models ({auto_summary}); cycle found {cycle_model}; restarting {mode}"
                 ));
-                // A failed retry is not an error: the cycle response already in hand is
-                // kept, and the note below records that the retry did not succeed.
-                if let Ok(retry_decision) = self.chain_for(mode, conv)
-                    && let Ok(mut retry) =
-                        self.walk_auto(None, retry_decision.steps, conv, opts).await
-                {
-                    retry.skipped.extend(cycle.skipped);
-                    return Ok(retry);
+                // Reuse the selected chain; it was already validated before the first walk.
+                match self.walk_auto(None, retry_steps, conv, opts).await {
+                    Ok(mut retry) => {
+                        retry.skipped.extend(cycle.skipped);
+                        return Ok(retry);
+                    }
+                    Err(failure) => cycle.skipped.push(format!(
+                        "{mode} retry failed: {}; retaining cycle response from {cycle_model}",
+                        failure.message()
+                    )),
                 }
-                cycle.skipped.push(format!(
-                    "{mode} retry failed; retaining cycle response from {cycle_model}"
-                ));
                 Ok(cycle)
             }
         }
@@ -2467,13 +2467,21 @@ impl App {
                     // cannot be located, so the step is kept unchanged in the prefix below.
                     if candidates.is_empty()
                         && let Target::Ollama { host, .. } = active
-                        && let Ok(installed) = self.ollama_tags(host).await
                     {
-                        candidates = installed
-                            .iter()
-                            .filter(|model| self.cfg.model_allowed_for(BackendKind::Ollama, model))
-                            .cloned()
-                            .collect();
+                        match self.ollama_tags(host).await {
+                            Ok(installed) => {
+                                candidates = installed
+                                    .iter()
+                                    .filter(|model| {
+                                        self.cfg.model_allowed_for(BackendKind::Ollama, model)
+                                    })
+                                    .cloned()
+                                    .collect();
+                            }
+                            Err(error) => warn!(
+                                "cannot refresh Ollama models from {host} while advancing after a stuck model: {error}"
+                            ),
+                        }
                     }
                     let active_model = active.model();
                     let model_position = candidates.iter().position(|model| match active {

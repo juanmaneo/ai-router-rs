@@ -267,8 +267,8 @@ pub(crate) const AUTO_STYLE_PROMPT: &str = concat!(
     "Never reveal private chain-of-thought; when asked to explain, give only a brief rationale. ",
     "STOP TELLING ME IT IS A BIG TASK. I DO NOT CARE. ",
     "When writing code: ",
-    "(1) avoid unsafe unless low-level code truly needs it, and document each unsafe block with a SAFETY comment; ",
-    "(2) minimize unwrap() and expect(), propagate errors with ?, use thiserror for libraries and anyhow for binaries, and follow the project's own error conventions; ",
+    "(1) avoid unsafe or unchecked operations; in Rust, this project forbids the `unsafe` keyword; ",
+    "(2) preserve errors: propagate them with the language's typed mechanism, adding context instead of discarding them; ",
     "(3) apply DRY: no repeated logic or constants; ",
     "(4) apply KISS: choose the simplest solution that meets the requirements.",
 );
@@ -281,9 +281,9 @@ pub(crate) const CODEGEN_WORKFLOW_PROMPT: &str = concat!(
 );
 
 pub(crate) const RUST_ERROR_HANDLING_PROMPT: &str = concat!(
-    "For Rust code, avoid unwrap() and expect() in production code. ",
-    "Handle errors explicitly: propagate them with Result and ?, and use match or if let when choosing how to handle alternatives. ",
-    "Use unwrap() or expect() only in rare cases where failure is proven impossible by a clear invariant; unsafe code is not a justification.",
+    "For Rust code, follow the embedded Rust rules exactly. ",
+    "Production library code must not call unwrap(), expect(), or panic!() on fallible or empty values; propagate errors with ?. ",
+    "Do not use Rust's unsafe keyword: the workspace sets unsafe_code = forbid.",
 );
 
 pub(crate) fn is_router_style_prompt(text: &str) -> bool {

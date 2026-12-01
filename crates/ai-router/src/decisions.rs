@@ -29,8 +29,10 @@ pub struct DecisionLog {
 impl DecisionLog {
     /// Creates a decision log that optionally appends records to a JSONL path.
     ///
-    /// With a path, this starts the writer thread; like [`std::thread::spawn`], it panics
-    /// if the operating system cannot create a thread.
+    /// With a path, this starts the writer thread.
+    ///
+    /// # Panics
+    /// Panics if the operating system cannot create the writer thread.
     #[must_use]
     pub fn new(path: Option<PathBuf>) -> Self {
         let (sender, writer) = match &path {
@@ -52,8 +54,8 @@ impl DecisionLog {
 
     /// Returns the configured JSONL path, if file logging is enabled.
     #[must_use]
-    pub fn path(&self) -> Option<&PathBuf> {
-        self.path.as_ref()
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     /// Returns the recent decisions in oldest-to-newest order.

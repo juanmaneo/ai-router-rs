@@ -31,7 +31,11 @@ fn writes_jsonl_with_private_permissions() {
     let dir = tempfile::tempdir().expect("a temp dir should be created");
     let path = dir.path().join("sub/decisions.jsonl");
     let log = DecisionLog::new(Some(path.clone()));
-    assert_eq!(log.path(), Some(&path), "the log should report its path");
+    assert_eq!(
+        log.path(),
+        Some(path.as_path()),
+        "the log should report its path"
+    );
     log.record(rec(1));
     log.record(rec(2));
     assert_eq!(log.recent().len(), 2);
