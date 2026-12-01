@@ -166,6 +166,35 @@ fn example_config_parses_and_matches_the_decisions() {
         ],
         "all configured Gemini models should be available"
     );
+    assert_eq!(
+        c.global.cycling_models_order,
+        [
+            "ollama.lfm",
+            "ollama.nemotron",
+            "ollama.granite",
+            "ollama.gemma",
+            "openrouter.free",
+            "gemini.hydrogen",
+            "openai.luna",
+            "anthropic.haiku",
+            "gemini.neon",
+            "openai.terra",
+            "anthropic.sonnet",
+            "gemini.argon",
+            "openai.sol",
+            "anthropic.opus",
+            "gemini.carbon",
+            "openai.astra",
+            "anthropic.fable",
+            "openrouter.glm-flash",
+            "openrouter.luna",
+            "openrouter.haiku",
+            "openrouter.hydrogen",
+            "openrouter.le-chonk",
+            "openrouter.auto",
+        ],
+        "the example should preserve the configured cross-provider cycle order"
+    );
     assert!(c.cloud.is_none());
     assert!(c.router.timeout_estimator.enabled);
     assert_eq!(
