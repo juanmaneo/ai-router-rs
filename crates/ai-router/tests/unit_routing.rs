@@ -215,6 +215,7 @@ async fn cycle_ollama_bypasses_inherited_cooldowns_and_retries_failed_turns() {
             vec![Step::Provider {
                 name: "ollama".into(),
                 model: "first:latest".into(),
+                effort: None,
             }],
         ),
         (Some(&pinned), vec![]),
@@ -504,6 +505,7 @@ models = ["quota-fallback"]
             vec![Step::ProfileProvider {
                 provider: ProfileProvider::Openai,
                 model: "profile".into(),
+                effort: None,
             }],
         ),
         ("pinned", Some(pinned), vec![]),

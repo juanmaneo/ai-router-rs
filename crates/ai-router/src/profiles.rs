@@ -7,7 +7,7 @@ use crate::classify;
 use crate::config::{
     BackendKind, Config, Guard, InputMode, ProfileConfig, StageConfig, Task, TimeoutEstimatorModel,
 };
-use crate::effort::EffortLevel;
+
 use crate::ir::{Conversation, Message, Role};
 use crate::lang;
 use crate::openai::{Event, FinishReason, Params};
@@ -383,10 +383,12 @@ pub(crate) fn stage_steps(stage: &StageConfig) -> Vec<Step> {
             Some(provider) => vec![Step::ProfileProvider {
                 provider,
                 model: stage.model.clone(),
+                effort: None,
             }],
             None => vec![Step::Provider {
                 name: provider_name.clone(),
                 model: stage.model.clone(),
+                effort: None,
             }],
         };
     }
@@ -436,12 +438,14 @@ fn timeout_estimator_steps(cfg: &Config) -> Vec<Step> {
             return vec![Step::Provider {
                 name: "openrouter".into(),
                 model: model.model_id().into(),
+                effort: None,
             }];
         }
         TimeoutEstimatorModel::Gpt6Luna => {
             return vec![Step::ProfileProvider {
                 provider: crate::config::ProfileProvider::Openai,
                 model: model.model_id().into(),
+                effort: None,
             }];
         }
         TimeoutEstimatorModel::Haiku55 => {
@@ -460,6 +464,7 @@ fn timeout_estimator_steps(cfg: &Config) -> Vec<Step> {
                 return vec![Step::ProfileProvider {
                     provider: crate::config::ProfileProvider::Anthropic,
                     model: model.model_id().into(),
+                    effort: None,
                 }];
             }
             Tier::Cloud
@@ -583,7 +588,7 @@ pub fn run(
     let stream = async_stream::stream! {
         let n = profile.stages.len();
         let lang_name = language.unwrap_or("the language of the request");
-        let level_thinking = EffortLevel::from_profile_name(&profile.name).map(EffortLevel::thinking);
+
         let mut previous = String::new();
         for (i, stage) in profile.stages.iter().enumerate() {
             let last = i + 1 == n;
@@ -603,9 +608,7 @@ pub fn run(
                 params: stage_params,
                 num_ctx: stage.num_ctx,
                 keep_alive: stage.keep_alive.clone(),
-                effort: level_thinking
-                                    .map(str::to_owned)
-                                    .or_else(|| stage.effort.clone()),
+                effort: stage.effort.clone(),
                 with_tools: last && stage.tools,
             };
             let stage_timeout = estimated_stage_timeout(&app, stage, &sconv).await;

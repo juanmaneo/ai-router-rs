@@ -1,5 +1,4 @@
-//! Auto effort: the level profile a request runs on, and the thinking effort
-//! each level asks its models for. Distinct from a model's own thinking setting.
+//! Auto-effort level selection. Provider thinking settings belong to each profile stage's config.
 
 /// One auto-effort level, cheapest first. Each level is a profile of the same name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -23,25 +22,6 @@ impl EffortLevel {
             Self::Standard => "standard",
             Self::Extra => "extra",
             Self::Max => "max",
-        }
-    }
-
-    /// The level a profile name stands for, if it is one of the level profiles.
-    #[must_use]
-    pub fn from_profile_name(name: &str) -> Option<Self> {
-        Self::ALL
-            .into_iter()
-            .find(|level| level.profile_name() == name)
-    }
-
-    /// Thinking effort requested from this level's models. It falls as the level
-    /// rises: the cheaper the model, the harder it is asked to think.
-    #[must_use]
-    pub const fn thinking(self) -> &'static str {
-        match self {
-            Self::Standard => "xhigh",
-            Self::Extra => "high",
-            Self::Max => "medium",
         }
     }
 

@@ -574,10 +574,12 @@ async fn provider_whitelists_skip_quota_and_profile_steps() {
                 Step::ProfileProvider {
                     provider: ProfileProvider::Openai,
                     model: "openai-model".into(),
+                    effort: None,
                 },
                 Step::ProfileProvider {
                     provider: ProfileProvider::Mistral,
                     model: "mistral-model".into(),
+                    effort: None,
                 },
             ],
             &Conversation::default(),
@@ -704,6 +706,7 @@ async fn named_ollama_provider_profile_stage_uses_its_configured_host() {
             vec![Step::Provider {
                 name: "private-ollama".into(),
                 model: "stage-model".into(),
+                effort: None,
             }],
             &Conversation::default(),
             &CallOpts::default(),
@@ -739,6 +742,7 @@ async fn disabled_named_ollama_provider_is_skipped_without_calling_its_host() {
             vec![Step::Provider {
                 name: "private-ollama".into(),
                 model: "unlisted-model".into(),
+                effort: None,
             }],
             &Conversation::default(),
             &CallOpts::default(),
@@ -1152,6 +1156,7 @@ async fn profile_provider_uses_the_configured_openai_endpoint() {
         vec![Step::ProfileProvider {
             provider: ProfileProvider::Openai,
             model: "gpt-6-luna".into(),
+            effort: None,
         }],
     )
     .await;
@@ -1170,7 +1175,8 @@ async fn profile_provider_uses_the_configured_openai_endpoint() {
     assert_eq!(
         tiers(&[Step::ProfileProvider {
             provider: ProfileProvider::Openai,
-            model: "gpt-6-luna".into()
+            model: "gpt-6-luna".into(),
+            effort: None,
         }]),
         ["openai"]
     );
@@ -1205,6 +1211,7 @@ async fn anthropic_profile_provider_uses_the_configured_quota_fallback() {
         vec![Step::ProfileProvider {
             provider: ProfileProvider::Anthropic,
             model: "claude-haiku-5-5".into(),
+            effort: None,
         }],
     )
     .await;
@@ -1246,6 +1253,7 @@ async fn profile_and_fallback_dialects_follow_the_openai_base_url() {
         vec![Step::ProfileProvider {
             provider: ProfileProvider::Openai,
             model: "model".into(),
+            effort: None,
         }],
     )
     .await;
@@ -1274,6 +1282,7 @@ async fn profile_and_fallback_dialects_follow_the_openai_base_url() {
         vec![Step::ProfileProvider {
             provider: ProfileProvider::Openai,
             model: "model".into(),
+            effort: None,
         }],
     )
     .await;
@@ -1331,7 +1340,11 @@ fn pool_names(steps: &[Step]) -> Vec<String> {
     steps
         .iter()
         .map(|step| match step {
-            Step::ProfileProvider { provider, model } => format!("{}/{model}", provider.as_str()),
+            Step::ProfileProvider {
+                provider, model, ..
+            } => {
+                format!("{}/{model}", provider.as_str())
+            }
             other => panic!("auto effort steps should be profile providers, got {other:?}"),
         })
         .collect()
@@ -1467,22 +1480,56 @@ fn auto_at_the_max_level_is_refused_when_no_max_model_is_enabled() {
     );
 }
 
+fn set_stage_effort(config: &mut Config, profile_name: &str, stage_name: &str, effort: &str) {
+    let stage = config
+        .profiles
+        .iter_mut()
+        .find(|profile| profile.name == profile_name)
+        .and_then(|profile| {
+            profile
+                .stages
+                .iter_mut()
+                .find(|stage| stage.name == stage_name)
+        })
+        .expect("the configured profile stage should exist");
+    stage.effort = Some(effort.to_owned());
+}
+
 #[test]
-fn each_auto_effort_level_sets_its_thinking_effort() {
-    let app = App::new(example_cfg()).expect("test setup failed");
+fn auto_effort_uses_the_selected_profile_stages_configured_effort() {
+    let mut config = example_cfg();
+    set_stage_effort(&mut config, "standard", "standard-luna", "low");
+    set_stage_effort(&mut config, "standard", "standard-haiku", "low");
+    set_stage_effort(&mut config, "extra", "extra-opus", "xhigh");
+    set_stage_effort(&mut config, "extra", "extra-sol", "xhigh");
+    set_stage_effort(&mut config, "max", "max-fable", "high");
+    set_stage_effort(&mut config, "max", "max-astra", "high");
+    let app = App::new(config).expect("test setup failed");
     let cases: [(Vec<&str>, &str); 3] = [
-        (vec![], "xhigh"),
-        (vec!["{}", "{}"], "high"),
-        (vec!["{}", "{}", "{}"], "medium"),
+        (vec![], "low"),
+        (vec!["{}", "{}"], "xhigh"),
+        (vec!["{}", "{}", "{}"], "high"),
     ];
     for (arguments, expected) in cases {
         let decision = app
             .chain_for("auto", &conversation_with_batches(&arguments))
             .expect("auto should route");
+        let mut efforts: Vec<&str> = decision
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::ProfileProvider {
+                    effort: Some(effort),
+                    ..
+                } => Some(effort.as_str()),
+                _ => None,
+            })
+            .collect();
+        efforts.sort_unstable();
         assert_eq!(
-            decision.call_opts(&CallOpts::default()).effort.as_deref(),
-            Some(expected),
-            "auto effort {:?} should request `{expected}` thinking",
+            efforts,
+            [expected, expected],
+            "auto effort {:?} should use the selected profile stage settings",
             decision.effort
         );
     }
@@ -1680,6 +1727,7 @@ fn provider_aliases_select_the_configured_provider_without_ambiguous_bare_models
         vec![Step::Provider {
             name: "openrouter".into(),
             model: "openai/gpt-6-luna".into(),
+            effort: None,
         }]
     );
     assert_eq!(
@@ -1689,6 +1737,7 @@ fn provider_aliases_select_the_configured_provider_without_ambiguous_bare_models
         vec![Step::Provider {
             name: "anthropic".into(),
             model: "claude-haiku-5-5".into(),
+            effort: None,
         }]
     );
     assert!(
@@ -1722,7 +1771,8 @@ fn explicit_ids() {
         anthropic.steps,
         vec![Step::ProfileProvider {
             provider: ProfileProvider::Anthropic,
-            model: "claude-haiku-5-5".into()
+            model: "claude-haiku-5-5".into(),
+            effort: None,
         }]
     );
     let err = app
@@ -1761,6 +1811,7 @@ fn anthropic_dialect_counts_as_an_anthropic_quota_fallback() {
         vec![Step::ProfileProvider {
             provider: ProfileProvider::Anthropic,
             model: "claude-haiku-5-5".into(),
+            effort: None,
         }]
     );
 }
@@ -1793,6 +1844,7 @@ async fn provider_definition_effort_and_max_tokens_reach_a_native_provider() {
         vec![Step::Provider {
             name: "anthropic".into(),
             model: "claude-haiku-5-5".into(),
+            effort: None,
         }],
     )
     .await;
@@ -1830,6 +1882,7 @@ async fn configured_compatible_provider_routes_without_a_tier() {
         vec![Step::Provider {
             name: "nebius".into(),
             model: "nebius-model".into(),
+            effort: None,
         }],
     )
     .await;
@@ -1855,6 +1908,7 @@ async fn mistral_profile_provider_uses_its_configured_endpoint() {
         vec![Step::ProfileProvider {
             provider: ProfileProvider::Mistral,
             model: "mistral-code-latest".into(),
+            effort: None,
         }],
     )
     .await;
@@ -1869,7 +1923,8 @@ async fn mistral_profile_provider_uses_its_configured_endpoint() {
     assert_eq!(
         tiers(&[Step::ProfileProvider {
             provider: ProfileProvider::Mistral,
-            model: "mistral-code-latest".into()
+            model: "mistral-code-latest".into(),
+            effort: None,
         }]),
         ["mistral"]
     );
@@ -2022,13 +2077,55 @@ async fn auto_length_response_is_discarded_then_cycle_answers_and_auto_restarts(
 }
 
 #[tokio::test]
-async fn thinking_effort_per_level_reaches_the_upstream_request() {
+async fn configured_effort_reaches_upstream_in_auto_and_cycle_modes() {
     let native = unit_support::spawn_native().await;
-    for _ in 0..3 {
+    for _ in 0..6 {
         native.reply(200, anthropic_text_stream("ok"));
     }
     let mut config = example_cfg();
     config.cache = None;
+    set_stage_effort(&mut config, "standard", "standard-haiku", "low");
+    set_stage_effort(&mut config, "extra", "extra-opus", "xhigh");
+    set_stage_effort(&mut config, "max", "max-fable", "high");
+    provider_mut(&mut config, "openai", BackendKind::Openai, "").enabled = false;
+    let anthropic = provider_mut(&mut config, "anthropic", BackendKind::Anthropic, "");
+    anthropic.base_url = Some(format!("{}/v1", native.url));
+    anthropic.api_key = Some("test-key".into());
+    anthropic.api_key_env = None;
+    let app = Arc::new(App::new(config).expect("test setup failed"));
+    let cases: [(Vec<&str>, &str); 3] = [
+        (vec![], "low"),
+        (vec!["{}", "{}"], "xhigh"),
+        (vec!["{}", "{}", "{}"], "high"),
+    ];
+
+    for (arguments, expected) in cases {
+        for model in ["auto", "cycle"] {
+            let response = chat(&app, model, json!(tool_loop(&arguments))).await;
+            assert_eq!(response.status, 200, "{}", response.body);
+        }
+        let calls = native.calls("/v1/messages");
+        assert_eq!(
+            calls[calls.len() - 2].body["output_config"]["effort"],
+            expected,
+            "auto should send the selected stage's configured effort upstream"
+        );
+        assert_eq!(
+            calls[calls.len() - 1].body["output_config"]["effort"],
+            expected,
+            "cycle should send the selected stage's configured effort upstream"
+        );
+    }
+}
+
+#[tokio::test]
+async fn explicit_profile_sends_its_stage_configured_effort_upstream() {
+    let native = unit_support::spawn_native().await;
+    native.reply(200, anthropic_text_stream("ok"));
+    let mut config = example_cfg();
+    config.cache = None;
+    config.router.timeout_estimator.enabled = false;
+    set_stage_effort(&mut config, "standard", "standard-haiku", "low");
     provider_mut(&mut config, "openai", BackendKind::Openai, "").enabled = false;
     let anthropic = provider_mut(&mut config, "anthropic", BackendKind::Anthropic, "");
     anthropic.base_url = Some(format!("{}/v1", native.url));
@@ -2036,20 +2133,17 @@ async fn thinking_effort_per_level_reaches_the_upstream_request() {
     anthropic.api_key_env = None;
     let app = Arc::new(App::new(config).expect("test setup failed"));
 
-    for arguments in [vec![], vec!["{}", "{}"], vec!["{}", "{}", "{}"]] {
-        let response = chat(&app, "auto", json!(tool_loop(&arguments))).await;
-        assert_eq!(response.status, 200, "{}", response.body);
-    }
+    let response = chat(&app, "profile/standard", user_message()).await;
 
-    let efforts: Vec<Value> = native
-        .calls("/v1/messages")
-        .iter()
-        .map(|call| call.body["output_config"]["effort"].clone())
-        .collect();
+    assert_eq!(response.status, 200, "{}", response.body);
+    let calls = native.calls("/v1/messages");
     assert_eq!(
-        efforts,
-        ["xhigh", "high", "medium"],
-        "standard, extra and max levels should send their thinking effort upstream"
+        calls
+            .last()
+            .expect("the explicit profile should call Anthropic")
+            .body["output_config"]["effort"],
+        "low",
+        "an explicit profile should send its stage's configured effort upstream"
     );
 }
 
@@ -2175,6 +2269,7 @@ async fn disabled_provider_and_gemini_backend_are_exercised_through_walk() {
         vec![Step::Provider {
             name: "disabled-provider".into(),
             model: "blocked-model".into(),
+            effort: None,
         }],
     )
     .await;
@@ -2197,6 +2292,7 @@ async fn disabled_provider_and_gemini_backend_are_exercised_through_walk() {
         vec![Step::Provider {
             name: "gemini".into(),
             model: "gemini-test".into(),
+            effort: None,
         }],
     )
     .await;

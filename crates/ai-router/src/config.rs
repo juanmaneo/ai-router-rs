@@ -746,7 +746,7 @@ pub struct StageConfig {
     /// Forward request tools to this stage; disable for text-only profiles such as planning.
     #[serde(default = "d_stage_tools")]
     pub tools: bool,
-    /// Anthropic effort override for this stage (`low`, `medium`, `high`, `xhigh`, `max`).
+    /// Provider-specific reasoning effort for this stage (`low`, `medium`, `high`, `xhigh`, `max`).
     pub effort: Option<String>,
     /// Optional sampling temperature sent to the backend.
     pub temperature: Option<f32>,
@@ -1597,15 +1597,12 @@ impl Config {
         if s.model.trim().is_empty() {
             return invalid(format!("{at}: model must not be empty"));
         }
-        if let Some(effort) = &s.effort {
-            if s.provider.as_deref() != Some("anthropic") {
-                return invalid(format!("{at}: effort requires provider = \"anthropic\""));
-            }
-            if !matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max") {
-                return invalid(format!(
-                    "{at}: effort must be low, medium, high, xhigh or max"
-                ));
-            }
+        if let Some(effort) = &s.effort
+            && !matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max")
+        {
+            return invalid(format!(
+                "{at}: effort must be low, medium, high, xhigh or max"
+            ));
         }
         if s.timeout_seconds == 0 {
             return invalid(format!("{at}: timeout_seconds must be positive"));
@@ -1636,6 +1633,15 @@ impl Config {
             {
                 return invalid(format!(
                     "{at}: provider `{provider_name}` is not defined under [[provider.definition]]"
+                ));
+            }
+            let effort_backend = definition.map(|provider| provider.backend).or_else(|| {
+                s.tier
+                    .and_then(|tier| self.tier(tier).map(|config| config.backend))
+            });
+            if s.effort.is_some() && effort_backend == Some(BackendKind::Ollama) {
+                return invalid(format!(
+                    "{at}: effort is not supported by the Ollama backend"
                 ));
             }
             let resolved_model = definition

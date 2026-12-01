@@ -134,6 +134,7 @@ fn provider_step(name: &str, model: &str) -> Step {
     Step::Provider {
         name: name.into(),
         model: model.into(),
+        effort: None,
     }
 }
 
@@ -622,7 +623,7 @@ hosts = ["http://127.0.0.1:2"]
             .chain_for("auto", &conversation)
             .expect("a short report should escalate");
         assert!(
-            matches!(escalated.steps.first(), Some(Step::ProfileProvider { provider: ProfileProvider::Openai, model }) if model == "gpt-test")
+            matches!(escalated.steps.first(), Some(Step::ProfileProvider { provider: ProfileProvider::Openai, model, .. }) if model == "gpt-test")
         );
         assert!(escalated.reason.contains("rung 2 of 2"));
     }
@@ -750,6 +751,7 @@ async fn walk_skips_unconfigured_and_disabled_steps() {
             Step::ProfileProvider {
                 provider: ProfileProvider::Anthropic,
                 model: "m".into(),
+                effort: None,
             },
             tier_step(Tier::Local),
             tier_step(Tier::Cloud),

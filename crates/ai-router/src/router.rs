@@ -169,18 +169,6 @@ pub struct Decision {
     pub effort: Option<EffortLevel>,
 }
 
-impl Decision {
-    /// The call options for this chain: the base options, with the level's thinking effort.
-    #[must_use]
-    pub fn call_opts(&self, base: &CallOpts) -> CallOpts {
-        let mut opts = base.clone();
-        if let Some(level) = self.effort {
-            opts.effort = Some(level.thinking().to_owned());
-        }
-        opts
-    }
-}
-
 /// One entry of a routing chain, resolved lazily during the walk.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
@@ -198,6 +186,8 @@ pub enum Step {
         name: String,
         /// Candidate model identifier.
         model: String,
+        /// Provider-specific reasoning effort from the selected profile stage.
+        effort: Option<String>,
     },
     /// Legacy `[cloud.quota_fallback]` provider, used by explicit `gemini/...` requests only.
     QuotaFallback {
@@ -212,6 +202,8 @@ pub enum Step {
         provider: ProfileProvider,
         /// Candidate model identifier.
         model: String,
+        /// Provider-specific reasoning effort from the selected profile stage.
+        effort: Option<String>,
     },
 }
 
@@ -1178,6 +1170,18 @@ impl App {
                 &attempt,
                 Attempt::Step(Step::Provider { name, .. }) if name == "openrouter"
             );
+            let configured_effort = match &attempt {
+                Attempt::Step(Step::Provider { effort, .. })
+                | Attempt::Step(Step::ProfileProvider { effort, .. }) => effort.as_deref(),
+                _ => None,
+            };
+            let attempt_opts = configured_effort.map_or_else(
+                || opts.clone(),
+                |effort| CallOpts {
+                    effort: Some(effort.to_owned()),
+                    ..opts.clone()
+                },
+            );
             let tries: Vec<(Target, Try)> = match attempt {
                 Attempt::Sticky(t) => {
                     let result = match self.endpoint_for_target(&t) {
@@ -1200,7 +1204,11 @@ impl App {
                     )
                     .await
                 }
-                Attempt::Step(Step::Provider { name, model }) => {
+                Attempt::Step(Step::Provider {
+                    name,
+                    model,
+                    effort: _,
+                }) => {
                     let Some(definition) = self.cfg.provider(&name) else {
                         continue;
                     };
@@ -1247,7 +1255,7 @@ impl App {
                                                 .contains(&breaker_key),
                                         },
                                         use_conv,
-                                        opts,
+                                        &attempt_opts,
                                     )
                                     .await;
                                 let started = host_outcomes
@@ -1266,7 +1274,11 @@ impl App {
                         let (target, endpoint) = self.provider_target(definition, resolved_model);
                         let result = if allowed {
                             self.try_target_with_endpoint(
-                                &target, use_conv, opts, &endpoint, policy,
+                                &target,
+                                use_conv,
+                                &attempt_opts,
+                                &endpoint,
+                                policy,
                             )
                             .await
                         } else {
@@ -1321,6 +1333,7 @@ impl App {
                 Attempt::Step(Step::ProfileProvider {
                     provider,
                     model: requested,
+                    effort: _,
                 }) => {
                     let Some((endpoint, label)) = self.profile_endpoint(provider) else {
                         continue;
@@ -1334,8 +1347,14 @@ impl App {
                     let target_model = target.model();
                     let allowed = self.profile_step_allowed(provider, &endpoint, target_model);
                     let result = if allowed {
-                        self.try_target_with_endpoint(&target, use_conv, opts, &endpoint, policy)
-                            .await
+                        self.try_target_with_endpoint(
+                            &target,
+                            use_conv,
+                            &attempt_opts,
+                            &endpoint,
+                            policy,
+                        )
+                        .await
                     } else {
                         Try::Skip {
                             why: format!(
@@ -2379,31 +2398,33 @@ impl App {
                     })
             }
 
-            Step::Provider { name, model } => self.cfg.provider(name).is_some_and(|definition| {
-                let resolved_model = definition.alias_target(model).unwrap_or(model.as_str());
-                if definition.backend == BackendKind::Ollama {
-                    let hosts = if definition.hosts.is_empty() {
-                        self.cfg
-                            .tier(Tier::Local)
-                            .filter(|tier| tier.backend == BackendKind::Ollama)
-                            .map(|tier| tier.hosts.as_slice())
-                            .unwrap_or_default()
-                    } else {
-                        definition.hosts.as_slice()
-                    };
-                    matches!(target, Target::Ollama { model: target_model, host, .. }
+            Step::Provider { name, model, .. } => {
+                self.cfg.provider(name).is_some_and(|definition| {
+                    let resolved_model = definition.alias_target(model).unwrap_or(model.as_str());
+                    if definition.backend == BackendKind::Ollama {
+                        let hosts = if definition.hosts.is_empty() {
+                            self.cfg
+                                .tier(Tier::Local)
+                                .filter(|tier| tier.backend == BackendKind::Ollama)
+                                .map(|tier| tier.hosts.as_slice())
+                                .unwrap_or_default()
+                        } else {
+                            definition.hosts.as_slice()
+                        };
+                        matches!(target, Target::Ollama { model: target_model, host, .. }
                         if hosts.iter().any(|candidate| candidate == host)
                             && ollama::normalize_model(resolved_model)
                                 == ollama::normalize_model(target_model))
-                } else {
-                    Self::compat_matches_target(
-                        target,
-                        Tier::Cloud,
-                        strip_scheme(definition.endpoint_url()),
-                        resolved_model,
-                    )
-                }
-            }),
+                    } else {
+                        Self::compat_matches_target(
+                            target,
+                            Tier::Cloud,
+                            strip_scheme(definition.endpoint_url()),
+                            resolved_model,
+                        )
+                    }
+                })
+            }
 
             Step::QuotaFallback { model, provider } => {
                 Self::compat_matches_target(target, Tier::Cloud, provider, model)
@@ -2411,6 +2432,7 @@ impl App {
             Step::ProfileProvider {
                 provider,
                 model: requested,
+                ..
             } => {
                 let model = self.profile_model(*provider, requested);
                 self.profile_endpoint(*provider).is_some_and(|(_, label)| {
@@ -2567,6 +2589,7 @@ impl App {
                 steps: vec![Step::Provider {
                     name: provider.to_owned(),
                     model: resolved.into_owned(),
+                    effort: None,
                 }],
                 reason,
                 min_tier: None,
@@ -2603,6 +2626,7 @@ impl App {
                 steps: vec![Step::ProfileProvider {
                     provider: ProfileProvider::Anthropic,
                     model: m.to_owned(),
+                    effort: None,
                 }],
                 reason: format!("explicit anthropic/{m}"),
                 min_tier: None,
@@ -2694,10 +2718,10 @@ impl App {
             stage
                 .provider
                 .as_deref()
-                .map(|name| (name, stage.model.as_str()))
+                .map(|name| (name, stage.model.as_str(), stage.effort.as_deref()))
         });
-        for (name, model) in named_stages {
-            let Some(candidate) = self.level_candidate(name, model) else {
+        for (name, model, stage_effort) in named_stages {
+            let Some(candidate) = self.level_candidate(name, model, stage_effort) else {
                 continue;
             };
             if !candidates
@@ -2714,10 +2738,15 @@ impl App {
     }
 
     /// Turns one level stage model into a candidate when the configuration allows it.
-    fn level_candidate(&self, name: &str, model: &str) -> Option<Candidate> {
+    fn level_candidate(
+        &self,
+        name: &str,
+        model: &str,
+        stage_effort: Option<&str>,
+    ) -> Option<Candidate> {
         match profiles::built_in_provider(name) {
-            Some(provider) => self.profile_level_candidate(provider, model),
-            None => self.defined_level_candidate(name, model),
+            Some(provider) => self.profile_level_candidate(provider, model, stage_effort),
+            None => self.defined_level_candidate(name, model, stage_effort),
         }
     }
 
@@ -2725,6 +2754,7 @@ impl App {
         &self,
         provider: ProfileProvider,
         requested: &str,
+        stage_effort: Option<&str>,
     ) -> Option<Candidate> {
         let (endpoint, _) = self.profile_endpoint(provider)?;
         let model = self.profile_model(provider, requested);
@@ -2732,13 +2762,22 @@ impl App {
             return None;
         }
         Some(Candidate {
-            step: Step::ProfileProvider { provider, model },
+            step: Step::ProfileProvider {
+                provider,
+                model,
+                effort: stage_effort.map(str::to_owned),
+            },
             provider: provider.as_str().to_owned(),
             priority: self.cfg.provider_priority(provider.as_str()),
         })
     }
 
-    fn defined_level_candidate(&self, name: &str, model: &str) -> Option<Candidate> {
+    fn defined_level_candidate(
+        &self,
+        name: &str,
+        model: &str,
+        stage_effort: Option<&str>,
+    ) -> Option<Candidate> {
         let resolved = self.resolve_provider_model(name, model);
         if !self.cfg.provider_enabled(name) || !self.cfg.model_allowed(name, &resolved) {
             return None;
@@ -2747,6 +2786,7 @@ impl App {
             step: Step::Provider {
                 name: name.to_owned(),
                 model: resolved,
+                effort: stage_effort.map(str::to_owned),
             },
             provider: name.to_owned(),
             priority: self.cfg.provider_priority(name),
@@ -2818,6 +2858,7 @@ impl App {
                 LadderProvider::Openai => Step::ProfileProvider {
                     provider: ProfileProvider::Openai,
                     model: r.model.clone(),
+                    effort: None,
                 },
                 LadderProvider::Anthropic => {
                     let has_anthropic_provider = self
@@ -2837,6 +2878,7 @@ impl App {
                         Step::ProfileProvider {
                             provider: ProfileProvider::Anthropic,
                             model: r.model.clone(),
+                            effort: None,
                         }
                     } else {
                         Step::Tier {

@@ -614,13 +614,12 @@ async fn run_mode_attempt(
     let decision = app
         .chain_for(mode, conv)
         .map_err(|error| ApiError::new(404, "model_not_found", error.to_string()))?;
-    let opts = decision.call_opts(base_opts);
     let min_tier = decision.min_tier;
     let mut reason = decision.reason;
     let started = if mode == "cycle" {
-        app.walk_cycle(decision.steps, conv, &opts).await
+        app.walk_cycle(decision.steps, conv, base_opts).await
     } else {
-        app.walk_auto(None, decision.steps, conv, &opts).await
+        app.walk_auto(None, decision.steps, conv, base_opts).await
     }
     .map_err(ApiError::from_failure)?;
     if !started.skipped.is_empty() {
@@ -1118,7 +1117,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         effort: None,
         with_tools: true,
     };
-    let opts = decision.call_opts(&base_opts);
+    let opts = base_opts;
     let (mut steps, mut reason) = (decision.steps, decision.reason);
     let stuck_batches = conv.trailing_tool_repeats();
     let mut sticky: Option<Target> = None;

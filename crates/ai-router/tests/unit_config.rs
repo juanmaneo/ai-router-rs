@@ -541,15 +541,23 @@ fn example_with_stage(stage: &str) -> String {
 }
 
 #[test]
-fn stage_effort_is_anthropic_only_and_must_be_supported() {
+fn stage_effort_is_provider_configured_and_must_be_supported() {
     let bad_value = example_with_stage(
         "provider = \"anthropic\"\nmodel = \"claude-haiku-5-5\"\neffort = \"ultra\"",
     );
     assert!(err(&bad_value).contains("effort must be low, medium, high, xhigh or max"));
 
-    let wrong_provider =
-        example_with_stage("provider = \"openai\"\nmodel = \"gpt-6-luna\"\neffort = \"high\"");
-    assert!(err(&wrong_provider).contains("effort requires provider = \"anthropic\""));
+    let openai_effort =
+        example_with_stage("provider = \"openai\"\nmodel = \"gpt-6-luna\"\neffort = \"xhigh\"");
+    assert!(
+        Config::from_toml_str(&openai_effort).is_ok(),
+        "OpenAI stages should accept configured reasoning effort"
+    );
+
+    let ollama_effort = example_with_stage(
+        "provider = \"ollama\"\nmodel = \"nemotron-3.5-lightning:latest\"\neffort = \"high\"",
+    );
+    assert!(err(&ollama_effort).contains("effort is not supported by the Ollama backend"));
 }
 
 #[test]
