@@ -134,11 +134,18 @@ fn summary(cfg: &Config) {
             c.model, c.tier, c.fallback_tiers
         );
     }
-    let local_provider = cfg.provider("ollama").is_some_and(|provider| {
+    let ollama_provider = cfg.provider("ollama");
+    let local_provider = ollama_provider.is_some_and(|provider| {
         provider.enabled && provider.backend == BackendKind::Ollama && !provider.hosts.is_empty()
     });
     if cfg.tier(Tier::Local).is_none() && !local_provider {
-        warn!("no local Ollama provider or legacy `local` tier configured");
+        let ollama_is_configured =
+            ollama_provider.is_some_and(|provider| provider.backend == BackendKind::Ollama);
+        if ollama_is_configured {
+            warn!("Ollama provider is configured but disabled; local routing will skip its models");
+        } else {
+            warn!("no local Ollama provider or legacy `local` tier configured");
+        }
     }
 }
 

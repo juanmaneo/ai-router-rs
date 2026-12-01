@@ -2,12 +2,9 @@
 # (or pass --config). Providers are defined once; profile stages select a
 # provider and model directly. No routing tiers are needed for this setup.
 #
-# Auto effort: `auto` and `cycle` run on the `standard` level profile. A conversation
-# stuck on repeated identical tool calls escalates to `extra`, then `max`, and drops
-# back to `standard` once unstuck. Each level profile must exist and holds its models.
-# `auto` draws a weighted random model, weighted by provider priority; `cycle` takes
-# the next model in turn, one per request. A failing model is skipped for that request
-# and retried on the next circle; a request fails only when a full circle fails.
+# `auto` and `cycle` start at standard effort and can escalate when a request is stuck.
+# `auto` follows provider priority; `cycle` rotates through the active profile's models.
+# Each profile stage sets its model thinking effort explicitly.
 
 [server]
 listen = "127.0.0.1:8787"
@@ -31,7 +28,7 @@ network_probe_ttl_seconds = 30
 sticky_ttl_seconds = 1800
 connect_timeout_seconds = 3
 # Allow enough time for slow cloud API first responses.
-first_event_timeout_seconds = 180
+first_event_timeout_seconds = 120
 # Refresh the persistent Ollama model snapshot in the background; 3600 = hourly,
 # 86400 = daily, and 0 = only at startup.
 ollama_catalog_refresh_seconds = 86400
@@ -44,20 +41,35 @@ model = "claude-haiku-5-5" # or anthropic.haiku
 # This is a fixed hard deadline for the estimator itself, not a value it predicts.
 timeout_seconds = 10
 min_stage_timeout_seconds = 15
-max_stage_timeout_seconds = 180
+max_stage_timeout_seconds = 120
 
+# Fable 5.2 is excluded because it behaved unreliably when mixed with older models.
 [global]
-deny_models = ["claude-sonnet-5-5", "claude-fable-5-2"]
-# Order and start weighting for models in the active auto-effort profile.
-# Selectors accept provider-qualified aliases or model IDs; unlisted models follow
-# profile order, and repeated selectors weight successive cycle starts.
+deny_models = ["claude-fable-5-2"]
+
+# Provider-qualified selectors set model order within providers.
 cycling_models_order = [
+    "ollama.lfm",
+    "ollama.nemotron",
+    "ollama.granite",
+    "ollama.gemma",
+    "openrouter.free",
+    "gemini.hydrogen",
     "openai.luna",
     "anthropic.haiku",
+    "openai.terra",
+    "anthropic.sonnet",
     "openai.sol",
+    "anthropic.opus",
     "openai.astra",
+    "anthropic.fable",
+    "openrouter.glm-flash",
+    "openrouter.luna",
+    "openrouter.haiku",
+    "openrouter.hydrogen",
+    "openrouter.le-chonk",
+    "openrouter.auto",
 ]
-
 
 # Coverage-goal requests advance through the configured providers in order.
 # After this many below-100 coverage reports in tool output, advance one rung.
@@ -74,8 +86,7 @@ model = "claude-haiku-5-5"
 
 # Provider definitions own enablement, endpoints, credentials and model allowlists.
 # OpenAI-compatible entries with models can supply auto candidates; profiles can
-# select providers directly. Models use inline tables with a required id,
-# an optional alias, and support_image (defaults to false).
+# select providers directly.
 [[provider.definition]]
 name = "ollama"
 enabled = true
@@ -90,11 +101,11 @@ models = [
 ]
 keep_alive = "-1"
 num_ctx = 262144
-first_event_timeout_seconds = 180
+first_event_timeout_seconds = 120
 
 [[provider.definition]]
 name = "openrouter"
-enabled = true
+enabled = false
 priority = 50
 backend = "openai_compat"
 api_key_env = "OPENROUTER_API_KEY"
@@ -117,6 +128,7 @@ api_key_env = "OPENAI_API_KEY"
 models = [
     { id = "gpt-6-luna", alias = "luna", support_image = true },
     { id = "gpt-6-sol", alias = "sol", support_image = true },
+    { id = "gpt-6-terra", alias = "terra", support_image = true },
     { id = "gpt-6-astra", alias = "astra", support_image = true },
 ]
 
@@ -128,8 +140,8 @@ backend = "anthropic"
 api_key_env = "ANTHROPIC_API_KEY"
 models = [
     { id = "claude-haiku-5-5", alias = "haiku", support_image = true },
-    { id = "claude-opus-5-5", alias = "opus", support_image = true },
     { id = "claude-sonnet-5-5", alias = "sonnet", support_image = true },
+    { id = "claude-opus-5-5", alias = "opus", support_image = true },
     { id = "claude-fable-5-1", alias = "fable", support_image = true },
 ]
 
@@ -149,8 +161,8 @@ models = [{ id = "gemini-4-hydrogen", alias = "hydrogen", support_image = true }
 # be selected explicitly with `profile/<name>`.
 #
 # Selection: explicit id > task "docs" > language + task > normal routing.
-# Earlier stages are internal text steps; failed intermediate stages are skipped.
-# A failed final stage falls back to auto, then cycle if auto fails.
+# Earlier stages are internal text steps; if the final stage is skipped, the last
+# successful stage's output is returned instead.
 # With tools in the request, the last stage must be tool-capable.
 #
 # input:    "request" | "previous" | "request+previous"
@@ -159,11 +171,8 @@ models = [{ id = "gemini-4-hydrogen", alias = "hydrogen", support_image = true }
 # prompt:   "passthrough" (forward conversation as is; first stage only), a
 #           key under [prompts], or one of draft/refine/cleanup/optimize/plan/docs.
 
-# Auto effort levels. These three profiles are required, are selected only by
-# `profile/<name>` (or by auto effort), declare no languages or tasks, and name a
-# provider on every stage. Their models are the candidates for `auto` and `cycle`.
-# Set each stage's provider thinking/reasoning level explicitly with `effort`.
-# Stages of a level run in order, as a pipeline when selected explicitly.
+# Auto-effort profiles are required. Their model allowlists define the candidates
+# for each level; every stage explicitly sets the provider thinking effort.
 [[profiles]]
 name = "standard"
 
@@ -189,18 +198,18 @@ name = "standard"
 name = "extra"
 
   [[profiles.stages]]
-  name = "extra-opus"
-  provider = "anthropic"
-  model = "claude-opus-5-5"
+  name = "extra-sol"
+  provider = "openai"
+  model = "gpt-6-sol"
   effort = "high"
   prompt = "passthrough"
   input = "request"
   timeout_seconds = 120
 
   [[profiles.stages]]
-  name = "extra-sol"
-  provider = "openai"
-  model = "gpt-6-sol"
+  name = "extra-opus"
+  provider = "anthropic"
+  model = "claude-opus-5-5"
   effort = "high"
   prompt = "refine"
   input = "request+previous"
@@ -210,18 +219,18 @@ name = "extra"
 name = "max"
 
   [[profiles.stages]]
-  name = "max-fable"
-  provider = "anthropic"
-  model = "claude-fable-5-1"
+  name = "max-astra"
+  provider = "openai"
+  model = "gpt-6-astra"
   effort = "medium"
   prompt = "passthrough"
   input = "request"
   timeout_seconds = 120
 
   [[profiles.stages]]
-  name = "max-astra"
-  provider = "openai"
-  model = "gpt-6-astra"
+  name = "max-fable"
+  provider = "anthropic"
+  model = "claude-fable-5-1"
   effort = "medium"
   prompt = "refine"
   input = "request+previous"
@@ -233,57 +242,19 @@ name = "code"
 tasks = ["codegen"]
 
   [[profiles.stages]]
-  name = "local-draft"
-  provider = "ollama"
-  model = "nemotron-3.5-lightning:latest"
-  prompt = "refine"
-  input = "request"
-  timeout_seconds = 120
-
-  [[profiles.stages]]
-  name = "cloud-draft"
-  provider = "gemini"
-  model = "gemini-4-hydrogen"
-  prompt = "refine"
-  input = "request+previous"
-  timeout_seconds = 120
-
-  [[profiles.stages]]
-  name = "local-code-part1"
-  provider = "ollama"
-  model = "granite4.2:latest"
-  prompt = "refine"
-  input = "request+previous"
-  timeout_seconds = 120
-
-  [[profiles.stages]]
-  name = "local-code-part2"
-  provider = "ollama"
-  model = "lfm3:latest"
-  prompt = "refine"
-  input = "request+previous"
-  timeout_seconds = 120
-
-  [[profiles.stages]]
   name = "cloud-code"
   provider = "openai"
   model = "gpt-6-luna"
+  effort = "max"
   prompt = "refine"
-  input = "request+previous"
-  timeout_seconds = 120
-
-  [[profiles.stages]]
-  name = "local-review"
-  provider = "ollama"
-  model = "gemma4:26b"
-  prompt = "refine"
-  input = "request+previous"
+  input = "request"
   timeout_seconds = 120
 
   [[profiles.stages]]
   name = "cloud-final-review"
   provider = "anthropic"
   model = "claude-haiku-5-5"
+  effort = "max"
   prompt = "refine"
   input = "request+previous"
   timeout_seconds = 120

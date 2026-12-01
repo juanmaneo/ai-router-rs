@@ -55,7 +55,7 @@ Start the router, then merge this into your existing `~/.config/zed/settings.jso
 }
 ```
 
-Choose **AI Router (auto)** from the model picker for implementation, **AI Router (cycle)** to rotate through `[global].cycling_models_order` one model per request, or **Code pipeline** to run the seven-stage `code` profile. To make `auto` the default for new agent threads, merge this optional setting too:
+Choose **AI Router (auto)** from the model picker for implementation, **AI Router (cycle)** to rotate through `[global].cycling_models_order` one model per request, or **Code pipeline** to run the two-stage `code` profile. To make `auto` the default for new agent threads, merge this optional setting too:
 
 ```json
 "agent": { "default_model": { "provider": "ai-router", "model": "auto" } }
@@ -77,7 +77,7 @@ For edit predictions, Zed can use the router's `/v1/completions` endpoint with m
 
 | Model ID | Use |
 |---|---|
-| `auto` | Score the request and try configured candidates from its minimum route tier. |
+| `auto` | Try candidates in the active effort profile by provider priority; repeated identical tool-call batches can escalate effort. |
 | `cycle` | Rotate the active auto-effort profile's model candidates. Each request starts at the next configured candidate and tries the remaining candidates once if needed; it stops only after a full circle fails. Disabled or unreachable providers are skipped for that request. |
 | `auto:local` | Restrict routing to LAN candidates, such as Ollama. |
 | `auto:cloud` | Start with configured cloud candidates. |
@@ -102,20 +102,20 @@ Enabled providers' qualified aliases and configured models are listed by `/v1/mo
 
 Profiles in `config.example.toml`:
 
-- **Auto effort:** `standard` uses Luna and Haiku; `extra` uses Opus and GPT-6 Sol; `max` uses Fable 5.1 and GPT-6 Astra. Each stage sets its provider thinking effort explicitly.
-- **Code:** a seven-stage `codegen` pipeline combining local Ollama (`nemotron-3.5-lightning:latest`, `granite4.2:latest`, `lfm3:latest`, `gemma4:26b`) and cloud (`gemini-4-hydrogen`, `gpt-6-luna`, `claude-haiku-5-5`) stages.
+- **Auto effort:** `standard` uses Luna and Haiku; `extra` uses GPT-6 Sol and Opus; `max` uses GPT-6 Astra and Fable 5.1. Each stage sets its provider thinking effort explicitly.
+- **Code:** a two-stage `codegen` pipeline runs GPT-6 Luna, then Claude Haiku.
 
-`config.example.toml` enables Ollama, OpenRouter (`OPENROUTER_API_KEY`), OpenAI (`OPENAI_API_KEY`), Anthropic (`ANTHROPIC_API_KEY`), and Gemini (`GEMINI_API_KEY`), and configures cycle start order for the auto-effort profile candidates. When Ollama's `models` list is omitted, installed models are ranked by local size; the persistent catalog refreshes at `router.ollama_catalog_refresh_seconds` (daily by default), and the first eligible model is preloaded using `router.ollama_startup_keep_alive` (`30m` by default). A slow Ollama model times out after its provider's `first_event_timeout_seconds`; in cycle mode, a model timeout advances to the next candidate without suppressing other models on that provider.
+`config.example.toml` enables Ollama, OpenAI (`OPENAI_API_KEY`), Anthropic (`ANTHROPIC_API_KEY`), and Gemini (`GEMINI_API_KEY`). OpenRouter (`OPENROUTER_API_KEY`) is configured but disabled. Cycle start order is configured for the active auto-effort profile candidates. When Ollama's `models` list is omitted, installed models are ranked by local size; the persistent catalog refreshes at `router.ollama_catalog_refresh_seconds` (daily by default), and the first eligible model is preloaded using `router.ollama_startup_keep_alive` (`30m` by default). A slow Ollama model times out after its provider's `first_event_timeout_seconds`; in cycle mode, a model timeout advances to the next candidate without suppressing other models on that provider.
 
 Single-stage profiles put `provider`, `model`, and stage settings directly on `[[profiles]]`; multi-stage pipelines use `[[profiles.stages]]` and run in order, passing successful output forward. A stage's `provider` can name any `[[provider.definition]]`, including a custom provider or Ollama definition. Ollama stages use that definition's hosts, aliases, and settings, falling back to the local Ollama tier's hosts only when its provider hosts are omitted. A failed intermediate stage is reported and skipped; the next stage receives the last successful output. Only a failed final stage triggers fallback to auto, then cycle if auto fails. Every attempted stage reports `done in X.Ys`, including failures. Pipeline progress identifies each stage's model without duplicate provider/model footers. Only the final stage streams to the client. Anthropic stages can set `effort`; use `tools = false` when a stage must not call tools.
 
-Auto effort is separate from a model's thinking effort. Auto and cycle requests use the `standard` profile first; repeated identical tool-call batches raise effort to `extra`, then `max`. A changed batch resets effort to `standard`. The profiles use, respectively, Luna and Haiku, Opus and GPT-6 Sol, then Fable 5.1 and GPT-6 Astra. Set each stage's provider thinking/reasoning level with its `effort` setting in `config.example.toml`; those values are taken from configuration in auto, cycle, and explicit profile runs. The profiles can also be selected explicitly with `profile/standard`, `profile/extra`, or `profile/max`.
+Auto effort is separate from a model's thinking effort. Auto and cycle requests use the `standard` profile first; repeated identical tool-call batches raise effort to `extra`, then `max`. A changed batch resets effort to `standard`. The profiles run, respectively, Luna then Haiku, GPT-6 Sol then Opus, and GPT-6 Astra then Fable 5.1. Set each stage's provider thinking/reasoning level with its `effort` setting in `config.example.toml`; those values are taken from configuration in auto, cycle, and explicit profile runs. The profiles can also be selected explicitly with `profile/standard`, `profile/extra`, or `profile/max`.
 
 In every mode (`auto`, `cycle`, profiles, pinned models), a request that produces code gets the coding rules embedded from `crates/ai-router/rules/` as system messages: the generic rules first, then the rules for the detected language. A request produces code when its last user message asks for code or coverage, or when the current turn already called a file-writing tool (`edit_file`, `write`, `apply_patch`, `str_replace`, ...). The language comes from the user message, then from the paths those tool calls touched.
 
 ## Routing behavior
 
-- The built-in scorer chooses a minimum route tier without an extra model call. Candidates are ordered by provider priority; OpenRouter models follow the order in that provider definition's `models` list, and failures or output-limit truncations advance to the next configured candidate.
+- `auto` selects candidates from the active effort profile in provider-priority order, without an extra model call. OpenRouter models follow the order in that provider definition's `models` list, and failures or output-limit truncations advance to the next configured candidate.
 - Tool calls normally stay on the backend that created them for follow-up turns. Cycle mode instead advances on every request, including tool follow-ups and repeated tool loops, converting the pending exchange to text for the next model. Other modes also textualize the exchange when a backend failure forces a switch.
 - `/v1/router/status` reports configured models, health, circuit breakers, and recent routing decisions. Non-streaming responses include final `x-ai-router-*` route headers. Streaming responses send headers immediately, so the initial backend and tier are `routing` and `pending`.
 
