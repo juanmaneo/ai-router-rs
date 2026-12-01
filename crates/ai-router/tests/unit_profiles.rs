@@ -292,7 +292,7 @@ fn guard_checks_the_whole_text_when_there_are_no_fences() {
 }
 
 #[tokio::test]
-async fn tools_and_completion_rewarm_handle_missing_stage_configuration() {
+async fn tools_handle_missing_stage_configuration_and_completion_rejects_missing_tier() {
     let mut config = cfg();
     config.tiers.clear();
     let app = std::sync::Arc::new(App::new(config).expect("test app builds"));
@@ -339,8 +339,15 @@ async fn tools_and_completion_rewarm_handle_missing_stage_configuration() {
         llama_cpp_url: None,
         fallback_tiers: Vec::new(),
     });
-    let completion_app = std::sync::Arc::new(App::new(completion_config).expect("test app builds"));
-    completion_app.rewarm_completion_model(&profile);
+    let error = App::new(completion_config)
+        .err()
+        .expect("a missing completion tier must be rejected during app setup");
+    assert!(
+        error
+            .to_string()
+            .contains("completion.tier `local` is not a configured tier"),
+        "{error}"
+    );
 }
 
 #[test]
