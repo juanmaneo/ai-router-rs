@@ -118,8 +118,14 @@ async fn get_status(port: u16, path: &str, token: Option<&str>) -> u16 {
     get_status_with_authorization(port, path, authorization.as_deref()).await
 }
 
-async fn router_status(port: u16) -> Value {
-    reqwest::get(format!("http://127.0.0.1:{port}/v1/router/status"))
+async fn router_status(port: u16, token: Option<&str>) -> Value {
+    let client = reqwest::Client::new();
+    let mut request = client.get(format!("http://127.0.0.1:{port}/v1/router/status"));
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    request
+        .send()
         .await
         .expect("the status request should reach the local router")
         .json()
@@ -200,6 +206,11 @@ async fn auth_uses_the_key_file_and_the_printed_derived_token() {
     wait_healthy(port);
     assert_eq!(get_status(port, "/health", None).await, 200);
     assert_eq!(get_status(port, "/v1/models", None).await, 401);
+    assert_eq!(
+        get_status(port, "/v1/router/status", None).await,
+        401,
+        "router status must also require authentication"
+    );
     assert_eq!(get_status(port, "/v1/models", Some(&token)).await, 200);
     assert_eq!(
         get_status(port, "/v1/models", Some(MASTER_SECRET)).await,
@@ -278,7 +289,7 @@ async fn authenticated_storage_is_encrypted_and_cache_rows_are_secret_bound() {
     wait_healthy(first_port);
     let (first_status, first_body) = post_chat(first_port, Some(&first_token), PROMPT).await;
     assert_eq!(first_status, 200, "{first_body}");
-    let first_cache = router_status(first_port).await;
+    let first_cache = router_status(first_port, Some(&first_token)).await;
     assert_eq!(first_cache["cache"]["on_disk"], true, "{first_cache}");
     let (first_exit, first_stderr) = first_server.stop();
     assert!(first_exit.success(), "{first_stderr}");
@@ -341,7 +352,7 @@ async fn unauthenticated_decision_logs_and_cache_remain_plaintext() {
     wait_healthy(port);
     let (status, body) = post_chat(port, None, PROMPT).await;
     assert_eq!(status, 200, "{body}");
-    let cache_status = router_status(port).await;
+    let cache_status = router_status(port, None).await;
     assert_eq!(cache_status["cache"]["on_disk"], true, "{cache_status}");
     let (exit, stderr) = server.stop();
     assert!(exit.success(), "{stderr}");
