@@ -374,7 +374,7 @@ fn openai_dialect_forwards_reasoning_effort_without_tools() {
 }
 
 #[test]
-fn openai_dialect_with_tools_disables_reasoning_effort() {
+fn openai_dialect_with_tools_preserves_configured_max_effort() {
     let mut c = fixture();
     c.tools.push(ai_router::ir::ToolDef {
         name: "ls".into(),
@@ -382,9 +382,27 @@ fn openai_dialect_with_tools_disables_reasoning_effort() {
         parameters: None,
     });
     let p = openai::Params::default();
-    let o = openai_body_with_effort(Dialect::Openai, "gpt-6-luna", &c, &p, true, Some("high"));
-    assert!(o.get("tools").is_some());
-    assert_eq!(o["reasoning_effort"], "none");
-    let g = openai_body(Dialect::Generic, "m", &c, &p, true);
-    assert!(g.get("reasoning_effort").is_none());
+    let body = openai_body_with_effort(Dialect::Openai, "gpt-6-luna", &c, &p, true, Some("max"));
+    assert!(body.get("tools").is_some());
+    assert_eq!(
+        body["reasoning_effort"], "max",
+        "configured max effort should not be discarded when tools are attached"
+    );
+}
+
+#[test]
+fn openai_dialect_with_tools_defaults_to_no_reasoning_effort_when_unset() {
+    let mut c = fixture();
+    c.tools.push(ai_router::ir::ToolDef {
+        name: "ls".into(),
+        description: None,
+        parameters: None,
+    });
+    let params = openai::Params::default();
+    let body = openai_body_with_effort(Dialect::Openai, "gpt-6-luna", &c, &params, true, None);
+    assert!(body.get("tools").is_some());
+    assert_eq!(
+        body["reasoning_effort"], "none",
+        "tool requests without configured effort should retain the safe default"
+    );
 }
