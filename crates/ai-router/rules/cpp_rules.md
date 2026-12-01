@@ -20,12 +20,19 @@ Adds to `generic_rules.md`; wins over it for C++. Main inspiration: the C++ Core
 1. RAII for every resource: memory, files, locks, sockets, handles [R.1, E.6].
 2. NEVER call `new` / `delete` (or `malloc` / `free`) directly [R.11]. Use `std::make_unique` [R.23];
    `std::make_shared` only when ownership is really shared [R.21, R.22].
-3. A raw pointer `T*` or reference `T&` is non-owning, always [R.3, I.11]. Ownership is `std::unique_ptr`
-   (default) or `std::shared_ptr` (real sharing) [R.20].
-4. Prefer scoped objects; do not heap-allocate without a reason [R.5].
-5. Rule of zero: do not define copy/move/destructor when members manage themselves [C.20]. If one is
+3. For non-owning access to an object that must exist, ALWAYS prefer `T&` / `const T&` over a raw
+   pointer. Use `std::optional<std::reference_wrapper<T>>` when an optional reference is needed.
+   Reserve raw pointers for genuine pointer arithmetic or C interop; prefer spans, ranges, and references
+   everywhere else. Pointer arithmetic should be exceptional, not routine (roughly 1% of C++ code).
+   If a design depends pervasively on raw pointers and manual pointer manipulation, use proper C++
+   abstractions—or choose plain C deliberately instead of writing C++ in a C-like style.
+4. Heap ownership belongs in `std::unique_ptr` by default. Use `std::shared_ptr` only for genuine shared
+   ownership, and use `std::weak_ptr` for non-owning observation when shared ownership must not be
+   extended (including to break ownership cycles) [R.20]. Raw pointers and references never own [R.3, I.11].
+5. Prefer scoped objects; do not heap-allocate without a reason [R.5].
+6. Rule of zero: do not define copy/move/destructor when members manage themselves [C.20]. If one is
    defined or deleted, define or delete all five [C.21].
-6. Containers over C arrays: `std::array`, `std::vector` [SL.con.1]; `std::span` to pass a range, never
+7. Containers over C arrays: `std::array`, `std::vector` [SL.con.1]; `std::span` to pass a range, never
    pointer + length [I.13]; `std::string_view` for read-only strings [SL.str.2].
 
 ## 3. Errors [E]
