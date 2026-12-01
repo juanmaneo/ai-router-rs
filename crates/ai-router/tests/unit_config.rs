@@ -550,6 +550,23 @@ fn rejects_bad_listen_and_missing_providers_or_tiers() {
 }
 
 #[test]
+fn non_loopback_listener_requires_configured_authentication() {
+    let public_listener =
+        EXAMPLE.replace("listen = \"127.0.0.1:8787\"", "listen = \"0.0.0.0:8787\"");
+    assert!(
+        err(&public_listener).contains("server.auth_secret_env"),
+        "a non-loopback listener must require authentication"
+    );
+
+    let authenticated_listener = public_listener.replace(
+        "listen = \"0.0.0.0:8787\"",
+        "listen = \"0.0.0.0:8787\"\nauth_secret_env = \"AI_ROUTER_AUTH_SECRET\"",
+    );
+    Config::from_toml_str(&authenticated_listener)
+        .expect("a non-loopback listener with configured authentication should be accepted");
+}
+
+#[test]
 fn base_urls_carry_no_credentials() {
     let cloud = |url: &str| {
         format!(

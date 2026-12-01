@@ -103,8 +103,8 @@ fn start_server(scratch: &Scratch, config: &Path) -> Server {
 async fn get_status_with_authorization(port: u16, path: &str, authorization: Option<&str>) -> u16 {
     let client = reqwest::Client::new();
     let mut request = client.get(format!("http://127.0.0.1:{port}{path}"));
-    if let Some(authorization) = authorization {
-        request = request.header(reqwest::header::AUTHORIZATION, authorization);
+    if let Some(value) = authorization {
+        request = request.header(reqwest::header::AUTHORIZATION, value);
     }
     request
         .send()
@@ -115,15 +115,15 @@ async fn get_status_with_authorization(port: u16, path: &str, authorization: Opt
 }
 
 async fn get_status(port: u16, path: &str, token: Option<&str>) -> u16 {
-    let authorization = token.map(|token| format!("Bearer {token}"));
+    let authorization = token.map(|bearer| format!("Bearer {bearer}"));
     get_status_with_authorization(port, path, authorization.as_deref()).await
 }
 
 async fn router_status(port: u16, token: Option<&str>) -> Value {
     let client = reqwest::Client::new();
     let mut request = client.get(format!("http://127.0.0.1:{port}/v1/router/status"));
-    if let Some(token) = token {
-        request = request.bearer_auth(token);
+    if let Some(bearer) = token {
+        request = request.bearer_auth(bearer);
     }
     request
         .send()
@@ -143,8 +143,8 @@ async fn post_chat(port: u16, token: Option<&str>, prompt: &str) -> (u16, String
             "messages": [{"role": "user", "content": prompt}],
             "stream": false
         }));
-    if let Some(token) = token {
-        request = request.bearer_auth(token);
+    if let Some(bearer) = token {
+        request = request.bearer_auth(bearer);
     }
     let response = request
         .send()
@@ -177,8 +177,8 @@ fn tree_contains(path: &Path, needle: &[u8]) -> bool {
 
 fn cache_contains_response(path: &Path, response: &str) -> bool {
     let split = response.len() / 2;
-    tree_contains(path, response[..split].as_bytes())
-        && tree_contains(path, response[split..].as_bytes())
+    tree_contains(path, &response.as_bytes()[..split])
+        && tree_contains(path, &response.as_bytes()[split..])
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
