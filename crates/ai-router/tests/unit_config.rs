@@ -153,6 +153,19 @@ fn example_config_parses_and_matches_the_decisions() {
     assert!(c.model_allowed("anthropic", "claude-fable-5-1"));
     assert!(!c.model_allowed("anthropic", "claude-fable-5-2"));
     assert!(c.model_allowed("gemini", "gemini-4-hydrogen"));
+    assert_eq!(
+        c.provider_models("gemini")
+            .iter()
+            .map(|model| model.id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+            "gemini-4-argon",
+            "gemini-4-carbon"
+        ],
+        "all configured Gemini models should be available"
+    );
     assert!(c.cloud.is_none());
     assert!(c.router.timeout_estimator.enabled);
     assert_eq!(
@@ -185,6 +198,21 @@ fn example_config_parses_and_matches_the_decisions() {
     );
     assert_eq!(code.stages[0].provider.as_deref(), Some("openai"));
     assert_eq!(code.stages[1].provider.as_deref(), Some("anthropic"));
+    let extra = c
+        .profiles
+        .iter()
+        .find(|profile| profile.name == "extra")
+        .expect("test setup failed");
+    let extra_models: Vec<_> = extra
+        .stages
+        .iter()
+        .map(|stage| stage.model.as_str())
+        .collect();
+    assert_eq!(
+        extra_models,
+        ["gpt-6-sol", "claude-opus-5-5"],
+        "extra effort should use GPT-6 Sol and Claude Opus"
+    );
     assert!(c.completion.is_none());
     let cache = c.cache.expect("test setup failed");
     assert_eq!(
