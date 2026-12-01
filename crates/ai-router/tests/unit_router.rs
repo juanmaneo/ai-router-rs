@@ -663,14 +663,15 @@ async fn direct_compat_calls_honor_a_disabled_provider_host() {
 }
 
 #[test]
-fn cycle_mode_rejects_a_level_without_an_allowed_model() {
+fn cycle_mode_rejects_a_level_without_an_enabled_model() {
     let mut config = example_cfg();
-    provider_mut(&mut config, "openai", BackendKind::Openai, "").enabled = false;
-    provider_mut(&mut config, "anthropic", BackendKind::Anthropic, "").enabled = false;
+    for definition in &mut config.provider.definition {
+        definition.enabled = false;
+    }
     let app = App::new(config).expect("test setup failed");
     let error = app
         .chain_for("cycle", &Conversation::default())
-        .expect_err("cycle mode without an enabled standard model should be refused");
+        .expect_err("cycle mode without any enabled model should be refused");
     assert_eq!(
         error,
         ChainError::NoLevelModels {
@@ -1335,19 +1336,31 @@ fn auto_effort(app: &App, conv: &Conversation) -> Option<EffortLevel> {
         .effort
 }
 
+/// The `provider/model` pair and effort of one chain step.
+fn step_entry(step: &Step) -> (String, Option<&str>) {
+    match step {
+        Step::ProfileProvider {
+            provider,
+            model,
+            effort,
+        } => (format!("{}/{model}", provider.as_str()), effort.as_deref()),
+        Step::Provider {
+            name,
+            model,
+            effort,
+        } => (format!("{name}/{model}"), effort.as_deref()),
+        other => panic!("cycle and auto steps should be provider steps, got {other:?}"),
+    }
+}
+
 /// The `provider/model` pairs of a chain's steps, in chain order.
 fn pool_names(steps: &[Step]) -> Vec<String> {
-    steps
-        .iter()
-        .map(|step| match step {
-            Step::ProfileProvider {
-                provider, model, ..
-            } => {
-                format!("{}/{model}", provider.as_str())
-            }
-            other => panic!("auto effort steps should be profile providers, got {other:?}"),
-        })
-        .collect()
+    steps.iter().map(|step| step_entry(step).0).collect()
+}
+
+/// The `provider/model` pairs of a chain's steps with their effort, in chain order.
+fn pool_efforts(steps: &[Step]) -> Vec<(String, Option<&str>)> {
+    steps.iter().map(step_entry).collect()
 }
 
 /// The sorted `provider/model` pool that `auto` draws from at this conversation's level.
@@ -1537,7 +1550,120 @@ fn auto_effort_uses_the_selected_profile_stages_configured_effort() {
 
 #[test]
 fn cycle_starts_each_request_at_the_next_model_and_wraps_around() {
+    let mut config = example_cfg();
+    config.global.cycling_models_order = vec![
+        "ollama.lfm".into(),
+        "gemini.hydrogen".into(),
+        "openai.luna".into(),
+        "anthropic.haiku".into(),
+    ];
+    let app = App::new(config).expect("test setup failed");
+    let conv = Conversation::default();
+    for (request, expected) in [
+        [
+            "ollama/lfm3:latest",
+            "gemini/gemini-4-hydrogen",
+            "openai/gpt-6-luna",
+            "anthropic/claude-haiku-5-5",
+        ],
+        [
+            "gemini/gemini-4-hydrogen",
+            "openai/gpt-6-luna",
+            "anthropic/claude-haiku-5-5",
+            "ollama/lfm3:latest",
+        ],
+        [
+            "openai/gpt-6-luna",
+            "anthropic/claude-haiku-5-5",
+            "ollama/lfm3:latest",
+            "gemini/gemini-4-hydrogen",
+        ],
+        [
+            "anthropic/claude-haiku-5-5",
+            "ollama/lfm3:latest",
+            "gemini/gemini-4-hydrogen",
+            "openai/gpt-6-luna",
+        ],
+        [
+            "ollama/lfm3:latest",
+            "gemini/gemini-4-hydrogen",
+            "openai/gpt-6-luna",
+            "anthropic/claude-haiku-5-5",
+        ],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let names = pool_names(
+            &app.chain_for("cycle", &conv)
+                .expect("cycle should route")
+                .steps,
+        );
+        assert_eq!(
+            names, expected,
+            "request {request} should start at its position in the circle"
+        );
+    }
+}
+
+#[test]
+fn cycle_pool_lists_every_enabled_model_in_configured_order() {
     let app = App::new(example_cfg()).expect("test setup failed");
+    let names = pool_names(
+        &app.chain_for("cycle", &Conversation::default())
+            .expect("cycle should route")
+            .steps,
+    );
+    assert_eq!(
+        names,
+        [
+            "ollama/lfm3:latest",
+            "ollama/nemotron-3.5-lightning:latest",
+            "ollama/granite4.2:latest",
+            "ollama/gemma4:26b",
+            "gemini/gemini-4-hydrogen",
+            "openai/gpt-6-luna",
+            "anthropic/claude-haiku-5-5",
+            "gemini/gemini-4-neon",
+            "openai/gpt-6-terra",
+            "anthropic/claude-sonnet-5-5",
+            "gemini/gemini-4-argon",
+            "openai/gpt-6-sol",
+            "anthropic/claude-opus-5-5",
+            "gemini/gemini-4-carbon",
+            "openai/gpt-6-astra",
+            "anthropic/claude-fable-5-1",
+        ],
+        "cycle should try every enabled model in the configured order"
+    );
+}
+
+#[test]
+fn cycle_pool_appends_unlisted_level_models_after_the_listed_ones() {
+    let mut config = example_cfg();
+    config.global.cycling_models_order = vec!["ollama.lfm".into()];
+    let app = App::new(config).expect("test setup failed");
+    let names = pool_names(
+        &app.chain_for("cycle", &Conversation::default())
+            .expect("cycle should route")
+            .steps,
+    );
+    assert_eq!(
+        names,
+        [
+            "ollama/lfm3:latest",
+            "openai/gpt-6-luna",
+            "anthropic/claude-haiku-5-5",
+        ],
+        "level models missing from the order should follow it in profile order"
+    );
+}
+
+#[test]
+fn cycle_without_an_order_rotates_over_the_standard_level() {
+    let mut config = example_cfg();
+    config.global.cycling_models_order.clear();
+    let app = App::new(config).expect("test setup failed");
     let conv = Conversation::default();
     let first = pool_names(
         &app.chain_for("cycle", &conv)
@@ -1549,24 +1675,127 @@ fn cycle_starts_each_request_at_the_next_model_and_wraps_around() {
             .expect("cycle should route")
             .steps,
     );
-    let third = pool_names(
-        &app.chain_for("cycle", &conv)
-            .expect("cycle should route")
-            .steps,
-    );
     assert_eq!(
         first,
         ["openai/gpt-6-luna", "anthropic/claude-haiku-5-5"],
-        "the first request should start at the first standard model"
+        "without an order the first request should start at the first standard model"
     );
     assert_eq!(
         second,
         ["anthropic/claude-haiku-5-5", "openai/gpt-6-luna"],
-        "the second request should start at the next model and walk the circle once"
+        "without an order the second request should start at the next standard model"
+    );
+}
+
+#[test]
+fn cycle_effort_follows_the_active_level_for_each_provider() {
+    let mut config = example_cfg();
+    config.global.cycling_models_order = vec![
+        "ollama.lfm".into(),
+        "gemini.hydrogen".into(),
+        "openai.luna".into(),
+        "openai.terra".into(),
+        "anthropic.haiku".into(),
+        "anthropic.fable".into(),
+    ];
+    let app = App::new(config).expect("test setup failed");
+    let steps = app
+        .chain_for("cycle", &Conversation::default())
+        .expect("cycle should route")
+        .steps;
+    let pool = pool_efforts(&steps);
+    let efforts: Vec<(&str, Option<&str>)> = pool
+        .iter()
+        .map(|(name, effort)| (name.as_str(), *effort))
+        .collect();
+    assert_eq!(
+        efforts,
+        [
+            ("ollama/lfm3:latest", None),
+            ("gemini/gemini-4-hydrogen", None),
+            ("openai/gpt-6-luna", Some("xhigh")),
+            ("openai/gpt-6-terra", Some("xhigh")),
+            ("anthropic/claude-haiku-5-5", Some("xhigh")),
+            ("anthropic/claude-fable-5-1", Some("xhigh")),
+        ],
+        "cycle should take each provider's effort from the standard profile, and leave providers without effort unset"
+    );
+}
+
+#[test]
+fn extra_level_cycle_efforts_are_high_for_every_model() {
+    let mut config = example_cfg();
+    config.global.cycling_models_order = vec![
+        "openai.luna".into(),
+        "anthropic.haiku".into(),
+        "anthropic.sonnet".into(),
+        "openai.sol".into(),
+    ];
+    let app = App::new(config).expect("test setup failed");
+    let steps = app
+        .chain_for("cycle", &conversation_with_batches(&["{}", "{}"]))
+        .expect("cycle should route")
+        .steps;
+    let pool = pool_efforts(&steps);
+    let efforts: Vec<(&str, Option<&str>)> = pool
+        .iter()
+        .map(|(name, effort)| (name.as_str(), *effort))
+        .collect();
+    assert_eq!(
+        efforts,
+        [
+            ("openai/gpt-6-luna", Some("high")),
+            ("anthropic/claude-haiku-5-5", Some("high")),
+            ("anthropic/claude-sonnet-5-5", Some("high")),
+            ("openai/gpt-6-sol", Some("high")),
+            ("anthropic/claude-opus-5-5", Some("high")),
+        ],
+        "the extra level should give every cycled model the extra profile's effort"
+    );
+}
+
+#[test]
+fn disabled_providers_leave_the_cycle_pool() {
+    let mut config = example_cfg();
+    provider_mut(&mut config, "openai", BackendKind::Openai, "").enabled = false;
+    provider_mut(&mut config, "anthropic", BackendKind::Anthropic, "").enabled = false;
+    let app = App::new(config).expect("test setup failed");
+    let names = pool_names(
+        &app.chain_for("cycle", &Conversation::default())
+            .expect("cycle should route")
+            .steps,
     );
     assert_eq!(
-        third, first,
-        "the third request should wrap around to the first model"
+        names,
+        [
+            "ollama/lfm3:latest",
+            "ollama/nemotron-3.5-lightning:latest",
+            "ollama/granite4.2:latest",
+            "ollama/gemma4:26b",
+            "gemini/gemini-4-hydrogen",
+            "gemini/gemini-4-neon",
+            "gemini/gemini-4-argon",
+            "gemini/gemini-4-carbon",
+        ],
+        "disabled providers should not appear in the cycle pool"
+    );
+}
+
+#[test]
+fn cycle_selectors_resolve_openrouter_models_by_alias_or_raw_id() {
+    let mut config = example_cfg();
+    provider_mut(&mut config, "openrouter", BackendKind::OpenaiCompat, "").enabled = true;
+    config.global.cycling_models_order = vec!["openai/gpt-6-luna".into(), "openrouter.free".into()];
+    let app = App::new(config).expect("test setup failed");
+    let names = pool_names(
+        &app.chain_for("cycle", &Conversation::default())
+            .expect("cycle should route")
+            .steps,
+    );
+    assert_eq!(
+        names[..2],
+        ["openrouter/openai/gpt-6-luna", "openrouter/openrouter/free"],
+        "openrouter selectors should be raw model ids or aliases of the openrouter definition"
     );
 }
 
@@ -1957,6 +2186,17 @@ fn example_cfg() -> Config {
     config
 }
 
+/// The example config with only OpenAI and Anthropic enabled and a two-model cycle, so
+/// cycle tests that reach upstream never touch a real local Ollama or Gemini.
+fn cycle_pair_cfg() -> Config {
+    let mut config = example_cfg();
+    for definition in &mut config.provider.definition {
+        definition.enabled = matches!(definition.name.as_str(), "openai" | "anthropic");
+    }
+    config.global.cycling_models_order = vec!["openai.luna".into(), "anthropic.haiku".into()];
+    config
+}
+
 /// `error.attempts` of a failed chat response, in order.
 fn error_attempts(response: &unit_support::Resp) -> Vec<String> {
     response.json()["error"]["attempts"]
@@ -1979,7 +2219,7 @@ async fn cycle_length_response_is_discarded_and_falls_through_to_next_model() {
     let (base, server) = mock_http(vec![(200, "text/event-stream", first_response.into())]);
     let native = unit_support::spawn_native().await;
     native.reply(200, anthropic_text_stream("ok"));
-    let mut config = example_cfg();
+    let mut config = cycle_pair_cfg();
     let openai = provider_mut(&mut config, "openai", BackendKind::Openai, "");
     openai.base_url = Some(format!("{base}/v1"));
     openai.api_key = Some("test-key".into());
@@ -2082,7 +2322,7 @@ async fn configured_effort_reaches_upstream_in_auto_and_cycle_modes() {
     for _ in 0..6 {
         native.reply(200, anthropic_text_stream("ok"));
     }
-    let mut config = example_cfg();
+    let mut config = cycle_pair_cfg();
     config.cache = None;
     set_stage_effort(&mut config, "standard", "standard-haiku", "low");
     set_stage_effort(&mut config, "extra", "extra-opus", "xhigh");
@@ -2153,7 +2393,7 @@ async fn cycle_moves_past_a_failing_model_and_retests_it_on_the_next_circle() {
     for _ in 0..3 {
         native.reply(200, anthropic_text_stream("ok"));
     }
-    let mut config = example_cfg();
+    let mut config = cycle_pair_cfg();
     config.cache = None;
     let openai = provider_mut(&mut config, "openai", BackendKind::Openai, "");
     openai.base_url = Some(format!("{}/v1", unit_support::dead_url().await));
@@ -2193,7 +2433,7 @@ async fn cycle_exhaustion_reports_that_every_model_failed_in_a_full_circle() {
     for _ in 0..2 {
         native.reply(500, r#"{"error":{"message":"anthropic is down"}}"#);
     }
-    let mut config = example_cfg();
+    let mut config = cycle_pair_cfg();
     config.cache = None;
     let openai = provider_mut(&mut config, "openai", BackendKind::Openai, "");
     openai.base_url = Some(format!("{}/v1", unit_support::dead_url().await));
