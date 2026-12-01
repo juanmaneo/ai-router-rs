@@ -150,7 +150,7 @@ tasks = ["codegen"]
     assert_eq!(response.status, 200, "{}", response.body);
     assert_eq!(response.header("x-ai-router-profile"), "rust");
     assert_eq!(
-        response.json()["choices"][0]["message"]["content"],
+        response.answer(),
         "reply from final-model",
         "the final stage should answer after the intermediate stage fails: {}",
         response.body

@@ -445,6 +445,12 @@ struct Outcome {
     errors: Vec<String>,
 }
 
+/// The answer without the last stage's trailing `*done in X*` timing line.
+fn answer(text: &str) -> &str {
+    text.rsplit_once("\n\n*done in ")
+        .map_or(text, |(answer, _)| answer)
+}
+
 async fn drive(app: Arc<App>, profile: ProfileConfig, conversation: Conversation) -> Outcome {
     let mut piped = run(app, profile, Some("rust"), conversation, Params::default());
     let mut outcome = Outcome::default();
@@ -610,7 +616,11 @@ async fn templated_stages_get_their_input_mode_router_rules_and_tools_only_last(
     let outcome = run_profile(&w, "chain", request_with_tools(ASK)).await;
 
     assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
-    assert_eq!(outcome.text, "CLEAN_OUT", "only the last stage streams");
+    assert_eq!(
+        answer(&outcome.text),
+        "CLEAN_OUT",
+        "only the last stage streams"
+    );
     let draft = only_request(&w.local, "/api/chat", "draft-m:latest");
     let draft_messages = messages_of(&draft);
     assert_eq!(
@@ -658,7 +668,7 @@ async fn passthrough_stages_forward_the_whole_conversation() {
     let outcome = run_profile(&w, "forward", request_with_tools(ASK)).await;
 
     assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
-    assert_eq!(outcome.text, "DONE");
+    assert_eq!(answer(&outcome.text), "DONE");
     let forwarded = only_request(&w.local, "/api/chat", "draft-m:latest");
     let forwarded_messages = messages_of(&forwarded);
     assert!(
@@ -679,7 +689,7 @@ async fn passthrough_stages_forward_the_whole_conversation() {
     let single = world("", CHAIN).await;
     let alone = run_profile(&single, "forward-only", request_with_tools(ASK)).await;
     assert!(alone.errors.is_empty(), "{:?}", alone.errors);
-    assert_eq!(alone.text, "reply from draft-m:latest");
+    assert_eq!(answer(&alone.text), "reply from draft-m:latest");
     let last = only_request(&single.local, "/api/chat", "draft-m:latest");
     assert!(
         messages_of(&last).contains(&("system".to_owned(), "You are a pirate.".to_owned())),
@@ -771,7 +781,7 @@ async fn anthropic_and_mistral_stages_call_their_providers_and_glm_flash_is_told
     let outcome = run_profile(&w, "providers", conv(ASK)).await;
 
     assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
-    assert_eq!(outcome.text, "reply from z-ai/glm-flash-latest");
+    assert_eq!(answer(&outcome.text), "reply from z-ai/glm-flash-latest");
     only_request(&w.gem, "/v1/chat/completions", "claude-haiku-5-5");
     let glm = only_request(&w.cloud, "/v1/chat/completions", "z-ai/glm-flash-latest");
     let glm_messages = messages_of(&glm);
@@ -870,7 +880,7 @@ async fn the_local_estimator_sees_the_stage_cap_and_a_bounded_excerpt() {
 
     for outcome in [&short, &long] {
         assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
-        assert_eq!(outcome.text, "reply from draft-m:latest");
+        assert_eq!(answer(&outcome.text), "reply from draft-m:latest");
     }
     let prompts = estimator_prompts(&w.local, "/api/chat", NEMOTRON);
     assert_eq!(prompts.len(), 2, "one estimate per stage: {prompts:?}");
@@ -982,7 +992,7 @@ async fn openrouter_estimators_call_the_openrouter_definition() {
         let outcome = run_profile(&w, "solo", conv("hello")).await;
 
         assert!(outcome.errors.is_empty(), "{setting}: {:?}", outcome.errors);
-        assert_eq!(outcome.text, "reply from draft-m:latest");
+        assert_eq!(answer(&outcome.text), "reply from draft-m:latest");
         let prompts = estimator_prompts(&w.cloud, "/v1/chat/completions", model);
         assert_eq!(
             prompts.len(),

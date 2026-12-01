@@ -412,8 +412,12 @@ fn fmt_secs(d: Duration) -> String {
     format!("{:.1}s", d.as_secs_f32())
 }
 
+fn done_text(begun: Instant) -> String {
+    format!("done in {}", fmt_secs(begun.elapsed()))
+}
+
 fn done_line(begun: Instant) -> String {
-    format!("  done in {}\n", fmt_secs(begun.elapsed()))
+    format!("  {}\n", done_text(begun))
 }
 
 /// Resolve the estimator to a configured provider or legacy tier. If its walk still
@@ -629,10 +633,17 @@ pub fn run(
                                 ))),
                             }
                         };
-                        yield Ok(Event::Progress(done_line(begun)));
                         match failure {
-                            Some(error) => yield Err(error),
-                            None => yield Ok(Event::Done(finish.unwrap_or(FinishReason::Stop))),
+                            Some(error) => {
+                                yield Ok(Event::Progress(done_line(begun)));
+                                yield Err(error);
+                            }
+                            None => {
+                                // Clients stop showing reasoning once answer text has started, so the
+                                // last stage's timing must travel in the answer itself.
+                                yield Ok(Event::Text(format!("\n\n*{}*\n", done_text(begun))));
+                                yield Ok(Event::Done(finish.unwrap_or(FinishReason::Stop)));
+                            }
                         }
                     }
                     Err(f) => {

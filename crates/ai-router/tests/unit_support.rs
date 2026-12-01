@@ -727,6 +727,21 @@ impl Resp {
             .filter_map(|c| c["choices"][0]["delta"][field].as_str())
             .collect()
     }
+
+    /// The non-streaming answer text without the last stage's trailing timing line.
+    pub fn answer(&self) -> String {
+        let content = self.json()["choices"][0]["message"]["content"]
+            .as_str()
+            .expect("message content is a string")
+            .to_owned();
+        without_stage_time(&content).to_owned()
+    }
+}
+
+/// Strips the `*done in X*` line that the last pipeline stage appends to its answer.
+pub fn without_stage_time(text: &str) -> &str {
+    text.rsplit_once("\n\n*done in ")
+        .map_or(text, |(answer, _)| answer)
 }
 
 impl Harness {

@@ -1015,10 +1015,10 @@ async fn rust_pipeline_chains_stages_and_streams_only_the_last() {
     });
     let r = h.chat("auto", user(ASK), true).await;
     assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(
-        r.sse_text("content"),
-        "FINAL_CODE",
-        "intermediate output must not reach the client"
+    let content = r.sse_text("content");
+    assert!(
+        content.starts_with("FINAL_CODE") && content.contains("*done in "),
+        "intermediate output must not reach the client, only the final stage and its time: {content}"
     );
     let progress = r.sse_text("reasoning_content");
     assert!(
@@ -1034,7 +1034,7 @@ async fn rust_pipeline_chains_stages_and_streams_only_the_last() {
     assert!(!progress.contains("Model:"), "{progress}");
     assert!(progress.contains("\n\n▸ stage 2/3 refine"), "{progress}");
     assert!(progress.contains("\n\n▸ stage 3/3 optimize"), "{progress}");
-    assert_eq!(progress.matches("done in").count(), 3, "{progress}");
+    assert_eq!(progress.matches("done in").count(), 2, "{progress}");
     let chunks = r.sse();
     let finish_chunks: Vec<_> = chunks
         .iter()
@@ -1086,7 +1086,13 @@ async fn pipeline_non_streaming_returns_the_last_stage_only() {
         ])
     });
     let r = h.chat("profile/rust", user("anything"), false).await;
-    assert_eq!(r.json()["choices"][0]["message"]["content"], "FINAL");
+    let content = r.json()["choices"][0]["message"]["content"].clone();
+    assert!(
+        content
+            .as_str()
+            .is_some_and(|text| text.starts_with("FINAL") && text.contains("*done in ")),
+        "the last stage output and its time must be returned: {content}"
+    );
 }
 
 #[tokio::test]
@@ -1380,10 +1386,7 @@ tasks = ["codegen"]
     let response = h.chat("auto:local", user(ASK), false).await;
 
     assert_eq!(response.status, 200, "{}", response.body);
-    assert_eq!(
-        response.json()["choices"][0]["message"]["content"],
-        format!("reply from {QWEN}")
-    );
+    assert_eq!(response.answer(), format!("reply from {QWEN}"));
     assert!(
         response.body.contains("skipping to the next stage"),
         "the missing intermediate stage should be skipped: {}",
@@ -1456,7 +1459,7 @@ async fn a_failed_auto_stage_is_skipped_before_the_cycle_profile_stage() {
 
     assert_eq!(response.status, 200, "{}", response.body);
     assert_eq!(
-        response.json()["choices"][0]["message"]["content"],
+        response.answer(),
         "reply from cycle-m:latest",
         "the successful cycle response should survive failed retries"
     );
@@ -1488,7 +1491,7 @@ async fn an_unavailable_auto_profile_stage_is_skipped_to_the_cycle_stage() {
 
     assert_eq!(response.status, 200, "{}", response.body);
     assert_eq!(
-        response.json()["choices"][0]["message"]["content"],
+        response.answer(),
         "reply from cycle-m:latest",
         "the cycle answer should be returned after auto routing fails"
     );
@@ -1600,7 +1603,7 @@ async fn a_successful_auto_model_retries_the_profile_after_a_stage_failure() {
 
     assert_eq!(response.status, 200, "{}", response.body);
     assert_eq!(
-        response.json()["choices"][0]["message"]["content"],
+        response.answer(),
         "reply from auto-m:latest",
         "the successful profile retry should use the auto model"
     );
@@ -1846,7 +1849,12 @@ async fn a_stage_the_backend_cut_off_is_passed_on_as_it_is() {
     });
     let r = h.chat("auto", user(ASK), true).await;
     assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(r.sse_text("content"), "partial", "{}", r.body);
+    assert_eq!(
+        without_stage_time(&r.sse_text("content")),
+        "partial",
+        "{}",
+        r.body
+    );
 }
 
 #[tokio::test]
