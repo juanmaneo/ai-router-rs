@@ -29,17 +29,26 @@ fn write_keys(scratch: &Scratch, secret: &str) {
     );
 }
 
+#[derive(Clone, Copy)]
+enum Protection {
+    None,
+    Auth,
+    AuthAndEncryption,
+}
+
 fn config_text(
     listen: u16,
     host: &str,
     log_path: &Path,
     cache_path: Option<&Path>,
-    authenticated: bool,
+    protection: Protection,
 ) -> String {
-    let auth = if authenticated {
-        format!("auth_secret_env = \"{AUTH_ENV}\"\n")
-    } else {
-        String::new()
+    let auth = match protection {
+        Protection::None => String::new(),
+        Protection::Auth => format!("auth_secret_env = \"{AUTH_ENV}\"\n"),
+        Protection::AuthAndEncryption => {
+            format!("auth_secret_env = \"{AUTH_ENV}\"\nencrypt_storage = true\n")
+        }
     };
     let cache = cache_path.map_or_else(String::new, |path| {
         format!("\n[cache]\npath = \"{}\"\n", path.display())
@@ -61,11 +70,11 @@ fn write_config(
     host: &str,
     log_path: &Path,
     cache_path: Option<&Path>,
-    authenticated: bool,
+    protection: Protection,
 ) -> PathBuf {
     scratch.write(
         name,
-        &config_text(listen, host, log_path, cache_path, authenticated),
+        &config_text(listen, host, log_path, cache_path, protection),
     )
 }
 
@@ -194,7 +203,7 @@ async fn auth_uses_the_key_file_and_the_printed_derived_token() {
         "http://127.0.0.1:9",
         &log_path,
         None,
-        true,
+        Protection::Auth,
     );
 
     let token = print_token(&scratch, &config);
@@ -258,7 +267,7 @@ fn configured_auth_without_a_resolvable_secret_fails_startup() {
         "http://127.0.0.1:9",
         &log_path,
         None,
-        true,
+        Protection::Auth,
     );
     let (status, _, stderr) = invoke(&scratch, &config, "--check");
     assert!(!status.success(), "configured auth without a key must fail");
@@ -266,7 +275,7 @@ fn configured_auth_without_a_resolvable_secret_fails_startup() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn authenticated_storage_is_encrypted_and_cache_rows_are_secret_bound() {
+async fn opted_in_storage_is_encrypted_and_cache_rows_are_secret_bound() {
     let scratch = Scratch::new("encrypted-storage");
     let mock = spawn_ollama(&[QWEN], &[]).await;
     let response_text = storage_sentinel();
@@ -288,7 +297,7 @@ async fn authenticated_storage_is_encrypted_and_cache_rows_are_secret_bound() {
         &mock.url,
         &log_path,
         Some(&cache_path),
-        true,
+        Protection::AuthAndEncryption,
     );
     let first_token = print_token(&scratch, &first_config);
     let first_server = start_server(&scratch, &first_config);
@@ -303,15 +312,15 @@ async fn authenticated_storage_is_encrypted_and_cache_rows_are_secret_bound() {
     let encrypted_log = std::fs::read_to_string(&log_path).expect("the decision log should exist");
     assert!(
         !encrypted_log.contains(PROMPT),
-        "authenticated decision logs must not contain the user prompt in plaintext"
+        "encrypted decision logs must not contain the user prompt in plaintext"
     );
     assert!(
         !encrypted_log.contains(LEGACY_SENTINEL),
-        "enabling authentication must encrypt prior plaintext decision-log records too"
+        "opting into encryption must encrypt prior plaintext decision-log records too"
     );
     assert!(
         !cache_contains_response(&cache_path, &response_text),
-        "authenticated cache files must not contain model output in plaintext"
+        "encrypted cache files must not contain model output in plaintext"
     );
 
     write_keys(&scratch, "a-different-master-secret");
@@ -323,7 +332,7 @@ async fn authenticated_storage_is_encrypted_and_cache_rows_are_secret_bound() {
         &mock.url,
         &log_path,
         Some(&cache_path),
-        true,
+        Protection::AuthAndEncryption,
     );
     let second_token = print_token(&scratch, &second_config);
     let second_server = start_server(&scratch, &second_config);
@@ -341,7 +350,16 @@ async fn authenticated_storage_is_encrypted_and_cache_rows_are_secret_bound() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unauthenticated_decision_logs_and_cache_remain_plaintext() {
-    let scratch = Scratch::new("plaintext-storage");
+    assert_plaintext_storage("plaintext-storage", Protection::None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn authentication_alone_keeps_decision_logs_and_cache_plaintext() {
+    assert_plaintext_storage("auth-only-storage", Protection::Auth).await;
+}
+
+async fn assert_plaintext_storage(name: &str, protection: Protection) {
+    let scratch = Scratch::new(name);
     let mock = spawn_ollama(&[QWEN], &[]).await;
     let response_text = storage_sentinel();
     mock.set(|behavior| behavior.reply = common::Reply::Text(response_text.clone()));
@@ -355,13 +373,19 @@ async fn unauthenticated_decision_logs_and_cache_remain_plaintext() {
         &mock.url,
         &log_path,
         Some(&cache_path),
-        false,
+        protection,
     );
+    let token = if matches!(protection, Protection::Auth) {
+        write_keys(&scratch, MASTER_SECRET);
+        Some(print_token(&scratch, &config))
+    } else {
+        None
+    };
     let server = start_server(&scratch, &config);
     wait_healthy(port);
-    let (status, body) = post_chat(port, None, PROMPT).await;
+    let (status, body) = post_chat(port, token.as_deref(), PROMPT).await;
     assert_eq!(status, 200, "{body}");
-    let cache_status = router_status(port, None).await;
+    let cache_status = router_status(port, token.as_deref()).await;
     assert_eq!(cache_status["cache"]["on_disk"], true, "{cache_status}");
     let (exit, stderr) = server.stop();
     assert!(exit.success(), "{stderr}");
@@ -370,10 +394,10 @@ async fn unauthenticated_decision_logs_and_cache_remain_plaintext() {
         std::fs::read_to_string(&log_path)
             .expect("the decision log should exist")
             .contains(PROMPT),
-        "without authentication, decision logs retain their current plaintext format"
+        "without opting into encryption, decision logs retain their current plaintext format"
     );
     assert!(
         cache_contains_response(&cache_path, &response_text),
-        "without authentication, disk cache values retain their current plaintext format"
+        "without opting into encryption, disk cache values retain their current plaintext format"
     );
 }

@@ -567,6 +567,16 @@ fn non_loopback_listener_requires_configured_authentication() {
 }
 
 #[test]
+fn storage_encryption_requires_configured_authentication() {
+    let config = EXAMPLE.replace("[server]\n", "[server]\nencrypt_storage = true\n");
+    let error = err(&config);
+    assert!(
+        error.contains("server.encrypt_storage requires server.auth_secret_env"),
+        "encryption without authentication should be rejected: {error}"
+    );
+}
+
+#[test]
 fn base_urls_carry_no_credentials() {
     let cloud = |url: &str| {
         format!(
