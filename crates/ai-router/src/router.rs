@@ -2028,7 +2028,14 @@ impl App {
                 let cloud = match ep.kind {
                     BackendKind::Openai => Cloud::Openai(
                         Openai::new(client, &ep.base_url, api_key),
-                        render::openai_body(ep.dialect, model, c2, &opts.params, true),
+                        render::openai_body_with_effort(
+                            ep.dialect,
+                            model,
+                            c2,
+                            &opts.params,
+                            true,
+                            opts.effort.as_deref(),
+                        ),
                     ),
                     BackendKind::Anthropic => Cloud::Anthropic(
                         Anthropic::new(client, &ep.base_url, api_key, native(), artifacts),
@@ -2044,7 +2051,14 @@ impl App {
                     ),
                     _ => Cloud::Compat(
                         Compat::new(client, &ep.base_url, Some(api_key), ep.dialect),
-                        render::openai_body(ep.dialect, model, c2, &opts.params, true),
+                        render::openai_body_with_effort(
+                            ep.dialect,
+                            model,
+                            c2,
+                            &opts.params,
+                            true,
+                            opts.effort.as_deref(),
+                        ),
                     ),
                 };
                 let first_timeout = self.first_event_timeout();

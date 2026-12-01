@@ -168,8 +168,10 @@ pub fn request_body(conv: &Conversation, params: &Params, opts: &NativeOpts) -> 
         generation.insert("stopSequences".into(), json!(params.stop));
     }
     let mut thinking = json!({"includeThoughts": true});
-    if let Some(l) = &opts.thinking_level {
-        thinking["thinkingLevel"] = json!(l);
+    let selected_level = opts.effort.as_deref().or(opts.thinking_level.as_deref());
+    if let Some(level) = selected_level {
+        let supported_level = if level == "xhigh" { "high" } else { level };
+        thinking["thinkingLevel"] = json!(supported_level);
     }
     generation.insert("thinkingConfig".into(), thinking);
     body.insert("generationConfig".into(), Value::Object(generation));

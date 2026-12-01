@@ -353,6 +353,27 @@ fn openai_dialect_sends_max_completion_tokens_and_no_max_tokens() {
 }
 
 #[test]
+fn openai_dialect_forwards_reasoning_effort_without_tools() {
+    let conversation = Conversation {
+        messages: vec![Message::text(Role::User, "question")],
+        tools: vec![],
+    };
+    let body = openai_body_with_effort(
+        Dialect::Openai,
+        "gpt-6-luna",
+        &conversation,
+        &openai::Params::default(),
+        true,
+        Some("high"),
+    );
+
+    assert_eq!(
+        body["reasoning_effort"], "high",
+        "auto effort should reach OpenAI when tools are not attached"
+    );
+}
+
+#[test]
 fn openai_dialect_with_tools_disables_reasoning_effort() {
     let mut c = fixture();
     c.tools.push(ai_router::ir::ToolDef {
@@ -361,7 +382,7 @@ fn openai_dialect_with_tools_disables_reasoning_effort() {
         parameters: None,
     });
     let p = openai::Params::default();
-    let o = openai_body(Dialect::Openai, "gpt-6-luna", &c, &p, true);
+    let o = openai_body_with_effort(Dialect::Openai, "gpt-6-luna", &c, &p, true, Some("high"));
     assert!(o.get("tools").is_some());
     assert_eq!(o["reasoning_effort"], "none");
     let g = openai_body(Dialect::Generic, "m", &c, &p, true);

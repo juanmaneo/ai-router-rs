@@ -603,7 +603,9 @@ pub fn run(
                 params: stage_params,
                 num_ctx: stage.num_ctx,
                 keep_alive: stage.keep_alive.clone(),
-                effort: stage.effort.clone().or_else(|| level_thinking.map(str::to_owned)),
+                effort: level_thinking
+                                    .map(str::to_owned)
+                                    .or_else(|| stage.effort.clone()),
                 with_tools: last && stage.tools,
             };
             let stage_timeout = estimated_stage_timeout(&app, stage, &sconv).await;

@@ -36,6 +36,19 @@ pub fn openai_body(
     params: &openai::Params,
     stream: bool,
 ) -> Value {
+    openai_body_with_effort(dialect, model, conv, params, stream, None)
+}
+
+/// Full OpenAI-compatible request body with optional model reasoning effort.
+#[must_use]
+pub fn openai_body_with_effort(
+    dialect: Dialect,
+    model: &str,
+    conv: &Conversation,
+    params: &openai::Params,
+    stream: bool,
+    effort: Option<&str>,
+) -> Value {
     let shaped = conversation_for(dialect, conv);
     let mut body = Map::new();
     body.insert("model".into(), model.into());
@@ -85,6 +98,10 @@ pub fn openai_body(
         {
             body.insert("parallel_tool_calls".into(), p.into());
         }
+    } else if dialect == Dialect::Openai
+        && let Some(reasoning_level) = effort
+    {
+        body.insert("reasoning_effort".into(), reasoning_level.into());
     }
     Value::Object(body)
 }

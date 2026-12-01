@@ -30,6 +30,23 @@ fn conv(messages: Vec<Message>) -> Conversation {
 }
 
 #[test]
+fn auto_effort_xhigh_maps_to_geminis_supported_high_level() {
+    let conversation = conv(vec![Message::text(Role::User, "question")]);
+    let opts = NativeOpts {
+        effort: Some("xhigh".into()),
+        thinking_level: Some("low".into()),
+        ..NativeOpts::default()
+    };
+
+    let body = request_body(&conversation, &Params::default(), &opts);
+
+    assert_eq!(
+        body["generationConfig"]["thinkingConfig"]["thinkingLevel"], "high",
+        "auto effort should override provider thinking level and clamp xhigh to high"
+    );
+}
+
+#[test]
 fn a_tool_exchange_renders_as_gemini_contents() {
     let mut user = Message::text(Role::User, "read a.rs");
     user.images.push(Image {
