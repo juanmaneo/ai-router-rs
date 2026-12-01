@@ -579,6 +579,7 @@ pub struct App {
     pub cache: Option<Arc<ResponseCache>>,
     /// Shared artifact storage used while preparing requests.
     pub artifacts: Arc<Artifacts>,
+    pub(crate) auth_token: Option<String>,
     cycle_cursor: std::sync::atomic::AtomicUsize,
 }
 
@@ -678,6 +679,9 @@ pub enum AppError {
     /// The configured scorer could not be loaded.
     #[error(transparent)]
     Config(#[from] crate::config::ConfigError),
+    /// The decision log could not be prepared (encrypting existing records failed).
+    #[error(transparent)]
+    DecisionLog(#[from] crate::decisions::DecisionLogError),
 }
 
 /// Why a requested model name could not be turned into a routing chain.
@@ -746,8 +750,19 @@ impl App {
     ///
     /// # Errors
     ///
-    /// Returns an error if an HTTP client cannot be built or the configured scorer cannot be loaded.
+    /// Returns an error if an HTTP client cannot be built, the scorer cannot be loaded, or existing decision-log records cannot be migrated.
     pub fn new(mut cfg: Config) -> Result<App, AppError> {
+        let auth_keys = cfg.resolve_auth_keys()?;
+        let auth_token = auth_keys
+            .as_ref()
+            .map(|keys| keys.bearer_token().to_owned());
+        let storage_key = if cfg.server.encrypt_storage {
+            auth_keys
+                .as_ref()
+                .map(|keys| Arc::clone(keys.storage_key()))
+        } else {
+            None
+        };
         let r = &cfg.router;
         let connect = Duration::from_secs(r.connect_timeout_seconds);
         // The client read timeout must not undercut a provider's own first-event override,
@@ -785,10 +800,16 @@ impl App {
                 crate::config::expand_home(&r.ollama_catalog_path)
             }),
             sticky: Sticky::new(Duration::from_secs(r.sticky_ttl_seconds)),
-            log: DecisionLog::new(log_path),
+            log: DecisionLog::with_storage_key(log_path, storage_key.as_ref().map(Arc::clone))?,
             scorer: cfg.load_scorer()?,
-            cache: cfg.cache.take().map(|c| Arc::new(ResponseCache::open(c))),
+            cache: cfg.cache.take().map(|c| {
+                Arc::new(ResponseCache::open_with_storage_key(
+                    c,
+                    storage_key.as_ref().map(Arc::clone),
+                ))
+            }),
             artifacts: Arc::new(Artifacts::new(4096)),
+            auth_token,
             cycle_cursor: std::sync::atomic::AtomicUsize::new(0),
             lan,
             cloud,

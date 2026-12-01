@@ -16,6 +16,7 @@
 //! the cache. Disk failures never fail a request: the cache carries on in memory only.
 
 use crate::config::{CacheConfig, expand_home};
+use crate::crypto::{self, StorageKey};
 use crate::health::now_unix;
 use crate::sync::lock;
 use crate::warn;
@@ -216,6 +217,18 @@ impl Stored {
             body: body.into(),
         })
     }
+
+    fn encode_for_disk(
+        &self,
+        row_key: Key,
+        storage_key: Option<&StorageKey>,
+    ) -> Result<Vec<u8>, crypto::CryptoError> {
+        let plaintext = self.encode();
+        match storage_key {
+            Some(key) => crypto::seal(key, &row_key.to_bytes(), &plaintext),
+            None => Ok(plaintext),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -234,6 +247,7 @@ pub struct ResponseCache {
     disk: Option<Db>,
     /// Set after a disk write failed; flashkv refuses writes after that until reopened.
     disk_failed: AtomicBool,
+    storage_key: Option<Arc<StorageKey>>,
     next_stamp: AtomicU64,
     counters: Counters,
 }
@@ -243,6 +257,13 @@ impl ResponseCache {
     /// store that cannot be opened (another router holds it, say) means memory only.
     #[must_use]
     pub fn open(cfg: CacheConfig) -> ResponseCache {
+        ResponseCache::open_with_storage_key(cfg, None)
+    }
+
+    pub(crate) fn open_with_storage_key(
+        cfg: CacheConfig,
+        storage_key: Option<Arc<StorageKey>>,
+    ) -> ResponseCache {
         let disk = (!cfg.path.trim().is_empty())
             .then(|| expand_home(&cfg.path))
             .and_then(|dir| {
@@ -265,6 +286,7 @@ impl ResponseCache {
             cfg,
             disk,
             disk_failed: AtomicBool::new(false),
+            storage_key,
             next_stamp: AtomicU64::new(0),
             counters: Counters::default(),
         };
@@ -288,7 +310,24 @@ impl ResponseCache {
                     break;
                 }
             };
-            match (Key::from_bytes(&k), Stored::decode(&v)) {
+            let (row_key, stored) = match Key::from_bytes(&k) {
+                Some(row_key) => {
+                    let stored = match &self.storage_key {
+                        Some(storage_key) => {
+                            match crypto::open(storage_key, &row_key.to_bytes(), &v) {
+                                Ok(plaintext) => Stored::decode(&plaintext),
+                                // A bad tag can mean key rotation or a damaged row; either way,
+                                // this cache entry is unusable and is deliberately purged.
+                                Err(_) => None,
+                            }
+                        }
+                        None => Stored::decode(&v),
+                    };
+                    (Some(row_key), stored)
+                }
+                None => (None, None),
+            };
+            match (row_key, stored) {
                 (Some(key), Some(s)) if s.expires > now => live.push((key, s)),
                 _ => {
                     gone.delete(&k);
@@ -362,8 +401,21 @@ impl ResponseCache {
             stamp: self.next_stamp.fetch_add(1, Relaxed),
             body: body.into(),
         };
+        let encoded = if self.disk.is_some() {
+            match s.encode_for_disk(key, self.storage_key.as_deref()) {
+                Ok(encoded) => Some(encoded),
+                Err(error) => {
+                    warn!("cache: cannot encrypt row: {error}; not caching it");
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let mut b = WriteBatch::new();
-        b.put(&key.to_bytes(), &s.encode());
+        if let Some(disk_row) = encoded {
+            b.put(&key.to_bytes(), &disk_row);
+        }
         if let Some(old) = self.lru.insert(key, s) {
             self.counters.evictions.fetch_add(1, Relaxed);
             b.delete(&old.to_bytes());

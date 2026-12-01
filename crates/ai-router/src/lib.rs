@@ -10,6 +10,7 @@ pub mod classify;
 pub mod code_rules;
 pub mod completion;
 pub mod config;
+mod crypto;
 pub mod decisions;
 pub mod effort;
 pub mod health;

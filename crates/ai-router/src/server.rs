@@ -84,6 +84,7 @@ pub async fn run(
     cfg: Config,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), ServerError> {
+    cfg.validate().map_err(AppError::from)?;
     let addr: SocketAddr = match cfg.server.listen.parse() {
         Ok(addr) => addr,
         Err(source) => {
@@ -93,11 +94,7 @@ pub async fn run(
             });
         }
     };
-    if !addr.ip().is_loopback() && cfg.server.auth_token.is_none() {
-        warn!(
-            "listening on {addr} without [server].auth_token: anyone on the network can use your keys and models"
-        );
-    }
+
     let app = Arc::new(App::new(cfg)?);
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(listener) => listener,
@@ -189,7 +186,7 @@ fn ct_eq(a: &str, b: &str) -> bool {
 
 async fn auth(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
     if req.uri().path() != "/health"
-        && let Some(token) = &app.cfg.server.auth_token
+        && let Some(token) = &app.auth_token
     {
         let given = req
             .headers()

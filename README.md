@@ -61,7 +61,7 @@ To keep Zed's Thinking blocks expanded (if you want to see citation without clic
 
 This controls how Zed displays reasoning that a model returns; it does not make a model generate reasoning. Other display modes include `"auto"`, `"preview"`, and `"always_collapsed"`.
 
-If Zed asks for a provider key, it is a credential for the router—not an upstream API key. When `[server].auth_token` is unset, a placeholder is sufficient; otherwise enter the configured token. Keep upstream keys in the router, not Zed settings.
+If Zed asks for a provider key, it is a credential for the router—not an upstream API key. Use a placeholder when auth is unset; otherwise use the derived token from `ai-router --print-token`. Keep upstream keys in the router, not Zed settings.
 
 For edit predictions, Zed can use the router's `/v1/completions` endpoint with model `autocomplete`. Enable a local FIM model under `[completion]` in the config first.
 
@@ -107,9 +107,10 @@ In any mode, code-producing requests receive the generic and detected-language r
 
 ## Configuration and privacy
 
-- Non-local listeners are unauthenticated unless `[server].auth_token` is set.
-- API keys resolve from `api_key`, `apikeys.toml`, then the environment.
-- Decision logs and disk cache store plaintext. Set `log_decisions = ""` to disable logging and `[cache].path = ""` for memory-only caching.
+- Non-loopback listeners require `[server].auth_secret_env`; `/health` remains public. Use TLS or a trusted proxy for remote access.
+- Put the master secret under `keys.AI_ROUTER_AUTH_SECRET` in `~/.ai-router-rs/apikeys.toml` and set `[server].auth_secret_env = "AI_ROUTER_AUTH_SECRET"`. Generate it with `openssl rand -hex 32`.
+- Run `ai-router --config ~/.ai-router-rs/config.toml --print-token` for the client bearer token. It is a secret credential, not an asymmetric public key.
+- Storage encryption is disabled by default; set `[server].encrypt_storage = true` (with `auth_secret_env`) to encrypt decision logs and disk-cache values with a separate derived key. Set `log_decisions = ""` to disable logging and `[cache].path = ""` for memory-only caching.
 - `[server].reasoning_field` selects `citation`, `reasoning`, or `none`.
 
 ## Development

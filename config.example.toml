@@ -8,8 +8,13 @@
 
 [server]
 listen = "127.0.0.1:8787"
-# Optional bearer token. Unset = any bearer is accepted (Zed still wants a dummy key).
-# auth_token = "change-me"
+# Required for non-loopback listeners; enables client bearer authentication.
+# Put the master secret under this name in ~/.ai-router-rs/apikeys.toml or the environment.
+# Get the client bearer token with --print-token.
+# auth_secret_env = "AI_ROUTER_AUTH_SECRET"
+# Opt-in encryption for decision logs and disk-cache values (disabled by default;
+# requires auth_secret_env).
+# encrypt_storage = false
 # Which JSON field carries backend reasoning to the client:
 # "citation" (default) | "reasoning" | "none" (hide it)
 reasoning_field = "citation"
@@ -18,8 +23,8 @@ reasoning_field = "citation"
 # Scoring weights that pick the minimum tier for an `auto` request, in-process
 # (no model call). Unset = the built-in weights.
 # weights = "~/.config/ai-router/weights.toml"
-# Decision log: JSONL, file mode 0600, stores the last user message in clear.
-# Doubles as training data. Set to "" to disable.
+# Decision log: JSONL, file mode 0600. Plaintext by default; encrypted only when
+# [server].encrypt_storage = true. Set to "" to disable.
 log_decisions = "~/.local/share/ai-router/decisions.jsonl"
 health_ttl_seconds = 10
 breaker_failures = 3

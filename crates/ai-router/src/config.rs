@@ -6,6 +6,7 @@
 //! (model presence, API reachability) is checked here, so the router starts
 //! even when Ollama or the internet is down.
 
+pub use crate::crypto::CryptoError;
 use crate::effort::EffortLevel;
 use crate::{lang, prompts};
 use router_shared::Tier;
@@ -14,7 +15,7 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, thiserror::Error)]
 /// Configuration loading or validation failure.
@@ -40,6 +41,9 @@ pub enum ConfigError {
     /// The parsed configuration violates a router constraint.
     #[error("config: {0}")]
     Invalid(String),
+    /// Authentication keys could not be derived from the configured master secret.
+    #[error(transparent)]
+    AuthDerivation(#[from] CryptoError),
 }
 
 fn invalid<T>(msg: impl Into<String>) -> Result<T, ConfigError> {
@@ -103,8 +107,12 @@ pub struct ServerConfig {
     #[serde(default = "d_listen")]
     /// Socket address on which the HTTP server listens.
     pub listen: String,
-    /// Optional bearer token required to access the server.
-    pub auth_token: Option<String>,
+    #[serde(default)]
+    /// Environment-variable name for a master secret in `apikeys.toml` or the environment.
+    pub auth_secret_env: Option<String>,
+    #[serde(default)]
+    /// Opt-in encryption for decision logs and disk cache values; requires `auth_secret_env`.
+    pub encrypt_storage: bool,
     #[serde(default)]
     /// Selects citation, backend reasoning, or no client-facing reasoning.
     pub reasoning_field: ReasoningField,
@@ -114,9 +122,38 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             listen: d_listen(),
-            auth_token: None,
+            auth_secret_env: None,
+            encrypt_storage: false,
             reasoning_field: ReasoningField::default(),
         }
+    }
+}
+
+/// Resolved client and storage keys derived from the configured master secret.
+pub struct ResolvedAuth {
+    bearer_token: String,
+    storage_key: Arc<crate::crypto::StorageKey>,
+}
+
+impl std::fmt::Debug for ResolvedAuth {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ResolvedAuth")
+            .field("bearer_token", &"[REDACTED]")
+            .field("storage_key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl ResolvedAuth {
+    /// Returns the derived bearer token clients use to authenticate.
+    #[must_use]
+    pub fn bearer_token(&self) -> &str {
+        &self.bearer_token
+    }
+
+    pub(crate) fn storage_key(&self) -> &Arc<crate::crypto::StorageKey> {
+        &self.storage_key
     }
 }
 
@@ -1050,6 +1087,29 @@ impl Config {
         Config::from_toml_str(&text)
     }
 
+    /// Resolves the configured master secret and derives its client and storage keys.
+    ///
+    /// # Errors
+    /// Returns an error if the API-key file is invalid, the configured secret is unavailable,
+    /// or cryptographic key derivation fails.
+    pub fn resolve_auth_keys(&self) -> Result<Option<ResolvedAuth>, ConfigError> {
+        let Some(env_name) = self.server.auth_secret_env.as_deref() else {
+            return Ok(None);
+        };
+        validate_api_keys_file()?;
+        let master_secret = resolve_secret(None, Some(env_name)).ok_or_else(|| {
+            ConfigError::Invalid(format!(
+                "server.auth_secret_env `{env_name}` is set but no non-empty key was found in apikeys.toml or the environment"
+            ))
+        })?;
+        let (bearer_token, storage_key) =
+            crate::crypto::derive_auth_keys(master_secret.as_bytes())?;
+        Ok(Some(ResolvedAuth {
+            bearer_token,
+            storage_key: Arc::new(storage_key),
+        }))
+    }
+
     /// The routing scorer: the weights file when `router.weights` is set,
     /// otherwise the built-in weights.
     ///
@@ -1274,11 +1334,30 @@ impl Config {
         if self.router.ollama_startup_keep_alive.trim().is_empty() {
             return invalid("router.ollama_startup_keep_alive must not be empty");
         }
-        if self.server.listen.parse::<SocketAddr>().is_err() {
-            return invalid(format!(
-                "server.listen `{}` is not a socket address like 127.0.0.1:8787",
-                self.server.listen
-            ));
+        let listen_addr = match self.server.listen.parse::<SocketAddr>() {
+            Ok(addr) => addr,
+            Err(_) => {
+                return invalid(format!(
+                    "server.listen `{}` is not a socket address like 127.0.0.1:8787",
+                    self.server.listen
+                ));
+            }
+        };
+        if self
+            .server
+            .auth_secret_env
+            .as_deref()
+            .is_some_and(|name| name.trim().is_empty())
+        {
+            return invalid("server.auth_secret_env must not be empty");
+        }
+        if !listen_addr.ip().is_loopback() && self.server.auth_secret_env.is_none() {
+            return invalid(
+                "non-loopback server.listen requires server.auth_secret_env to be configured",
+            );
+        }
+        if self.server.encrypt_storage && self.server.auth_secret_env.is_none() {
+            return invalid("server.encrypt_storage requires server.auth_secret_env");
         }
 
         let mut seen = HashSet::new();

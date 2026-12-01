@@ -26,8 +26,11 @@ struct Cli {
     #[arg(short, long)]
     listen: Option<String>,
     /// Validate the config, print a summary and exit.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "print_token")]
     check: bool,
+    /// Print the derived bearer token for the configured auth secret and exit.
+    #[arg(long)]
+    print_token: bool,
 }
 
 fn config_path(config: Option<PathBuf>) -> Result<PathBuf> {
@@ -176,6 +179,14 @@ async fn run(cli: Cli) -> Result<()> {
     if let Some(listen) = cli.listen {
         cfg.server.listen = listen;
         cfg.validate()?;
+    }
+    let auth_keys = cfg.resolve_auth_keys()?;
+    if cli.print_token {
+        match auth_keys.as_ref() {
+            Some(keys) => println!("{}", keys.bearer_token()),
+            None => anyhow::bail!("--print-token requires [server].auth_secret_env"),
+        }
+        return Ok(());
     }
     info!("config: {}", path.display());
     summary(&cfg);
