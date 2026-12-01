@@ -260,7 +260,10 @@ fn trailing_repeats_is_zero_without_a_user_turn() {
 #[test]
 fn trailing_repeats_counts_identical_batches_at_the_end() {
     assert_eq!(turn(&[("rt_1", "{}")]).trailing_tool_repeats(), 1);
-    assert_eq!(turn(&[("rt_1", "{}"), ("rt_2", "{}")]).trailing_tool_repeats(), 2);
+    assert_eq!(
+        turn(&[("rt_1", "{}"), ("rt_2", "{}")]).trailing_tool_repeats(),
+        2
+    );
     let three = turn(&[("rt_1", "{}"), ("rt_2", "{}"), ("rt_3", "{}")]);
     assert_eq!(three.trailing_tool_repeats(), 3);
 }
@@ -281,7 +284,8 @@ fn trailing_repeats_ignores_ids_and_json_spacing() {
 #[test]
 fn trailing_repeats_stops_at_a_text_only_assistant_reply() {
     let mut c = turn(&[("rt_1", "{}")]);
-    c.messages.push(Message::text(Role::Assistant, "still working"));
+    c.messages
+        .push(Message::text(Role::Assistant, "still working"));
     push_batch(&mut c, "rt_2", "{}");
     assert_eq!(c.trailing_tool_repeats(), 1);
 }
