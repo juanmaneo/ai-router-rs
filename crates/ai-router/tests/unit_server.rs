@@ -365,6 +365,12 @@ async fn rust_code_generation_adds_error_handling_and_rust_rules() {
             .starts_with("For Rust code, follow the embedded Rust rules exactly"),
         "the Rust error-handling instruction follows the workflow: {messages:?}"
     );
+    assert!(
+        messages[1]
+            .1
+            .contains("Do not introduce Rust `unsafe` autonomously"),
+        "Rust unsafe code requires human approval: {messages:?}"
+    );
     assert_eq!(messages[2].1, generic_rules(), "generic rules come first");
     assert_eq!(messages[3].1, language_rules("rust"), "then the Rust rules");
 }

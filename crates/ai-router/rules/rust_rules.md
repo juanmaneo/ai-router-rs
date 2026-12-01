@@ -45,8 +45,12 @@ Adds to `generic_rules.md`; wins over it for Rust. Baseline: edition 2024, stabl
 7. Keep `pub` minimal: `pub(crate)` by default, `pub` only for the real API.
 
 ## 5. `unsafe`
-1. Zero `unsafe` is the target; every `unsafe` is a defect until proven unavoidable.
-2. Crates without it set `[lints.rust] unsafe_code = "forbid"`. Never lift a `forbid`.
+1. Prefer safe Rust; `unsafe` is justified only when a low-level requirement cannot be met safely.
+   An agent must not introduce `unsafe` autonomously. Explain why safe alternatives do not apply and
+   obtain explicit human approval before adding it.
+2. Crates without `unsafe` set `[lints.rust] unsafe_code = "forbid"`. Do not relax this lint without
+   explicit human approval. If approved unsafe code is needed, scope the lint exception to the
+   smallest module rather than allowing it crate-wide.
 3. Safe wrapper first: `std`, then a dependency already used (`rustix`, `memmap2`), raw `libc` last.
 4. Where it must exist (FFI to a C SDK, hardware registers): one module per SDK / window / syscall,
    `#![allow(unsafe_code)]` on that module only, a `// SAFETY:` comment on every block stating the

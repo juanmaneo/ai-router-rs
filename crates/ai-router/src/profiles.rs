@@ -267,7 +267,7 @@ pub(crate) const AUTO_STYLE_PROMPT: &str = concat!(
     "Never reveal private chain-of-thought; when asked to explain, give only a brief rationale. ",
     "STOP TELLING ME IT IS A BIG TASK. I DO NOT CARE. ",
     "When writing code: ",
-    "(1) avoid unsafe or unchecked operations; in Rust, this project forbids the `unsafe` keyword; ",
+    "(1) prefer safe code; do not introduce Rust `unsafe` without explicit human approval; ",
     "(2) preserve errors: propagate them with the language's typed mechanism, adding context instead of discarding them; ",
     "(3) apply DRY: no repeated logic or constants; ",
     "(4) apply KISS: choose the simplest solution that meets the requirements.",
@@ -283,7 +283,7 @@ pub(crate) const CODEGEN_WORKFLOW_PROMPT: &str = concat!(
 pub(crate) const RUST_ERROR_HANDLING_PROMPT: &str = concat!(
     "For Rust code, follow the embedded Rust rules exactly. ",
     "Production library code must not call unwrap(), expect(), or panic!() on fallible or empty values; propagate errors with ?. ",
-    "Do not use Rust's unsafe keyword: the workspace sets unsafe_code = forbid.",
+    "Do not introduce Rust `unsafe` autonomously. If low-level work appears to require it, explain why safe alternatives do not apply and ask for explicit human approval before changing the lint policy.",
 );
 
 pub(crate) fn is_router_style_prompt(text: &str) -> bool {
