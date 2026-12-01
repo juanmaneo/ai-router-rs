@@ -107,22 +107,14 @@ async fn serves_until_shutdown_then_returns_ok() {
 }
 
 #[tokio::test]
-async fn exposed_without_authentication_is_still_served() {
-    // The warning is only a log line; the server must still come up on every interface.
-    let port = free_port();
-    let (stop, stopped) = oneshot::channel::<()>();
-    let server = tokio::spawn(server::run(
-        cfg(&format!("0.0.0.0:{port}"), ""),
-        async move {
-            stopped
-                .await
-                .expect("the test signals the stop before dropping the sender");
-        },
-    ));
-    wait_healthy(port).await;
-    stop.send(()).expect("test setup failed");
-    server
+async fn refuses_a_non_loopback_listener_without_authentication() {
+    let mut config = cfg("127.0.0.1:0", "");
+    config.server.listen = "0.0.0.0:8787".into();
+    let error = server::run(config, pending())
         .await
-        .expect("test setup failed")
-        .expect("test setup failed");
+        .expect_err("an exposed listener without authentication must be rejected");
+    assert!(
+        format!("{error:#}").contains("non-loopback server.listen requires server.auth_secret_env"),
+        "{error:#}"
+    );
 }
