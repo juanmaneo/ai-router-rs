@@ -336,6 +336,17 @@ impl CycleCandidate {
     }
 }
 
+/// Adds `candidate` to `pool` unless an equal candidate is already there; returns its position.
+fn intern_candidate(pool: &mut Vec<CycleCandidate>, candidate: CycleCandidate) -> usize {
+    match pool.iter().position(|existing| existing == &candidate) {
+        Some(position) => position,
+        None => {
+            pool.push(candidate);
+            pool.len() - 1
+        }
+    }
+}
+
 fn tier_priority(cfg: &Config, tc: &TierConfig) -> u32 {
     if tc.backend == BackendKind::OpenaiCompat {
         tc.base_url
@@ -2739,7 +2750,10 @@ impl App {
             return Ok(self.coverage_decision(conv));
         }
         if !lan_only {
-            let level_candidates = self.level_candidates(level)?;
+            let level_candidates = self.level_candidates(level);
+            if level_candidates.is_empty() {
+                return Err(ChainError::NoLevelModels { level });
+            }
             let weighted_candidates: Vec<Candidate> = level_candidates
                 .into_iter()
                 .map(|candidate| {
@@ -2776,40 +2790,39 @@ impl App {
 }
 
 impl App {
-    /// The models of a level profile as walk candidates, in stage order. A model whose
-    /// provider is disabled or not allowed is dropped, so a level only lists models a
-    /// request can reach.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ChainError::NoLevelModels`] when no model of the level is usable.
-    fn level_candidates(&self, level: EffortLevel) -> Result<Vec<CycleCandidate>, ChainError> {
-        let mut candidates: Vec<CycleCandidate> = Vec::new();
-        let stages = self
-            .cfg
+    /// The `(provider, model, effort)` of each stage of a level profile that names a
+    /// provider, in stage order. Validation requires every level stage to name one.
+    fn level_stages(
+        &self,
+        level: EffortLevel,
+    ) -> impl Iterator<Item = (&str, &str, Option<&str>)> + '_ {
+        self.cfg
             .profiles
             .iter()
-            .filter(|profile| profile.name == level.profile_name())
-            .flat_map(|profile| profile.stages.iter());
-        // Validation requires every level stage to name a provider, so no stage is dropped here.
-        let named_stages = stages.filter_map(|stage| {
-            stage
-                .provider
-                .as_deref()
-                .map(|name| (name, stage.model.as_str(), stage.effort.as_deref()))
-        });
-        for (name, model, stage_effort) in named_stages {
+            .filter(move |profile| profile.name == level.profile_name())
+            .flat_map(|profile| profile.stages.iter())
+            .filter_map(|stage| {
+                stage
+                    .provider
+                    .as_deref()
+                    .map(|name| (name, stage.model.as_str(), stage.effort.as_deref()))
+            })
+    }
+
+    /// The models of a level profile as walk candidates, in stage order. A model whose
+    /// provider is disabled or not allowed is dropped, so a level only lists models a
+    /// request can reach. Empty when no model of the level is usable.
+    fn level_candidates(&self, level: EffortLevel) -> Vec<CycleCandidate> {
+        let mut candidates: Vec<CycleCandidate> = Vec::new();
+        for (name, model, stage_effort) in self.level_stages(level) {
             let Some(candidate) = self.level_candidate(name, model, stage_effort) else {
                 continue;
             };
-            if !candidates.iter().any(|existing| existing == &candidate) {
+            if !candidates.contains(&candidate) {
                 candidates.push(candidate);
             }
         }
-        if candidates.is_empty() {
-            return Err(ChainError::NoLevelModels { level });
-        }
-        Ok(candidates)
+        candidates
     }
 
     /// Turns one level stage model into a candidate when the configuration allows it.
@@ -2893,72 +2906,69 @@ impl App {
                 }))
     }
 
-    fn cycle_selector_matches(&self, selector: &str, candidate: &CycleCandidate) -> bool {
-        let provider_name = candidate.provider.as_str();
-        let candidate_model = candidate.model.as_str();
-        let requested_selector_model = selector
-            .strip_prefix(provider_name)
-            .and_then(|suffix| suffix.strip_prefix('.'))
-            .or_else(|| (provider_name == "openrouter").then_some(selector));
-        let Some(requested_model) = requested_selector_model else {
-            return false;
+    /// The candidate a `cycling_models_order` selector names for `level`. A selector is
+    /// `provider.model`; one whose prefix is not a provider is a raw OpenRouter model id,
+    /// so ids containing dots (`anthropic/claude-haiku-5.5`) keep working.
+    fn cycle_selector_candidate(
+        &self,
+        selector: &str,
+        level: EffortLevel,
+    ) -> Option<CycleCandidate> {
+        let (name, requested) = match selector.split_once('.') {
+            Some((prefix, model)) if self.names_provider(prefix) => (prefix, model),
+            _ if self.cfg.provider("openrouter").is_some() => ("openrouter", selector),
+            _ => return None,
         };
-        self.resolve_provider_model(provider_name, requested_model) == candidate_model
+        let mut candidate = self.level_candidate(name, requested, None)?;
+        candidate.effort = self.cycle_effort(level, &candidate);
+        Some(candidate)
     }
 
-    /// Reorders level candidates and builds the weighted sequence of per-request starts.
-    fn order_cycle_candidates(
-        &self,
-        candidates: Vec<CycleCandidate>,
-    ) -> (Vec<CycleCandidate>, Vec<usize>) {
-        let mut ordered_candidates: Vec<CycleCandidate> = Vec::with_capacity(candidates.len());
-        let mut start_positions: Vec<usize> = Vec::new();
-        for selector in &self.cfg.global.cycling_models_order {
-            let matching_candidate = candidates
-                .iter()
-                .find(|candidate| self.cycle_selector_matches(selector, candidate));
-            if let Some(selected_candidate) = matching_candidate {
-                let ordered_position = match ordered_candidates
-                    .iter()
-                    .position(|existing| existing == selected_candidate)
-                {
-                    Some(position) => position,
-                    None => {
-                        let new_position = ordered_candidates.len();
-                        ordered_candidates.push(selected_candidate.clone());
-                        new_position
-                    }
-                };
-                start_positions.push(ordered_position);
-            }
-        }
-        for remaining_candidate in candidates {
-            let already_ordered = ordered_candidates
-                .iter()
-                .any(|ordered_candidate| ordered_candidate == &remaining_candidate);
-            if !already_ordered {
-                ordered_candidates.push(remaining_candidate);
-                start_positions.push(ordered_candidates.len() - 1);
-            }
-        }
-        (ordered_candidates, start_positions)
+    fn names_provider(&self, name: &str) -> bool {
+        profiles::built_in_provider(name).is_some() || self.cfg.provider(name).is_some()
+    }
+
+    /// The thinking effort a cycled model runs with. Cycle has no stage for most models, so
+    /// the effort comes from the same provider's stage in the level: the stage that names the
+    /// model, otherwise the provider's first stage. A provider without a stage keeps none.
+    fn cycle_effort(&self, level: EffortLevel, candidate: &CycleCandidate) -> Option<String> {
+        let provider = candidate.provider.as_str();
+        let stages: Vec<(&str, &str, Option<&str>)> = self
+            .level_stages(level)
+            .filter(|(name, _, _)| *name == provider)
+            .collect();
+        let stage = stages
+            .iter()
+            .find(|(_, model, _)| self.resolve_provider_model(provider, model) == candidate.model)
+            .or_else(|| stages.first())?;
+        stage.2.map(str::to_owned)
     }
 
     /// Cycle tries the level's models in configured order, one per request. Each request
     /// starts at the next model in the weighted cycle and tries every model once.
     fn cycle_decision(&self, level: EffortLevel) -> Result<Decision, ChainError> {
-        let candidates = self.level_candidates(level)?;
-        let (ordered_candidates, start_positions) = self.order_cycle_candidates(candidates);
-        // A usable level always contributes at least one candidate and therefore one start.
+        let mut ordered: Vec<CycleCandidate> = Vec::new();
+        let mut starts: Vec<usize> = Vec::new();
+        for selector in &self.cfg.global.cycling_models_order {
+            if let Some(candidate) = self.cycle_selector_candidate(selector, level) {
+                starts.push(intern_candidate(&mut ordered, candidate));
+            }
+        }
+        for candidate in self.level_candidates(level) {
+            if !ordered.contains(&candidate) {
+                ordered.push(candidate);
+                starts.push(ordered.len() - 1);
+            }
+        }
+        if starts.is_empty() {
+            return Err(ChainError::NoLevelModels { level });
+        }
         let start_position = self
             .cycle_cursor
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            % start_positions.len();
-        let mut steps: Vec<Step> = ordered_candidates
-            .into_iter()
-            .map(CycleCandidate::into_step)
-            .collect();
-        steps.rotate_left(start_positions[start_position]);
+            % starts.len();
+        let mut steps: Vec<Step> = ordered.into_iter().map(CycleCandidate::into_step).collect();
+        steps.rotate_left(starts[start_position]);
         Ok(Decision {
             steps,
             reason: format!("cycle: auto effort {}, round-robin", level.profile_name()),
