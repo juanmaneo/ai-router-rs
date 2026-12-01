@@ -107,7 +107,6 @@ fn example_enables_configured_providers_and_model_aliases() {
             "anthropic/claude-haiku-5.5",
             "google/gemini-4-hydrogen",
             "mistralai/mistral-large-4-0",
-            "~z-ai/glm-flash-latest",
             "openrouter/auto-code"
         ]
     );
