@@ -290,6 +290,43 @@ fn check_warns_about_missing_keys_and_missing_local_ollama_config() {
 }
 
 #[test]
+fn check_warns_when_an_ollama_provider_is_configured_but_disabled() {
+    let scratch = Scratch::new("check-disabled-ollama-provider");
+    let config = scratch.write(
+        "config.toml",
+        &format!(
+            r#"{MISSING_KEYS}
+[[provider.definition]]
+name = "ollama"
+enabled = false
+backend = "ollama"
+hosts = ["http://127.0.0.1:11434"]
+models = [{{ id = "local-model" }}]
+{}"#,
+            common::DISABLED_LEVEL_PROFILES
+        ),
+    );
+    let (status, _, err) = run(
+        ai_router(&scratch)
+            .arg("--config")
+            .arg(&config)
+            .arg("--check"),
+        &scratch,
+    );
+    assert!(status.success(), "config check should succeed: {err}");
+    assert!(
+        err.contains(
+            "Ollama provider is configured but disabled; local routing will skip its models"
+        ),
+        "a configured but disabled Ollama provider should be identified accurately: {err}"
+    );
+    assert!(
+        !err.contains("no local Ollama provider or legacy `local` tier configured"),
+        "a configured Ollama provider should not be reported as missing: {err}"
+    );
+}
+
+#[test]
 fn check_does_not_warn_when_an_ollama_provider_is_configured_without_a_tier() {
     let scratch = Scratch::new("check-provider-ollama");
     let config = scratch.write(

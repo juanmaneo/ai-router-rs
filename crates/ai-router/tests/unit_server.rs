@@ -624,7 +624,15 @@ async fn a_profile_level_with_an_empty_pool_reports_the_missing_level_model() {
 
 #[tokio::test]
 async fn model_listing_includes_enabled_provider_aliases() {
-    let config = Config::from_toml_str(EXAMPLE).expect("the example configuration should parse");
+    let mut config =
+        Config::from_toml_str(EXAMPLE).expect("the example configuration should parse");
+    config
+        .provider
+        .definition
+        .iter_mut()
+        .find(|provider| provider.name == "openrouter")
+        .expect("the example should define OpenRouter")
+        .enabled = true;
     let base = serve(config).await;
     let body: Value = reqwest::Client::new()
         .get(format!("{base}/v1/models"))

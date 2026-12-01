@@ -58,12 +58,16 @@ name = "max"
 #[test]
 fn example_enables_configured_providers_and_model_aliases() {
     let config = Config::from_toml_str(EXAMPLE).expect("config.example.toml must stay valid");
-    for provider in ["ollama", "openrouter", "openai", "anthropic", "gemini"] {
+    for provider in ["ollama", "openai", "anthropic", "gemini"] {
         assert!(
             config.provider_enabled(provider),
             "{provider} should be enabled"
         );
     }
+    assert!(
+        !config.provider_enabled("openrouter"),
+        "OpenRouter should be configured but disabled"
+    );
     assert!(config.tier(Tier::Local).is_none());
     assert_eq!(
         config.provider("ollama").expect("test setup failed").hosts,
@@ -132,7 +136,7 @@ fn example_config_parses_and_matches_the_decisions() {
             && c.provider_enabled("gemini")
     );
     assert!(c.provider_enabled("ollama"));
-    assert!(c.openrouter_enabled());
+    assert!(!c.openrouter_enabled());
     assert!(c.provider("mistral").is_none());
     assert!(c.model_allowed("openai", "gpt-6-luna"));
     assert!(!c.model_allowed("openai", "other-model"));
@@ -141,11 +145,12 @@ fn example_config_parses_and_matches_the_decisions() {
             .iter()
             .map(|model| model.id.as_str())
             .collect::<Vec<_>>(),
-        ["gpt-6-luna", "gpt-6-sol", "gpt-6-astra"]
+        ["gpt-6-luna", "gpt-6-sol", "gpt-6-terra", "gpt-6-astra"]
     );
     assert!(c.model_allowed("anthropic", "claude-haiku-5-5"));
     assert!(c.model_allowed("anthropic", "claude-opus-5-5"));
-    assert!(!c.model_allowed("anthropic", "claude-sonnet-5-5"));
+    assert!(c.model_allowed("anthropic", "claude-sonnet-5-5"));
+    assert!(c.model_allowed("anthropic", "claude-fable-5-1"));
     assert!(!c.model_allowed("anthropic", "claude-fable-5-2"));
     assert!(c.model_allowed("gemini", "gemini-4-hydrogen"));
     assert!(c.cloud.is_none());
@@ -156,7 +161,7 @@ fn example_config_parses_and_matches_the_decisions() {
     );
     assert_eq!(c.router.timeout_estimator.timeout_seconds, 10);
     assert_eq!(c.router.timeout_estimator.min_stage_timeout_seconds, 15);
-    assert_eq!(c.router.timeout_estimator.max_stage_timeout_seconds, 180);
+    assert_eq!(c.router.timeout_estimator.max_stage_timeout_seconds, 120);
 
     let code = c
         .profiles
@@ -169,18 +174,7 @@ fn example_config_parses_and_matches_the_decisions() {
         .iter()
         .map(|stage| stage.model.as_str())
         .collect();
-    assert_eq!(
-        models,
-        [
-            "nemotron-3.5-lightning:latest",
-            "gemini-4-hydrogen",
-            "granite4.2:latest",
-            "lfm3:latest",
-            "gpt-6-luna",
-            "gemma4:26b",
-            "claude-haiku-5-5"
-        ]
-    );
+    assert_eq!(models, ["gpt-6-luna", "claude-haiku-5-5"]);
     assert_eq!(code.tasks, [Task::Codegen]);
     assert_eq!(code.languages, Vec::<String>::new());
     let names: Vec<_> = c.profiles.iter().map(|p| p.name.as_str()).collect();
@@ -189,9 +183,8 @@ fn example_config_parses_and_matches_the_decisions() {
         ["standard", "extra", "max", "code"],
         "the example should define the three auto effort levels and the code pipeline"
     );
-    assert_eq!(code.stages[0].provider.as_deref(), Some("ollama"));
-    assert_eq!(code.stages[1].provider.as_deref(), Some("gemini"));
-    assert_eq!(code.stages[6].provider.as_deref(), Some("anthropic"));
+    assert_eq!(code.stages[0].provider.as_deref(), Some("openai"));
+    assert_eq!(code.stages[1].provider.as_deref(), Some("anthropic"));
     assert!(c.completion.is_none());
     let cache = c.cache.expect("test setup failed");
     assert_eq!(
@@ -1149,7 +1142,11 @@ fn profile_stage_inline_settings_cannot_mix_with_explicit_stages() {
 
 #[test]
 fn an_ollama_backend_under_another_name_is_not_routable() {
-    let renamed_definition = EXAMPLE.replace("name = \"ollama\"", "name = \"local-ollama\"");
+    let with_ollama_stage = format!(
+        "{EXAMPLE}\n[[profiles]]\nname = \"local-stage\"\nprovider = \"ollama\"\nmodel = \"lfm3:latest\"\nprompt = \"draft\"\n"
+    );
+    let renamed_definition =
+        with_ollama_stage.replace("name = \"ollama\"", "name = \"local-ollama\"");
     let error = err(&renamed_definition);
     assert!(
         error.contains("provider `ollama` is not defined under [[provider.definition]]"),
@@ -1367,6 +1364,7 @@ fn timeout_estimator_provider_requirements_are_checked() {
         .iter_mut()
         .find(|provider| provider.name == "openrouter")
         .expect("example defines OpenRouter");
+    openrouter_definition.enabled = true;
     openrouter_definition.models.clear();
     openrouter.global.deny_models = ["anthropic/claude-haiku-5.5".into()].into();
     assert!(openrouter.validate().is_err());
@@ -1379,10 +1377,18 @@ fn timeout_estimator_provider_requirements_are_checked() {
         .iter_mut()
         .find(|definition| definition.name == "openrouter")
         .expect("example defines OpenRouter");
+    luna_definition.enabled = true;
     luna_definition.models.clear();
     assert!(luna.validate().is_err());
 
     let mut denied_haiku = Config::from_toml_str(EXAMPLE).expect("example parses");
+    denied_haiku
+        .provider
+        .definition
+        .iter_mut()
+        .find(|definition| definition.name == "openrouter")
+        .expect("example defines OpenRouter")
+        .enabled = true;
     denied_haiku.router.timeout_estimator.model = TimeoutEstimatorModel::OpenRouterHaiku;
     denied_haiku
         .global
@@ -1391,6 +1397,13 @@ fn timeout_estimator_provider_requirements_are_checked() {
     assert!(denied_haiku.validate().is_err());
 
     let mut denied_luna = Config::from_toml_str(EXAMPLE).expect("example parses");
+    denied_luna
+        .provider
+        .definition
+        .iter_mut()
+        .find(|definition| definition.name == "openrouter")
+        .expect("example defines OpenRouter")
+        .enabled = true;
     denied_luna.router.timeout_estimator.model = TimeoutEstimatorModel::OpenRouterLuna;
     denied_luna
         .global

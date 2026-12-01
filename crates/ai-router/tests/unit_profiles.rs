@@ -98,20 +98,12 @@ fn codegen_goes_to_the_code_pipeline() {
             .iter()
             .map(|stage| stage.model.as_str())
             .collect::<Vec<_>>(),
-        [
-            "nemotron-3.5-lightning:latest",
-            "gemini-4-hydrogen",
-            "granite4.2:latest",
-            "lfm3:latest",
-            "gpt-6-luna",
-            "gemma4:26b",
-            "claude-haiku-5-5"
-        ]
+        ["gpt-6-luna", "claude-haiku-5-5"]
     );
 
-    assert_eq!(code.stages[0].provider.as_deref(), Some("ollama"));
+    assert_eq!(code.stages[0].provider.as_deref(), Some("openai"));
     assert_eq!(code.stages[1].tier, None);
-    assert_eq!(code.stages[1].provider.as_deref(), Some("gemini"));
+    assert_eq!(code.stages[1].provider.as_deref(), Some("anthropic"));
     assert_eq!(code.stages[1].input, InputMode::RequestAndPrevious);
 }
 
