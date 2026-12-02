@@ -874,3 +874,29 @@ async fn every_mode_closes_with_time_above_cost_after_the_citation() {
         );
     }
 }
+
+#[tokio::test]
+async fn time_above_cost_closes_every_mode_whatever_the_reasoning_field() {
+    let mock = spawn_compat().await;
+    for field in ["reasoning", "none"] {
+        let config = gateway_config(&mock.url).replace(
+            "reasoning_field = \"citation\"",
+            &format!("reasoning_field = \"{field}\""),
+        );
+        let h = start(&config).await;
+        for mode in ["auto", "cycle", "gateway.two", "profile/standard"] {
+            let label = format!("{field}/{mode}");
+            let blocking = h.chat(mode, user("hi"), false).await;
+            assert_eq!(blocking.status, 200, "{label}: {}", blocking.body);
+            let content = blocking.json()["choices"][0]["message"]["content"]
+                .as_str()
+                .expect("message content is a string")
+                .to_owned();
+            assert_closing_summary(&content, &label);
+
+            let streamed = h.chat(mode, user("hi"), true).await;
+            assert_eq!(streamed.status, 200, "{label}: {}", streamed.body);
+            assert_closing_summary(&streamed.sse_text("content"), &label);
+        }
+    }
+}
