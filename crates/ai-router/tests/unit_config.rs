@@ -1869,18 +1869,22 @@ fn a_usable_alternate_estimator_model_covers_an_unusable_primary() {
 }
 
 #[test]
-fn an_unusable_alternate_estimator_model_reports_its_own_key() {
+fn every_rejected_estimator_candidate_is_reported() {
     let mut config = Config::from_toml_str(MIN).expect("minimal config parses");
     config.router.timeout_estimator.model = TimeoutEstimatorModel::Haiku55;
     config.router.timeout_estimator.enabled = true;
-    config.router.timeout_estimator.alternate_models = vec![TimeoutEstimatorModel::Haiku55];
+    config.router.timeout_estimator.alternate_models = vec![TimeoutEstimatorModel::GeminiHydrogen];
     let error = config
         .validate()
         .expect_err("unusable estimator models should be rejected")
         .to_string();
     assert!(
-        error.contains("router.timeout_estimator.alternate_models = `claude-haiku-5-5`"),
-        "the error should name the alternate model that was tried last: {error}"
+        error.contains("router.timeout_estimator.model = `claude-haiku-5-5`"),
+        "the error should keep the primary model's rejection: {error}"
+    );
+    assert!(
+        error.contains("router.timeout_estimator.alternate_models = `gemini-4-hydrogen`"),
+        "the error should keep the alternate model's rejection: {error}"
     );
 }
 

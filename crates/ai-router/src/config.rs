@@ -1453,6 +1453,32 @@ impl Config {
             })
     }
 
+    /// One usable model is enough, so the estimator is valid as soon as a candidate
+    /// passes. Otherwise every rejection is reported, not just the last one.
+    fn validate_estimator_models(
+        &self,
+        estimator: &TimeoutEstimatorConfig,
+    ) -> Result<(), ConfigError> {
+        let candidates = std::iter::once((estimator.model, "router.timeout_estimator.model"))
+            .chain(
+                estimator
+                    .alternate_models
+                    .iter()
+                    .map(|model| (*model, "router.timeout_estimator.alternate_models")),
+            );
+        let mut rejections = Vec::new();
+        for (model, key) in candidates {
+            match self.validate_estimator_model(model, key) {
+                Ok(()) => return Ok(()),
+                Err(error) => rejections.push(error.to_string()),
+            }
+        }
+        invalid(format!(
+            "router.timeout_estimator has no usable model: {}",
+            rejections.join("; ")
+        ))
+    }
+
     fn validate_estimator_model(
         &self,
         model: TimeoutEstimatorModel,
@@ -1659,19 +1685,7 @@ impl Config {
         }
         // A disabled estimator never runs, so its models need not resolve to a provider.
         if estimator.enabled {
-            // Like a stage's alternate providers, one usable estimator model is enough.
-            let mut usable =
-                self.validate_estimator_model(estimator.model, "router.timeout_estimator.model");
-            for alternate in &estimator.alternate_models {
-                if usable.is_ok() {
-                    break;
-                }
-                usable = self.validate_estimator_model(
-                    *alternate,
-                    "router.timeout_estimator.alternate_models",
-                );
-            }
-            usable?;
+            self.validate_estimator_models(estimator)?;
         }
         self.validate_model_retries()?;
         if let Some(of) = self.cloud.as_ref().and_then(|c| c.openai_fallback.as_ref()) {
