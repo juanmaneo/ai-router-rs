@@ -454,7 +454,7 @@ async fn empty_order_preserves_profile_fallback_and_wraps() {
 }
 
 #[tokio::test]
-async fn failover_resumes_after_the_serving_model_and_explicit_requests_keep_the_ring() {
+async fn failover_advances_one_slot_per_prompt_and_explicit_requests_keep_the_ring() {
     let mock = spawn_compat().await;
     mock.set(|behavior| {
         for model in ["first", "second"] {
@@ -472,15 +472,15 @@ async fn failover_resumes_after_the_serving_model_and_explicit_requests_keep_the
         "the intervening explicit request should succeed: {}",
         explicit.body
     );
-    for model in ["first", "second", "third"] {
+    for model in ["second", "third", "first"] {
         assert_turn(&harness, 0, model).await;
     }
     assert_eq!(
         asked_models(&mock),
         [
-            "first", "second", "third", "third", "first", "second", "third"
+            "first", "second", "third", "third", "second", "third", "first"
         ],
-        "the ring should resume after the model that served, wrap at the end and ignore explicit requests, even after opening breakers"
+        "each prompt should take the next ring slot, explicit requests should claim none, and open breakers should not skip a model in cycle"
     );
 }
 
@@ -518,7 +518,7 @@ async fn exhausted_cycle_consumes_only_one_scheduled_turn() {
 }
 
 #[tokio::test]
-async fn repeated_selectors_weight_turns_and_failover_resumes_after_the_serving_position() {
+async fn repeated_selectors_weight_turns_and_each_prompt_takes_the_next_slot() {
     let mock = spawn_compat().await;
     let harness = gateway(
         &mock,
@@ -535,14 +535,15 @@ async fn repeated_selectors_weight_turns_and_failover_resumes_after_the_serving_
         );
     });
     assert_turn(&harness, 0, "third").await;
+    assert_turn(&harness, 0, "third").await;
     assert_turn(&harness, 0, "second").await;
     assert_eq!(
         asked_models(&mock),
         [
-            "first", "second", "first", "third", "first", "second", "first", "third", "first",
-            "second"
+            "first", "second", "first", "third", "first", "second", "first", "third", "third",
+            "first", "second"
         ],
-        "failure at the second occurrence of first should continue at third, then the ring should wrap after third"
+        "a failing slot falls through to the next model within its own prompt; the next prompt takes the following slot"
     );
     mock.set(|behavior| {
         for model in ["second", "third"] {
@@ -559,8 +560,8 @@ async fn repeated_selectors_weight_turns_and_failover_resumes_after_the_serving_
         exhausted.body
     );
     assert_eq!(
-        &asked_models(&mock)[10..],
-        ["first", "third", "second"],
+        &asked_models(&mock)[11..],
+        ["second", "first", "third"],
         "duplicate selectors must not duplicate failure attempts within one walk"
     );
 }
@@ -1263,18 +1264,22 @@ async fn cycle_moves_past_a_failing_gemini_model_to_the_next_enabled_model() {
     let openai = spawn_compat().await;
     let native = spawn_native().await;
     let harness = start(&user_order_config(&local, &openai, &native)).await;
-    // Gemini is never scripted, so each Gemini slot fails and the ring must serve the next enabled model.
+    // Gemini is never scripted: each Gemini prompt fails and the next enabled model in the ring serves it.
     let served = [
         "lfm3:latest",
         "nemotron-3.5-lightning:latest",
         "granite4.2:latest",
         "gemma4:26b",
         "gpt-6-luna",
+        "gpt-6-luna",
         "claude-haiku-5-5",
+        "gpt-6.1-terra",
         "gpt-6.1-terra",
         "claude-sonnet-5-5",
         "gpt-6.2-sol",
+        "gpt-6.2-sol",
         "claude-opus-5-5",
+        "gpt-6.2-astra",
         "gpt-6.2-astra",
         "claude-fable-5-1",
     ];
@@ -1287,22 +1292,22 @@ async fn cycle_moves_past_a_failing_gemini_model_to_the_next_enabled_model() {
 }
 
 #[tokio::test]
-async fn cycle_resumes_after_the_model_that_served_last() {
+async fn each_prompt_takes_the_next_slot_even_after_a_failover() {
     let mock = spawn_compat().await;
     mock.set(|behavior| {
-        behavior.model_error_sequences.insert(
-            "second".into(),
-            vec![(401, r#"{"error":{"message":"model denied"}}"#.into())],
+        behavior.model_errors.insert(
+            "first".into(),
+            (401, r#"{"error":{"message":"model denied"}}"#.into()),
         );
     });
     let harness = gateway(&mock, &["gateway.one", "gateway.two", "gateway.three"]).await;
-    assert_turn(&harness, 0, "first").await;
-    assert_turn(&harness, 0, "third").await;
-    assert_turn(&harness, 0, "first").await;
+    for model in ["second", "second", "third", "second"] {
+        assert_turn(&harness, 0, model).await;
+    }
     assert_eq!(
         asked_models(&mock),
-        ["first", "second", "third", "first"],
-        "the next request must start after the model that served last, wrapping at the end of the order"
+        ["first", "second", "second", "third", "first", "second"],
+        "a failed slot falls through only within its own prompt; the next prompt takes the following slot"
     );
 }
 
@@ -1354,18 +1359,22 @@ async fn cycle_with_effort_estimator_visits_every_enabled_model_in_ring_order() 
     let openai = spawn_compat().await;
     let native = spawn_native().await;
     let harness = start(&estimated_order_config(&local, &openai, &native)).await;
-    // Gemini is never scripted, so each Gemini slot fails and the ring must serve the next enabled model.
+    // Gemini is never scripted: each Gemini prompt fails and the next enabled model in the ring serves it.
     let served = [
         "lfm3:latest",
         "nemotron-3.5-lightning:latest",
         "granite4.2:latest",
         "gemma4:26b",
         "gpt-6-luna",
+        "gpt-6-luna",
         "claude-haiku-5-5",
+        "gpt-6.1-terra",
         "gpt-6.1-terra",
         "claude-sonnet-5-5",
         "gpt-6.2-sol",
+        "gpt-6.2-sol",
         "claude-opus-5-5",
+        "gpt-6.2-astra",
         "gpt-6.2-astra",
         "claude-fable-5-1",
     ];

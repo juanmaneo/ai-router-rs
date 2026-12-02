@@ -111,8 +111,6 @@ async fn cycle_retries_a_failed_model_on_each_ring_turn_until_it_recovers() {
             .model_errors
             .insert("gpt-6-luna".into(), (503, "temporarily unavailable".into()));
     });
-    // Each request resumes after the model that served last: Haiku answers while Luna
-    // fails, so every request wraps back to Luna first.
     let providers = format!(
         "{}{}",
         compat_provider("luna", &luna.url, "gpt-6-luna"),
@@ -132,52 +130,73 @@ async fn cycle_retries_a_failed_model_on_each_ring_turn_until_it_recovers() {
     ))
     .await;
 
+    // The ring is strict: each prompt claims one slot. Luna's slot falls through to Haiku,
+    // and Luna is retried each time its slot comes around again.
     let first = h.chat("cycle", user("first"), false).await;
     assert_eq!(first.status, 200, "{}", first.body);
-    assert_eq!(luna.seen("/v1/chat/completions")[0]["model"], "gpt-6-luna");
     assert_eq!(
-        haiku.seen("/v1/chat/completions")[0]["model"],
-        "claude-haiku-5-5"
+        first.json()["model"],
+        "claude-haiku-5-5",
+        "Luna's slot fails, so Haiku answers the first prompt"
     );
-    let luna_calls_after_first = luna.count("/v1/chat/completions");
+    // A 503 is retried once on the same model, so each Luna attempt is two calls.
+    assert_eq!(
+        luna.count("/v1/chat/completions"),
+        2,
+        "Luna should be tried on its slot, with one immediate retry"
+    );
 
     let second = h.chat("cycle", user("second"), false).await;
     assert_eq!(second.status, 200, "{}", second.body);
     assert_eq!(
         second.json()["model"],
         "claude-haiku-5-5",
-        "Haiku should answer the second prompt while Luna still fails"
+        "Haiku's slot answers the second prompt"
     );
     assert_eq!(
         luna.count("/v1/chat/completions"),
-        luna_calls_after_first * 2,
-        "the ring should wrap after Haiku and try Luna again on the second prompt"
+        2,
+        "Haiku's slot must not retry Luna"
     );
 
-    luna.set(|behavior| behavior.model_errors.clear());
     let third = h.chat("cycle", user("third"), false).await;
     assert_eq!(third.status, 200, "{}", third.body);
     assert_eq!(
         third.json()["model"],
-        "gpt-6-luna",
-        "the recovered model should answer when its turn returns"
+        "claude-haiku-5-5",
+        "Luna fails again on its returning slot, so Haiku answers"
     );
     assert_eq!(
         luna.count("/v1/chat/completions"),
-        luna_calls_after_first * 2 + 1,
-        "cycle must retry Luna before its circuit cooldown expires"
+        4,
+        "Luna's slot comes back around and retries it"
+    );
+
+    luna.set(|behavior| behavior.model_errors.clear());
+    let fourth = h.chat("cycle", user("fourth"), false).await;
+    assert_eq!(fourth.status, 200, "{}", fourth.body);
+    assert_eq!(
+        fourth.json()["model"],
+        "claude-haiku-5-5",
+        "Haiku's slot answers the fourth prompt"
+    );
+
+    let fifth = h.chat("cycle", user("fifth"), false).await;
+    assert_eq!(fifth.status, 200, "{}", fifth.body);
+    assert_eq!(
+        fifth.json()["model"],
+        "gpt-6-luna",
+        "the recovered model should answer when its slot returns"
     );
     assert_eq!(
-        luna.seen("/v1/chat/completions")
-            .last()
-            .expect("Luna should be retried on the third prompt")["model"],
-        "gpt-6-luna",
-        "a prior model failure should not permanently remove it from the cycle"
+        luna.count("/v1/chat/completions"),
+        5,
+        "the recovered Luna answers once on its returning slot"
     );
     assert_eq!(
         haiku.count("/v1/chat/completions"),
-        2,
-        "cycle should stop at Luna after it answers the third prompt"
+        4,
+        "Haiku answers every prompt except the fifth"
     );
 }
 
@@ -573,8 +592,8 @@ async fn cycle_retries_a_rate_limited_provider_when_the_ring_wraps_to_it() {
     )
     .await;
 
-    // Request 1 starts at cloud_a, which is rate limited, so gem answers. Request 2
-    // resumes after gem, wraps to cloud_a, and falls through to gem again.
+    // Prompt 1 claims cloud_a's slot, which is rate limited, so gem answers. Prompt 2
+    // claims gem's slot. Prompt 3 wraps back to cloud_a, which is tried again.
     let first = h.chat("cycle", user("hi"), false).await;
     assert_eq!(first.status, 200, "{}", first.body);
     assert_eq!(first.header("x-ai-router-backend"), compat_backend(&gem));
@@ -583,10 +602,18 @@ async fn cycle_retries_a_rate_limited_provider_when_the_ring_wraps_to_it() {
     assert_eq!(second.header("x-ai-router-backend"), compat_backend(&gem));
     assert_eq!(
         cloud.count("/v1/chat/completions"),
+        1,
+        "gem's slot must not retry the rate-limited provider"
+    );
+    let third = h.chat("cycle", user("third"), false).await;
+    assert_eq!(third.status, 200, "{}", third.body);
+    assert_eq!(third.header("x-ai-router-backend"), compat_backend(&gem));
+    assert_eq!(
+        cloud.count("/v1/chat/completions"),
         2,
         "an enabled provider must be tried on its ring turn even after a rate limit"
     );
-    assert_eq!(gem.count("/v1/chat/completions"), 2);
+    assert_eq!(gem.count("/v1/chat/completions"), 3);
 }
 
 #[tokio::test]

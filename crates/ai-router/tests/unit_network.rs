@@ -74,28 +74,29 @@ async fn without_a_proxy_a_direct_probe_finds_the_internet_down() {
     let scratch = Scratch::new("net-direct");
     let (server, port) = start_child(&scratch, &[], &PROXY_VARS).await;
 
+    // `auto` skips the offline host; the cycle fallback then tries it for real and reports that failure.
     let r = ask_cloud(port).await;
     assert_eq!(
         r.status(),
-        503,
-        "the only auto:cloud candidate should be skipped, so no backend serves the request"
+        502,
+        "the cloud host should be tried by the cycle fallback and fail"
     );
     let attempts = attempts_of(r).await;
     assert!(
-        attempts.contains("skipped (offline)"),
-        "the direct probe should mark the cloud host offline: {attempts}"
+        attempts.contains("skipped (offline)") && attempts.contains("unreachable"),
+        "the direct probe should mark the cloud host offline and the fallback should report its real failure: {attempts}"
     );
 
-    // The second request gets the same answer from the cached probe result.
+    // The second request is skipped again, now by the breaker the first failure opened.
     let again = ask_cloud(port).await;
     assert_eq!(
         again.status(),
-        503,
-        "the cloud host should still be skipped on the next request"
+        502,
+        "the cloud host should still fail on the next request"
     );
     let again_attempts = attempts_of(again).await;
     assert!(
-        again_attempts.contains("skipped (offline)"),
+        again_attempts.contains("skipped (circuit open") && again_attempts.contains("unreachable"),
         "{again_attempts}"
     );
 
