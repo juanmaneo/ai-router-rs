@@ -468,17 +468,17 @@ fn estimator_steps_for(cfg: &Config, model: TimeoutEstimatorModel) -> Vec<Step> 
             }];
         }
         TimeoutEstimatorModel::Haiku55 => {
-            let has_anthropic_provider = cfg
-                .profile_provider_enabled(crate::config::ProfileProvider::Anthropic)
-                && (cfg.provider("anthropic").is_some()
-                    || cfg
-                        .cloud
-                        .as_ref()
-                        .and_then(|cloud| cloud.quota_fallback.as_ref())
-                        .is_some_and(|fallback| {
-                            fallback.backend == crate::config::BackendKind::Anthropic
-                                || fallback.dialect == crate::config::Dialect::Anthropic
-                        }));
+            // A defined but disabled provider still yields its step, which the walk skips;
+            // falling through to the legacy tier would use a provider the config disabled.
+            let has_anthropic_provider = cfg.provider("anthropic").is_some()
+                || cfg
+                    .cloud
+                    .as_ref()
+                    .and_then(|cloud| cloud.quota_fallback.as_ref())
+                    .is_some_and(|fallback| {
+                        fallback.backend == crate::config::BackendKind::Anthropic
+                            || fallback.dialect == crate::config::Dialect::Anthropic
+                    });
             if has_anthropic_provider {
                 return vec![Step::ProfileProvider {
                     provider: crate::config::ProfileProvider::Anthropic,

@@ -1460,20 +1460,35 @@ impl Config {
     ) -> Result<(), ConfigError> {
         let name = model.config_name();
         match model {
-            TimeoutEstimatorModel::Gpt6Luna => Ok(()),
+            TimeoutEstimatorModel::Gpt6Luna => {
+                if self.profile_provider_enabled(ProfileProvider::Openai)
+                    && self.profile_model_allowed(ProfileProvider::Openai, model.model_id())
+                {
+                    Ok(())
+                } else {
+                    invalid(format!(
+                        "{key} = `{name}` requires an enabled OpenAI provider that allows the model"
+                    ))
+                }
+            }
             TimeoutEstimatorModel::Haiku55 => {
-                let has_anthropic_endpoint = self.provider("anthropic").is_some_and(|provider| {
-                    provider.enabled && provider.backend == BackendKind::Anthropic
-                }) || self.tier(Tier::Cloud).is_some_and(|tier| {
-                    tier.backend == BackendKind::Anthropic || tier.dialect == Dialect::Anthropic
-                }) || self
-                    .cloud
-                    .as_ref()
-                    .and_then(|cloud| cloud.quota_fallback.as_ref())
-                    .is_some_and(|fallback| {
-                        fallback.backend == BackendKind::Anthropic
-                            || fallback.dialect == Dialect::Anthropic
-                    });
+                let has_anthropic_endpoint = self
+                    .profile_provider_enabled(ProfileProvider::Anthropic)
+                    && (self
+                        .provider("anthropic")
+                        .is_some_and(|provider| provider.backend == BackendKind::Anthropic)
+                        || self.tier(Tier::Cloud).is_some_and(|tier| {
+                            tier.backend == BackendKind::Anthropic
+                                || tier.dialect == Dialect::Anthropic
+                        })
+                        || self
+                            .cloud
+                            .as_ref()
+                            .and_then(|cloud| cloud.quota_fallback.as_ref())
+                            .is_some_and(|fallback| {
+                                fallback.backend == BackendKind::Anthropic
+                                    || fallback.dialect == Dialect::Anthropic
+                            }));
                 if has_anthropic_endpoint {
                     Ok(())
                 } else {
@@ -1483,13 +1498,16 @@ impl Config {
                 }
             }
             TimeoutEstimatorModel::Nemotron35Lightning => {
-                if self
-                    .tier(Tier::Local)
-                    .is_some_and(|tier| tier.backend == BackendKind::Ollama)
+                if self.provider_enabled("ollama")
+                    && self
+                        .tier(Tier::Local)
+                        .is_some_and(|tier| tier.backend == BackendKind::Ollama)
                 {
                     Ok(())
                 } else {
-                    invalid(format!("{key} = `{name}` requires an Ollama local tier"))
+                    invalid(format!(
+                        "{key} = `{name}` requires an Ollama local tier on an enabled Ollama provider"
+                    ))
                 }
             }
             TimeoutEstimatorModel::OpenRouterLuna | TimeoutEstimatorModel::OpenRouterHaiku => {
@@ -1508,20 +1526,18 @@ impl Config {
         key: &str,
     ) -> Result<(), ConfigError> {
         let name = model.config_name();
-        if self
-            .provider(provider)
-            .filter(|definition| definition.enabled)
-            .is_some_and(|definition| {
-                definition
+        let usable = self.provider(provider).is_some_and(|definition| {
+            definition.enabled
+                && definition
                     .resolve_model(model.model_id())
-                    .is_none_or(|resolved| !self.model_allowed(provider, &resolved))
-            })
-        {
-            invalid(format!(
-                "{key} = `{name}` requires an allowed {provider} model"
-            ))
-        } else {
+                    .is_some_and(|resolved| self.model_allowed(provider, &resolved))
+        });
+        if usable {
             Ok(())
+        } else {
+            invalid(format!(
+                "{key} = `{name}` requires an enabled {provider} provider that allows the model"
+            ))
         }
     }
 
@@ -1641,17 +1657,22 @@ impl Config {
                 "router.timeout_estimator.min_stage_timeout_seconds must not exceed max_stage_timeout_seconds",
             );
         }
-        // Like a stage's alternate providers, one usable estimator model is enough.
-        let mut usable =
-            self.validate_estimator_model(estimator.model, "router.timeout_estimator.model");
-        for alternate in &estimator.alternate_models {
-            if usable.is_ok() {
-                break;
+        // A disabled estimator never runs, so its models need not resolve to a provider.
+        if estimator.enabled {
+            // Like a stage's alternate providers, one usable estimator model is enough.
+            let mut usable =
+                self.validate_estimator_model(estimator.model, "router.timeout_estimator.model");
+            for alternate in &estimator.alternate_models {
+                if usable.is_ok() {
+                    break;
+                }
+                usable = self.validate_estimator_model(
+                    *alternate,
+                    "router.timeout_estimator.alternate_models",
+                );
             }
-            usable = self
-                .validate_estimator_model(*alternate, "router.timeout_estimator.alternate_models");
+            usable?;
         }
-        usable?;
         self.validate_model_retries()?;
         if let Some(of) = self.cloud.as_ref().and_then(|c| c.openai_fallback.as_ref()) {
             if !is_http_url(&of.base_url) {

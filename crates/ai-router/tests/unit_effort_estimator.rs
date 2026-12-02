@@ -184,17 +184,6 @@ async fn an_estimator_past_its_deadline_starts_at_standard() {
 }
 
 #[tokio::test]
-async fn an_estimator_without_a_usable_model_starts_at_standard() {
-    let w = world("model = \"gpt-6-luna\"", false, "").await;
-    let response = w.h.chat("auto", user("hello"), false).await;
-    assert_served_by(
-        &response,
-        "standard-model",
-        "no estimator model means standard",
-    );
-}
-
-#[tokio::test]
 async fn an_estimator_stream_error_starts_at_standard() {
     let w = world("model = \"gpt-6-luna\"", true, "").await;
     w.openai

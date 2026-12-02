@@ -362,7 +362,9 @@ fn timeout_estimator_limits_and_models_are_validated() {
     );
     assert!(err(&inverted).contains("must not exceed"));
 
-    let no_cloud = format!("{MIN}\n[router.timeout_estimator]\nmodel = \"claude-haiku-5-5\"\n");
+    let no_cloud = format!(
+        "{MIN}\n[router.timeout_estimator]\nenabled = true\nmodel = \"claude-haiku-5-5\"\n"
+    );
     assert!(err(&no_cloud).contains("requires an enabled Anthropic provider"));
 
     let zero_minimum =
@@ -374,14 +376,14 @@ fn timeout_estimator_limits_and_models_are_validated() {
     assert!(err(&zero_maximum).contains("max_stage_timeout_seconds must be positive"));
 
     let no_local_ollama = format!(
-        "{}\n[router.timeout_estimator]\nmodel = \"nemotron-3.5-lightning:latest\"\n",
+        "{}\n[router.timeout_estimator]\nenabled = true\nmodel = \"nemotron-3.5-lightning:latest\"\n",
         MIN.replace("name = \"local\"", "name = \"remote\"")
     );
     assert!(err(&no_local_ollama).contains("requires an Ollama local tier"));
 
     let compat_local = "[[tiers]]\nname = \"local\"\nbackend = \"openai_compat\"\nbase_url = \"http://127.0.0.1:8080/v1\"\nmodels = [\"m\"]\n";
     let non_ollama_local = format!(
-        "{compat_local}\n[router.timeout_estimator]\nmodel = \"nemotron-3.5-lightning:latest\"\n"
+        "{compat_local}\n[router.timeout_estimator]\nenabled = true\nmodel = \"nemotron-3.5-lightning:latest\"\n"
     );
     assert!(err(&non_ollama_local).contains("requires an Ollama local tier"));
 
@@ -1679,6 +1681,7 @@ fn example_primary_only() -> Config {
 #[test]
 fn timeout_estimator_provider_requirements_are_checked() {
     let mut config = Config::from_toml_str(MIN).expect("minimal config parses");
+    config.router.timeout_estimator.enabled = true;
     config.router.timeout_estimator.model = TimeoutEstimatorModel::Haiku55;
     assert!(config.validate().is_err());
 
@@ -1751,8 +1754,81 @@ fn timeout_estimator_provider_requirements_are_checked() {
         .enabled = false;
     disabled_provider.router.timeout_estimator.model = TimeoutEstimatorModel::OpenRouterLuna;
     assert!(
-        disabled_provider.validate().is_ok(),
-        "a disabled OpenRouter provider should not trigger provider-specific validation"
+        disabled_provider.validate().is_err(),
+        "a disabled OpenRouter provider must not serve the estimator"
+    );
+}
+
+#[test]
+fn an_estimator_on_an_undefined_provider_is_rejected() {
+    let openrouter = err(&format!(
+        "{MIN}\n[router.timeout_estimator]\nenabled = true\nmodel = \"openrouter.haiku\"\n"
+    ));
+    assert!(
+        openrouter.contains("requires an enabled openrouter provider"),
+        "an undefined OpenRouter provider cannot serve the estimator: {openrouter}"
+    );
+
+    let gemini = err(&format!(
+        "{MIN}\n[router.timeout_estimator]\nenabled = true\nmodel = \"gemini-4-hydrogen\"\n"
+    ));
+    assert!(
+        gemini.contains("requires an enabled gemini provider"),
+        "an undefined Gemini provider cannot serve the estimator: {gemini}"
+    );
+}
+
+#[test]
+fn a_gpt6_luna_estimator_requires_an_enabled_openai_provider() {
+    let mut disabled = example_primary_only();
+    disabled.router.timeout_estimator.model = TimeoutEstimatorModel::Gpt6Luna;
+    disabled
+        .provider
+        .definition
+        .iter_mut()
+        .find(|definition| definition.name == "openai")
+        .expect("example defines OpenAI")
+        .enabled = false;
+    assert!(
+        disabled.validate().is_err(),
+        "a disabled OpenAI provider must not serve the GPT-6 Luna estimator"
+    );
+
+    disabled.router.timeout_estimator.alternate_models = vec![TimeoutEstimatorModel::Haiku55];
+    assert!(
+        disabled.validate().is_ok(),
+        "an enabled alternate should serve the estimator when the primary's provider is disabled"
+    );
+}
+
+#[test]
+fn a_disabled_anthropic_provider_cannot_serve_a_haiku_estimator_through_a_legacy_fallback() {
+    let config = err(&format!(
+        "{MIN}\n[cloud.quota_fallback]\nbackend = \"openai_compat\"\ndialect = \"anthropic\"\nbase_url = \"https://a.example\"\nmodels = [\"claude-haiku-5-5\"]\n\n[[provider.definition]]\nname = \"anthropic\"\nenabled = false\nbackend = \"anthropic\"\napi_key_env = \"ANTHROPIC_API_KEY\"\n\n[router.timeout_estimator]\nenabled = true\nmodel = \"claude-haiku-5-5\"\n"
+    ));
+    assert!(
+        config.contains("requires an enabled Anthropic provider"),
+        "a disabled Anthropic provider must not serve Haiku even with a legacy fallback: {config}"
+    );
+}
+
+#[test]
+fn a_nemotron_estimator_requires_an_enabled_ollama_provider() {
+    let disabled = err(&format!(
+        "{MIN}\n[[provider.definition]]\nname = \"ollama\"\nenabled = false\nbackend = \"ollama\"\nhosts = [\"http://127.0.0.1:11434\"]\n\n[router.timeout_estimator]\nenabled = true\nmodel = \"nemotron-3.5-lightning:latest\"\n"
+    ));
+    assert!(
+        disabled.contains("requires an Ollama local tier on an enabled Ollama provider"),
+        "a disabled Ollama provider must not serve the Nemotron estimator: {disabled}"
+    );
+
+    let enabled = Config::from_toml_str(&format!(
+        "{MIN}\n[router.timeout_estimator]\nenabled = true\nmodel = \"nemotron-3.5-lightning:latest\"\n"
+    ))
+    .expect("an enabled Ollama provider should serve the Nemotron estimator");
+    assert!(
+        enabled.validate().is_ok(),
+        "an undefined Ollama provider with a local tier should serve the Nemotron estimator"
     );
 }
 
@@ -1772,6 +1848,7 @@ fn a_haiku_estimator_is_valid_with_an_anthropic_quota_fallback() {
         "{MIN}\n[cloud.quota_fallback]\nbackend = \"openai_compat\"\ndialect = \"anthropic\"\nbase_url = \"https://a.example\"\nmodels = [\"claude-haiku-5-5\"]\n"
     ))
     .expect("an Anthropic quota fallback should parse");
+    config.router.timeout_estimator.enabled = true;
     config.router.timeout_estimator.model = TimeoutEstimatorModel::Haiku55;
     assert!(
         config.validate().is_ok(),
@@ -1783,6 +1860,7 @@ fn a_haiku_estimator_is_valid_with_an_anthropic_quota_fallback() {
 fn a_usable_alternate_estimator_model_covers_an_unusable_primary() {
     let mut config = Config::from_toml_str(MIN).expect("minimal config parses");
     config.router.timeout_estimator.model = TimeoutEstimatorModel::Haiku55;
+    config.router.timeout_estimator.enabled = true;
     config.router.timeout_estimator.alternate_models = vec![TimeoutEstimatorModel::Gpt6Luna];
     assert!(
         config.validate().is_ok(),
@@ -1794,6 +1872,7 @@ fn a_usable_alternate_estimator_model_covers_an_unusable_primary() {
 fn an_unusable_alternate_estimator_model_reports_its_own_key() {
     let mut config = Config::from_toml_str(MIN).expect("minimal config parses");
     config.router.timeout_estimator.model = TimeoutEstimatorModel::Haiku55;
+    config.router.timeout_estimator.enabled = true;
     config.router.timeout_estimator.alternate_models = vec![TimeoutEstimatorModel::Haiku55];
     let error = config
         .validate()
