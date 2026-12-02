@@ -646,8 +646,8 @@ async fn run_mode_attempt(
     base: EffortLevel,
 ) -> Result<ModeAttempt, ApiError> {
     let (min_tier, mut reason, walked) = if mode == "cycle" {
-        let decision = app.cycle_chain(conv, base).map_err(model_not_found)?;
-        let walked = app.walk_cycle(decision.steps, conv, base_opts).await;
+        let (decision, slot) = app.cycle_chain(conv, base).map_err(model_not_found)?;
+        let walked = app.walk_cycle(slot, decision.steps, conv, base_opts).await;
         (decision.min_tier, decision.reason, walked)
     } else {
         let decision = app.chain_for(mode, conv, base).map_err(model_not_found)?;
@@ -1074,7 +1074,7 @@ fn model_not_found(error: impl std::fmt::Display) -> ApiError {
 
 /// How the chat handler walks its chain.
 enum Walk {
-    Cycle,
+    Cycle(crate::router::CycleSlot),
     /// `auto:local` is excluded: its cycle fallback would reach cloud models.
     AutoWithCycle(EffortLevel),
     Sticky,
@@ -1091,7 +1091,7 @@ impl Walk {
         opts: &CallOpts,
     ) -> Result<crate::router::Started, RouteFailure> {
         match self {
-            Self::Cycle => app.walk_cycle(steps, conv, opts).await,
+            Self::Cycle(slot) => app.walk_cycle(slot, steps, conv, opts).await,
             Self::AutoWithCycle(base) => {
                 app.walk_auto_with_cycle(mode, sticky, steps, conv, opts, base)
                     .await
@@ -1262,7 +1262,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     let (decision, walk) = match fallback_model {
         "cycle" => app
             .cycle_chain(&conv, base)
-            .map(|decision| (decision, Walk::Cycle)),
+            .map(|(decision, slot)| (decision, Walk::Cycle(slot))),
         "auto" | "auto:cloud" => app
             .chain_for(fallback_model, &conv, base)
             .map(|decision| (decision, Walk::AutoWithCycle(base))),
@@ -1284,7 +1284,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     let (mut steps, mut reason) = (decision.steps, decision.reason);
     let stuck_batches = conv.trailing_tool_repeats();
     let mut sticky: Option<Target> = None;
-    if matches!(walk, Walk::Cycle) {
+    if matches!(walk, Walk::Cycle(_)) {
         // Each cycle request takes its scheduled turn, even during tool exchanges.
         // Textualizing the pending exchange keeps it portable to the next model.
         conv.textualize_pending_tool_loop();

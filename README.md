@@ -70,7 +70,7 @@ For edit predictions, Zed can use the router's `/v1/completions` endpoint with m
 | Model ID | Use |
 |---|---|
 | `auto` | Try candidates in the active effort profile by provider priority; repeated identical tool-call batches can escalate effort. |
-| `cycle` | Treat `[global].cycling_models_order` as a ring: each prompt starts after the model that served the previous prompt and wraps at the end. Models on disabled providers are skipped; a failing model is shown as a progress line and the next one is tried. An empty order uses the active effort profile. |
+| `cycle` | Treat `[global].cycling_models_order` as a ring: each request, including tool-result follow-ups, starts after the model that served the previous request and wraps at the end. Models on disabled providers are skipped; a failing model is shown as a progress line and the next one is tried. An empty order uses the active effort profile. |
 | `auto:local` | Restrict routing to LAN candidates, such as Ollama. |
 | `auto:cloud` | Start with configured cloud candidates. |
 | `profile/<name>` | Run a configured profile. |

@@ -1452,17 +1452,17 @@ fn cloud_tier_definition(host: &str) -> String {
 }
 
 #[tokio::test]
-async fn cycle_http_keeps_a_repeated_tool_loop_on_its_prompts_model() {
+async fn cycle_http_rotates_on_every_repeated_tool_loop_request() {
     let mock = spawn_ollama(&["first:latest", "active:latest", "last:latest"], &[]).await;
     let harness = start(&ollama_toml(&mock.url, &["first", "active", "last"], true)).await;
     pin(&harness, ollama_target(&mock.url, "active:latest"));
-    for _ in 0..3 {
+    for expected in ["first:latest", "active:latest", "last:latest"] {
         let response = harness.chat("cycle", repeated_messages(), false).await;
         assert_eq!(response.status, 200, "{}", response.body);
         assert_eq!(
             response.json()["model"],
-            "first:latest",
-            "every request of one tool loop should stay on the model its prompt claimed"
+            expected,
+            "every request of one tool loop must claim the next scheduled model despite stickiness"
         );
         assert!(
             response
@@ -1472,7 +1472,7 @@ async fn cycle_http_keeps_a_repeated_tool_loop_on_its_prompts_model() {
     }
     assert_eq!(
         requested_models(&mock, "/api/chat"),
-        ["first:latest", "first:latest", "first:latest"]
+        ["first:latest", "active:latest", "last:latest"]
     );
 }
 

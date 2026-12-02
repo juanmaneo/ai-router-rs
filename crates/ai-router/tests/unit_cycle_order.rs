@@ -263,6 +263,146 @@ fn example_effort(provider: &str, repeats: usize) -> Option<&'static str> {
 }
 
 #[tokio::test]
+async fn default_order_rotates_every_request_in_the_same_agent_thread() {
+    for stream in [false, true] {
+        let locals = [
+            "lfm3:latest",
+            "nemotron-3.5-lightning:latest",
+            "granite4.2:latest",
+            "gemma4:26b",
+        ];
+        let local = spawn_ollama(&locals, &locals).await;
+        let openai = spawn_compat().await;
+        let native = spawn_native().await;
+        let mut config: toml::Value =
+            toml::from_str(&mocked_example(&local, &openai, &native)).expect("valid TOML");
+        config["router"]["timeout_estimator"]["enabled"] = true.into();
+        config["router"]["timeout_estimator"]["model"] = "claude-haiku-5-5".into();
+        for definition in config["provider"]["definition"]
+            .as_array_mut()
+            .expect("the example should define providers")
+        {
+            definition["enabled"] = matches!(
+                definition["name"].as_str(),
+                Some("ollama" | "openai" | "anthropic")
+            )
+            .into();
+        }
+        let harness = start(&toml::to_string(&config).expect("valid config")).await;
+        let expected = [
+            "lfm3:latest",
+            "nemotron-3.5-lightning:latest",
+            "granite4.2:latest",
+            "gemma4:26b",
+            "gpt-6-luna",
+            "claude-haiku-5-5",
+            "gpt-6.1-terra",
+            "claude-sonnet-5-5",
+            "gpt-6.2-sol",
+        ];
+        for (request, model) in expected.iter().cycle().take(expected.len() * 2).enumerate() {
+            native.reply_to("/v1/messages", 200, anthropic_text("standard"));
+            if model.starts_with("claude") {
+                native.reply_to("/v1/messages", 200, anthropic_reply());
+            }
+            let response = harness.chat("cycle", messages(request), stream).await;
+            assert_eq!(response.status, 200, "{}", response.body);
+            let actual = if stream {
+                response.sse()[0]["model"].clone()
+            } else {
+                response.json()["model"].clone()
+            };
+            assert_eq!(
+                actual, *model,
+                "request {request} must take the next filtered ring slot, including tool follow-ups (stream={stream})"
+            );
+        }
+        let local_models: Vec<_> = local
+            .seen("/api/chat")
+            .iter()
+            .map(|body| body["model"].as_str().expect("model id").to_owned())
+            .collect();
+        assert_eq!(local_models, locals.repeat(2));
+        assert_eq!(
+            asked_models(&openai),
+            ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol"].repeat(2)
+        );
+    }
+}
+
+#[tokio::test]
+async fn default_order_with_only_openai_and_anthropic_rotates_every_request() {
+    for stream in [false, true] {
+        let locals = [
+            "lfm3:latest",
+            "nemotron-3.5-lightning:latest",
+            "granite4.2:latest",
+            "gemma4:26b",
+        ];
+        let local = spawn_ollama(&locals, &locals).await;
+        let openai = spawn_compat().await;
+        let native = spawn_native().await;
+        let mut config: toml::Value =
+            toml::from_str(&mocked_example(&local, &openai, &native)).expect("valid TOML");
+        config["router"]["timeout_estimator"]["enabled"] = true.into();
+        config["router"]["timeout_estimator"]["model"] = "claude-haiku-5-5".into();
+        for definition in config["provider"]["definition"]
+            .as_array_mut()
+            .expect("the example should define providers")
+        {
+            definition["enabled"] =
+                matches!(definition["name"].as_str(), Some("openai" | "anthropic")).into();
+        }
+        let harness = start(&toml::to_string(&config).expect("valid config")).await;
+        let expected = [
+            "gpt-6-luna",
+            "claude-haiku-5-5",
+            "gpt-6.1-terra",
+            "claude-sonnet-5-5",
+            "gpt-6.2-sol",
+        ];
+        let mut expected_native_models = Vec::new();
+        for (request, model) in expected.iter().cycle().take(expected.len() * 2).enumerate() {
+            native.reply_to("/v1/messages", 200, anthropic_text("standard"));
+            expected_native_models.push("claude-haiku-5-5");
+            if model.starts_with("claude") {
+                native.reply_to("/v1/messages", 200, anthropic_reply());
+                expected_native_models.push(*model);
+            }
+            let response = harness.chat("cycle", messages(request), stream).await;
+            assert_eq!(response.status, 200, "{}", response.body);
+            let actual = if stream {
+                response.sse()[0]["model"].clone()
+            } else {
+                response.json()["model"].clone()
+            };
+            assert_eq!(
+                actual, *model,
+                "request {request} must take the next OpenAI/Anthropic ring slot, including tool follow-ups (stream={stream})"
+            );
+        }
+        assert_eq!(
+            asked_models(&openai),
+            ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol"].repeat(2)
+        );
+        let native_models: Vec<_> = native
+            .calls("/v1/messages")
+            .iter()
+            .map(|call| call.body["model"].as_str().expect("model id").to_owned())
+            .collect();
+        assert_eq!(native_models, expected_native_models);
+        assert!(
+            local.seen("/api/chat").is_empty(),
+            "disabled Ollama must not serve any cycle requests"
+        );
+        assert!(
+            native.calls("/v1beta/models/").is_empty(),
+            "disabled Gemini must not serve any cycle requests"
+        );
+    }
+}
+
+#[tokio::test]
 async fn example_cycles_all_interleaved_models_and_wraps_at_every_effort_level() {
     let locals = [
         "lfm3:latest",
@@ -1386,7 +1526,7 @@ async fn the_ring_wraps_after_a_failover_that_served_its_last_model() {
 }
 
 #[tokio::test]
-async fn an_expired_slot_advances_the_ring_once_per_prompt() {
+async fn cycle_rotation_and_failover_do_not_depend_on_sticky_ttl() {
     let mock = spawn_compat().await;
     mock.set(|behavior| {
         behavior.model_errors.insert(
@@ -1402,13 +1542,13 @@ async fn an_expired_slot_advances_the_ring_once_per_prompt() {
     )
     .replacen("[router]\n", "[router]\nsticky_ttl_seconds = 0\n", 1);
     let harness = start(&config).await;
-    for model in ["second", "second", "third", "second"] {
+    for model in ["second", "third", "second", "third"] {
         assert_turn(&harness, 0, model).await;
     }
     assert_eq!(
         asked_models(&mock),
-        ["first", "second", "second", "third", "first", "second"],
-        "without a remembered slot the ring cannot resume after the server, so it advances one slot per prompt"
+        ["first", "second", "third", "first", "second", "third"],
+        "request-local slots must resume after the serving model even with sticky sessions disabled"
     );
 }
 
@@ -1507,6 +1647,23 @@ async fn a_slow_request_finishing_late_does_not_step_the_ring_back() {
 }
 
 #[tokio::test]
+async fn concurrent_failover_uses_its_own_slot_in_the_same_thread() {
+    let mock = spawn_compat().await;
+    deny_first_after_delay(&mock);
+    let harness = gateway(&mock, &["gateway.one", "gateway.two", "gateway.three"]).await;
+    let slow = harness.chat("cycle", messages(0), false);
+    let overtaking = async {
+        wait_until_asked(&mock, "first").await;
+        assert_turn(&harness, 0, "second").await;
+    };
+    let (response, ()) = tokio::join!(slow, overtaking);
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["model"], "second");
+    assert_turn(&harness, 0, "third").await;
+    assert_eq!(asked_models(&mock), ["first", "second", "second", "third"]);
+}
+
+#[tokio::test]
 async fn an_abandoned_request_still_uses_up_its_ring_slot() {
     let mock = spawn_compat().await;
     mock.set(|behavior| {
@@ -1572,7 +1729,7 @@ async fn cycle_sends_an_enabled_cloud_model_and_reports_its_real_failure() {
 }
 
 #[tokio::test]
-async fn tool_follow_ups_keep_their_prompts_slot() {
+async fn tool_follow_ups_advance_past_the_model_that_served() {
     let mock = spawn_compat().await;
     mock.set(|behavior| {
         behavior.model_errors.insert(
@@ -1582,24 +1739,24 @@ async fn tool_follow_ups_keep_their_prompts_slot() {
     });
     let harness = gateway(&mock, &["gateway.one", "gateway.two", "gateway.three"]).await;
     assert_turn(&harness, 0, "second").await;
-    assert_turn(&harness, 1, "second").await;
-    assert_turn(&harness, 0, "third").await;
+    assert_turn(&harness, 1, "third").await;
+    assert_turn(&harness, 0, "second").await;
     assert_eq!(
         asked_models(&mock),
-        ["first", "second", "first", "second", "third"],
-        "a tool follow-up should reuse its prompt's slot; the next prompt should resume after the model that served"
+        ["first", "second", "third", "first", "second"],
+        "every request, including a tool follow-up, should resume after the model that served"
     );
 }
 
 #[tokio::test]
-async fn each_prompt_advances_one_slot_across_its_tool_loop_and_wraps() {
+async fn each_request_advances_one_slot_during_a_tool_loop_and_wraps() {
     let mock = spawn_compat().await;
     let harness = gateway(&mock, &["gateway.one", "gateway.two", "gateway.three"]).await;
     for (repeats, model) in [
         (0, "first"),
-        (1, "first"),
-        (2, "first"),
-        (0, "second"),
+        (1, "second"),
+        (2, "third"),
+        (0, "first"),
         (1, "second"),
         (0, "third"),
         (0, "first"),
@@ -1609,9 +1766,9 @@ async fn each_prompt_advances_one_slot_across_its_tool_loop_and_wraps() {
     assert_eq!(
         asked_models(&mock),
         [
-            "first", "first", "first", "second", "second", "third", "first"
+            "first", "second", "third", "first", "second", "third", "first"
         ],
-        "a whole tool loop should advance the ring once, and the ring should wrap to its start"
+        "tool follow-ups must not pin the ring to the thread's first model"
     );
 }
 

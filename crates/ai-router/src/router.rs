@@ -574,16 +574,13 @@ enum Try {
     Failed(BackendError),
 }
 
-/// The ring slot a prompt claimed and, per scheduled step, how far past that slot the step's
-/// model sits in the ring, so the next prompt can resume right after the model that served.
-#[derive(Clone)]
-struct CycleSlot {
+/// Request-local ring position and each scheduled step's offset from it.
+pub(crate) struct CycleSlot {
     claimed: usize,
     offsets: Vec<usize>,
 }
 
-/// Keeps a value per thread key for a bounded lifetime: the backend that served a tool loop,
-/// or the cycle ring slot its prompt claimed.
+/// Keeps a value per thread key for a bounded lifetime, such as the backend serving a tool loop.
 pub struct Sticky<V = Target> {
     ttl: Duration,
     map: Mutex<HashMap<u64, (Instant, V)>>,
@@ -644,8 +641,6 @@ pub struct App {
     pub prices: PriceBook,
     pub(crate) auth_token: Option<String>,
     cycle_cursor: std::sync::atomic::AtomicUsize,
-    // Tool follow-ups of a prompt must reuse its slot, or one prompt would move the ring many times.
-    cycle_slots: Sticky<CycleSlot>,
     // Requests run as detached tasks so a client disconnect cannot cancel their fallback chain.
     pub(crate) requests: TaskTracker,
 }
@@ -884,7 +879,6 @@ impl App {
             prices: PriceBook::default(),
             auth_token,
             cycle_cursor: std::sync::atomic::AtomicUsize::new(0),
-            cycle_slots: Sticky::new(Duration::from_secs(r.sticky_ttl_seconds)),
             requests: TaskTracker::new(),
             lan,
             cloud,
@@ -1220,6 +1214,7 @@ impl App {
     /// response, and the ring resumes after the model that served.
     pub(crate) async fn walk_cycle(
         &self,
+        slot: CycleSlot,
         steps: Vec<Step>,
         conv: &Conversation,
         opts: &CallOpts,
@@ -1236,7 +1231,7 @@ impl App {
         ) = self
             .walk_with_policy(None, steps, conv, opts, WalkPolicy::Cycle)
             .await?;
-        self.resume_cycle_after(conv.thread_key(), served);
+        self.resume_cycle_after(&slot, served);
         let mut events: Vec<Event> = skipped
             .iter()
             .map(|attempt| Event::Progress(format!("  cycle: {attempt}; trying the next model\n")))
@@ -1270,7 +1265,7 @@ impl App {
             Err(auto_failure) => {
                 let auto_summary = auto_failure.message();
                 let auto_last_error = auto_failure.last_error;
-                let cycle_decision = match self.cycle_chain(conv, base) {
+                let (cycle_decision, slot) = match self.cycle_chain(conv, base) {
                     Ok(decision) => decision,
                     Err(error) => {
                         return Err(RouteFailure {
@@ -1283,7 +1278,10 @@ impl App {
                         });
                     }
                 };
-                let mut cycle = match self.walk_cycle(cycle_decision.steps, conv, opts).await {
+                let mut cycle = match self
+                    .walk_cycle(slot, cycle_decision.steps, conv, opts)
+                    .await
+                {
                     Ok(started) => started,
                     Err(mut failure) => {
                         failure
@@ -2938,7 +2936,7 @@ impl App {
             });
         }
         if model == "cycle" {
-            return self.cycle_chain(conv, base);
+            return self.cycle_chain(conv, base).map(|(decision, _)| decision);
         }
         let level = base.escalated(conv.trailing_tool_repeats());
         let lan_only = match model {
@@ -3195,33 +3193,23 @@ impl App {
 
     /// The cycle chain at `base` raised for repeated tool-call batches.
     ///
-    /// A new prompt (a request not answering a tool call) claims the next ring slot and records
-    /// it for its thread. A tool follow-up reuses the slot of its prompt, so a whole tool loop
-    /// advances the ring once.
+    /// Every request claims the next slot, including tool follow-ups in the same thread.
+    /// The slot travels with its request so concurrent completions cannot overwrite it.
     pub(crate) fn cycle_chain(
         &self,
         conv: &Conversation,
         base: EffortLevel,
-    ) -> Result<Decision, ChainError> {
-        let thread = conv.thread_key();
-        let claimed = match self.cycle_slots.get(thread) {
-            Some(slot) if conv.in_tool_loop() => slot.claimed,
-            _ => self
-                .cycle_cursor
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        };
+    ) -> Result<(Decision, CycleSlot), ChainError> {
+        let claimed = self
+            .cycle_cursor
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (decision, offsets) =
             self.cycle_decision(base.escalated(conv.trailing_tool_repeats()), claimed)?;
-        self.cycle_slots.set(thread, CycleSlot { claimed, offsets });
-        Ok(decision)
+        Ok((decision, CycleSlot { claimed, offsets }))
     }
 
-    /// Moves the ring past the model that served step `served` of this thread's prompt, so a
-    /// failed model's slot is not handed to its successor twice in a row.
-    fn resume_cycle_after(&self, thread: u64, served: usize) {
-        let Some(slot) = self.cycle_slots.get(thread) else {
-            return;
-        };
+    /// Moves the ring past the model that served this request, including failed slots.
+    fn resume_cycle_after(&self, slot: &CycleSlot, served: usize) {
         let offset = slot.offsets.get(served).copied().unwrap_or(0);
         // A slow prompt finishing after later ones must not step the ring back.
         self.cycle_cursor.fetch_max(

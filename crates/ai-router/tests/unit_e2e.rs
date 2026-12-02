@@ -241,7 +241,7 @@ async fn model_retries_set_the_in_place_retry_count_for_a_busy_model() {
 }
 
 #[tokio::test]
-async fn cycle_keeps_a_tool_loop_on_its_prompts_model_until_the_next_prompt() {
+async fn cycle_rotates_on_every_request_including_tool_follow_ups() {
     let models = ["first:latest", "second:latest", "third:latest"];
     let local = spawn_ollama(&models, &models).await;
     let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
@@ -276,6 +276,7 @@ async fn cycle_keeps_a_tool_loop_on_its_prompts_model_until_the_next_prompt() {
         "the first model should start the tool exchange: {}",
         first.body
     );
+    assert_eq!(first.json()["model"], "first:latest");
     let first_call = first.json()["choices"][0]["message"]["tool_calls"][0].clone();
     let history = json!([
         {"role": "user", "content": "list the files"},
@@ -293,8 +294,8 @@ async fn cycle_keeps_a_tool_loop_on_its_prompts_model_until_the_next_prompt() {
     );
     assert_eq!(
         second.json()["model"],
-        "first:latest",
-        "a tool follow-up belongs to its prompt and must stay on that prompt's model"
+        "second:latest",
+        "a tool follow-up must claim the next scheduled model"
     );
     let mut repeated = history
         .as_array()
@@ -315,8 +316,8 @@ async fn cycle_keeps_a_tool_loop_on_its_prompts_model_until_the_next_prompt() {
     );
     assert_eq!(
         third.json()["model"],
-        "first:latest",
-        "a repeated tool loop must stay on its prompt's model"
+        "third:latest",
+        "a repeated tool loop must claim the next scheduled model"
     );
     let next_prompt = harness
         .post(
@@ -331,8 +332,8 @@ async fn cycle_keeps_a_tool_loop_on_its_prompts_model_until_the_next_prompt() {
     );
     assert_eq!(
         next_prompt.json()["model"],
-        "second:latest",
-        "a new prompt must take the next scheduled model"
+        "first:latest",
+        "a new prompt must wrap after the tool follow-ups consumed their slots"
     );
     let attempted: Vec<_> = local
         .seen("/api/chat")
@@ -343,11 +344,11 @@ async fn cycle_keeps_a_tool_loop_on_its_prompts_model_until_the_next_prompt() {
         attempted,
         [
             "first:latest",
-            "first:latest",
-            "first:latest",
-            "second:latest"
+            "second:latest",
+            "third:latest",
+            "first:latest"
         ],
-        "each prompt should call exactly its scheduled model, however many tool requests it made"
+        "each HTTP request must call exactly its next scheduled model, including tool follow-ups"
     );
 }
 
