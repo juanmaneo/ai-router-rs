@@ -160,5 +160,6 @@ fn safetensors_export_has_linear_layer_shapes() {
         .collect();
     assert_eq!(bias_values, [1.5, 0.0, 0.0]);
     // Scratch cleanup must not mask the test result.
+    // Best-effort cleanup: a leftover temp dir must not fail the test.
     std::fs::remove_dir_all(&dir).ok();
 }

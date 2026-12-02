@@ -15,6 +15,7 @@ impl Dir {
         let dir =
             std::env::temp_dir().join(format!("router-model-cli-{}-{name}", std::process::id()));
         // Remove a previous run's scratch directory; cleanup is best-effort for test setup.
+        // Best-effort cleanup: a leftover temp dir must not fail the test.
         std::fs::remove_dir_all(&dir).ok();
         std::fs::create_dir_all(&dir).expect("test setup failed");
         Dir(dir)
@@ -32,6 +33,7 @@ impl Dir {
 impl Drop for Dir {
     fn drop(&mut self) {
         // Scratch cleanup must not panic during unwinding from a failed assertion.
+        // Best-effort cleanup: a leftover temp dir must not fail the test.
         std::fs::remove_dir_all(&self.0).ok();
     }
 }

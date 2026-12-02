@@ -79,6 +79,7 @@ fn loads_both_line_kinds_and_the_later_label_wins() {
     let e = format!("{:#}", load(&[&path]).expect_err("test setup failed"));
     assert!(e.contains("mix.jsonl:1"), "{e}");
     // Scratch cleanup must not mask the test result.
+    // Best-effort cleanup: a leftover temp dir must not fail the test.
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -103,6 +104,7 @@ fn malformed_lines_are_reported_with_file_and_line() {
     let neither = error("{\"hello\": 1}\n");
     assert!(neither.contains("bad.jsonl:1"), "{neither}");
     // Scratch cleanup must not mask the test result.
+    // Best-effort cleanup: a leftover temp dir must not fail the test.
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -122,6 +124,7 @@ fn read_records_reports_unreadable_files_and_bad_lines() {
     let bad = format!("{:#}", read_records(&path).expect_err("test setup failed"));
     assert!(bad.contains("log.jsonl:2"), "{bad}");
     // Scratch cleanup must not mask the test result.
+    // Best-effort cleanup: a leftover temp dir must not fail the test.
     std::fs::remove_dir_all(&dir).ok();
 }
 
