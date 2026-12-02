@@ -13,7 +13,7 @@ use ai_router::backends::{BackendCause, BackendError, NativeOpts};
 use ai_router::config::Dialect;
 use ai_router::ir::{Conversation, Message, Role};
 use ai_router::openai::Params;
-use common::reqwest_source;
+use common::{is_quota, is_unavailable, reqwest_source};
 use serde_json::json;
 use std::error::Error;
 use std::io::{Read, Write};
@@ -73,7 +73,7 @@ fn assert_body_read_error(error: &BackendError, server: thread::JoinHandle<()>) 
         reqwest_source(error).is_decode(),
         "the original body-read error should survive"
     );
-    assert!(error.retry_once() && error.trips_breaker() && error.is_unavailable());
+    assert!(error.retry_once() && error.trips_breaker() && is_unavailable(error));
     assert!(
         message
             .to_string()
@@ -132,8 +132,8 @@ async fn unreadable_client_error_bodies_preserve_status_category_and_retry_hints
             !error.trips_breaker(),
             "body-read failures must not reclassify client errors"
         );
-        assert_eq!(error.is_unavailable(), kind == "auth");
-        assert_eq!(error.is_quota(), kind == "quota");
+        assert_eq!(is_unavailable(&error), kind == "auth");
+        assert_eq!(is_quota(&error), kind == "quota");
         let cause = error
             .source()
             .expect("the error should retain the unreadable body cause")

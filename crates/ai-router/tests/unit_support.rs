@@ -184,6 +184,30 @@ async fn show(State(s): State<Arc<MockState>>, Json(body): Json<Value>) -> Respo
     Json(json!({"capabilities": caps})).into_response()
 }
 
+pub fn provider_models<'a>(
+    config: &'a Config,
+    name: &str,
+) -> &'a [ai_router::config::ModelDefinition] {
+    config.provider(name).map_or(&[], |d| d.models.as_slice())
+}
+
+pub fn is_quota(error: &ai_router::backends::BackendError) -> bool {
+    matches!(error, ai_router::backends::BackendError::Quota { .. })
+}
+
+/// The provider cannot serve right now for reasons that are not the request's fault.
+pub fn is_unavailable(error: &ai_router::backends::BackendError) -> bool {
+    use ai_router::backends::BackendError;
+    matches!(
+        error,
+        BackendError::NotConfigured(_)
+            | BackendError::Unreachable(_)
+            | BackendError::Timeout(_)
+            | BackendError::Server { .. }
+            | BackendError::Auth { .. }
+    )
+}
+
 pub fn tools() -> Value {
     json!([{"type": "function", "function": {"name": "ls", "description": "list", "parameters": {"type": "object"}}}])
 }

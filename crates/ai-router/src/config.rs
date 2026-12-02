@@ -1311,12 +1311,6 @@ impl Config {
             .map_or_else(d_provider_priority, |d| d.priority)
     }
 
-    /// The model allowlist of the provider named `name`; empty = no restriction.
-    #[must_use]
-    pub fn provider_models(&self, name: &str) -> &[ModelDefinition] {
-        self.provider(name).map_or(&[], |d| d.models.as_slice())
-    }
-
     /// The `openai_compat` definition serving `base_url`, matched by origin (host and
     /// port): two endpoints on one host with different ports are different providers.
     fn compat_definition(&self, base_url: &str) -> Option<&ProviderDefinition> {
@@ -1358,18 +1352,6 @@ impl Config {
     #[must_use]
     pub fn profile_model_allowed(&self, provider: ProfileProvider, model: &str) -> bool {
         self.model_allowed(provider.as_str(), model)
-    }
-
-    /// Whether an `openrouter` definition is configured and enabled.
-    #[must_use]
-    pub fn openrouter_enabled(&self) -> bool {
-        self.provider("openrouter").is_some_and(|d| d.enabled)
-    }
-
-    /// Returns OpenRouter priority, using the default when no definition exists.
-    pub fn openrouter_priority(&self) -> u32 {
-        self.provider("openrouter")
-            .map_or_else(d_provider_priority, |d| d.priority)
     }
 
     /// OpenRouter's definition, including disabled entries (used to construct

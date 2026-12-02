@@ -8,7 +8,7 @@ use ai_router::artifacts::Artifacts;
 use ai_router::backends::{BackendError, NativeOpts};
 use ai_router::ir::{Conversation, Image, Message, NativeTurn, Role, ToolCall, ToolDef};
 use ai_router::openai::{Event, FinishReason, Params};
-use common::{NativeMock, dead_url, spawn_native, sse};
+use common::{NativeMock, dead_url, is_quota, spawn_native, sse};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -507,7 +507,7 @@ async fn an_http_error_is_classified() {
     else {
         panic!("an HTTP 429 should fail the request");
     };
-    assert!(error.is_quota(), "{error:?}");
+    assert!(is_quota(&error), "{error:?}");
 }
 
 #[tokio::test]
@@ -567,7 +567,9 @@ fn other_lines_bad_data_and_errors_in_the_stream() {
         )
         .expect_err("test setup failed")
     };
-    assert!(error(json!({"code": 429, "message": "Resource has been exhausted", "status": "RESOURCE_EXHAUSTED"})).is_quota());
+    assert!(is_quota(&error(
+        json!({"code": 429, "message": "Resource has been exhausted", "status": "RESOURCE_EXHAUSTED"})
+    )));
     assert_eq!(
         error(json!({"code": 503, "message": "overloaded"})).to_string(),
         "server error (HTTP 503): overloaded"

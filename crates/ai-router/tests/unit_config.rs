@@ -166,12 +166,12 @@ fn example_config_parses_and_matches_the_decisions() {
             && c.provider_enabled("gemini")
     );
     assert!(!c.provider_enabled("ollama"));
-    assert!(!c.openrouter_enabled());
+    assert!(c.openrouter().is_none());
     assert!(c.provider("mistral").is_none());
     assert!(c.model_allowed("openai", "gpt-6-luna"));
     assert!(!c.model_allowed("openai", "other-model"));
     assert_eq!(
-        c.provider_models("openai")
+        crate::support::provider_models(&c, "openai")
             .iter()
             .map(|model| model.id.as_str())
             .collect::<Vec<_>>(),
@@ -189,7 +189,7 @@ fn example_config_parses_and_matches_the_decisions() {
     assert!(!c.model_allowed("anthropic", "claude-fable-5-2"));
     assert!(c.model_allowed("gemini", "gemini-4-hydrogen"));
     assert_eq!(
-        c.provider_models("gemini")
+        crate::support::provider_models(&c, "gemini")
             .iter()
             .map(|model| model.id.as_str())
             .collect::<Vec<_>>(),
@@ -202,7 +202,7 @@ fn example_config_parses_and_matches_the_decisions() {
         "all configured Gemini models should be available"
     );
     assert_eq!(
-        c.provider_models("openrouter")
+        crate::support::provider_models(&c, "openrouter")
             .iter()
             .map(|model| model.id.as_str())
             .collect::<Vec<_>>(),
@@ -1544,8 +1544,8 @@ fn provider_priorities_default_positive_and_reject_zero() {
     for provider in ["ollama", "openai", "anthropic", "gemini", "mistral"] {
         assert_eq!(config.provider_priority(provider), 100);
     }
-    assert!(config.provider_models("openai").is_empty());
-    assert_eq!(config.openrouter_priority(), 100);
+    assert!(crate::support::provider_models(&config, "openai").is_empty());
+    assert_eq!(config.provider_priority("openrouter"), 100);
 
     for (name, backend) in [
         ("ollama", "ollama"),
@@ -1941,7 +1941,7 @@ fn model_definitions_are_inline_tables_with_id_alias_and_support_image() {
         "{MIN}\n[[provider.definition]]\nname = \"openai\"\nbackend = \"openai\"\nmodels = [{{ id = \"gpt-6-luna\", alias = \"luna\", support_image = true }}, {{ id = \"gpt-6-sol\" }}]\n"
     );
     let config = Config::from_toml_str(&text).expect("inline model tables should parse");
-    let models: &[ModelDefinition] = config.provider_models("openai");
+    let models: &[ModelDefinition] = crate::support::provider_models(&config, "openai");
     assert_eq!(models.len(), 2, "both model tables should be kept");
     assert_eq!(models[0].id, "gpt-6-luna");
     assert_eq!(models[0].alias.as_deref(), Some("luna"));

@@ -90,12 +90,6 @@ fn random_citation_from(pool: &[Citation]) -> String {
     format!("{} ({})", citation.text, citation.source)
 }
 
-/// Uniformly chooses a citation from the general pool for this response.
-#[must_use]
-pub fn random_citation() -> String {
-    random_citation_for("")
-}
-
 /// Returns the built-in template for a recognized prompt key.
 #[must_use]
 pub fn default_template(key: &str) -> Option<&'static str> {

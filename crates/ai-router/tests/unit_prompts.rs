@@ -37,7 +37,7 @@ fn citations_are_randomly_selected_from_the_correct_pool() {
             .any(|citation| shown == format!("{} ({})", citation.text, citation.source))
     };
     for _ in 0..100 {
-        assert!(belongs_to(&random_citation(), citations()));
+        assert!(belongs_to(&random_citation_for(""), citations()));
         assert!(belongs_to(
             &random_citation_for("claude-haiku-5-5"),
             haiku()
@@ -178,7 +178,7 @@ fn bundled_pools_parse_into_sourced_entries() {
         );
     }
     assert!(
-        !random_citation().trim().is_empty(),
+        !random_citation_for("").trim().is_empty(),
         "a citation should be shown"
     );
 }

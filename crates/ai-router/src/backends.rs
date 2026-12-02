@@ -180,36 +180,6 @@ impl BackendError {
         BackendError::Unreachable(BackendCause::Probe(Box::new(self)))
     }
 
-    /// Returns whether this error represents exhausted provider quota.
-    #[must_use]
-    pub fn is_quota(&self) -> bool {
-        matches!(self, BackendError::Quota { .. })
-    }
-
-    /// A different provider may accept a parameter this provider rejected.
-    #[must_use]
-    pub fn is_unsupported_parameter(&self) -> bool {
-        matches!(
-            self,
-            BackendError::Rejected { message: BackendCause::Message(message), .. }
-                if message.to_ascii_lowercase().contains("unsupported parameter")
-        )
-    }
-
-    /// "Unavailable": the provider cannot serve us right now for reasons that
-    /// are not the request's fault.
-    #[must_use]
-    pub fn is_unavailable(&self) -> bool {
-        matches!(
-            self,
-            BackendError::NotConfigured(_)
-                | BackendError::Unreachable(_)
-                | BackendError::Timeout(_)
-                | BackendError::Server { .. }
-                | BackendError::Auth { .. }
-        )
-    }
-
     /// Worth one immediate retry on the same backend (not when offline).
     #[must_use]
     pub fn retry_once(&self) -> bool {

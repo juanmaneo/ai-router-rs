@@ -9,7 +9,7 @@ use ai_router::backends::{BackendError, NativeOpts};
 use ai_router::config::PromptCache;
 use ai_router::ir::{Conversation, Image, Message, NativeTurn, Role, ToolCall, ToolDef};
 use ai_router::openai::{Event, FinishReason, Params};
-use common::{NativeMock, dead_url, spawn_native, sse};
+use common::{NativeMock, dead_url, is_quota, is_unavailable, spawn_native, sse};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -665,9 +665,9 @@ fn other_lines_bad_data_and_stream_errors() {
         let e = json!({"type": "error", "error": {"type": kind, "message": "m"}});
         parse_line(&format!("data: {e}"), &mut State::default()).expect_err("test setup failed")
     };
-    assert!(error("overloaded_error").is_unavailable());
+    assert!(is_unavailable(&error("overloaded_error")));
     assert_eq!(error("api_error").to_string(), "server error (HTTP 500): m");
-    assert!(error("rate_limit_error").is_quota());
+    assert!(is_quota(&error("rate_limit_error")));
     assert_eq!(
         error("invalid_request_error").to_string(),
         "request rejected (HTTP 400): m"

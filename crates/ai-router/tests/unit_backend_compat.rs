@@ -100,7 +100,7 @@ fn in_stream_quota_error_stays_a_quota_error() {
         &mut st,
     )
     .expect_err("test setup failed");
-    assert!(e.is_quota(), "{e:?}");
+    assert!(crate::support::is_quota(&e), "{e:?}");
     let other_error = parse_sse_line(r#"data: {"error":{"message":"boom"}}"#, &mut st)
         .expect_err("test setup failed");
     assert_eq!(other_error.kind(), "stream");

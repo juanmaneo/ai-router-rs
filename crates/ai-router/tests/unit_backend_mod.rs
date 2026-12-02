@@ -3,7 +3,7 @@
 use ai_router::backends::*;
 
 use crate::support as common;
-use common::reqwest_source;
+use common::{is_quota, is_unavailable, reqwest_source};
 
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -14,7 +14,7 @@ use std::time::Duration;
 fn quota_and_availability_classification() {
     let anthropic_rl = r#"{"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit"}}"#;
     let e = classify_http_error(429, anthropic_rl, Some(Duration::from_secs(7)));
-    assert!(e.is_quota());
+    assert!(is_quota(&e));
     assert!(
         matches!(&e, BackendError::Quota { retry_after: Some(delay), .. } if *delay == Duration::from_secs(7))
     );
@@ -24,34 +24,24 @@ fn quota_and_availability_classification() {
     );
 
     let gemini = r#"[{"error":{"code":429,"message":"Resource has been exhausted","status":"RESOURCE_EXHAUSTED"}}]"#;
-    assert!(classify_http_error(429, gemini, None).is_quota());
+    assert!(is_quota(&classify_http_error(429, gemini, None)));
 
     let billing =
         r#"{"error":{"type":"invalid_request_error","message":"Your credit balance is too low"}}"#;
-    assert!(classify_http_error(400, billing, None).is_quota());
+    assert!(is_quota(&classify_http_error(400, billing, None)));
 
-    assert!(
-        classify_http_error(
-            529,
-            r#"{"error":{"type":"overloaded_error","message":"Overloaded"}}"#,
-            None
-        )
-        .is_unavailable()
-    );
-    assert!(classify_http_error(401, "{}", None).is_unavailable());
+    assert!(is_unavailable(&classify_http_error(
+        529,
+        r#"{"error":{"type":"overloaded_error","message":"Overloaded"}}"#,
+        None
+    )));
+    assert!(is_unavailable(&classify_http_error(401, "{}", None)));
     assert_eq!(
         classify_http_error(404, r#"{"error":"model 'x' not found"}"#, None).to_string(),
         "model `model 'x' not found` not found"
     );
     let rej = classify_http_error(400, r#"{"error":{"message":"bad tool schema"}}"#, None);
-    assert!(!rej.is_quota() && !rej.is_unavailable());
-    assert!(!rej.is_unsupported_parameter());
-    let unsupported = classify_http_error(
-        400,
-        r#"{"error":{"message":"Unsupported parameter: max_tokens"}}"#,
-        None,
-    );
-    assert!(unsupported.is_unsupported_parameter());
+    assert!(!is_quota(&rej) && !is_unavailable(&rej));
 }
 
 #[test]
@@ -206,7 +196,7 @@ async fn a_silent_server_is_a_timeout() {
         .expect_err("silence times out");
     let failure = from_reqwest(error, "probe");
     assert_eq!(failure.kind(), "timeout");
-    assert!(failure.retry_once() && failure.trips_breaker() && failure.is_unavailable());
+    assert!(failure.retry_once() && failure.trips_breaker() && is_unavailable(&failure));
     assert!(reqwest_source(&failure).is_timeout());
     let probe = failure.into_unreachable();
     assert_eq!(probe.kind(), "unreachable");
@@ -237,7 +227,7 @@ async fn a_refused_connection_is_unreachable() {
         .expect_err("nothing listens there");
     let failure = from_reqwest(error, "probe");
     assert_eq!(failure.kind(), "unreachable");
-    assert!(!failure.retry_once() && failure.trips_breaker() && failure.is_unavailable());
+    assert!(!failure.retry_once() && failure.trips_breaker() && is_unavailable(&failure));
     assert!(reqwest_source(&failure).is_connect());
     let shared = failure.clone();
     assert!(std::ptr::eq(
@@ -277,5 +267,5 @@ async fn a_body_cut_short_is_a_stream_error() {
         reqwest_source(&error).is_decode(),
         "a truncated body is a decode error: {error:?}"
     );
-    assert!(!error.retry_once() && !error.trips_breaker() && !error.is_unavailable());
+    assert!(!error.retry_once() && !error.trips_breaker() && !is_unavailable(&error));
 }

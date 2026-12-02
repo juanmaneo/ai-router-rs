@@ -55,12 +55,8 @@ fn without_an_openrouter_definition_its_accessors_report_nothing_and_the_default
         config.openrouter().is_none(),
         "no enabled openrouter definition should be reported when none is declared"
     );
-    assert!(
-        !config.openrouter_enabled(),
-        "openrouter should not be enabled when it is not declared"
-    );
     assert_eq!(
-        config.openrouter_priority(),
+        config.provider_priority("openrouter"),
         100,
         "an undeclared openrouter should take the default priority of 100"
     );
@@ -79,9 +75,8 @@ fn an_enabled_openrouter_definition_supplies_its_priority_and_is_the_automatic_r
         config.openrouter().is_some(),
         "an enabled openrouter definition should be the automatic route"
     );
-    assert!(config.openrouter_enabled());
     assert_eq!(
-        config.openrouter_priority(),
+        config.provider_priority("openrouter"),
         7,
         "openrouter should use the priority its definition declares"
     );
@@ -100,9 +95,8 @@ fn a_disabled_openrouter_definition_is_kept_for_explicit_attempts_but_not_automa
         config.openrouter().is_none(),
         "a disabled openrouter definition should not be an automatic route"
     );
-    assert!(!config.openrouter_enabled());
     assert_eq!(
-        config.openrouter_priority(),
+        config.provider_priority("openrouter"),
         9,
         "a disabled openrouter should still report the priority it declares"
     );

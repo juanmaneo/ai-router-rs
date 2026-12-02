@@ -79,7 +79,7 @@ fn inline_definitions_preserve_order_and_expose_metadata() {
         [("see", "z-vision"), ("write", "m-text")],
         "alias iteration should skip unaliased models without changing order"
     );
-    let definitions: &[ModelDefinition] = config.provider_models("openai");
+    let definitions: &[ModelDefinition] = support::provider_models(&config, "openai");
     assert_eq!(definitions.len(), 3, "all definitions should be exposed");
     assert_eq!(definitions[0].id, "z-vision");
     assert_eq!(definitions[0].alias.as_deref(), Some("see"));
@@ -98,7 +98,7 @@ fn inline_definitions_preserve_order_and_expose_metadata() {
         "explicit false should be retained"
     );
     assert!(
-        config.provider_models("undefined").is_empty(),
+        support::provider_models(&config, "undefined").is_empty(),
         "an undefined provider should expose no model definitions"
     );
 }
@@ -109,7 +109,7 @@ fn omitted_and_empty_model_lists_allow_unlisted_ids_without_image_support() {
         let config = Config::from_toml_str(&config_text(fields))
             .expect("an omitted or empty allowlist should be valid for openai");
         let provider = config.provider("openai").expect("openai should be defined");
-        assert!(config.provider_models("openai").is_empty());
+        assert!(support::provider_models(&config, "openai").is_empty());
         assert_eq!(provider.model_ids().count(), 0);
         assert_eq!(provider.model_aliases().count(), 0);
         assert_eq!(
