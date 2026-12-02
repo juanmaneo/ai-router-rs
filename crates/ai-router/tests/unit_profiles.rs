@@ -98,7 +98,7 @@ fn codegen_goes_to_the_code_pipeline() {
             .iter()
             .map(|stage| stage.model.as_str())
             .collect::<Vec<_>>(),
-        ["gpt-6-luna", "claude-haiku-5-5"]
+        ["luna", "haiku"]
     );
 
     assert_eq!(code.stages[0].provider.as_deref(), Some("openai"));
