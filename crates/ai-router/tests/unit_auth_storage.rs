@@ -6,6 +6,7 @@ mod common;
 
 use common::process::{Scratch, Server, ai_router, free_port, run, wait_healthy};
 use common::{QWEN, spawn_ollama};
+use lumen_flashkv::{Db, DbOptions};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -256,6 +257,26 @@ async fn auth_uses_the_key_file_and_the_printed_derived_token() {
 }
 
 #[test]
+fn print_token_requires_auth_configuration() {
+    let scratch = Scratch::new("print-token-without-auth");
+    let config = write_config(
+        &scratch,
+        "config.toml",
+        free_port(),
+        "http://127.0.0.1:9",
+        &scratch.path("decisions.jsonl"),
+        None,
+        Protection::None,
+    );
+    let (status, _, stderr) = invoke(&scratch, &config, "--print-token");
+    assert!(!status.success(), "printing a missing token must fail");
+    assert!(
+        stderr.contains("--print-token requires [server].auth_secret_env"),
+        "the missing auth configuration should be explained: {stderr}"
+    );
+}
+
+#[test]
 fn configured_auth_without_a_resolvable_secret_fails_startup() {
     let scratch = Scratch::new("missing-auth-secret");
     let port = free_port();
@@ -345,6 +366,190 @@ async fn opted_in_storage_is_encrypted_and_cache_rows_are_secret_bound() {
         mock.count("/api/chat"),
         2,
         "a cache entry encrypted with another secret must be treated as a miss"
+    );
+}
+
+#[test]
+fn encrypted_decision_log_migration_reports_invalid_paths() {
+    let scratch = Scratch::new("encrypted-log-migration-errors");
+    write_keys(&scratch, MASTER_SECRET);
+    let mock_url = "http://127.0.0.1:1";
+    let directory = scratch.path("decision-log-directory");
+    std::fs::create_dir(&directory).expect("the decision-log directory should be created");
+
+    for (name, log_path, expected) in [
+        ("directory.toml", directory.as_path(), "Is a directory"),
+        ("no-filename.toml", Path::new("/"), "must name a file"),
+    ] {
+        let config = write_config(
+            &scratch,
+            name,
+            free_port(),
+            mock_url,
+            log_path,
+            None,
+            Protection::AuthAndEncryption,
+        );
+        let mut command = ai_router(&scratch);
+        command.arg("--config").arg(config).env_remove(AUTH_ENV);
+        let (status, _, stderr) = run(&mut command, &scratch);
+        assert!(
+            !status.success(),
+            "invalid encrypted log path {log_path:?} should prevent startup"
+        );
+        assert!(
+            stderr.contains(expected),
+            "startup should report the decision-log migration failure: {stderr}"
+        );
+    }
+
+    let leftovers = std::fs::read_dir(scratch.path("."))
+        .expect("the scratch directory should be readable")
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+        .count();
+    assert_eq!(
+        leftovers, 0,
+        "a failed migration should remove its temporary log file"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_decision_log_migrates_a_relative_path() {
+    let scratch = Scratch::new("encrypted-relative-log-migration");
+    let mock = spawn_ollama(&[QWEN], &[]).await;
+    let relative_log = PathBuf::from("relative-decisions.jsonl");
+    let log_path = scratch.path("relative-decisions.jsonl");
+    std::fs::write(&log_path, format!("{{\"message\":\"{LEGACY_SENTINEL}\"}}"))
+        .expect("a prior plaintext decision log should be written");
+    write_keys(&scratch, MASTER_SECRET);
+
+    let port = free_port();
+    let config = write_config(
+        &scratch,
+        "relative-log.toml",
+        port,
+        &mock.url,
+        &relative_log,
+        None,
+        Protection::AuthAndEncryption,
+    );
+    let _token = print_token(&scratch, &config);
+    let server = start_server(&scratch, &config);
+    wait_healthy(port);
+    let (exit, stderr) = server.stop();
+    assert!(exit.success(), "{stderr}");
+
+    let migrated = std::fs::read_to_string(&log_path).expect("the migrated log should exist");
+    assert!(
+        migrated.starts_with("ai-router-v1:"),
+        "a relative log path should migrate to the encrypted format"
+    );
+    assert!(
+        !migrated.contains(LEGACY_SENTINEL),
+        "migrating a relative log path must remove plaintext decision data"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn encrypted_cache_round_trips_and_purges_invalid_envelopes() {
+    let scratch = Scratch::new("encrypted-cache-round-trip");
+    let mock = spawn_ollama(&[QWEN], &[]).await;
+    let log_path = scratch.path("decisions.jsonl");
+    let cache_path = scratch.path("cache");
+    write_keys(&scratch, MASTER_SECRET);
+
+    let first_port = free_port();
+    let first_config = write_config(
+        &scratch,
+        "first.toml",
+        first_port,
+        &mock.url,
+        &log_path,
+        Some(&cache_path),
+        Protection::AuthAndEncryption,
+    );
+    let first_token = print_token(&scratch, &first_config);
+    let first_server = start_server(&scratch, &first_config);
+    wait_healthy(first_port);
+    let (first_status, first_body) = post_chat(first_port, Some(&first_token), PROMPT).await;
+    assert_eq!(
+        first_status, 200,
+        "the first request should populate cache: {first_body}"
+    );
+    let (first_exit, first_stderr) = first_server.stop();
+    assert!(
+        first_exit.success(),
+        "the first server should stop: {first_stderr}"
+    );
+
+    let second_port = free_port();
+    let second_config = write_config(
+        &scratch,
+        "second.toml",
+        second_port,
+        &mock.url,
+        &log_path,
+        Some(&cache_path),
+        Protection::AuthAndEncryption,
+    );
+    let second_token = print_token(&scratch, &second_config);
+    let second_server = start_server(&scratch, &second_config);
+    wait_healthy(second_port);
+    let (second_status, second_body) = post_chat(second_port, Some(&second_token), PROMPT).await;
+    assert_eq!(
+        second_status, 200,
+        "the reopened encrypted cache should serve: {second_body}"
+    );
+    let (second_exit, second_stderr) = second_server.stop();
+    assert!(
+        second_exit.success(),
+        "the second server should stop: {second_stderr}"
+    );
+    assert_eq!(
+        mock.count("/api/chat"),
+        1,
+        "the same storage key should decrypt and serve the cache row"
+    );
+
+    let db = Db::open(&cache_path, DbOptions::default()).expect("the disk cache should open");
+    let rows = db
+        .scan(&[], None)
+        .expect("the encrypted cache rows should be readable");
+    assert_eq!(rows.len(), 1, "one cached response should be present");
+    for (key, _) in rows {
+        db.put(&key, &[0x02])
+            .expect("the corrupt envelope should be written");
+    }
+    drop(db);
+
+    let third_port = free_port();
+    let third_config = write_config(
+        &scratch,
+        "third.toml",
+        third_port,
+        &mock.url,
+        &log_path,
+        Some(&cache_path),
+        Protection::AuthAndEncryption,
+    );
+    let third_token = print_token(&scratch, &third_config);
+    let third_server = start_server(&scratch, &third_config);
+    wait_healthy(third_port);
+    let (third_status, third_body) = post_chat(third_port, Some(&third_token), PROMPT).await;
+    assert_eq!(
+        third_status, 200,
+        "a corrupt cache row should become a miss: {third_body}"
+    );
+    let (third_exit, third_stderr) = third_server.stop();
+    assert!(
+        third_exit.success(),
+        "the third server should stop: {third_stderr}"
+    );
+    assert_eq!(
+        mock.count("/api/chat"),
+        2,
+        "an invalid encrypted envelope should be purged and recomputed"
     );
 }
 

@@ -202,6 +202,53 @@ fn app_new_returns_cloud_client_error_after_lan_client_succeeds() {
     );
 }
 
+#[test]
+fn app_new_propagates_auth_resolution_and_scorer_errors() {
+    let mut missing_auth = config();
+    missing_auth.server.auth_secret_env = Some(format!(
+        "AI_ROUTER_UNSET_AUTH_{}_{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let auth_result = App::new(missing_auth);
+    assert!(
+        matches!(auth_result, Err(AppError::Config(_))),
+        "App construction should preserve auth-resolution errors"
+    );
+
+    let scratch = tempfile::tempdir().expect("temporary directory should be created");
+    let missing_weights = scratch.path().join("missing-weights.toml");
+    let mut invalid_scorer = config();
+    invalid_scorer.router.weights = Some(
+        missing_weights
+            .to_str()
+            .expect("temporary path should be UTF-8")
+            .to_owned(),
+    );
+    let scorer_result = App::new(invalid_scorer);
+    assert!(
+        matches!(scorer_result, Err(AppError::Config(_))),
+        "App construction should preserve scorer-loading errors"
+    );
+}
+
+#[tokio::test]
+async fn server_returns_app_initialization_errors_before_binding() {
+    let mut settings = config();
+    settings.server.auth_secret_env = Some(format!(
+        "AI_ROUTER_UNSET_SERVER_AUTH_{}_{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let error = ai_router::server::run(settings, std::future::pending())
+        .await
+        .expect_err("unresolvable auth should prevent the server from starting");
+    assert!(
+        matches!(error, ai_router::server::ServerError::App(_)),
+        "server startup should report app initialization failure: {error}"
+    );
+}
+
 #[tokio::test]
 async fn missing_tier_endpoint_is_skipped_without_backend_failure_or_health_changes() {
     for backend in [

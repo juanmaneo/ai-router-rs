@@ -567,6 +567,85 @@ fn non_loopback_listener_requires_configured_authentication() {
 }
 
 #[test]
+fn an_empty_auth_secret_environment_name_is_rejected() {
+    let message = err("[server]\nauth_secret_env = \"  \"\n");
+    assert!(
+        message.contains("auth_secret_env must not be empty"),
+        "an empty key source must be rejected: {message}"
+    );
+}
+
+#[test]
+fn auth_resolution_rejects_bad_key_files_and_redacts_resolved_secrets() {
+    const CHILD: &str = "AI_ROUTER_CONFIG_AUTH_RESOLUTION_CHILD";
+    const TEST: &str = "auth_resolution_rejects_bad_key_files_and_redacts_resolved_secrets";
+    if let Some(mode) = std::env::var_os(CHILD) {
+        let mut config = Config::from_toml_str(MIN).expect("the minimal config should parse");
+        config.server.auth_secret_env = Some("AI_ROUTER_TEST_MASTER".into());
+        match mode.to_string_lossy().as_ref() {
+            "invalid" => {
+                let error = config
+                    .resolve_auth_keys()
+                    .expect_err("an invalid API-key file must fail resolution");
+                assert!(
+                    error.to_string().contains("apikeys.toml"),
+                    "the invalid file error should name its source: {error}"
+                );
+            }
+            "debug" => {
+                let resolved = config
+                    .resolve_auth_keys()
+                    .expect("a valid API-key file should resolve")
+                    .expect("auth keys should be configured");
+                let debug = format!("{resolved:?}");
+                assert!(
+                    debug.contains("[REDACTED]"),
+                    "resolved auth debug output should redact key material: {debug}"
+                );
+                assert!(
+                    !debug.contains("test-only-master-secret"),
+                    "resolved auth debug output must not reveal the source secret: {debug}"
+                );
+            }
+            other => panic!("unknown isolated auth test mode: {other}"),
+        }
+        return;
+    }
+
+    for (mode, key_file) in [
+        ("invalid", "[keys\ninvalid"),
+        (
+            "debug",
+            "[keys]\nAI_ROUTER_TEST_MASTER = \"test-only-master-secret\"\n",
+        ),
+    ] {
+        let home = tempfile::tempdir().expect("temporary home should be created");
+        let key_dir = home.path().join(".ai-router-rs");
+        std::fs::create_dir_all(&key_dir).expect("API-key directory should be created");
+        std::fs::write(key_dir.join("apikeys.toml"), key_file)
+            .expect("API-key file should be written");
+        let output = Command::new(
+            std::env::current_exe().expect("integration test executable should be known"),
+        )
+        .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+        .env("HOME", home.path())
+        .env(CHILD, mode)
+        .output()
+        .expect("isolated auth-resolution test should run");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "isolated {mode} auth-resolution test failed: {stdout}\n{stderr}"
+        );
+        assert!(
+            stdout.contains(&format!("test {TEST} ... ok")),
+            "child must run the auth-resolution test: {stdout}"
+        );
+    }
+}
+
+#[test]
 fn storage_encryption_requires_configured_authentication() {
     let config = EXAMPLE.replace("[server]\n", "[server]\nencrypt_storage = true\n");
     let error = err(&config);

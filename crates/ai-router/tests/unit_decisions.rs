@@ -1,6 +1,7 @@
 #![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::decisions`, exercising the public API.
 
+use ai_router::config::CryptoError;
 use ai_router::decisions::*;
 
 use router_shared::{DecisionRecord, Tier};
@@ -125,6 +126,46 @@ fn a_log_whose_permissions_cannot_be_tightened_is_still_written() {
         device_meta.uid(),
         "the device should be left as it was"
     );
+}
+
+#[test]
+fn io_decision_log_errors_preserve_the_kind_and_os_code() {
+    let source = std::io::Error::from_raw_os_error(28);
+    let error = DecisionLogError::from(source);
+    assert_eq!(
+        error.kind(),
+        Some(std::io::ErrorKind::StorageFull),
+        "filesystem errors should retain their I/O kind"
+    );
+    assert_eq!(
+        error.raw_os_error(),
+        Some(28),
+        "filesystem errors should retain their operating-system code"
+    );
+}
+
+#[test]
+fn crypto_decision_log_errors_have_no_io_kind_or_os_code() {
+    let error = DecisionLogError::from(CryptoError::Format);
+    assert_eq!(error.kind(), None, "crypto failures are not I/O errors");
+    assert_eq!(
+        error.raw_os_error(),
+        None,
+        "crypto failures have no operating-system error code"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_device_does_not_lose_recent_decisions() {
+    let log = DecisionLog::new(Some(PathBuf::from("/dev/full")));
+    log.record(rec(8));
+    assert_eq!(
+        log.recent().len(),
+        1,
+        "a decision stays available in memory when disk writes fail"
+    );
+    drop(log);
 }
 
 #[test]
