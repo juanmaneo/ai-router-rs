@@ -43,6 +43,8 @@ pub struct Behavior {
     pub model_outcome_sequences: HashMap<String, Vec<Option<(u16, String)>>>,
     /// Holds every chat response back for this long (to exercise the first-event timeout).
     pub delay: Option<std::time::Duration>,
+    /// Holds back only the compat responses that name this model.
+    pub model_delays: HashMap<String, std::time::Duration>,
     /// Sends this body verbatim with status 200 instead of a reply.
     pub raw: Option<String>,
     /// Emits a valid answer event followed by an Ollama stream error event.
@@ -68,6 +70,7 @@ impl Default for Behavior {
             model_error_sequences: HashMap::new(),
             model_outcome_sequences: HashMap::new(),
             delay: None,
+            model_delays: HashMap::new(),
             raw: None,
             stream_error_after_answer: None,
             model_stream_sequences: HashMap::new(),
@@ -378,6 +381,9 @@ async fn compat_chat(State(s): State<Arc<MockState>>, Json(body): Json<Value>) -
     if let Some(d) = b.delay {
         tokio::time::sleep(d).await;
     }
+    if let Some(d) = body["model"].as_str().and_then(|m| b.model_delays.get(m)) {
+        tokio::time::sleep(*d).await;
+    }
     if let Some(code) = b.status {
         return (
             StatusCode::from_u16(code).expect("test setup failed"),
@@ -489,21 +495,43 @@ pub struct NativeCall {
     pub body: Value,
 }
 
+/// One scripted answer. A `route` limits it to request paths starting with that prefix.
+#[derive(Clone, Debug)]
+struct Scripted {
+    route: Option<&'static str>,
+    status: u16,
+    body: String,
+}
+
 /// Anthropic's `/v1/messages` and Gemini's `/v1beta/models/...` on one server. Each request
-/// gets the next scripted `(status, body)`; an unscripted request gets HTTP 500.
+/// takes the first scripted answer its path accepts; an unmatched request gets HTTP 500.
 #[derive(Clone, Default)]
 pub struct NativeMock {
     pub url: String,
     pub seen: Arc<Mutex<Vec<NativeCall>>>,
-    replies: Arc<Mutex<std::collections::VecDeque<(u16, String)>>>,
+    replies: Arc<Mutex<std::collections::VecDeque<Scripted>>>,
 }
 
 impl NativeMock {
     pub fn reply(&self, status: u16, body: impl Into<String>) {
+        self.script(None, status, body.into());
+    }
+
+    /// Scripts an answer only for requests whose path starts with `route`, so an extra call to
+    /// the same backend (the effort estimator) cannot consume a reply meant for a served model.
+    pub fn reply_to(&self, route: &'static str, status: u16, body: impl Into<String>) {
+        self.script(Some(route), status, body.into());
+    }
+
+    fn script(&self, route: Option<&'static str>, status: u16, body: String) {
         self.replies
             .lock()
             .expect("test setup failed")
-            .push_back((status, body.into()));
+            .push_back(Scripted {
+                route,
+                status,
+                body,
+            });
     }
 
     pub fn calls(&self, prefix: &str) -> Vec<NativeCall> {
@@ -534,17 +562,23 @@ async fn native_call(
             })
         })
         .collect();
+    let path = uri.path().to_owned();
     m.seen.lock().expect("test setup failed").push(NativeCall {
         uri: uri.to_string(),
         headers: kept,
         body,
     });
-    let (status, reply_body) = m
-        .replies
-        .lock()
-        .expect("test setup failed")
-        .pop_front()
-        .unwrap_or((500, "{\"error\":{\"message\":\"nothing scripted\"}}".into()));
+    let scripted = {
+        let mut replies = m.replies.lock().expect("test setup failed");
+        replies
+            .iter()
+            .position(|r| r.route.is_none_or(|route| path.starts_with(route)))
+            .and_then(|index| replies.remove(index))
+    };
+    let (status, reply_body) = scripted.map_or_else(
+        || (500, "{\"error\":{\"message\":\"nothing scripted\"}}".into()),
+        |r| (r.status, r.body),
+    );
     (
         StatusCode::from_u16(status).expect("test setup failed"),
         [(header::CONTENT_TYPE, "text/event-stream")],

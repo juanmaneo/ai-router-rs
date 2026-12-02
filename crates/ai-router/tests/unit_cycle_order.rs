@@ -6,6 +6,7 @@ use crate::support::{
     Harness, Mock, NativeMock, spawn_compat, spawn_native, spawn_ollama, sse, start,
 };
 use serde_json::{Value, json};
+use std::time::Duration;
 
 const MODELS: &[(&str, &str)] = &[
     ("first", "one"),
@@ -120,6 +121,18 @@ fn asked_models(mock: &Mock) -> Vec<String> {
         .collect()
 }
 
+/// The mock records a request before it delays it, so a recorded model proves the cycle has
+/// already claimed that model's slot.
+async fn wait_until_asked(mock: &Mock, model: &str) {
+    for _ in 0..500 {
+        if asked_models(mock).iter().any(|asked| asked == model) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the mock never received a request for {model}");
+}
+
 async fn assert_turn(harness: &Harness, repeats: usize, expected: &str) {
     let response = harness.chat("cycle", messages(repeats), false).await;
     assert_eq!(
@@ -135,10 +148,14 @@ async fn assert_turn(harness: &Harness, repeats: usize, expected: &str) {
 }
 
 fn anthropic_reply() -> String {
+    anthropic_text("answer")
+}
+
+fn anthropic_text(text: &str) -> String {
     sse(&[
         json!({"type":"message_start","message":{"usage":{"input_tokens":5}}}),
         json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
-        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"answer"}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
         json!({"type":"content_block_stop","index":0}),
         json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}),
         json!({"type":"message_stop"}),
@@ -183,6 +200,47 @@ fn mocked_example(local: &Mock, openai: &Mock, native: &NativeMock) -> String {
         }
     }
     toml::to_string(&example).expect("the mocked example should serialize")
+}
+
+/// The user's cycle order: OpenRouter selectors stay listed but are skipped while it is disabled.
+fn user_order_config(local: &Mock, openai: &Mock, native: &NativeMock) -> String {
+    let mut example: toml::Value =
+        toml::from_str(&mocked_example(local, openai, native)).expect("valid TOML");
+    example["global"]["cycling_models_order"] = toml::Value::Array(
+        [
+            "ollama.lfm",
+            "ollama.nemotron",
+            "ollama.granite",
+            "ollama.gemma",
+            "openrouter.nemo",
+            "gemini.hydrogen",
+            "openai.luna",
+            "anthropic.haiku",
+            "gemini.neon",
+            "openai.terra",
+            "anthropic.sonnet",
+            "gemini.argon",
+            "openai.sol",
+            "anthropic.opus",
+            "gemini.carbon",
+            "openai.astra",
+            "anthropic.fable",
+            "openrouter.auto",
+        ]
+        .map(toml::Value::from)
+        .to_vec(),
+    );
+    toml::to_string(&example).expect("the user order config should serialize")
+}
+
+/// The user's order with the effort estimator on, as in their config: every cycle request first
+/// asks the estimator model, which is Anthropic and so shares the Anthropic mock.
+fn estimated_order_config(local: &Mock, openai: &Mock, native: &NativeMock) -> String {
+    let mut example: toml::Value =
+        toml::from_str(&user_order_config(local, openai, native)).expect("valid TOML");
+    example["router"]["timeout_estimator"]["enabled"] = true.into();
+    example["router"]["timeout_estimator"]["model"] = "claude-haiku-5-5".into();
+    toml::to_string(&example).expect("the estimated order config should serialize")
 }
 
 #[tokio::test]
@@ -1150,33 +1208,7 @@ async fn cycle_wraps_back_to_the_start_after_the_last_enabled_model() {
     let local = spawn_ollama(&locals, &locals).await;
     let openai = spawn_compat().await;
     let native = spawn_native().await;
-    let mut example: toml::Value =
-        toml::from_str(&mocked_example(&local, &openai, &native)).expect("valid TOML");
-    example["global"]["cycling_models_order"] = toml::Value::Array(
-        [
-            "ollama.lfm",
-            "ollama.nemotron",
-            "ollama.granite",
-            "ollama.gemma",
-            "openrouter.nemo",
-            "gemini.hydrogen",
-            "openai.luna",
-            "anthropic.haiku",
-            "gemini.neon",
-            "openai.terra",
-            "anthropic.sonnet",
-            "gemini.argon",
-            "openai.sol",
-            "anthropic.opus",
-            "gemini.carbon",
-            "openai.astra",
-            "anthropic.fable",
-            "openrouter.auto",
-        ]
-        .map(toml::Value::from)
-        .to_vec(),
-    );
-    let harness = start(&toml::to_string(&example).expect("serializable")).await;
+    let harness = start(&user_order_config(&local, &openai, &native)).await;
     let expected = [
         "lfm3:latest",
         "nemotron-3.5-lightning:latest",
@@ -1216,6 +1248,41 @@ async fn cycle_wraps_back_to_the_start_after_the_last_enabled_model() {
             "cycle should serve {model} next, not the previous model: {}",
             response.body
         );
+    }
+}
+
+#[tokio::test]
+async fn cycle_moves_past_a_failing_gemini_model_to_the_next_enabled_model() {
+    let locals = [
+        "lfm3:latest",
+        "nemotron-3.5-lightning:latest",
+        "granite4.2:latest",
+        "gemma4:26b",
+    ];
+    let local = spawn_ollama(&locals, &locals).await;
+    let openai = spawn_compat().await;
+    let native = spawn_native().await;
+    let harness = start(&user_order_config(&local, &openai, &native)).await;
+    // Gemini is never scripted, so each Gemini slot fails and the ring must serve the next enabled model.
+    let served = [
+        "lfm3:latest",
+        "nemotron-3.5-lightning:latest",
+        "granite4.2:latest",
+        "gemma4:26b",
+        "gpt-6-luna",
+        "claude-haiku-5-5",
+        "gpt-6.1-terra",
+        "claude-sonnet-5-5",
+        "gpt-6.2-sol",
+        "claude-opus-5-5",
+        "gpt-6.2-astra",
+        "claude-fable-5-1",
+    ];
+    for model in served.iter().chain(served.iter()) {
+        if model.starts_with("claude") {
+            native.reply(200, anthropic_reply());
+        }
+        assert_turn(&harness, 0, model).await;
     }
 }
 
@@ -1273,4 +1340,87 @@ async fn cycle_shows_each_failed_model_before_the_answer() {
             "the progress line should name the failed model (stream={stream}): {failure}"
         );
     }
+}
+
+#[tokio::test]
+async fn cycle_with_effort_estimator_visits_every_enabled_model_in_ring_order() {
+    let locals = [
+        "lfm3:latest",
+        "nemotron-3.5-lightning:latest",
+        "granite4.2:latest",
+        "gemma4:26b",
+    ];
+    let local = spawn_ollama(&locals, &locals).await;
+    let openai = spawn_compat().await;
+    let native = spawn_native().await;
+    let harness = start(&estimated_order_config(&local, &openai, &native)).await;
+    // Gemini is never scripted, so each Gemini slot fails and the ring must serve the next enabled model.
+    let served = [
+        "lfm3:latest",
+        "nemotron-3.5-lightning:latest",
+        "granite4.2:latest",
+        "gemma4:26b",
+        "gpt-6-luna",
+        "claude-haiku-5-5",
+        "gpt-6.1-terra",
+        "claude-sonnet-5-5",
+        "gpt-6.2-sol",
+        "claude-opus-5-5",
+        "gpt-6.2-astra",
+        "claude-fable-5-1",
+    ];
+    for model in served.iter().chain(served.iter()) {
+        native.reply_to("/v1/messages", 200, anthropic_text("standard"));
+        if model.starts_with("claude") {
+            native.reply_to("/v1/messages", 200, anthropic_reply());
+        }
+        assert_turn(&harness, 0, model).await;
+    }
+}
+
+#[tokio::test]
+async fn a_slow_request_finishing_late_does_not_step_the_ring_back() {
+    let mock = spawn_compat().await;
+    mock.set(|behavior| {
+        behavior
+            .model_delays
+            .insert("first".into(), Duration::from_millis(1500));
+    });
+    let harness = gateway(&mock, &["gateway.one", "gateway.two", "gateway.three"]).await;
+    let slow = harness.chat("cycle", messages(0), false);
+    let overtaking = async {
+        wait_until_asked(&mock, "first").await;
+        assert_turn(&harness, 0, "second").await;
+        assert_turn(&harness, 0, "third").await;
+    };
+    let (slow_response, ()) = tokio::join!(slow, overtaking);
+    assert_eq!(
+        slow_response.status, 200,
+        "the slow request should still be served: {}",
+        slow_response.body
+    );
+    assert_turn(&harness, 0, "first").await;
+}
+
+#[tokio::test]
+async fn an_abandoned_request_still_uses_up_its_ring_slot() {
+    let mock = spawn_compat().await;
+    mock.set(|behavior| {
+        behavior
+            .model_delays
+            .insert("first".into(), Duration::from_millis(1500));
+    });
+    let harness = gateway(&mock, &["gateway.one", "gateway.two", "gateway.three"]).await;
+    let abandoned = tokio::time::timeout(
+        Duration::from_millis(400),
+        harness.chat("cycle", messages(0), false),
+    )
+    .await;
+    assert!(
+        abandoned.is_err(),
+        "the delayed request should still be running when the client gives up"
+    );
+    assert_turn(&harness, 0, "second").await;
+    assert_turn(&harness, 0, "third").await;
+    assert_turn(&harness, 0, "first").await;
 }

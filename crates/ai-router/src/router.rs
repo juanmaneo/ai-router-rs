@@ -170,21 +170,27 @@ pub struct Decision {
     pub effort: Option<EffortLevel>,
 }
 
-/// Where each step of a cycle chain sits in the `cycling_models_order` ring, so the next
-/// request can start right after the model that served.
+/// Where a cycle chain starts on the endless ring counter and how far each step lies from
+/// that start, so the next request can begin right after the model that served.
+///
+/// The counter only grows: a request that finishes late can never step the ring back
+/// behind a request that started after it.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CycleRing {
-    /// `positions[i]` is the ring position of step `i`.
-    positions: Vec<usize>,
-    len: usize,
-    /// Start already claimed for the next request when no step served.
+    /// Counter value this request claimed; its start model is `claimed % ring length`.
     claimed: usize,
+    /// `distances[i]` is how many ring slots step `i` lies after the claimed start.
+    distances: Vec<usize>,
 }
 
 impl CycleRing {
+    /// The counter value right after the step that served; one slot past the claimed
+    /// start when no step served.
     fn after(&self, step: Option<usize>) -> usize {
-        step.and_then(|index| self.positions.get(index))
-            .map_or(self.claimed, |position| (position + 1) % self.len)
+        let advance = step
+            .and_then(|index| self.distances.get(index))
+            .map_or(1, |distance| distance.saturating_add(1));
+        self.claimed.saturating_add(advance)
     }
 }
 
@@ -1235,7 +1241,7 @@ impl App {
         } = self
             .walk_with_policy(None, steps, conv, opts, WalkPolicy::Cycle)
             .await?;
-        self.cycle_cursor.store(
+        self.cycle_cursor.fetch_max(
             ring.after(served_step),
             std::sync::atomic::Ordering::Relaxed,
         );
@@ -1429,6 +1435,7 @@ impl App {
                     effort: _,
                 }) => {
                     let Some(definition) = self.cfg.provider(&name) else {
+                        attempts.push(format!("{name} {model}: skipped (provider is not defined)"));
                         continue;
                     };
                     let resolved_model = definition
@@ -1532,7 +1539,10 @@ impl App {
                                             .cfg
                                             .compat_model_allowed(&fallback.base_url, &model)))
                         });
-                    let Some(t) = self.fallback_target(model) else {
+                    let Some(t) = self.fallback_target(&model) else {
+                        attempts.push(format!(
+                            "fallback {model}: skipped (no quota fallback configured)"
+                        ));
                         continue;
                     };
                     let result = if allowed {
@@ -1554,6 +1564,10 @@ impl App {
                     effort: _,
                 }) => {
                     let Some((endpoint, label)) = self.profile_endpoint(provider) else {
+                        attempts.push(format!(
+                            "{} {requested}: skipped (provider has no endpoint)",
+                            provider.as_str()
+                        ));
                         continue;
                     };
                     let target = Target::Compat {
@@ -1819,7 +1833,7 @@ impl App {
     }
 
     /// Only called when a fallback is configured and included in the chain.
-    fn fallback_target(&self, model: String) -> Option<Target> {
+    fn fallback_target(&self, model: &str) -> Option<Target> {
         let qf = self
             .cfg
             .cloud
@@ -1829,7 +1843,7 @@ impl App {
             tier: Tier::Cloud,
             quota_fallback: true,
             provider: provider_label(qf.backend, qf.dialect, &qf.base_url),
-            model,
+            model: model.to_owned(),
         })
     }
 
@@ -3207,21 +3221,20 @@ impl App {
         if starts.is_empty() {
             return Err(ChainError::NoLevelModels { level });
         }
-        let len = starts.len();
-        let start_position = self
+        let claimed = self
             .cycle_cursor
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            % len;
-        starts.rotate_left(start_position);
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let ring_len = starts.len();
+        starts.rotate_left(claimed % ring_len);
         let mut remaining: Vec<Option<LevelCandidate>> = ordered.into_iter().map(Some).collect();
         let mut scheduled = Vec::new();
-        let mut positions = Vec::new();
+        let mut distances = Vec::new();
         for (offset, index) in starts.into_iter().enumerate() {
             if let Some(candidate) = remaining[index].take() {
                 for attempt in candidate.attempts {
                     if !scheduled.contains(&attempt) {
                         scheduled.push(attempt);
-                        positions.push((start_position + offset) % len);
+                        distances.push(offset);
                     }
                 }
             }
@@ -3237,11 +3250,7 @@ impl App {
                 min_tier: None,
                 effort: Some(level),
             },
-            CycleRing {
-                positions,
-                len,
-                claimed: (start_position + 1) % len,
-            },
+            CycleRing { claimed, distances },
         ))
     }
 

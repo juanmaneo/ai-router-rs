@@ -2615,7 +2615,7 @@ async fn cycle_exhaustion_reports_that_every_model_failed_in_a_full_circle() {
 }
 
 #[tokio::test]
-async fn unconfigured_quota_fallback_is_skipped_without_attempts() {
+async fn unconfigured_quota_fallback_is_reported_as_skipped() {
     let app = App::new(ollama_config(
         "http://127.0.0.1:1",
         "[\"local\"]",
@@ -2631,9 +2631,10 @@ async fn unconfigured_quota_fallback_is_skipped_without_attempts() {
         }],
     )
     .await;
-    assert!(
-        failure.attempts.is_empty(),
-        "unconfigured fallback should not become a candidate: {failure:?}"
+    assert_eq!(
+        failure.attempts,
+        ["fallback missing-provider-fallback: skipped (no quota fallback configured)"],
+        "an unconfigured fallback should be shown as skipped, not tried: {failure:?}"
     );
     assert!(failure.last_error.is_none());
 }

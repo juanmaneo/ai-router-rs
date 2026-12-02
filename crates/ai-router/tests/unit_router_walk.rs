@@ -807,13 +807,14 @@ async fn walk_skips_unconfigured_and_disabled_steps() {
         &CallOpts::default(),
     )
     .await;
-    assert!(
-        failed
-            .attempts
-            .iter()
-            .all(|entry| entry.contains("no primary cloud failure")),
-        "{:?}",
-        failed.attempts
+    assert_eq!(
+        failed.attempts,
+        [
+            "missing m: skipped (provider is not defined)",
+            "provider fallback: not used (no primary cloud failure)",
+            "anthropic m: skipped (provider has no endpoint)",
+        ],
+        "every step that cannot be tried should be shown with its reason"
     );
     let empty = failure(
         &router,
