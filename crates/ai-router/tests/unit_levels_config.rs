@@ -14,6 +14,14 @@ name = "standard"
   model = "gpt-6-luna"
 
 [[profiles]]
+name = "medium"
+
+  [[profiles.stages]]
+  name = "medium-luna"
+  provider = "openai"
+  model = "gpt-6-luna"
+
+[[profiles]]
 name = "extra"
 
   [[profiles.stages]]

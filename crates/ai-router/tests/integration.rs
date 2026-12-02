@@ -25,6 +25,7 @@ mod unit_completion;
 mod unit_config;
 mod unit_cycle_order;
 mod unit_e2e;
+mod unit_effort_estimator;
 mod unit_health;
 mod unit_http;
 mod unit_ir;

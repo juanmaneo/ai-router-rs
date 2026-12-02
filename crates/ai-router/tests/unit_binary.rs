@@ -462,7 +462,7 @@ fn check_of_a_minimal_config_prints_only_what_is_configured() {
     assert!(status.success(), "{err}");
     assert!(out.contains("config OK: "), "{out}");
     assert!(err.contains("tier local: ollama"), "{err}");
-    for level in ["standard", "extra", "max"] {
+    for level in ["standard", "medium", "extra", "max"] {
         assert!(
             err.contains(&format!("profile {level}: ")),
             "the auto effort level profile `{level}` is configured, so it should be printed:\n{err}"

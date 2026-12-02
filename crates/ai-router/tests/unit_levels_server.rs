@@ -20,8 +20,9 @@ fn effort_levels(gateway: &str) -> String {
         )
     };
     format!(
-        "[[provider.definition]]\nname = \"gateway\"\nbackend = \"openai_compat\"\nbase_url = \"{gateway}\"\napi_key = \"gateway-key\"\nmodels = [{{ id = \"standard-model\" }}, {{ id = \"extra-model\" }}, {{ id = \"max-model\" }}]\n{}{}{}",
+        "[[provider.definition]]\nname = \"gateway\"\nbackend = \"openai_compat\"\nbase_url = \"{gateway}\"\napi_key = \"gateway-key\"\nmodels = [{{ id = \"standard-model\" }}, {{ id = \"medium-model\" }}, {{ id = \"extra-model\" }}, {{ id = \"max-model\" }}]\n{}{}{}{}",
         stage("standard"),
+        stage("medium"),
         stage("extra"),
         stage("max")
     )
@@ -137,8 +138,8 @@ async fn a_sticky_tool_loop_that_is_no_longer_stuck_sends_its_pending_exchange_a
             .await;
     assert_eq!(first.status, 200, "{}", first.body);
     assert!(
-        first.answer().contains("extra-model"),
-        "two identical batches should escalate to the extra level: {}",
+        first.answer().contains("medium-model"),
+        "two identical batches should escalate to the medium level: {}",
         first.answer()
     );
 

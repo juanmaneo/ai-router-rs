@@ -44,8 +44,9 @@ fn level_profiles(standard: &[&str], extra: &[&str]) -> String {
             .collect()
     };
     format!(
-        "\n[[profiles]]\nname = \"standard\"\n{}\n[[profiles]]\nname = \"extra\"\n{}\n[[profiles]]\nname = \"max\"\n{}",
+        "\n[[profiles]]\nname = \"standard\"\n{}\n[[profiles]]\nname = \"medium\"\n{}\n[[profiles]]\nname = \"extra\"\n{}\n[[profiles]]\nname = \"max\"\n{}",
         stages(standard),
+        stages(extra),
         stages(extra),
         stages(extra)
     )
@@ -226,7 +227,7 @@ fn tool_loop_messages(user_text: &str) -> Value {
 }
 
 #[tokio::test]
-async fn a_repeated_tool_loop_escalates_auto_to_the_extra_level() -> std::io::Result<()> {
+async fn a_repeated_tool_loop_escalates_auto_to_the_medium_level() -> std::io::Result<()> {
     let standard = spawn_compat().await;
     let extra = spawn_compat().await;
     let toml = format!(
@@ -246,7 +247,7 @@ async fn a_repeated_tool_loop_escalates_auto_to_the_extra_level() -> std::io::Re
         reason.contains("stuck after 2 identical tool-call batches"),
         "{reason}"
     );
-    assert!(reason.contains("auto effort extra"), "{reason}");
+    assert!(reason.contains("auto effort medium"), "{reason}");
     assert_eq!(
         standard.count("/v1/chat/completions"),
         0,
@@ -255,7 +256,7 @@ async fn a_repeated_tool_loop_escalates_auto_to_the_extra_level() -> std::io::Re
     assert_eq!(
         extra.count("/v1/chat/completions"),
         1,
-        "the stuck request should be answered by the extra pool"
+        "the stuck request should be answered by the medium pool"
     );
     Ok(())
 }
@@ -292,7 +293,7 @@ async fn a_repeated_tool_loop_on_lan_only_auto_with_no_later_model_is_a_503() ->
 }
 
 #[tokio::test]
-async fn a_stuck_profile_request_falls_back_to_auto_at_the_extra_level() -> std::io::Result<()> {
+async fn a_stuck_profile_request_falls_back_to_auto_at_the_medium_level() -> std::io::Result<()> {
     let standard = spawn_compat().await;
     let extra = spawn_compat().await;
     let toml = format!(
@@ -312,8 +313,9 @@ async fn a_stuck_profile_request_falls_back_to_auto_at_the_extra_level() -> std:
         .await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert!(
-        r.header("x-ai-router-reason").contains("auto effort extra"),
-        "a stuck profile request should fall back to auto at the extra level: {}",
+        r.header("x-ai-router-reason")
+            .contains("auto effort medium"),
+        "a stuck profile request should fall back to auto at the medium level: {}",
         r.body
     );
     assert_eq!(

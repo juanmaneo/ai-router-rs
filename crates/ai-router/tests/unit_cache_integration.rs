@@ -4,6 +4,7 @@
 
 use crate::support as common;
 
+use ai_router::effort::EffortLevel;
 use common::*;
 use serde_json::{Value, json};
 
@@ -477,7 +478,11 @@ async fn chat_stream_stores_are_joined_and_survive_restart() {
             .expect("router initialization should join")
             .expect("the router should open its cache");
         let decision = app
-            .chain_for(&format!("local/{QWEN}"), &conversation)
+            .chain_for(
+                &format!("local/{QWEN}"),
+                &conversation,
+                EffortLevel::Standard,
+            )
             .expect("the explicit local route should resolve");
         let mut started = app
             .walk(decision.steps, &conversation, &opts)
@@ -548,7 +553,11 @@ async fn assert_cache_chat(app: &ai_router::router::App, cached: bool) {
         ..Conversation::default()
     };
     let decision = app
-        .chain_for(&format!("local/{QWEN}"), &conversation)
+        .chain_for(
+            &format!("local/{QWEN}"),
+            &conversation,
+            EffortLevel::Standard,
+        )
         .expect("the explicit local route should resolve");
     let mut started = app
         .walk(decision.steps, &conversation, &CallOpts::default())

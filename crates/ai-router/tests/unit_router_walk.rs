@@ -54,6 +54,13 @@ provider = "idle"
 model = "idle-model"
 prompt = "draft"
 [[profiles]]
+name = "medium"
+[[profiles.stages]]
+name = "idle-model"
+provider = "idle"
+model = "idle-model"
+prompt = "draft"
+[[profiles]]
 name = "extra"
 [[profiles.stages]]
 name = "idle-model"
@@ -73,7 +80,12 @@ fn levels(provider: &str, models: &[&str]) -> String {
     levels_with(
         provider,
         None,
-        [("standard", models), ("extra", models), ("max", models)],
+        [
+            ("standard", models),
+            ("medium", models),
+            ("extra", models),
+            ("max", models),
+        ],
     )
 }
 
@@ -83,7 +95,12 @@ fn levels_via(provider: &str, alternate: &str, models: &[&str]) -> String {
     levels_with(
         provider,
         Some(alternate),
-        [("standard", models), ("extra", models), ("max", models)],
+        [
+            ("standard", models),
+            ("medium", models),
+            ("extra", models),
+            ("max", models),
+        ],
     )
 }
 
@@ -285,7 +302,7 @@ models = ["remote-model"]
     let router = App::new(settings).expect("the example scorer should load");
     let conversation = user("is this deadlock real?");
     let decision = router
-        .chain_for("auto", &conversation)
+        .chain_for("auto", &conversation, EffortLevel::Standard)
         .expect("auto should use the standard effort level");
     assert_eq!(
         decision.min_tier, None,
@@ -303,7 +320,7 @@ models = ["remote-model"]
         decision.steps
     );
     let local = router
-        .chain_for("auto:local", &conversation)
+        .chain_for("auto:local", &conversation, EffortLevel::Standard)
         .expect("LAN-only auto should classify");
     assert!(
         local.reason.ends_with("min remote (LAN only)"),
@@ -312,7 +329,7 @@ models = ["remote-model"]
     );
     assert_eq!(sorted_tiers(&local.steps), ["local", "remote"]);
     let cloud = router
-        .chain_for("auto:cloud", &conversation)
+        .chain_for("auto:cloud", &conversation, EffortLevel::Standard)
         .expect("cloud-first auto should classify");
     assert_eq!(cloud.min_tier, None);
     assert_eq!(
@@ -433,7 +450,11 @@ fn explicit_provider_errors_are_reported_by_chain_for() {
         levels("openrouter", &["m"])
     ));
     let alias = router
-        .chain_for("openrouter.no-such-alias", &Conversation::default())
+        .chain_for(
+            "openrouter.no-such-alias",
+            &Conversation::default(),
+            EffortLevel::Standard,
+        )
         .expect_err("unknown alias must fail");
     assert!(
         alias
@@ -447,14 +468,22 @@ fn explicit_provider_errors_are_reported_by_chain_for() {
     ));
     assert!(
         no_hosts
-            .chain_for("ollama.m:latest", &Conversation::default())
+            .chain_for(
+                "ollama.m:latest",
+                &Conversation::default(),
+                EffortLevel::Standard
+            )
             .expect_err("hostless Ollama must fail")
             .to_string()
             .contains("has no configured Ollama hosts")
     );
     assert_eq!(
         router
-            .chain_for("anthropic/claude-test", &Conversation::default())
+            .chain_for(
+                "anthropic/claude-test",
+                &Conversation::default(),
+                EffortLevel::Standard
+            )
             .expect_err("missing Anthropic must fail")
             .to_string(),
         "anthropic is not configured (define provider `anthropic`)"
@@ -470,7 +499,7 @@ fn cycle_round_robins_the_standard_level_models() {
     ));
     for expected in ["a", "b", "a", "b"] {
         let decision = router
-            .chain_for("cycle", &Conversation::default())
+            .chain_for("cycle", &Conversation::default(), EffortLevel::Standard)
             .expect("cycle should walk the standard level pool");
         assert_eq!(decision.reason, "cycle: auto effort standard, round-robin");
         assert_eq!(decision.effort, Some(EffortLevel::Standard));
@@ -498,7 +527,7 @@ fn cycle_reports_an_empty_level_when_its_models_are_disabled() {
     let disabled = App::new(settings).expect("a disabled provider should still configure");
     assert_eq!(
         disabled
-            .chain_for("cycle", &Conversation::default())
+            .chain_for("cycle", &Conversation::default(), EffortLevel::Standard)
             .expect_err("a level with only disabled models should fail")
             .to_string(),
         "auto effort level `standard` has no enabled model"
@@ -512,7 +541,7 @@ fn level_stage_alias_resolves_to_the_provider_model() {
         levels("custom", &["short"])
     ));
     let decision = router
-        .chain_for("cycle", &Conversation::default())
+        .chain_for("cycle", &Conversation::default(), EffortLevel::Standard)
         .expect("the level stage should resolve through the model alias");
     assert_eq!(decision.steps, [provider_step("custom", "real-model")]);
 }
@@ -527,13 +556,14 @@ fn auto_walks_only_the_standard_level_pool() {
             None,
             [
                 ("standard", &["a", "b"][..]),
+                ("medium", &["c"][..]),
                 ("extra", &["c"][..]),
                 ("max", &["d"][..]),
             ]
         )
     ));
     let decision = router
-        .chain_for("auto", &Conversation::default())
+        .chain_for("auto", &Conversation::default(), EffortLevel::Standard)
         .expect("auto should walk the standard level pool");
     assert_eq!(decision.effort, Some(EffortLevel::Standard));
     let mut models: Vec<String> = decision
@@ -561,7 +591,11 @@ fn auto_local_steps_contain_no_level_pool_providers() {
     );
     let router = app(&text);
     let decision = router
-        .chain_for("auto:local", &Conversation::default())
+        .chain_for(
+            "auto:local",
+            &Conversation::default(),
+            EffortLevel::Standard,
+        )
         .expect("LAN-only auto should classify");
     assert_eq!(decision.effort, None);
     assert!(
@@ -616,7 +650,7 @@ hosts = ["http://127.0.0.1:2"]
         let router = App::new(settings).expect("coverage config should load");
         let mut conversation = user("Get this crate to 100% test coverage");
         let initial = router
-            .chain_for("auto", &conversation)
+            .chain_for("auto", &conversation, EffortLevel::Standard)
             .expect("coverage goal should select ladder");
         assert!(matches!(
             initial.steps.first(),
@@ -633,7 +667,7 @@ hosts = ["http://127.0.0.1:2"]
             .messages
             .push(Message::text(Role::Tool, "lines 99.00%"));
         let escalated = router
-            .chain_for("auto", &conversation)
+            .chain_for("auto", &conversation, EffortLevel::Standard)
             .expect("a short report should escalate");
         assert!(
             matches!(escalated.steps.first(), Some(Step::ProfileProvider { provider: ProfileProvider::Openai, model, .. }) if model == "gpt-test")
@@ -648,7 +682,7 @@ hosts = ["http://127.0.0.1:2"]
     let legacy_app = App::new(missing).expect("legacy ladder should load");
     assert_eq!(
         legacy_app
-            .chain_for("auto", &user("100% coverage"))
+            .chain_for("auto", &user("100% coverage"), EffortLevel::Standard)
             .expect("coverage goal should route")
             .steps,
         [Step::Tier {
@@ -1432,7 +1466,7 @@ async fn cycle_http_rotates_during_repeated_tool_loops_instead_of_pinning() {
         assert!(
             response
                 .header("x-ai-router-reason")
-                .starts_with("cycle: auto effort extra, round-robin")
+                .starts_with("cycle: auto effort medium, round-robin")
         );
     }
     assert_eq!(
@@ -1467,21 +1501,24 @@ async fn cycle_timeout_on_one_model_does_not_skip_its_sibling_on_the_same_host()
 }
 
 #[tokio::test]
-async fn auto_escalates_to_the_extra_and_max_pools_after_repeated_tool_batches() {
+async fn auto_escalates_one_level_per_repeated_tool_batch() {
     for (batches, level, model) in [
         (1, "standard", "std"),
-        (2, "extra", "ext"),
-        (3, "max", "max"),
+        (2, "medium", "med"),
+        (3, "extra", "ext"),
+        (4, "max", "max"),
+        (5, "max", "max"),
     ] {
         let mock = spawn_compat().await;
         let harness = start(&format!(
             "{SETTINGS}{}{}",
-            compat_definition("custom", &mock.url, &["std", "ext", "max"]),
+            compat_definition("custom", &mock.url, &["std", "med", "ext", "max"]),
             levels_with(
                 "custom",
                 None,
                 [
                     ("standard", &["std"][..]),
+                    ("medium", &["med"][..]),
                     ("extra", &["ext"][..]),
                     ("max", &["max"][..]),
                 ]
@@ -1956,10 +1993,18 @@ fn cycle_deduplicates_repeated_level_models() {
     let text = format!(
         "{SETTINGS}{}\n[[profiles]]\nname = \"standard\"\n[[profiles.stages]]\nname = \"first\"\nprovider = \"custom\"\nmodel = \"c\"\nprompt = \"draft\"\n[[profiles.stages]]\nname = \"second\"\nprovider = \"custom\"\nmodel = \"c\"\nprompt = \"draft\"\n{}",
         compat_definition("custom", "http://127.0.0.1:1", &["c"]),
-        levels_with("custom", None, [("extra", &["c"][..]), ("max", &["c"][..])])
+        levels_with(
+            "custom",
+            None,
+            [
+                ("medium", &["c"][..]),
+                ("extra", &["c"][..]),
+                ("max", &["c"][..])
+            ]
+        )
     );
     let decision = app(&text)
-        .chain_for("cycle", &user("hello"))
+        .chain_for("cycle", &user("hello"), EffortLevel::Standard)
         .expect("the standard level pool should resolve for cycle");
     assert_eq!(
         decision.steps,

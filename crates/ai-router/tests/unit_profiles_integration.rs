@@ -30,7 +30,7 @@ tasks = ["codegen"]
 /// The `standard`, `extra` and `max` profiles that auto effort needs. Each has one stage
 /// that calls `model` on `provider`, so every level draws from that same model.
 fn level_profiles(provider: &str, model: &str) -> String {
-    ["standard", "extra", "max"]
+    ["standard", "medium", "extra", "max"]
         .iter()
         .map(|level| {
             format!(

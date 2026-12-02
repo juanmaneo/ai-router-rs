@@ -88,7 +88,7 @@ fn ollama_provider(name: &str, hosts: &[&str], models: &[&str]) -> String {
 }
 
 fn effort_levels(provider: &str, models: &[&str]) -> String {
-    ["standard", "extra", "max"]
+    ["standard", "medium", "extra", "max"]
         .iter()
         .map(|level| {
             let stages: String = models

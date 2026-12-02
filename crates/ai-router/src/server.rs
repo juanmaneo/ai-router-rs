@@ -603,13 +603,14 @@ async fn run_mode_attempt(
     conv: &crate::ir::Conversation,
     base_opts: &CallOpts,
     finalizers: &FinalizerContext,
+    base: EffortLevel,
 ) -> Result<ModeAttempt, ApiError> {
     let (min_tier, mut reason, walked) = if mode == "cycle" {
-        let (decision, ring) = app.cycle_chain(conv).map_err(model_not_found)?;
+        let (decision, ring) = app.cycle_chain(conv, base).map_err(model_not_found)?;
         let walked = app.walk_cycle(decision.steps, ring, conv, base_opts).await;
         (decision.min_tier, decision.reason, walked)
     } else {
-        let decision = app.chain_for(mode, conv).map_err(model_not_found)?;
+        let decision = app.chain_for(mode, conv, base).map_err(model_not_found)?;
         let walked = app.walk_auto(None, decision.steps, conv, base_opts).await;
         (decision.min_tier, decision.reason, walked)
     };
@@ -711,6 +712,7 @@ async fn run_profile_fallback(
     )));
     let mut auto_conv = conv.clone();
     apply_request_style(&mut auto_conv, "auto");
+    let base = profiles::estimated_effort(&app, &auto_conv).await;
     let opts = CallOpts {
         params: params.clone(),
         num_ctx: None,
@@ -719,8 +721,15 @@ async fn run_profile_fallback(
         with_tools: true,
     };
 
-    let auto_result =
-        run_mode_attempt(Arc::clone(&app), "auto", &auto_conv, &opts, finalizers).await;
+    let auto_result = run_mode_attempt(
+        Arc::clone(&app),
+        "auto",
+        &auto_conv,
+        &opts,
+        finalizers,
+        base,
+    )
+    .await;
     let auto_failure = match auto_result {
         Ok(auto) => {
             if auto
@@ -776,12 +785,28 @@ async fn run_profile_fallback(
         }
     };
 
-    let cycle_result =
-        run_mode_attempt(Arc::clone(&app), "cycle", &auto_conv, &opts, finalizers).await;
+    let cycle_result = run_mode_attempt(
+        Arc::clone(&app),
+        "cycle",
+        &auto_conv,
+        &opts,
+        finalizers,
+        base,
+    )
+    .await;
     match cycle_result {
         Ok(cycle) => {
             let cycle_model = format!("{} {}", cycle.backend, cycle.model_name);
-            match run_mode_attempt(Arc::clone(&app), "auto", &auto_conv, &opts, finalizers).await {
+            match run_mode_attempt(
+                Arc::clone(&app),
+                "auto",
+                &auto_conv,
+                &opts,
+                finalizers,
+                base,
+            )
+            .await
+            {
                 Ok(auto_retry) => {
                     if auto_retry
                         .collected
@@ -957,7 +982,7 @@ fn model_not_found(error: impl std::fmt::Display) -> ApiError {
 enum Walk {
     Cycle(CycleRing),
     /// `auto:local` is excluded: its cycle fallback would reach cloud models.
-    AutoWithCycle,
+    AutoWithCycle(EffortLevel),
     Sticky,
 }
 
@@ -973,8 +998,8 @@ impl Walk {
     ) -> Result<crate::router::Started, RouteFailure> {
         match self {
             Self::Cycle(ring) => app.walk_cycle(steps, ring, conv, opts).await,
-            Self::AutoWithCycle => {
-                app.walk_auto_with_cycle(mode, sticky, steps, conv, opts)
+            Self::AutoWithCycle(base) => {
+                app.walk_auto_with_cycle(mode, sticky, steps, conv, opts, base)
                     .await
             }
             Self::Sticky => app.walk_sticky(sticky, steps, conv, opts).await,
@@ -1041,8 +1066,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     // A coverage goal moves up its ladder, so it is never held to the sticky backend.
     // Auto effort escalates while the newest tool-call batch keeps repeating.
     let auto_routed = is_auto_or_profile(&requested) && !classify::coverage_goal(&requested, &conv);
-    let stuck = auto_routed
-        && EffortLevel::for_stuck(conv.trailing_tool_repeats()) != EffortLevel::Standard;
+    let stuck = auto_routed && EffortLevel::is_stuck(conv.trailing_tool_repeats());
     let pinned = if auto_routed && conv.in_tool_loop() {
         app.sticky.get(thread_key)
     } else {
@@ -1126,15 +1150,22 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     } else {
         &requested
     };
+    let base = if matches!(fallback_model, "auto" | "auto:cloud" | "cycle")
+        && !classify::coverage_goal(fallback_model, &conv)
+    {
+        profiles::estimated_effort(&app, &conv).await
+    } else {
+        EffortLevel::Standard
+    };
     let (decision, walk) = match fallback_model {
         "cycle" => app
-            .cycle_chain(&conv)
+            .cycle_chain(&conv, base)
             .map(|(decision, ring)| (decision, Walk::Cycle(ring))),
         "auto" | "auto:cloud" => app
-            .chain_for(fallback_model, &conv)
-            .map(|decision| (decision, Walk::AutoWithCycle)),
+            .chain_for(fallback_model, &conv, base)
+            .map(|decision| (decision, Walk::AutoWithCycle(base))),
         other => app
-            .chain_for(other, &conv)
+            .chain_for(other, &conv, base)
             .map(|decision| (decision, Walk::Sticky)),
     }
     .map_err(model_not_found)?;

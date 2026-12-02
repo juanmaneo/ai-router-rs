@@ -28,6 +28,14 @@ name = "standard"
   model = "claude-haiku-5-5"
 
 [[profiles]]
+name = "medium"
+
+  [[profiles.stages]]
+  name = "medium-haiku"
+  provider = "anthropic"
+  model = "claude-haiku-5-5"
+
+[[profiles]]
 name = "extra"
 
   [[profiles.stages]]

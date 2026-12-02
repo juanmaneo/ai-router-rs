@@ -203,7 +203,7 @@ impl ResolvedAuth {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
-/// Model used to estimate profile-stage timeouts.
+/// Model used to estimate profile-stage timeouts and the auto-effort level.
 pub enum TimeoutEstimatorModel {
     #[default]
     #[serde(rename = "gpt-6-luna")]
@@ -235,16 +235,28 @@ impl TimeoutEstimatorModel {
             Self::OpenRouterHaiku => "anthropic/claude-haiku-5.5",
         }
     }
+
+    /// The value this choice takes in the configuration file.
+    #[must_use]
+    pub fn config_name(self) -> &'static str {
+        match self {
+            Self::OpenRouterLuna => "openrouter.luna",
+            Self::OpenRouterHaiku => "openrouter.haiku",
+            other => other.model_id(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-/// Controls model-based estimates for profile-stage deadlines.
+/// Controls model-based estimates for profile-stage deadlines and the auto-effort level.
 pub struct TimeoutEstimatorConfig {
-    /// Whether to ask the estimator for stage timeouts.
+    /// Whether to ask the estimator; off by default because each estimate is a model call.
     pub enabled: bool,
     /// Provider model used to produce each estimate.
     pub model: TimeoutEstimatorModel,
+    /// Model tried when `model` fails or its provider is disabled.
+    pub alternate_model: Option<TimeoutEstimatorModel>,
     /// Hard deadline for the estimator call itself; it never estimates this value.
     pub timeout_seconds: u64,
     /// Minimum budget accepted from the estimator, unless a stage/global cap is lower.
@@ -256,8 +268,9 @@ pub struct TimeoutEstimatorConfig {
 impl Default for TimeoutEstimatorConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             model: TimeoutEstimatorModel::default(),
+            alternate_model: None,
             timeout_seconds: d_estimator_timeout(),
             min_stage_timeout_seconds: d_min_stage_timeout(),
             max_stage_timeout_seconds: d_max_stage_timeout(),
@@ -1388,6 +1401,65 @@ impl Config {
             })
     }
 
+    fn validate_estimator_model(
+        &self,
+        model: TimeoutEstimatorModel,
+        key: &str,
+    ) -> Result<(), ConfigError> {
+        let name = model.config_name();
+        match model {
+            TimeoutEstimatorModel::Gpt6Luna => Ok(()),
+            TimeoutEstimatorModel::Haiku55 => {
+                let has_anthropic_endpoint = self.provider("anthropic").is_some_and(|provider| {
+                    provider.enabled && provider.backend == BackendKind::Anthropic
+                }) || self.tier(Tier::Cloud).is_some_and(|tier| {
+                    tier.backend == BackendKind::Anthropic || tier.dialect == Dialect::Anthropic
+                }) || self
+                    .cloud
+                    .as_ref()
+                    .and_then(|cloud| cloud.quota_fallback.as_ref())
+                    .is_some_and(|fallback| {
+                        fallback.backend == BackendKind::Anthropic
+                            || fallback.dialect == Dialect::Anthropic
+                    });
+                if has_anthropic_endpoint {
+                    Ok(())
+                } else {
+                    invalid(format!(
+                        "{key} = `{name}` requires an enabled Anthropic provider or legacy Anthropic tier/fallback"
+                    ))
+                }
+            }
+            TimeoutEstimatorModel::Nemotron35Lightning => {
+                if self
+                    .tier(Tier::Local)
+                    .is_some_and(|tier| tier.backend == BackendKind::Ollama)
+                {
+                    Ok(())
+                } else {
+                    invalid(format!("{key} = `{name}` requires an Ollama local tier"))
+                }
+            }
+            TimeoutEstimatorModel::OpenRouterLuna | TimeoutEstimatorModel::OpenRouterHaiku => {
+                if self
+                    .provider("openrouter")
+                    .filter(|provider| provider.enabled)
+                    .is_some_and(|provider| {
+                        provider
+                            .resolve_model(model.model_id())
+                            .is_none_or(|resolved| !self.model_allowed("openrouter", &resolved))
+                    })
+                {
+                    invalid(format!(
+                        "{key} = `{name}` requires an allowed OpenRouter model"
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    }
+
     /// Checks configuration constraints that do not require network access.
     ///
     /// # Errors
@@ -1504,51 +1576,17 @@ impl Config {
                 "router.timeout_estimator.min_stage_timeout_seconds must not exceed max_stage_timeout_seconds",
             );
         }
-        let has_anthropic_endpoint =
-            self.provider("anthropic").is_some_and(|provider| {
-                provider.enabled && provider.backend == BackendKind::Anthropic
-            }) || self.tier(Tier::Cloud).is_some_and(|tier| {
-                tier.backend == BackendKind::Anthropic || tier.dialect == Dialect::Anthropic
-            }) || self
-                .cloud
-                .as_ref()
-                .and_then(|cloud| cloud.quota_fallback.as_ref())
-                .is_some_and(|fallback| {
-                    fallback.backend == BackendKind::Anthropic
-                        || fallback.dialect == Dialect::Anthropic
-                });
-        match estimator.model {
-            TimeoutEstimatorModel::Haiku55 if !has_anthropic_endpoint => {
-                return invalid(
-                    "router.timeout_estimator.model = `claude-haiku-5-5` requires an enabled Anthropic provider or legacy Anthropic tier/fallback",
-                );
+        // Like a stage's alternate provider, one usable estimator model is enough.
+        if let Err(primary) =
+            self.validate_estimator_model(estimator.model, "router.timeout_estimator.model")
+        {
+            match estimator.alternate_model {
+                Some(alternate) => self.validate_estimator_model(
+                    alternate,
+                    "router.timeout_estimator.alternate_model",
+                )?,
+                None => return Err(primary),
             }
-            TimeoutEstimatorModel::Nemotron35Lightning
-                if self
-                    .tier(Tier::Local)
-                    .is_none_or(|tier| tier.backend != BackendKind::Ollama) =>
-            {
-                return invalid(
-                    "router.timeout_estimator.model = `nemotron-3.5-lightning:latest` requires an Ollama local tier",
-                );
-            }
-            TimeoutEstimatorModel::OpenRouterLuna | TimeoutEstimatorModel::OpenRouterHaiku => {
-                let model = estimator.model.model_id();
-                if let Some(provider) = self.provider("openrouter").filter(|p| p.enabled)
-                    && provider
-                        .resolve_model(model)
-                        .is_none_or(|resolved| !self.model_allowed("openrouter", &resolved))
-                {
-                    return invalid(format!(
-                        "router.timeout_estimator.model = `{}` requires an allowed OpenRouter model",
-                        match estimator.model {
-                            TimeoutEstimatorModel::OpenRouterLuna => "openrouter.luna",
-                            _ => "openrouter.haiku",
-                        }
-                    ));
-                }
-            }
-            _ => {}
         }
         if let Some(of) = self.cloud.as_ref().and_then(|c| c.openai_fallback.as_ref()) {
             if !is_http_url(&of.base_url) {

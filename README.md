@@ -95,7 +95,7 @@ Profiles in `config.example.toml`:
 
 Pipeline stages run in order. Failed intermediate stages are skipped; only a failed final stage triggers fallback to `auto`, then `cycle`. Only the final stage streams. A stage's `alternate_provider` runs the same model on another provider when its primary is disabled or fails; each profile needs at least one enabled provider.
 
-Auto effort is separate from model thinking effort: repeated identical tool-call batches escalate from `standard` to `extra`, then `max`; a changed batch resets effort to `standard`.
+Auto effort is separate from model thinking effort. When `[router.timeout_estimator]` is enabled (off by default), its model (`alternate_model` as fallback) picks the starting level for `auto` and `cycle`; otherwise they start at `standard`. Each repeat of an identical tool-call batch raises the level by one, up to `max`.
 
 In any mode, code-producing requests receive the generic and detected-language rules from `crates/ai-router/rules/` as system messages.
 

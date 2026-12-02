@@ -60,6 +60,15 @@ backend = "openai"
 name = "standard"
 {standard_stages}
 [[profiles]]
+name = "medium"
+
+  [[profiles.stages]]
+  name = "medium-disabled"
+  provider = "unused"
+  alternate_provider = "anthropic"
+  model = "gpt-6-luna"
+
+[[profiles]]
 name = "extra"
 
   [[profiles.stages]]

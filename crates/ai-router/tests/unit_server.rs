@@ -41,7 +41,7 @@ async fn world(extra: &str) -> World {
     World { local, remote, h }
 }
 
-/// The three auto effort levels. Each has one stage on the `gateway` provider, and its
+/// The four auto effort levels. Each has one stage on the `gateway` provider, and its
 /// model is named after the level, so an answer shows which level served it.
 fn effort_levels(gateway: &str) -> String {
     let stage = |level: &str| {
@@ -50,8 +50,9 @@ fn effort_levels(gateway: &str) -> String {
         )
     };
     format!(
-        "[[provider.definition]]\nname = \"gateway\"\nbackend = \"openai_compat\"\nbase_url = \"{gateway}\"\napi_key = \"gateway-key\"\nmodels = [{{ id = \"standard-model\" }}, {{ id = \"extra-model\" }}, {{ id = \"max-model\" }}]\n{}{}{}",
+        "[[provider.definition]]\nname = \"gateway\"\nbackend = \"openai_compat\"\nbase_url = \"{gateway}\"\napi_key = \"gateway-key\"\nmodels = [{{ id = \"standard-model\" }}, {{ id = \"medium-model\" }}, {{ id = \"extra-model\" }}, {{ id = \"max-model\" }}]\n{}{}{}{}",
         stage("standard"),
+        stage("medium"),
         stage("extra"),
         stage("max")
     )
@@ -390,13 +391,13 @@ async fn a_fresh_auto_request_is_served_by_the_standard_level() {
 }
 
 #[tokio::test]
-async fn two_identical_tool_call_batches_escalate_auto_to_the_extra_level() {
+async fn two_identical_tool_call_batches_escalate_auto_to_the_medium_level() {
     let w = world("").await;
     let response = w.h.chat("auto", tool_batches(2), false).await;
     assert_eq!(response.status, 200, "{}", response.body);
     assert!(
-        response.answer().contains("extra-model"),
-        "two identical tool-call batches should escalate to the extra level: {}",
+        response.answer().contains("medium-model"),
+        "two identical tool-call batches should escalate to the medium level: {}",
         response.answer()
     );
     assert!(
@@ -409,13 +410,25 @@ async fn two_identical_tool_call_batches_escalate_auto_to_the_extra_level() {
 }
 
 #[tokio::test]
-async fn three_identical_tool_call_batches_escalate_auto_to_the_max_level() {
+async fn three_identical_tool_call_batches_escalate_auto_to_the_extra_level() {
     let w = world("").await;
     let response = w.h.chat("auto", tool_batches(3), false).await;
     assert_eq!(response.status, 200, "{}", response.body);
     assert!(
+        response.answer().contains("extra-model"),
+        "three identical tool-call batches should escalate to the extra level: {}",
+        response.answer()
+    );
+}
+
+#[tokio::test]
+async fn four_identical_tool_call_batches_escalate_auto_to_the_max_level() {
+    let w = world("").await;
+    let response = w.h.chat("auto", tool_batches(4), false).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(
         response.answer().contains("max-model"),
-        "three identical tool-call batches should escalate to the max level: {}",
+        "four identical tool-call batches should escalate to the max level: {}",
         response.answer()
     );
 }

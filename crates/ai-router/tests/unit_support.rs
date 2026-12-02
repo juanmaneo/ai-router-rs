@@ -593,6 +593,15 @@ name = "standard"
   model = "gpt-6-luna"
 
 [[profiles]]
+name = "medium"
+
+  [[profiles.stages]]
+  name = "medium-disabled"
+  provider = "unused"
+  alternate_provider = "anthropic"
+  model = "gpt-6-luna"
+
+[[profiles]]
 name = "extra"
 
   [[profiles.stages]]
@@ -616,7 +625,7 @@ pub fn config(local: &str, remote: &str, cloud: &str, gemini: &str, extra: &str)
     config_with_levels(local, remote, cloud, gemini, DISABLED_LEVEL_PROFILES, extra)
 }
 
-/// Like `config`, with `levels` supplying the `standard`, `extra` and `max` profiles.
+/// Like `config`, with `levels` supplying the `standard`, `medium`, `extra` and `max` profiles.
 pub fn config_with_levels(
     local: &str,
     remote: &str,

@@ -254,12 +254,13 @@ async fn a_pinned_openai_profile_stage_is_kept_across_tool_calls() {
     // The config needs an enabled definition. It sits on another host, because a definition
     // on the fallback's host would supply that host's model allowlist.
     let extra = format!(
-        "[[provider.definition]]\nname = \"idle\"\nbackend = \"openai_compat\"\nbase_url = \"http://idle.invalid:9/v1\"\napi_key = \"idle-key\"\nmodels = [{{ id = \"idle-model\" }}]\n\n[cloud.openai_fallback]\nbase_url = \"{}\"\napi_key = \"test-key\"\nmodels = [\"gpt-standard\", \"gpt-spare\", \"gpt-extra\", \"gpt-max\"]\n\n{}{}{}",
+        "[[provider.definition]]\nname = \"idle\"\nbackend = \"openai_compat\"\nbase_url = \"http://idle.invalid:9/v1\"\napi_key = \"idle-key\"\nmodels = [{{ id = \"idle-model\" }}]\n\n[cloud.openai_fallback]\nbase_url = \"{}\"\napi_key = \"test-key\"\nmodels = [\"gpt-standard\", \"gpt-spare\", \"gpt-extra\", \"gpt-max\"]\n\n{}{}{}{}",
         openai.url,
         level(
             "standard",
             &[("openai", "gpt-standard"), ("openai", "gpt-spare")]
         ),
+        level("medium", &[("openai", "gpt-extra")]),
         level("extra", &[("openai", "gpt-extra")]),
         level("max", &[("openai", "gpt-max")]),
     );
@@ -293,7 +294,7 @@ async fn a_pinned_openai_profile_stage_is_kept_across_tool_calls() {
 async fn a_level_stage_on_anthropic_without_an_endpoint_is_dropped() {
     let gateway = spawn_compat().await;
     let extra = format!(
-        "[[provider.definition]]\nname = \"gateway\"\nbackend = \"openai_compat\"\nbase_url = \"{}\"\napi_key = \"gateway-key\"\nmodels = [{{ id = \"standard-model\" }}, {{ id = \"extra-model\" }}, {{ id = \"max-model\" }}]\n\n{}{}{}",
+        "[[provider.definition]]\nname = \"gateway\"\nbackend = \"openai_compat\"\nbase_url = \"{}\"\napi_key = \"gateway-key\"\nmodels = [{{ id = \"standard-model\" }}, {{ id = \"extra-model\" }}, {{ id = \"max-model\" }}]\n\n{}{}{}{}",
         gateway.url,
         level(
             "standard",
@@ -302,6 +303,7 @@ async fn a_level_stage_on_anthropic_without_an_endpoint_is_dropped() {
                 ("gateway", "standard-model")
             ]
         ),
+        level("medium", &[("gateway", "extra-model")]),
         level("extra", &[("gateway", "extra-model")]),
         level("max", &[("gateway", "max-model")]),
     );
@@ -393,9 +395,10 @@ async fn a_level_stage_serves_an_ollama_tag_that_its_whitelist_implies() {
     // tagged stage even though the exact-match alias lookup does not resolve it.
     let lan = spawn_ollama(&["qwen3.6:latest"], &["qwen3.6:latest"]).await;
     let extra = format!(
-        "[[provider.definition]]\nname = \"lan\"\nbackend = \"ollama\"\nhosts = [\"{}\"]\nmodels = [{{ id = \"qwen3.6\" }}]\n\n{}{}{}",
+        "[[provider.definition]]\nname = \"lan\"\nbackend = \"ollama\"\nhosts = [\"{}\"]\nmodels = [{{ id = \"qwen3.6\" }}]\n\n{}{}{}{}",
         lan.url,
         level("standard", &[("lan", "qwen3.6:latest")]),
+        level("medium", &[("lan", "qwen3.6:latest")]),
         level("extra", &[("lan", "qwen3.6:latest")]),
         level("max", &[("lan", "qwen3.6:latest")]),
     );

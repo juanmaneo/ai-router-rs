@@ -1230,6 +1230,7 @@ impl App {
         steps: Vec<Step>,
         conv: &Conversation,
         opts: &CallOpts,
+        base: EffortLevel,
     ) -> Result<Started, RouteFailure> {
         let retry_steps = steps.clone();
         match self.walk_auto(sticky, steps, conv, opts).await {
@@ -1237,7 +1238,7 @@ impl App {
             Err(auto_failure) => {
                 let auto_summary = auto_failure.message();
                 let auto_last_error = auto_failure.last_error;
-                let (cycle_decision, ring) = match self.cycle_chain(conv) {
+                let (cycle_decision, ring) = match self.cycle_chain(conv, base) {
                     Ok(chain) => chain,
                     Err(error) => {
                         return Err(RouteFailure {
@@ -2756,11 +2757,19 @@ impl App {
 
     /// Decides the chain for a chat request.
     ///
+    /// `base` is the effort level estimated for the request; only `auto`, `auto:cloud`
+    /// and `cycle` use it, raised while the newest tool-call batch keeps repeating.
+    ///
     /// # Errors
     ///
     /// Returns a [`ChainError`] when `model` names no known mode, provider, alias or
     /// configured backend, or when cycle mode has nothing to rotate through.
-    pub fn chain_for(&self, model: &str, conv: &Conversation) -> Result<Decision, ChainError> {
+    pub fn chain_for(
+        &self,
+        model: &str,
+        conv: &Conversation,
+        base: EffortLevel,
+    ) -> Result<Decision, ChainError> {
         let explicit = |tier: Tier, m: &str| {
             Ok(Decision {
                 steps: vec![Step::Tier {
@@ -2862,7 +2871,7 @@ impl App {
                 effort: None,
             });
         }
-        let level = EffortLevel::for_stuck(conv.trailing_tool_repeats());
+        let level = base.escalated(conv.trailing_tool_repeats());
         if model == "cycle" {
             return self.cycle_decision(level).map(|(decision, _)| decision);
         }
@@ -3110,12 +3119,13 @@ impl App {
         stage.3
     }
 
-    /// The cycle chain at the conversation's effort level, with its ring positions.
+    /// The cycle chain at `base` raised for repeated tool-call batches, with its ring positions.
     pub(crate) fn cycle_chain(
         &self,
         conv: &Conversation,
+        base: EffortLevel,
     ) -> Result<(Decision, CycleRing), ChainError> {
-        self.cycle_decision(EffortLevel::for_stuck(conv.trailing_tool_repeats()))
+        self.cycle_decision(base.escalated(conv.trailing_tool_repeats()))
     }
 
     /// A configured order is global: levels change effort, never membership or turn count.

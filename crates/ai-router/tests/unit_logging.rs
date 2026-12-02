@@ -81,8 +81,9 @@ fn probe_levels(local: &str, remote: &str) -> String {
         )
     };
     format!(
-        "{providers}{}{}{}",
+        "{providers}{}{}{}{}",
         stage("standard"),
+        stage("medium"),
         stage("extra"),
         stage("max")
     )

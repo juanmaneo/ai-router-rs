@@ -290,6 +290,15 @@ name = "standard"
   model = "gpt-6-luna"
 
 [[profiles]]
+name = "medium"
+
+  [[profiles.stages]]
+  name = "medium-disabled"
+  provider = "openai"
+  alternate_provider = "anthropic"
+  model = "gpt-6-luna"
+
+[[profiles]]
 name = "extra"
 
   [[profiles.stages]]
@@ -671,7 +680,7 @@ fn cycle_mode_rejects_a_level_without_an_enabled_model() {
     }
     let app = App::new(config).expect("test setup failed");
     let error = app
-        .chain_for("cycle", &Conversation::default())
+        .chain_for("cycle", &Conversation::default(), EffortLevel::Standard)
         .expect_err("cycle mode without any enabled model should be refused");
     assert_eq!(
         error,
@@ -1332,7 +1341,7 @@ fn anthropic_text_stream(text: &str) -> String {
 }
 
 fn auto_effort(app: &App, conv: &Conversation) -> Option<EffortLevel> {
-    app.chain_for("auto", conv)
+    app.chain_for("auto", conv, EffortLevel::Standard)
         .expect("auto should route")
         .effort
 }
@@ -1364,7 +1373,7 @@ fn pool_efforts(steps: &[Step]) -> Vec<(String, Option<&str>)> {
 
 fn auto_pool(app: &App, conv: &Conversation) -> Vec<String> {
     let mut names = pool_names(
-        &app.chain_for("auto", conv)
+        &app.chain_for("auto", conv, EffortLevel::Standard)
             .expect("auto should route")
             .steps,
     );
@@ -1388,23 +1397,46 @@ fn fresh_and_once_repeated_tool_loops_stay_on_the_standard_level() {
 }
 
 #[test]
-fn two_identical_tool_batches_escalate_to_the_extra_level() {
+fn each_repeated_tool_batch_escalates_one_level_up_to_max() {
     let app = App::new(example_cfg()).expect("test setup failed");
-    assert_eq!(
-        auto_effort(&app, &conversation_with_batches(&["{}", "{}"])),
-        Some(EffortLevel::Extra),
-        "two identical tool batches should escalate auto to the extra level"
-    );
+    for (batches, expected) in [
+        (&["{}", "{}"][..], EffortLevel::Medium),
+        (&["{}", "{}", "{}"][..], EffortLevel::Extra),
+        (&["{}", "{}", "{}", "{}"][..], EffortLevel::Max),
+        (&["{}", "{}", "{}", "{}", "{}", "{}"][..], EffortLevel::Max),
+    ] {
+        assert_eq!(
+            auto_effort(&app, &conversation_with_batches(batches)),
+            Some(expected),
+            "{} identical tool batches should run auto at {expected:?}",
+            batches.len()
+        );
+    }
 }
 
 #[test]
-fn three_identical_tool_batches_escalate_to_the_max_level() {
+fn escalation_starts_from_the_estimated_level() {
     let app = App::new(example_cfg()).expect("test setup failed");
-    assert_eq!(
-        auto_effort(&app, &conversation_with_batches(&["{}", "{}", "{}"])),
-        Some(EffortLevel::Max),
-        "three identical tool batches should escalate auto to the max level"
-    );
+    for (base, batches, expected) in [
+        (EffortLevel::Medium, &[][..], EffortLevel::Medium),
+        (EffortLevel::Extra, &["{}"][..], EffortLevel::Extra),
+        (EffortLevel::Medium, &["{}", "{}"][..], EffortLevel::Extra),
+        (
+            EffortLevel::Extra,
+            &["{}", "{}", "{}"][..],
+            EffortLevel::Max,
+        ),
+    ] {
+        let decision = app
+            .chain_for("auto", &conversation_with_batches(batches), base)
+            .expect("auto should route");
+        assert_eq!(
+            decision.effort,
+            Some(expected),
+            "estimated {base:?} with {} identical batches should run at {expected:?}",
+            batches.len()
+        );
+    }
 }
 
 #[test]
@@ -1435,10 +1467,24 @@ fn standard_level_pool_holds_only_the_standard_profile_models() {
 }
 
 #[test]
-fn extra_level_pool_holds_only_the_extra_profile_models() {
+fn medium_level_pool_holds_only_the_medium_profile_models() {
     let app = App::new(example_cfg()).expect("test setup failed");
     assert_eq!(
         auto_pool(&app, &conversation_with_batches(&["{}", "{}"])),
+        [
+            "anthropic/claude-sonnet-5-5",
+            "gemini/gemini-4-neon",
+            "openai/gpt-6.1-terra"
+        ],
+        "the medium level should draw only from the medium profile"
+    );
+}
+
+#[test]
+fn extra_level_pool_holds_only_the_extra_profile_models() {
+    let app = App::new(example_cfg()).expect("test setup failed");
+    assert_eq!(
+        auto_pool(&app, &conversation_with_batches(&["{}", "{}", "{}"])),
         [
             "anthropic/claude-opus-5-5",
             "gemini/gemini-4-argon",
@@ -1452,7 +1498,7 @@ fn extra_level_pool_holds_only_the_extra_profile_models() {
 fn max_level_pool_holds_only_the_max_profile_models() {
     let app = App::new(example_cfg()).expect("test setup failed");
     assert_eq!(
-        auto_pool(&app, &conversation_with_batches(&["{}", "{}", "{}"])),
+        auto_pool(&app, &conversation_with_batches(&["{}", "{}", "{}", "{}"])),
         [
             "anthropic/claude-fable-5-1",
             "gemini/gemini-4-carbon",
@@ -1496,7 +1542,11 @@ fn auto_at_the_max_level_is_refused_when_no_max_model_is_enabled() {
     ];
     let app = App::new(config).expect("test setup failed");
     let error = app
-        .chain_for("auto", &conversation_with_batches(&["{}", "{}", "{}"]))
+        .chain_for(
+            "auto",
+            &conversation_with_batches(&["{}", "{}", "{}", "{}"]),
+            EffortLevel::Standard,
+        )
         .expect_err("auto at the max level should be refused without a max model");
     assert_eq!(
         error,
@@ -1537,12 +1587,16 @@ fn auto_effort_uses_the_selected_profile_stages_configured_effort() {
     let app = App::new(config).expect("test setup failed");
     let cases: [(Vec<&str>, &str); 3] = [
         (vec![], "low"),
-        (vec!["{}", "{}"], "xhigh"),
-        (vec!["{}", "{}", "{}"], "high"),
+        (vec!["{}", "{}", "{}"], "xhigh"),
+        (vec!["{}", "{}", "{}", "{}"], "high"),
     ];
     for (arguments, expected) in cases {
         let decision = app
-            .chain_for("auto", &conversation_with_batches(&arguments))
+            .chain_for(
+                "auto",
+                &conversation_with_batches(&arguments),
+                EffortLevel::Standard,
+            )
             .expect("auto should route");
         assert_eq!(
             decision.steps.len(),
@@ -1632,7 +1686,7 @@ fn cycle_starts_each_request_at_the_next_model_and_wraps_around() {
     .enumerate()
     {
         let names = pool_names(
-            &app.chain_for("cycle", &conv)
+            &app.chain_for("cycle", &conv, EffortLevel::Standard)
                 .expect("cycle should route")
                 .steps,
         );
@@ -1647,7 +1701,7 @@ fn cycle_starts_each_request_at_the_next_model_and_wraps_around() {
 fn cycle_pool_lists_every_enabled_model_in_configured_order() {
     let app = App::new(example_cfg_with_ollama()).expect("test setup failed");
     let names = pool_names(
-        &app.chain_for("cycle", &Conversation::default())
+        &app.chain_for("cycle", &Conversation::default(), EffortLevel::Standard)
             .expect("cycle should route")
             .steps,
     );
@@ -1682,9 +1736,13 @@ fn cycle_pool_excludes_unlisted_level_models() {
     let app = App::new(config).expect("test setup failed");
     for arguments in [vec![], vec!["{}", "{}"], vec!["{}", "{}", "{}"], vec![]] {
         let names = pool_names(
-            &app.chain_for("cycle", &conversation_with_batches(&arguments))
-                .expect("cycle should route")
-                .steps,
+            &app.chain_for(
+                "cycle",
+                &conversation_with_batches(&arguments),
+                EffortLevel::Standard,
+            )
+            .expect("cycle should route")
+            .steps,
         );
         assert_eq!(
             names,
@@ -1704,7 +1762,7 @@ fn cycle_skips_selectors_naming_an_unknown_provider_without_openrouter() {
     config.global.cycling_models_order = vec!["nowhere.model".into(), "openai.luna".into()];
     let app = App::new(config).expect("test setup failed");
     let names = pool_names(
-        &app.chain_for("cycle", &Conversation::default())
+        &app.chain_for("cycle", &Conversation::default(), EffortLevel::Standard)
             .expect("cycle should route")
             .steps,
     );
@@ -1722,12 +1780,12 @@ fn cycle_without_an_order_rotates_over_the_standard_level() {
     let app = App::new(config).expect("test setup failed");
     let conv = Conversation::default();
     let first = pool_names(
-        &app.chain_for("cycle", &conv)
+        &app.chain_for("cycle", &conv, EffortLevel::Standard)
             .expect("cycle should route")
             .steps,
     );
     let second = pool_names(
-        &app.chain_for("cycle", &conv)
+        &app.chain_for("cycle", &conv, EffortLevel::Standard)
             .expect("cycle should route")
             .steps,
     );
@@ -1764,7 +1822,7 @@ fn cycle_effort_follows_the_active_level_for_each_provider() {
     ];
     let app = App::new(config).expect("test setup failed");
     let steps = app
-        .chain_for("cycle", &Conversation::default())
+        .chain_for("cycle", &Conversation::default(), EffortLevel::Standard)
         .expect("cycle should route")
         .steps;
     let pool = pool_efforts(&steps);
@@ -1799,7 +1857,11 @@ fn extra_level_cycle_efforts_respect_each_providers_capabilities() {
     ];
     let app = App::new(config).expect("test setup failed");
     let steps = app
-        .chain_for("cycle", &conversation_with_batches(&["{}", "{}"]))
+        .chain_for(
+            "cycle",
+            &conversation_with_batches(&["{}", "{}", "{}"]),
+            EffortLevel::Standard,
+        )
         .expect("cycle should route")
         .steps;
     let pool = pool_efforts(&steps);
@@ -1828,7 +1890,7 @@ fn disabled_providers_leave_the_cycle_pool() {
     provider_mut(&mut config, "anthropic", BackendKind::Anthropic, "").enabled = false;
     let app = App::new(config).expect("test setup failed");
     let names = pool_names(
-        &app.chain_for("cycle", &Conversation::default())
+        &app.chain_for("cycle", &Conversation::default(), EffortLevel::Standard)
             .expect("cycle should route")
             .steps,
     );
@@ -1855,7 +1917,7 @@ fn cycle_selectors_resolve_openrouter_models_by_alias_or_raw_id() {
     config.global.cycling_models_order = vec!["openai/gpt-6-luna".into(), "openrouter.free".into()];
     let app = App::new(config).expect("test setup failed");
     let names = pool_names(
-        &app.chain_for("cycle", &Conversation::default())
+        &app.chain_for("cycle", &Conversation::default(), EffortLevel::Standard)
             .expect("cycle should route")
             .steps,
     );
@@ -1875,7 +1937,7 @@ fn weighted_auto_candidates_favor_the_lower_priority_provider() {
     let openai_first = (0..256)
         .filter(|_| {
             matches!(
-                app.chain_for("auto", &Conversation::default())
+                app.chain_for("auto", &Conversation::default(), EffortLevel::Standard)
                     .expect("test setup failed")
                     .steps
                     .first(),
@@ -1900,7 +1962,9 @@ fn coverage_goals_use_the_configured_ordered_ladder_and_escalate_from_reports() 
         Role::User,
         "Get this crate to 100% test coverage",
     ));
-    let first = app.chain_for("auto", &conv).expect("test setup failed");
+    let first = app
+        .chain_for("auto", &conv, EffortLevel::Standard)
+        .expect("test setup failed");
     assert_eq!(
         tiers(&first.steps),
         ["openai", "anthropic", "remote", "local"]
@@ -1914,7 +1978,7 @@ fn coverage_goals_use_the_configured_ordered_ladder_and_escalate_from_reports() 
     }
     assert_eq!(
         tiers(
-            &app.chain_for("auto", &conv)
+            &app.chain_for("auto", &conv, EffortLevel::Standard)
                 .expect("test setup failed")
                 .steps
         ),
@@ -1923,11 +1987,13 @@ fn coverage_goals_use_the_configured_ordered_ladder_and_escalate_from_reports() 
     );
     conv.messages
         .push(Message::text(Role::Tool, "regions 98.00%"));
-    let escalated = app.chain_for("auto", &conv).expect("test setup failed");
+    let escalated = app
+        .chain_for("auto", &conv, EffortLevel::Standard)
+        .expect("test setup failed");
     assert_eq!(tiers(&escalated.steps), ["anthropic", "remote", "local"]);
     assert!(escalated.reason.contains("rung 2 of 2 (claude-haiku-5-5)"));
     assert!(
-        app.chain_for("auto:local", &conv)
+        app.chain_for("auto:local", &conv, EffortLevel::Standard)
             .expect("test setup failed")
             .reason
             .contains("LAN only")
@@ -1942,7 +2008,9 @@ fn coverage_ladder_without_remote_configured_ends_at_local() {
     let mut conv = Conversation::default();
     conv.messages
         .push(Message::text(Role::User, "Reach full coverage"));
-    let decision = app.chain_for("auto", &conv).expect("test setup failed");
+    let decision = app
+        .chain_for("auto", &conv, EffortLevel::Standard)
+        .expect("test setup failed");
     assert_eq!(
         sorted_tiers(&decision.steps),
         ["anthropic", "local", "openai"]
@@ -1989,9 +2057,13 @@ fn provider_only_ollama_definition_routes_hosts_and_models() {
 
     let app = App::new(config).expect("test setup failed");
     assert_eq!(
-        app.chain_for("ollama.sample", &Conversation::default())
-            .expect("test setup failed")
-            .steps,
+        app.chain_for(
+            "ollama.sample",
+            &Conversation::default(),
+            EffortLevel::Standard
+        )
+        .expect("test setup failed")
+        .steps,
         vec![Step::Tier {
             tier: Tier::Local,
             models: Some(vec!["sample".into()]),
@@ -2017,7 +2089,7 @@ fn provider_aliases_select_the_configured_provider_without_ambiguous_bare_models
     let app = App::new(config).expect("test setup failed");
     let conv = Conversation::default();
     assert_eq!(
-        app.chain_for("openrouter.luna", &conv)
+        app.chain_for("openrouter.luna", &conv, EffortLevel::Standard)
             .expect("test setup failed")
             .steps,
         vec![Step::Provider {
@@ -2027,7 +2099,7 @@ fn provider_aliases_select_the_configured_provider_without_ambiguous_bare_models
         }]
     );
     assert_eq!(
-        app.chain_for("anthropic.luna", &conv)
+        app.chain_for("anthropic.luna", &conv, EffortLevel::Standard)
             .expect("test setup failed")
             .steps,
         vec![Step::Provider {
@@ -2037,7 +2109,7 @@ fn provider_aliases_select_the_configured_provider_without_ambiguous_bare_models
         }]
     );
     assert!(
-        app.chain_for("gpt-6-luna", &conv)
+        app.chain_for("gpt-6-luna", &conv, EffortLevel::Standard)
             .expect_err("test setup failed")
             .to_string()
             .contains("unknown model")
@@ -2049,7 +2121,7 @@ fn explicit_ids() {
     let app = App::new(cfg()).expect("test setup failed");
     let conv = Conversation::default();
     let d = app
-        .chain_for("local/lfm3:latest", &conv)
+        .chain_for("local/lfm3:latest", &conv, EffortLevel::Standard)
         .expect("test setup failed");
     assert_eq!(
         d.steps,
@@ -2061,7 +2133,7 @@ fn explicit_ids() {
     assert!(d.reason.contains("explicit"));
     assert_eq!(d.min_tier, None);
     let anthropic = app
-        .chain_for("anthropic/claude-haiku-5-5", &conv)
+        .chain_for("anthropic/claude-haiku-5-5", &conv, EffortLevel::Standard)
         .expect("test setup failed");
     assert_eq!(
         anthropic.steps,
@@ -2072,14 +2144,14 @@ fn explicit_ids() {
         }]
     );
     let err = app
-        .chain_for("gemini/gemini-2.5-pro", &conv)
+        .chain_for("gemini/gemini-2.5-pro", &conv, EffortLevel::Standard)
         .expect_err("test setup failed");
     assert!(
         err.to_string().contains("gemini is not configured"),
         "{err}"
     );
     assert!(
-        app.chain_for("gpt-9", &conv)
+        app.chain_for("gpt-9", &conv, EffortLevel::Standard)
             .expect_err("test setup failed")
             .to_string()
             .contains("unknown model")
@@ -2100,7 +2172,11 @@ fn anthropic_dialect_counts_as_an_anthropic_quota_fallback() {
     fallback.dialect = Dialect::Anthropic;
     let app = App::new(c.clone()).expect("test setup failed");
     let decision = app
-        .chain_for("anthropic/claude-haiku-5-5", &Conversation::default())
+        .chain_for(
+            "anthropic/claude-haiku-5-5",
+            &Conversation::default(),
+            EffortLevel::Standard,
+        )
         .expect("test setup failed");
     assert_eq!(
         decision.steps,
@@ -2232,7 +2308,11 @@ fn an_openai_fallback_alone_does_not_enable_explicit_gemini_ids() {
     c.cloud.as_mut().expect("test setup failed").quota_fallback = None;
     let app = App::new(c).expect("test setup failed");
     let err = app
-        .chain_for("gemini/gemini-4-hydrogen", &Conversation::default())
+        .chain_for(
+            "gemini/gemini-4-hydrogen",
+            &Conversation::default(),
+            EffortLevel::Standard,
+        )
         .expect_err("test setup failed");
     assert!(
         err.to_string().contains("gemini is not configured"),
@@ -2241,7 +2321,8 @@ fn an_openai_fallback_alone_does_not_enable_explicit_gemini_ids() {
 }
 
 /// The example config with its on-disk cache turned into a per-process memory cache,
-/// so HTTP-level tests never touch the user's real cache directory.
+/// so HTTP-level tests never touch the user's real cache directory, and without the
+/// estimator, whose calls would consume the scripted upstream replies.
 fn example_cfg() -> Config {
     let mut config = Config::from_toml_str(EXAMPLE).expect("test setup failed");
     config
@@ -2250,6 +2331,7 @@ fn example_cfg() -> Config {
         .expect("the example has a [cache]")
         .path
         .clear();
+    config.router.timeout_estimator.enabled = false;
     config
 }
 
@@ -2407,8 +2489,8 @@ async fn configured_effort_reaches_upstream_in_auto_and_cycle_modes() {
     let app = Arc::new(App::new(config).expect("test setup failed"));
     let cases: [(Vec<&str>, &str); 3] = [
         (vec![], "low"),
-        (vec!["{}", "{}"], "xhigh"),
-        (vec!["{}", "{}", "{}"], "high"),
+        (vec!["{}", "{}", "{}"], "xhigh"),
+        (vec!["{}", "{}", "{}", "{}"], "high"),
     ];
 
     for (arguments, expected) in cases {

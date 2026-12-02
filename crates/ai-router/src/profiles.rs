@@ -7,6 +7,7 @@ use crate::classify;
 use crate::config::{
     BackendKind, Config, Guard, InputMode, ProfileConfig, StageConfig, Task, TimeoutEstimatorModel,
 };
+use crate::effort::EffortLevel;
 
 use crate::ir::{Conversation, Message, Role};
 use crate::lang;
@@ -431,10 +432,29 @@ fn done_line(begun: Instant) -> String {
     format!("  {}\n", done_text(begun))
 }
 
-/// Resolve the estimator to a configured provider or legacy tier. If its walk still
-/// fails, the timeout estimator falls back to the fixed hard cap.
-fn timeout_estimator_steps(cfg: &Config) -> Vec<Step> {
-    let model = cfg.router.timeout_estimator.model;
+/// Why the estimator gave no answer; callers then use their fixed default.
+#[derive(Debug, thiserror::Error)]
+enum EstimatorError {
+    #[error("{0}")]
+    NoModel(String),
+    #[error(transparent)]
+    Unavailable(#[from] BackendError),
+    #[error("exceeded its {0}s hard deadline")]
+    Deadline(u64),
+}
+
+/// The primary model's steps, then the alternate's, so one walk falls back.
+fn estimator_steps(cfg: &Config) -> Vec<Step> {
+    let config = &cfg.router.timeout_estimator;
+    let mut steps = estimator_steps_for(cfg, config.model);
+    if let Some(alternate) = config.alternate_model {
+        steps.extend(estimator_steps_for(cfg, alternate));
+    }
+    steps
+}
+
+/// Resolve one estimator model to a configured provider or legacy tier.
+fn estimator_steps_for(cfg: &Config, model: TimeoutEstimatorModel) -> Vec<Step> {
     let tier = match model {
         TimeoutEstimatorModel::OpenRouterLuna | TimeoutEstimatorModel::OpenRouterHaiku => {
             return vec![Step::Provider {
@@ -499,13 +519,7 @@ fn parse_timeout_estimate(text: &str, min_seconds: u64, max_seconds: u64) -> Opt
 }
 
 fn estimator_prompt(stage: &StageConfig, conv: &Conversation, cap: Duration) -> String {
-    let excerpt = conv
-        .messages
-        .iter()
-        .rev()
-        .find(|message| message.role == Role::User)
-        .map(|message| message.text.chars().take(1200).collect::<String>())
-        .unwrap_or_default();
+    let excerpt = last_user_excerpt(conv);
     format!(
         "Estimate a safe maximum runtime in seconds for one inference call. Return only one positive integer, no prose. The answer will be clamped to the configured minimum and hard maximum.\n\nPipeline stage: {}\nInference model: {}\nApproximate input tokens: {}\nHard maximum: {} seconds\n\nInput excerpt:\n{}",
         stage.name,
@@ -516,15 +530,10 @@ fn estimator_prompt(stage: &StageConfig, conv: &Conversation, cap: Duration) -> 
     )
 }
 
-async fn estimated_stage_timeout(app: &App, stage: &StageConfig, conv: &Conversation) -> Duration {
-    let config = &app.cfg.router.timeout_estimator;
-    let cap = stage_timeout_cap(stage, &app.cfg);
-    if !config.enabled {
-        return cap;
-    }
-    let steps = timeout_estimator_steps(&app.cfg);
-    let prompt = estimator_prompt(stage, conv, cap);
-    let classifier_conv = Conversation {
+/// Asks the estimator model, then its alternate, within the hard deadline.
+async fn ask_estimator(app: &App, prompt: String) -> Result<String, EstimatorError> {
+    let deadline = app.cfg.router.timeout_estimator.timeout_seconds;
+    let estimator_conv = Conversation {
         messages: vec![Message::text(Role::User, prompt)],
         tools: vec![],
     };
@@ -536,32 +545,74 @@ async fn estimated_stage_timeout(app: &App, stage: &StageConfig, conv: &Conversa
         },
         ..CallOpts::default()
     };
-    let estimate = tokio::time::timeout(Duration::from_secs(config.timeout_seconds), async {
+    let answer = async {
         let started = app
-            .walk(steps, &classifier_conv, &opts)
+            .walk(estimator_steps(&app.cfg), &estimator_conv, &opts)
             .await
-            .map_err(|failure| BackendError::Stream(failure.message().into()))?;
-        collect_text(started.rest, started.first).await
-    })
-    .await;
-    match estimate {
-        Ok(Ok(text)) => {
-            parse_timeout_estimate(&text, config.min_stage_timeout_seconds, cap.as_secs())
-                .unwrap_or(cap)
-        }
-        Ok(Err(error)) => {
+            .map_err(|failure| EstimatorError::NoModel(failure.message()))?;
+        Ok(collect_text(started.rest, started.first).await?)
+    };
+    tokio::time::timeout(Duration::from_secs(deadline), answer)
+        .await
+        .map_err(|_elapsed| EstimatorError::Deadline(deadline))?
+}
+
+async fn estimated_stage_timeout(app: &App, stage: &StageConfig, conv: &Conversation) -> Duration {
+    let config = &app.cfg.router.timeout_estimator;
+    let cap = stage_timeout_cap(stage, &app.cfg);
+    if !config.enabled {
+        return cap;
+    }
+    match ask_estimator(app, estimator_prompt(stage, conv, cap)).await {
+        Ok(text) => parse_timeout_estimate(&text, config.min_stage_timeout_seconds, cap.as_secs())
+            .unwrap_or(cap),
+        Err(error) => {
             warn!(
-                "timeout estimator unavailable for stage {}: {error}; using the hard cap",
+                "timeout estimator failed for stage {}: {error}; using the hard cap",
                 stage.name
             );
             cap
         }
-        Err(_) => {
-            warn!(
-                "timeout estimator exceeded its {}s hard deadline for stage {}; using the hard cap",
-                config.timeout_seconds, stage.name
-            );
-            cap
+    }
+}
+
+fn last_user_excerpt(conv: &Conversation) -> String {
+    conv.messages
+        .iter()
+        .rev()
+        .find(|message| message.role == Role::User)
+        .map(|message| message.text.chars().take(1200).collect::<String>())
+        .unwrap_or_default()
+}
+
+fn effort_prompt(conv: &Conversation) -> String {
+    // Only the last user message goes in, so tool-loop turns hit the response cache.
+    format!(
+        "Pick the effort level a coding assistant needs for this request. Answer with exactly one word: standard, medium, extra or max.\n\nstandard: simple questions, small edits, explanations.\nmedium: ordinary multi-step work across a few files.\nextra: hard debugging, design or refactoring across many files.\nmax: the hardest problems, where only the strongest models succeed.\n\nRequest:\n{}",
+        last_user_excerpt(conv)
+    )
+}
+
+fn parse_effort(text: &str) -> Option<EffortLevel> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .find_map(EffortLevel::from_profile_name)
+}
+
+/// The auto-effort level the estimator picks for `conv`; [`EffortLevel::Standard`]
+/// when the estimator is disabled, fails or gives no level.
+pub(crate) async fn estimated_effort(app: &App, conv: &Conversation) -> EffortLevel {
+    if !app.cfg.router.timeout_estimator.enabled {
+        return EffortLevel::Standard;
+    }
+    match ask_estimator(app, effort_prompt(conv)).await {
+        Ok(text) => parse_effort(&text).unwrap_or_else(|| {
+            warn!("effort estimator gave no level ({text:?}); using standard");
+            EffortLevel::Standard
+        }),
+        Err(error) => {
+            warn!("effort estimator failed: {error}; using standard");
+            EffortLevel::Standard
         }
     }
 }

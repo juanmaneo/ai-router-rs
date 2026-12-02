@@ -28,7 +28,7 @@ fn ollama_provider(name: &str, host: &str, models: &[&str]) -> String {
 /// stages. Stuck escalation can move a request up a level, so every level needs the pool.
 fn pool(stages: &[(&str, &str)]) -> String {
     let mut levels = String::new();
-    for level in ["standard", "extra", "max"] {
+    for level in ["standard", "medium", "extra", "max"] {
         levels.push_str(&format!("\n[[profiles]]\nname = \"{level}\"\n"));
         for (i, (provider, model)) in stages.iter().enumerate() {
             levels.push_str(&format!(

@@ -41,7 +41,7 @@ fn provider(name: &str, backend: &str, url: &str, models: &[(&str, &str)]) -> St
 }
 
 fn levels(provider_name: &str, stages: &[(&str, Option<&str>)]) -> String {
-    ["standard", "extra", "max"]
+    ["standard", "medium", "extra", "max"]
         .iter()
         .map(|level| {
             let definitions: String = stages
@@ -61,7 +61,7 @@ fn levels(provider_name: &str, stages: &[(&str, Option<&str>)]) -> String {
 }
 
 fn alternate_levels(primary: &str, alternate: &str, model: &str, effort: Option<&str>) -> String {
-    ["standard", "extra", "max"]
+    ["standard", "medium", "extra", "max"]
         .iter()
         .map(|level| {
             let effort_line = effort.map_or_else(String::new, |value| format!("effort = {value:?}\n"));
@@ -215,10 +215,11 @@ async fn example_cycles_all_interleaved_models_and_wraps_at_every_effort_level()
         ("openai", "gpt-6.2-astra"),
         ("anthropic", "claude-fable-5-1"),
     ];
-    // Each model runs at all three levels, with the level also changing mid-cycle.
-    for round in 0..3 {
+    // Each model runs at all four levels, with the level also changing mid-cycle.
+    for round in 0..4 {
         for (index, (provider_name, model)) in expected.iter().enumerate() {
-            let (repeats, effort) = [(0, "low"), (2, "high"), (3, "medium")][(round + index) % 3];
+            let (repeats, effort) =
+                [(0, "low"), (2, "medium"), (3, "high"), (4, "medium")][(round + index) % 4];
             match *provider_name {
                 "anthropic" => native.reply(200, anthropic_reply()),
                 "gemini" => native.reply(200, gemini_reply()),
@@ -292,22 +293,22 @@ async fn example_cycles_all_interleaved_models_and_wraps_at_every_effort_level()
     assert_turn(&harness, 0, "lfm3:latest").await;
     assert_eq!(
         local.seen("/api/chat").len(),
-        13,
+        17,
         "all four local models should run once per cycle, then wrap"
     );
     assert_eq!(
         openai.seen("/v1/chat/completions").len(),
-        12,
+        16,
         "disabled OpenRouter entries must not add requests or turns"
     );
     assert_eq!(
         native.calls("/v1/messages").len(),
-        12,
+        16,
         "all four Anthropic models should run once per cycle"
     );
     assert_eq!(
         native.calls("/v1beta/models/").len(),
-        12,
+        16,
         "all four Gemini models should run once per cycle"
     );
 }
@@ -1008,7 +1009,7 @@ async fn auto_effort_does_not_add_gemini_thinking_effort() {
 }
 
 fn stage_pairs_levels(stages: &[(&str, &str)]) -> String {
-    ["standard", "extra", "max"]
+    ["standard", "medium", "extra", "max"]
         .iter()
         .map(|level| {
             let definitions: String = stages

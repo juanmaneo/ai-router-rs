@@ -24,9 +24,13 @@ ollama_catalog_refresh_seconds = 86400
 # Preload the fastest-starting installed model; "-1" keeps it loaded indefinitely.
 ollama_startup_keep_alive = "30m"
 
+# Off by default: each estimate is a paid model call. It sets profile stage timeouts
+# and picks the starting auto-effort level for `auto` and `cycle`.
 [router.timeout_estimator]
 enabled = true
-model = "claude-haiku-5-5" # or anthropic.haiku
+model = "gpt-6-luna"
+# Asked when the primary model fails or its provider is disabled.
+alternate_model = "claude-haiku-5-5"
 # This is a fixed hard deadline for the estimator itself, not a value it predicts.
 timeout_seconds = 10
 min_stage_timeout_seconds = 15
