@@ -241,7 +241,7 @@ async fn model_retries_set_the_in_place_retry_count_for_a_busy_model() {
 }
 
 #[tokio::test]
-async fn cycle_advances_during_tool_followups_and_repeated_tool_loops() {
+async fn cycle_keeps_a_tool_loop_on_its_prompts_model_until_the_next_prompt() {
     let models = ["first:latest", "second:latest", "third:latest"];
     let local = spawn_ollama(&models, &models).await;
     let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
@@ -288,26 +288,13 @@ async fn cycle_advances_during_tool_followups_and_repeated_tool_loops() {
         .await;
     assert_eq!(
         second.status, 200,
-        "the second model should continue the tool exchange: {}",
+        "the tool follow-up should continue the exchange: {}",
         second.body
     );
     assert_eq!(
         second.json()["model"],
-        "second:latest",
-        "tool followups must not pin cycle to the first model"
-    );
-    let sent = local.seen("/api/chat");
-    let forwarded = sent
-        .last()
-        .expect("the second model should receive a request");
-    let messages = forwarded["messages"]
-        .as_array()
-        .expect("forwarded messages should be an array");
-    assert!(
-        messages
-            .iter()
-            .all(|message| message["role"] != "tool" && message.get("tool_calls").is_none()),
-        "the next model should receive a portable, textualized tool exchange: {forwarded}"
+        "first:latest",
+        "a tool follow-up belongs to its prompt and must stay on that prompt's model"
     );
     let mut repeated = history
         .as_array()
@@ -323,26 +310,29 @@ async fn cycle_advances_during_tool_followups_and_repeated_tool_loops() {
         .await;
     assert_eq!(
         third.status, 200,
-        "the third model should serve the repeated tool loop: {}",
+        "the repeated tool loop should be served: {}",
         third.body
     );
     assert_eq!(
         third.json()["model"],
-        "third:latest",
-        "a repeated tool loop must retain the scheduled cycle position"
+        "first:latest",
+        "a repeated tool loop must stay on its prompt's model"
     );
-    let fourth = harness
-        .post("/v1/chat/completions", request(&repeated_messages))
+    let next_prompt = harness
+        .post(
+            "/v1/chat/completions",
+            request(&user("list the files again")),
+        )
         .await;
     assert_eq!(
-        fourth.status, 200,
-        "cycle should wrap during a repeated tool loop: {}",
-        fourth.body
+        next_prompt.status, 200,
+        "the next prompt should be served: {}",
+        next_prompt.body
     );
     assert_eq!(
-        fourth.json()["model"],
-        "first:latest",
-        "repeated tool requests must each advance the cursor and wrap"
+        next_prompt.json()["model"],
+        "second:latest",
+        "a new prompt must take the next scheduled model"
     );
     let attempted: Vec<_> = local
         .seen("/api/chat")
@@ -353,11 +343,11 @@ async fn cycle_advances_during_tool_followups_and_repeated_tool_loops() {
         attempted,
         [
             "first:latest",
-            "second:latest",
-            "third:latest",
-            "first:latest"
+            "first:latest",
+            "first:latest",
+            "second:latest"
         ],
-        "each successful cycle request should call exactly its scheduled model"
+        "each prompt should call exactly its scheduled model, however many tool requests it made"
     );
 }
 

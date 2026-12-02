@@ -70,7 +70,7 @@ For edit predictions, Zed can use the router's `/v1/completions` endpoint with m
 | Model ID | Use |
 |---|---|
 | `auto` | Try candidates in the active effort profile by provider priority; repeated identical tool-call batches can escalate effort. |
-| `cycle` | Treat `[global].cycling_models_order` as a ring: each request starts after the model that served the previous one and wraps at the end. Models on disabled providers are skipped; a failing model is shown as a progress line and the next one is tried. An empty order uses the active effort profile. |
+| `cycle` | Treat `[global].cycling_models_order` as a ring: each prompt starts after the model that served the previous prompt and wraps at the end. Models on disabled providers are skipped; a failing model is shown as a progress line and the next one is tried. An empty order uses the active effort profile. |
 | `auto:local` | Restrict routing to LAN candidates, such as Ollama. |
 | `auto:cloud` | Start with configured cloud candidates. |
 | `profile/<name>` | Run a configured profile. |
@@ -102,7 +102,7 @@ In any mode, code-producing requests receive the generic and detected-language r
 ## Routing behavior
 
 - `auto` tries candidates by provider priority; failures and truncations advance to the next.
-- `cycle` advances the ring on every request, including tool follow-ups.
+- `cycle` gives each prompt one ring slot: a new prompt advances the ring once, and its tool follow-ups reuse that model. A failing model falls forward to the next candidate; the ring wraps at the end of the list.
 - `/v1/router/status` reports model health and routing decisions.
 - Every answer ends with a `Time:` line, then a `Cost:` estimate of every model call, estimators included. Prices come from the OpenAI, Anthropic and Gemini pricing pages and the OpenRouter model list, fetched at startup and every `[pricing].refresh_seconds` (daily; `0` = startup only). An empty `[pricing].*_url` disables that source; its models then show as `unknown`. Local models cost `$0`.
 

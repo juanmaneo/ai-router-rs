@@ -2016,6 +2016,17 @@ fn model_retries_resolve_aliases_and_ids_and_default_to_none() {
 }
 
 #[test]
+fn model_retries_ignore_a_selector_without_a_provider_separator() {
+    let mut config = example_primary_only();
+    config.global.model_retries = [("hydrogen".to_owned(), 2)].into();
+    assert_eq!(
+        config.model_retries("gemini", "hydrogen"),
+        None,
+        "a selector without `<provider>.` must match no model"
+    );
+}
+
+#[test]
 fn model_retries_selectors_must_name_a_configured_cloud_model() {
     let with_selector = |selector: &str| {
         let mut config = example_primary_only();

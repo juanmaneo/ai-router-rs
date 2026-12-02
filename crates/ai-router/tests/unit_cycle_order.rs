@@ -14,7 +14,11 @@ const MODELS: &[(&str, &str)] = &[
 ];
 
 fn messages(repeats: usize) -> Value {
-    let mut history = vec![json!({"role": "user", "content": "fix the build"})];
+    thread_messages("fix the build", repeats)
+}
+
+fn thread_messages(prompt: &str, repeats: usize) -> Value {
+    let mut history = vec![json!({"role": "user", "content": prompt})];
     for index in 0..repeats {
         history.push(json!({
             "role": "assistant", "content": null,
@@ -132,7 +136,11 @@ async fn wait_until_asked(mock: &Mock, model: &str) {
 }
 
 async fn assert_turn(harness: &Harness, repeats: usize, expected: &str) {
-    let response = harness.chat("cycle", messages(repeats), false).await;
+    assert_history(harness, messages(repeats), expected).await;
+}
+
+async fn assert_history(harness: &Harness, history: Value, expected: &str) {
+    let response = harness.chat("cycle", history, false).await;
     assert_eq!(
         response.status, 200,
         "cycle should serve {expected}: {}",
@@ -286,7 +294,12 @@ async fn example_cycles_all_interleaved_models_and_wraps_at_every_effort_level()
                 "gemini" => native.reply(200, gemini_reply()),
                 _ => {}
             }
-            assert_turn(&harness, repeats, model).await;
+            assert_history(
+                &harness,
+                thread_messages(&format!("prompt {round}.{index}"), repeats),
+                model,
+            )
+            .await;
             match *provider_name {
                 "openai" => {
                     let requests = openai.seen("/v1/chat/completions");
@@ -409,8 +422,14 @@ async fn explicit_order_skips_disabled_denied_unknown_and_unlisted_candidates() 
         &["denied"],
     ))
     .await;
-    for (repeats, model) in [(0, "second"), (2, "first"), (3, "second"), (0, "first")] {
-        assert_turn(&harness, repeats, model).await;
+    let turns = [(0, "second"), (2, "first"), (3, "second"), (0, "first")];
+    for (index, (repeats, model)) in turns.into_iter().enumerate() {
+        assert_history(
+            &harness,
+            thread_messages(&format!("prompt {index}"), repeats),
+            model,
+        )
+        .await;
     }
     assert_eq!(
         asked_models(&mock),
@@ -1470,4 +1489,60 @@ async fn cycle_sends_an_enabled_cloud_model_and_reports_its_real_failure() {
         failure.contains("gpt-6-luna") && !failure.contains("offline"),
         "openai must be attempted and fail on its own error, not be vetoed as offline: {failure}"
     );
+}
+
+#[tokio::test]
+async fn tool_follow_ups_keep_their_prompts_slot() {
+    let mock = spawn_compat().await;
+    mock.set(|behavior| {
+        behavior.model_errors.insert(
+            "first".into(),
+            (401, r#"{"error":{"message":"model denied"}}"#.into()),
+        );
+    });
+    let harness = gateway(&mock, &["gateway.one", "gateway.two", "gateway.three"]).await;
+    assert_turn(&harness, 0, "second").await;
+    assert_turn(&harness, 1, "second").await;
+    assert_turn(&harness, 0, "second").await;
+    assert_eq!(
+        asked_models(&mock),
+        ["first", "second", "first", "second", "second"],
+        "a tool follow-up should reuse its prompt's slot; the next prompt should take the following slot"
+    );
+}
+
+#[tokio::test]
+async fn each_prompt_advances_one_slot_across_its_tool_loop_and_wraps() {
+    let mock = spawn_compat().await;
+    let harness = gateway(&mock, &["gateway.one", "gateway.two", "gateway.three"]).await;
+    for (repeats, model) in [
+        (0, "first"),
+        (1, "first"),
+        (2, "first"),
+        (0, "second"),
+        (1, "second"),
+        (0, "third"),
+        (0, "first"),
+    ] {
+        assert_turn(&harness, repeats, model).await;
+    }
+    assert_eq!(
+        asked_models(&mock),
+        [
+            "first", "first", "first", "second", "second", "third", "first"
+        ],
+        "a whole tool loop should advance the ring once, and the ring should wrap to its start"
+    );
+}
+
+#[tokio::test]
+async fn tool_follow_up_on_a_fresh_thread_claims_one_slot() {
+    let mock = spawn_compat().await;
+    let harness = gateway(&mock, &["gateway.one", "gateway.two", "gateway.three"]).await;
+    let response = harness
+        .chat("cycle", thread_messages("write the parser", 1), false)
+        .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.json()["model"], "first");
+    assert_turn(&harness, 0, "second").await;
 }

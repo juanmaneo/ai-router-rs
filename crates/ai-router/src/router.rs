@@ -573,14 +573,15 @@ enum Try {
     Failed(BackendError),
 }
 
-/// Stores recently successful targets to keep related requests on one backend.
-pub struct Sticky {
+/// Keeps a value per thread key for a bounded lifetime: the backend that served a tool loop,
+/// or the cycle ring slot its prompt claimed.
+pub struct Sticky<V = Target> {
     ttl: Duration,
-    map: Mutex<HashMap<u64, (Instant, Target)>>,
+    map: Mutex<HashMap<u64, (Instant, V)>>,
 }
 
-impl Sticky {
-    /// Creates an empty target map with the supplied entry lifetime.
+impl<V: Clone> Sticky<V> {
+    /// Creates an empty map with the supplied entry lifetime.
     #[must_use]
     pub fn new(ttl: Duration) -> Self {
         Sticky {
@@ -589,22 +590,22 @@ impl Sticky {
         }
     }
 
-    /// Returns an unexpired target associated with the request key, if any.
-    pub fn get(&self, key: u64) -> Option<Target> {
+    /// Returns an unexpired value associated with the request key, if any.
+    pub fn get(&self, key: u64) -> Option<V> {
         let m = lock(&self.map);
         m.get(&key)
             .filter(|(at, _)| at.elapsed() < self.ttl)
-            .map(|(_, t)| t.clone())
+            .map(|(_, value)| value.clone())
     }
 
-    /// Associates a target with a request key, refreshing its lifetime.
-    pub fn set(&self, key: u64, t: Target) {
+    /// Associates a value with a request key, refreshing its lifetime.
+    pub fn set(&self, key: u64, value: V) {
         let mut m = lock(&self.map);
         if m.len() > 10_000 {
             let ttl = self.ttl;
             m.retain(|_, (at, _)| at.elapsed() < ttl);
         }
-        m.insert(key, (Instant::now(), t));
+        m.insert(key, (Instant::now(), value));
     }
 }
 
@@ -634,6 +635,8 @@ pub struct App {
     pub prices: PriceBook,
     pub(crate) auth_token: Option<String>,
     cycle_cursor: std::sync::atomic::AtomicUsize,
+    // Tool follow-ups of a prompt must reuse its slot, or one prompt would move the ring many times.
+    cycle_slots: Sticky<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -870,6 +873,7 @@ impl App {
             prices: PriceBook::default(),
             auth_token,
             cycle_cursor: std::sync::atomic::AtomicUsize::new(0),
+            cycle_slots: Sticky::new(Duration::from_secs(r.sticky_ttl_seconds)),
             lan,
             cloud,
             cfg,
@@ -2914,10 +2918,10 @@ impl App {
                 effort: None,
             });
         }
-        let level = base.escalated(conv.trailing_tool_repeats());
         if model == "cycle" {
-            return self.cycle_decision(level);
+            return self.cycle_chain(conv, base);
         }
+        let level = base.escalated(conv.trailing_tool_repeats());
         let lan_only = match model {
             "auto" | "auto:cloud" => false,
             "auto:local" => true,
@@ -3176,14 +3180,29 @@ impl App {
         conv: &Conversation,
         base: EffortLevel,
     ) -> Result<Decision, ChainError> {
-        self.cycle_decision(base.escalated(conv.trailing_tool_repeats()))
+        let slot = self.claim_cycle_slot(conv);
+        self.cycle_decision(base.escalated(conv.trailing_tool_repeats()), slot)
+    }
+
+    /// A new prompt (a request not answering a tool call) claims the next ring slot and records
+    /// it for its thread. A tool follow-up reuses the slot of its prompt, so a whole tool loop
+    /// advances the ring once.
+    fn claim_cycle_slot(&self, conv: &Conversation) -> usize {
+        let thread = conv.thread_key();
+        let slot = match self.cycle_slots.get(thread) {
+            Some(slot) if conv.in_tool_loop() => slot,
+            _ => self
+                .cycle_cursor
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        };
+        self.cycle_slots.set(thread, slot);
+        slot
     }
 
     /// A configured order is global: levels change effort, never membership or turn count.
-    /// Each request claims the next slot of the ring, so concurrent requests begin on
-    /// different models. Repeated selectors weight the slots; failure visits each distinct
-    /// candidate once, starting at the claimed slot.
-    fn cycle_decision(&self, level: EffortLevel) -> Result<Decision, ChainError> {
+    /// Repeated selectors weight the slots; failure visits each distinct candidate once,
+    /// starting at the claimed slot.
+    fn cycle_decision(&self, level: EffortLevel, claimed: usize) -> Result<Decision, ChainError> {
         let mut ordered: Vec<LevelCandidate> = Vec::new();
         let mut starts: Vec<usize> = Vec::new();
         for selector in &self.cfg.global.cycling_models_order {
@@ -3206,9 +3225,6 @@ impl App {
         if starts.is_empty() {
             return Err(ChainError::NoLevelModels { level });
         }
-        let claimed = self
-            .cycle_cursor
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let ring_len = starts.len();
         starts.rotate_left(claimed % ring_len);
         let mut remaining: Vec<Option<LevelCandidate>> = ordered.into_iter().map(Some).collect();
