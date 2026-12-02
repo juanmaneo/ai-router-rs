@@ -272,7 +272,7 @@ tasks = ["codegen"]
     let response = harness.chat("auto", user(ASK), false).await;
     assert_eq!(response.status, 200, "{}", response.body);
     assert_eq!(
-        response.json()["choices"][0]["message"]["content"],
+        response.answer(),
         "reply from auto-model:latest",
         "cycle should retry the candidate whose auto stream failed: {}",
         response.body

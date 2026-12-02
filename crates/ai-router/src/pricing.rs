@@ -1,0 +1,532 @@
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+//! Per-request cost estimate. Vendors publish no price API, so the official
+//! pricing pages (OpenAI, Anthropic, Gemini) and the OpenRouter model list are
+//! fetched and parsed into per-token prices. Each response ends with a summary:
+//! the elapsed time, then the estimated cost of every model call it made.
+
+use crate::backends::EventStream;
+use crate::config::{BackendKind, Dialect, PricingConfig};
+use crate::openai::Event;
+use crate::sync::lock;
+use futures_util::StreamExt;
+use serde::Deserialize;
+use std::collections::{BTreeSet, HashMap};
+use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Why a price source could not be refreshed. The previous prices stay in use.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum PricingError {
+    /// The page could not be downloaded or returned an HTTP error.
+    #[error("fetching {url}: {source}")]
+    Fetch {
+        /// Source URL.
+        url: String,
+        /// Transport or HTTP status failure.
+        #[source]
+        source: reqwest::Error,
+    },
+    /// The OpenRouter model list is not the expected JSON.
+    #[error("parsing {url}: {source}")]
+    Json {
+        /// Source URL.
+        url: String,
+        /// JSON decoding failure.
+        #[source]
+        source: serde_json::Error,
+    },
+    /// The page parsed but held no price; its format probably changed.
+    #[error("no price found in {url}")]
+    Empty {
+        /// Source URL.
+        url: String,
+    },
+}
+
+/// A vendor price list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Source {
+    /// OpenAI API pricing page.
+    Openai,
+    /// Anthropic API pricing page.
+    Anthropic,
+    /// Gemini API pricing page.
+    Gemini,
+    /// OpenRouter model list.
+    Openrouter,
+}
+
+/// Price of one token, in pico-USD (1e-12 USD), so that sub-cent prices stay integers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenPrice {
+    /// Price of one prompt token.
+    pub input_pico: u128,
+    /// Price of one generated token.
+    pub output_pico: u128,
+}
+
+impl TokenPrice {
+    /// Cost in pico-USD of a call with these token counts.
+    #[must_use]
+    pub fn cost(self, prompt: u64, completion: u64) -> u128 {
+        u128::from(prompt)
+            .saturating_mul(self.input_pico)
+            .saturating_add(u128::from(completion).saturating_mul(self.output_pico))
+    }
+}
+
+/// How a model call is charged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Rate {
+    /// Runs on local hardware: free.
+    Local,
+    /// Charged per token at this price.
+    PerToken(TokenPrice),
+    /// No known price for this model.
+    Unpriced,
+}
+
+/// Per-token prices by source and model, replaced source by source on refresh.
+#[derive(Debug, Default)]
+pub struct PriceBook {
+    tables: Mutex<HashMap<Source, HashMap<String, TokenPrice>>>,
+}
+
+impl PriceBook {
+    /// Downloads and parses one source, then replaces its table. Returns the number of
+    /// priced models.
+    ///
+    /// # Errors
+    /// Returns [`PricingError`] when the download fails, the body cannot be parsed, or it
+    /// holds no price. The source's previous table is kept in every error case.
+    pub async fn refresh_source(
+        &self,
+        client: &reqwest::Client,
+        source: Source,
+        url: &str,
+    ) -> Result<usize, PricingError> {
+        let fetch_error = |e| PricingError::Fetch {
+            url: url.to_owned(),
+            source: e,
+        };
+        let body = client
+            .get(url)
+            .send()
+            .await
+            .and_then(reqwest::Response::error_for_status)
+            .map_err(fetch_error)?
+            .text()
+            .await
+            .map_err(fetch_error)?;
+        let table = match source {
+            Source::Openai | Source::Anthropic => parse_markdown_tables(&body),
+            Source::Gemini => parse_gemini(&body),
+            Source::Openrouter => parse_openrouter(&body).map_err(|e| PricingError::Json {
+                url: url.to_owned(),
+                source: e,
+            })?,
+        };
+        if table.is_empty() {
+            return Err(PricingError::Empty {
+                url: url.to_owned(),
+            });
+        }
+        let count = table.len();
+        lock(&self.tables).insert(source, table);
+        Ok(count)
+    }
+
+    /// The known price of `model` in `source`.
+    #[must_use]
+    pub fn lookup(&self, source: Source, model: &str) -> Option<TokenPrice> {
+        lock(&self.tables)
+            .get(&source)
+            .and_then(|table| table.get(&model_key(model)))
+            .copied()
+    }
+
+    /// How a call to `model` on a backend of this kind and dialect is charged.
+    #[must_use]
+    pub fn rate(&self, kind: BackendKind, dialect: Dialect, model: &str) -> Rate {
+        let source = match (kind, dialect) {
+            (BackendKind::Ollama, _) => return Rate::Local,
+            (BackendKind::Mistral, _) => return Rate::Unpriced,
+            (BackendKind::Anthropic, _) | (_, Dialect::Anthropic) => Source::Anthropic,
+            (BackendKind::Gemini, _) | (_, Dialect::Gemini) => Source::Gemini,
+            (BackendKind::Openai, _) | (_, Dialect::Openai) => Source::Openai,
+            (BackendKind::OpenaiCompat, Dialect::Generic) => Source::Openrouter,
+        };
+        self.lookup(source, model)
+            .map_or(Rate::Unpriced, Rate::PerToken)
+    }
+}
+
+/// The configured sources that have a URL, in refresh order.
+#[must_use]
+pub fn sources(cfg: &PricingConfig) -> Vec<(Source, &str)> {
+    [
+        (Source::Openai, cfg.openai_url.as_str()),
+        (Source::Anthropic, cfg.anthropic_url.as_str()),
+        (Source::Gemini, cfg.gemini_url.as_str()),
+        (Source::Openrouter, cfg.openrouter_url.as_str()),
+    ]
+    .into_iter()
+    .filter(|(_, url)| !url.is_empty())
+    .collect()
+}
+
+/// What the model calls of one request cost so far.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Cost {
+    /// Sum of the priced calls, in pico-USD; `None` when no call was priced.
+    pub priced_pico: Option<u128>,
+    /// A local (free) model answered at least once.
+    pub local: bool,
+    /// At least one answer was replayed from the response cache.
+    pub cache_hit: bool,
+    /// Models whose price or token usage is unknown.
+    pub unknown: BTreeSet<String>,
+}
+
+impl fmt::Display for Cost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let unknown = self
+            .unknown
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        match self.priced_pico {
+            Some(pico) => {
+                let rounded = pico.saturating_add(50_000_000) / 100_000_000;
+                let amount = if pico == 0 {
+                    "$0".to_owned()
+                } else if rounded == 0 {
+                    "<$0.0001".to_owned()
+                } else {
+                    format!("~${}.{:04}", rounded / 10_000, rounded % 10_000)
+                };
+                if unknown.is_empty() {
+                    f.write_str(&amount)
+                } else {
+                    write!(f, "{amount} + unknown ({unknown})")
+                }
+            }
+            None if !unknown.is_empty() => write!(f, "unknown ({unknown})"),
+            None => match (self.local, self.cache_hit) {
+                (true, true) => f.write_str("$0 (local, cache hit)"),
+                (true, false) => f.write_str("$0 (local)"),
+                (false, true) => f.write_str("$0 (cache hit)"),
+                (false, false) => f.write_str("$0 (no model call)"),
+            },
+        }
+    }
+}
+
+/// Running cost of one request, shared by every model call it makes.
+#[derive(Debug, Clone, Default)]
+pub struct Bill(Arc<Mutex<Cost>>);
+
+impl Bill {
+    /// The cost accumulated so far.
+    #[must_use]
+    pub fn total(&self) -> Cost {
+        lock(&self.0).clone()
+    }
+
+    pub(crate) fn add_local(&self) {
+        lock(&self.0).local = true;
+    }
+
+    pub(crate) fn add_cache_hit(&self) {
+        lock(&self.0).cache_hit = true;
+    }
+
+    pub(crate) fn add_unknown(&self, model: &str) {
+        lock(&self.0).unknown.insert(model.to_owned());
+    }
+
+    pub(crate) fn add_priced(&self, pico: u128) {
+        let mut cost = lock(&self.0);
+        cost.priced_pico = Some(cost.priced_pico.unwrap_or(0).saturating_add(pico));
+    }
+}
+
+/// Charges a started call to `bill`. A priced call is settled from its last usage report
+/// once the stream ends or fails; without a usage report its model is listed as unknown.
+pub(crate) fn meter(
+    rate: Rate,
+    model: &str,
+    bill: &Bill,
+    first: &Event,
+    mut rest: EventStream,
+) -> EventStream {
+    let price = match rate {
+        Rate::Local => {
+            bill.add_local();
+            return rest;
+        }
+        Rate::Unpriced => {
+            bill.add_unknown(model);
+            return rest;
+        }
+        Rate::PerToken(price) => price,
+    };
+    let mut usage = usage_of(first);
+    let owner = bill.clone();
+    let name = model.to_owned();
+    Box::pin(async_stream::stream! {
+        while let Some(item) = rest.next().await {
+            match &item {
+                Ok(event) => usage = usage_of(event).or(usage),
+                // A consumer stops at the first error, so the call is settled before it.
+                Err(_) => {
+                    settle(&owner, price, usage, &name);
+                    yield item;
+                    return;
+                }
+            }
+            yield item;
+        }
+        settle(&owner, price, usage, &name);
+    })
+}
+
+fn usage_of(event: &Event) -> Option<(u64, u64)> {
+    match event {
+        Event::Usage {
+            prompt_tokens,
+            completion_tokens,
+        } => Some((*prompt_tokens, *completion_tokens)),
+        _ => None,
+    }
+}
+
+fn settle(bill: &Bill, price: TokenPrice, usage: Option<(u64, u64)>, model: &str) {
+    match usage {
+        Some((prompt, completion)) => bill.add_priced(price.cost(prompt, completion)),
+        None => bill.add_unknown(model),
+    }
+}
+
+pub(crate) fn fmt_secs(elapsed: Duration) -> String {
+    format!("{:.1}s", elapsed.as_secs_f64())
+}
+
+/// The closing lines of an answer: elapsed time, then estimated cost.
+#[must_use]
+pub fn summary_text(elapsed: Duration, cost: &Cost) -> String {
+    format!("\n\nTime: {}  \nCost: {cost}\n", fmt_secs(elapsed))
+}
+
+/// Removes a trailing [`summary_text`] from an assistant message sent back by a client,
+/// so the model never sees (and imitates) the router's own footer.
+pub fn strip_summary(text: &mut String) {
+    let Some(start) = text
+        .rmatch_indices("Time: ")
+        .map(|(at, _)| at)
+        .find(|&at| at == 0 || text[..at].ends_with('\n'))
+    else {
+        return;
+    };
+    let is_summary = text[start..]
+        .trim_end()
+        .split_once('\n')
+        .is_some_and(|(_, cost)| cost.starts_with("Cost: ") && !cost.contains('\n'));
+    if is_summary {
+        let kept = text[..start].trim_end_matches('\n').len();
+        text.truncate(kept);
+    }
+}
+
+/// Lookup key shared by page names and configured ids: "Claude Haiku 5.5 (notes)" and
+/// "claude-haiku-5-5" both become `claude-haiku-5-5`.
+fn model_key(name: &str) -> String {
+    let base = name.split_once(" (").map_or(name, |(head, _)| head);
+    base.trim()
+        .chars()
+        .filter(|c| !matches!(c, '`' | '*'))
+        .map(|c| match c {
+            ' ' | '.' => '-',
+            other => other.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+/// A decimal number scaled by 10^`exp`, digits past that precision dropped.
+fn to_pico(text: &str, exp: usize) -> Option<u128> {
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if whole.is_empty() || !digits(whole) || !digits(fraction) {
+        return None;
+    }
+    let padded = fraction.bytes().chain(std::iter::repeat(b'0')).take(exp);
+    whole.bytes().chain(padded).try_fold(0_u128, |acc, digit| {
+        acc.checked_mul(10)?.checked_add(u128::from(digit - b'0'))
+    })
+}
+
+/// A "$1.25 / MTok" cell as pico-USD per token.
+fn dollars(cell: &str) -> Option<u128> {
+    let amount = cell.trim().strip_prefix('$')?;
+    let end = amount
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(amount.len());
+    to_pico(&amount[..end], 6)
+}
+
+#[derive(Clone, Copy)]
+struct Columns {
+    model: usize,
+    input: usize,
+    output: usize,
+}
+
+fn columns(header: &[&str]) -> Option<Columns> {
+    let find = |wanted: &dyn Fn(&str) -> bool| {
+        header
+            .iter()
+            .position(|cell| wanted(&cell.to_ascii_lowercase()))
+    };
+    Some(Columns {
+        model: find(&|c| c == "model")?,
+        input: find(&|c| c.contains("input") && !c.contains("cache"))?,
+        output: find(&|c| c.contains("output"))?,
+    })
+}
+
+fn is_separator(cells: &[&str]) -> bool {
+    cells
+        .iter()
+        .all(|c| !c.is_empty() && c.chars().all(|ch| matches!(ch, '-' | ':')))
+}
+
+/// Price tables of a Markdown page: a table with model, input and output columns, in
+/// $/MTok. The first row of a model wins over later (batch, long-context) tables.
+fn parse_markdown_tables(page: &str) -> HashMap<String, TokenPrice> {
+    let mut prices = HashMap::new();
+    let mut header: Option<Option<Columns>> = None;
+    let mut body: Option<Columns> = None;
+    for line in page.lines() {
+        let row = line.trim();
+        if !row.starts_with('|') {
+            header = None;
+            body = None;
+            continue;
+        }
+        let cells: Vec<&str> = row.trim_matches('|').split('|').map(str::trim).collect();
+        if let Some(cols) = body {
+            let cell = |at: usize| cells.get(at).copied();
+            if let (Some(model), Some(input), Some(output)) = (
+                cell(cols.model),
+                cell(cols.input).and_then(dollars),
+                cell(cols.output).and_then(dollars),
+            ) {
+                prices.entry(model_key(model)).or_insert(TokenPrice {
+                    input_pico: input,
+                    output_pico: output,
+                });
+            }
+        } else if is_separator(&cells) {
+            body = header.take().flatten();
+        } else {
+            header = Some(columns(&cells));
+        }
+    }
+    prices
+}
+
+#[derive(Clone, Copy)]
+enum Slot {
+    Input,
+    Output,
+}
+
+/// The Gemini page: a `## Name {% id="model-id" %}` section per model, with the price
+/// on the first `* $X` bullet after "Input price" / "Output price" (standard tier first).
+fn parse_gemini(page: &str) -> HashMap<String, TokenPrice> {
+    let mut found: HashMap<String, (Option<u128>, Option<u128>)> = HashMap::new();
+    let mut model: Option<String> = None;
+    let mut want: Option<Slot> = None;
+    for raw in page.lines() {
+        let line = raw.trim_start();
+        if let Some(heading) = line.strip_prefix("## ") {
+            model = heading
+                .split_once("id=\"")
+                .and_then(|(_, tail)| tail.split_once('"'))
+                .map(|(id, _)| model_key(id));
+            want = None;
+        } else if line.contains("Input price") {
+            want = Some(Slot::Input);
+        } else if line.contains("Output price") {
+            want = Some(Slot::Output);
+        } else if let (Some(name), Some(slot), Some(price)) = (
+            model.as_ref(),
+            want,
+            line.strip_prefix("* ").and_then(dollars),
+        ) {
+            let entry = found.entry(name.clone()).or_default();
+            match slot {
+                Slot::Input => entry.0.get_or_insert(price),
+                Slot::Output => entry.1.get_or_insert(price),
+            };
+            want = None;
+        }
+    }
+    found
+        .into_iter()
+        .filter_map(|(name, prices)| match prices {
+            (Some(input_pico), Some(output_pico)) => Some((
+                name,
+                TokenPrice {
+                    input_pico,
+                    output_pico,
+                },
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct OpenrouterList {
+    data: Vec<OpenrouterModel>,
+}
+
+#[derive(Deserialize)]
+struct OpenrouterModel {
+    id: String,
+    #[serde(default)]
+    pricing: Option<OpenrouterPricing>,
+}
+
+#[derive(Deserialize)]
+struct OpenrouterPricing {
+    #[serde(default)]
+    prompt: String,
+    #[serde(default)]
+    completion: String,
+}
+
+/// The OpenRouter model list: USD per token as decimal strings; "-1" marks a variable price.
+fn parse_openrouter(body: &str) -> Result<HashMap<String, TokenPrice>, serde_json::Error> {
+    let list: OpenrouterList = serde_json::from_str(body)?;
+    Ok(list
+        .data
+        .into_iter()
+        .filter_map(|m| {
+            let pricing = m.pricing?;
+            Some((
+                model_key(&m.id),
+                TokenPrice {
+                    input_pico: to_pico(&pricing.prompt, 12)?,
+                    output_pico: to_pico(&pricing.completion, 12)?,
+                },
+            ))
+        })
+        .collect())
+}

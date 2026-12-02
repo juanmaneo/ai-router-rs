@@ -308,7 +308,7 @@ async fn a_repeated_chat_is_replayed_with_its_reasoning_whatever_the_sampling() 
     let first = ask(true).await;
     let second = ask(true).await;
     assert_eq!(w.chat_calls(), 1);
-    assert_eq!(second.sse_text("content"), first.sse_text("content"));
+    assert_eq!(second.streamed_answer(), first.streamed_answer());
     let citation = second.sse_text("reasoning_content");
     assert!(citation.contains(" ("), "{citation}");
     assert!(!citation.contains("pondering"));
@@ -320,10 +320,7 @@ async fn a_repeated_chat_is_replayed_with_its_reasoning_whatever_the_sampling() 
 
     // streaming or not is the same call to the model
     let third = ask(false).await;
-    assert_eq!(
-        third.json()["choices"][0]["message"]["content"],
-        format!("reply from {QWEN}")
-    );
+    assert_eq!(third.answer(), format!("reply from {QWEN}"));
     assert_eq!(w.chat_calls(), 1);
 
     // other sampling is another call
@@ -336,7 +333,7 @@ async fn every_stage_of_a_pipeline_goes_through_the_cache() {
     let w = world(CACHE).await;
     let first = w.h.chat("auto", user(ASK), true).await;
     let second = w.h.chat("auto", user(ASK), true).await;
-    assert_eq!(second.sse_text("content"), first.sse_text("content"));
+    assert_eq!(second.streamed_answer(), first.streamed_answer());
     assert_eq!(w.local.count("/api/chat"), 2, "each stage ran once");
     assert_eq!(second.header("x-ai-router-profile"), "rust");
 }
@@ -353,10 +350,7 @@ async fn a_cached_answer_is_served_while_its_backend_is_down() {
 
     let r = w.h.chat(&format!("local/{QWEN}"), user("hi"), false).await;
     assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(
-        r.json()["choices"][0]["message"]["content"],
-        format!("reply from {QWEN}")
-    );
+    assert_eq!(r.answer(), format!("reply from {QWEN}"));
     assert_eq!(r.header("x-ai-router-tier"), "local");
     assert_eq!(
         w.local.count("/api/chat"),
@@ -378,7 +372,7 @@ async fn cloud_answers_are_cached_too() {
     let second_json = second.json();
     let first_message = &first_json["choices"][0]["message"];
     let second_message = &second_json["choices"][0]["message"];
-    assert_eq!(second_message["content"], first_message["content"]);
+    assert_eq!(second.answer(), first.answer());
 
     let has_haiku_citation = |message: &Value| {
         let reasoning = message["reasoning_content"].as_str().unwrap_or_default();

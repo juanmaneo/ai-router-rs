@@ -129,6 +129,9 @@ pub struct Config {
     #[serde(default)]
     /// Global model denial and cycle-order settings.
     pub global: GlobalConfig,
+    #[serde(default)]
+    /// Online price sources used for the per-request cost estimate.
+    pub pricing: PricingConfig,
 }
 
 /// Whether to show a random citation, backend reasoning, or neither. The
@@ -276,6 +279,39 @@ impl Default for TimeoutEstimatorConfig {
             max_stage_timeout_seconds: d_max_stage_timeout(),
         }
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+/// Vendor price pages fetched at startup and refreshed in the background.
+/// An empty URL disables that source; its models are then priced as unknown.
+pub struct PricingConfig {
+    /// Seconds between refreshes; 0 fetches only at startup.
+    pub refresh_seconds: u64,
+    /// OpenAI pricing page (Markdown).
+    pub openai_url: String,
+    /// Anthropic pricing page (Markdown).
+    pub anthropic_url: String,
+    /// Gemini API pricing page (Markdown).
+    pub gemini_url: String,
+    /// OpenRouter model list (JSON with per-token prices).
+    pub openrouter_url: String,
+}
+
+impl Default for PricingConfig {
+    fn default() -> Self {
+        Self {
+            refresh_seconds: d_pricing_refresh(),
+            openai_url: "https://developers.openai.com/api/docs/pricing.md".into(),
+            anthropic_url: "https://platform.claude.com/docs/en/about-claude/pricing.md".into(),
+            gemini_url: "https://ai.google.dev/gemini-api/docs/pricing.md.txt".into(),
+            openrouter_url: "https://openrouter.ai/api/v1/models".into(),
+        }
+    }
+}
+
+fn d_pricing_refresh() -> u64 {
+    86_400
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1648,6 +1684,19 @@ impl Config {
                         "completion.fallback_tiers: `{t}` is not a configured tier"
                     ));
                 }
+            }
+        }
+        let pricing = &self.pricing;
+        for (name, url) in [
+            ("openai_url", &pricing.openai_url),
+            ("anthropic_url", &pricing.anthropic_url),
+            ("gemini_url", &pricing.gemini_url),
+            ("openrouter_url", &pricing.openrouter_url),
+        ] {
+            if !url.is_empty() && !is_http_url(url) {
+                return invalid(format!(
+                    "pricing.{name} must start with http:// or https://"
+                ));
             }
         }
         if let Some(c) = &self.cache {

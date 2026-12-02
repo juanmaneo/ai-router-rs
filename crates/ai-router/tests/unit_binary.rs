@@ -49,9 +49,10 @@ async fn assert_runtime_api_key(
              hosts = [\"http://127.0.0.1:9\"]\nmodels = [\"m\"]\n\n\
              [[tiers]]\nname = \"cloud\"\nbackend = \"anthropic\"\n\
              base_url = \"{}/v1\"\napi_key_env = \"AI_ROUTER_TEST_KEY\"\n\
-             {literal_line}models = [\"claude-haiku-5-5\"]\n{}",
+             {literal_line}models = [\"claude-haiku-5-5\"]\n{}\n{}",
             native.url,
-            common::DISABLED_LEVEL_PROFILES
+            common::DISABLED_LEVEL_PROFILES,
+            common::NO_PRICING
         ),
     );
     let mut command = ai_router(&scratch);
@@ -90,8 +91,9 @@ fn serve_toml(listen: &str, server_extra: &str) -> String {
         "[server]\nlisten = \"{listen}\"\n{server_extra}\n\
          [router]\nlog_decisions = \"\"\n\n\
          [[tiers]]\nname = \"local\"\nbackend = \"ollama\"\n\
-         hosts = [\"http://127.0.0.1:9\"]\nmodels = [\"m\"]\n{}",
-        common::DISABLED_LEVEL_PROFILES
+         hosts = [\"http://127.0.0.1:9\"]\nmodels = [\"m\"]\n{}\n{}",
+        common::DISABLED_LEVEL_PROFILES,
+        common::NO_PRICING
     )
 }
 

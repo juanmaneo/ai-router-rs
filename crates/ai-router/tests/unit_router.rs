@@ -2447,7 +2447,7 @@ async fn auto_length_response_is_discarded_then_cycle_answers_and_auto_restarts(
     assert_eq!(response.status, 200, "{}", response.body);
     let body = response.json();
     assert_eq!(body["model"], "gpt-6-luna", "{}", response.body);
-    assert_eq!(body["choices"][0]["message"]["content"], "complete");
+    assert_eq!(response.answer(), "complete");
     let reason = response.header("x-ai-router-reason");
     assert!(
         reason.contains("response reached its output limit"),

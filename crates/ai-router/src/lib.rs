@@ -19,6 +19,7 @@ pub mod lang;
 pub mod log;
 pub mod ollama_catalog;
 pub mod openai;
+pub mod pricing;
 pub mod profiles;
 pub mod prompts;
 pub mod render;

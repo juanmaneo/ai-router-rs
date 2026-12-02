@@ -1185,10 +1185,7 @@ async fn auto_cycle_success_restarts_auto_and_retains_cycle_on_retry_failure() {
         let harness = start(&ollama_toml(&mock.url, &["m"], true)).await;
         let response = harness.chat("auto", messages(), false).await;
         assert_eq!(response.status, 200, "{}", response.body);
-        assert_eq!(
-            response.json()["choices"][0]["message"]["content"],
-            "reply from m:latest"
-        );
+        assert_eq!(response.answer(), "reply from m:latest");
         let reason = response.header("x-ai-router-reason");
         assert!(reason.contains("restarting auto"), "{reason}");
         assert_eq!(

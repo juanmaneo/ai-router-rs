@@ -40,6 +40,7 @@ mod unit_native;
 mod unit_network;
 mod unit_ollama_warmth;
 mod unit_openai;
+mod unit_pricing;
 mod unit_profiles;
 mod unit_profiles_integration;
 mod unit_prompts;

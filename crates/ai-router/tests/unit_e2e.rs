@@ -349,7 +349,7 @@ async fn pinned_local_model_streams_openai_chunks() {
         w.h.chat(&format!("local/{QWEN}"), user("rename this variable"), true)
             .await;
     assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(r.sse_text("content"), format!("reply from {QWEN}"));
+    assert_eq!(r.streamed_answer(), format!("reply from {QWEN}"));
     let thinking = r.sse_text("reasoning_content");
     assert!(thinking.contains(" ("));
     assert!(thinking.contains("Provider: ollama@"), "{thinking}");
@@ -411,10 +411,7 @@ async fn non_streaming_response_is_a_normal_completion() {
     let r = w.h.chat(&format!("local/{QWEN}"), user("hi"), false).await;
     let v = r.json();
     assert_eq!(v["object"], "chat.completion");
-    assert_eq!(
-        v["choices"][0]["message"]["content"],
-        format!("reply from {QWEN}")
-    );
+    assert_eq!(r.answer(), format!("reply from {QWEN}"));
     assert_eq!(v["usage"]["total_tokens"], 10);
 }
 
@@ -537,10 +534,7 @@ async fn openai_cloud_primary_falls_back_to_the_configured_anthropic_model() {
     // Cycle starts at the OpenAI model, which is unavailable, so the Anthropic model answers.
     let r = h.chat("cycle", user("hi"), false).await;
     assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(
-        r.json()["choices"][0]["message"]["content"],
-        "reply from claude-haiku-5-5"
-    );
+    assert_eq!(r.answer(), "reply from claude-haiku-5-5");
     // A 503 from a cloud model is retried once on the same model, so it is hit twice.
     assert_eq!(
         openai.count("/v1/chat/completions"),
@@ -1189,8 +1183,8 @@ async fn rust_pipeline_chains_stages_and_streams_only_the_last() {
     assert_eq!(r.status, 200, "{}", r.body);
     let content = r.sse_text("content");
     assert!(
-        content.starts_with("FINAL_CODE") && content.contains("*done in "),
-        "intermediate output must not reach the client, only the final stage and its time: {content}"
+        content.starts_with("FINAL_CODE\n\nTime: ") && content.contains("\nCost: "),
+        "intermediate output must not reach the client, only the final stage and its summary: {content}"
     );
     let progress = r.sse_text("reasoning_content");
     assert!(
@@ -1262,8 +1256,8 @@ async fn pipeline_non_streaming_returns_the_last_stage_only() {
     assert!(
         content
             .as_str()
-            .is_some_and(|text| text.starts_with("FINAL") && text.contains("*done in ")),
-        "the last stage output and its time must be returned: {content}"
+            .is_some_and(|text| text.starts_with("FINAL\n\nTime: ") && text.contains("\nCost: ")),
+        "the last stage output and its summary must be returned: {content}"
     );
 }
 
@@ -1596,7 +1590,7 @@ async fn profile_stream_error_falls_back_to_an_unmatched_cycle_after_auto_start_
 
     assert_eq!(response.status, 200, "{}", response.body);
     assert_eq!(
-        response.json()["choices"][0]["message"]["content"],
+        response.answer(),
         "reply from cycle-m:latest",
         "the cycle answer should survive the started profile and auto stream failures"
     );
@@ -1715,7 +1709,7 @@ async fn auto_stream_errors_fall_back_to_a_successful_cycle_response() {
 
     assert_eq!(response.status, 200, "{}", response.body);
     assert_eq!(
-        response.json()["choices"][0]["message"]["content"],
+        response.answer(),
         "reply from cycle-m:latest",
         "the successful cycle result should be retained after auto stream failures"
     );
@@ -2067,7 +2061,7 @@ async fn a_stage_the_backend_cut_off_is_passed_on_as_it_is() {
     let r = h.chat("auto", user(ASK), true).await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(
-        without_stage_time(&r.sse_text("content")),
+        without_summary(&r.sse_text("content")),
         "partial",
         "{}",
         r.body

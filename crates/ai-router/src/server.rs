@@ -7,6 +7,7 @@ use crate::completion::{self, CompletionRequest};
 use crate::config::{BackendKind, Config};
 use crate::effort::EffortLevel;
 use crate::openai::{self, ChatRequest, ChunkWriter, Event};
+use crate::pricing::{self, Bill};
 use crate::profiles;
 use crate::router::{App, AppError, CallOpts, CycleRing, RouteFailure, Target};
 use crate::sync::lock;
@@ -28,7 +29,7 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Builds the HTTP router for the application API.
 pub fn build_router(app: Arc<App>) -> Router {
@@ -100,11 +101,15 @@ pub async fn run(
             .map_err(ServerError::Serve)
     };
     tokio::pin!(serving);
-    // Both futures are owned and polled here; stopping the server cancels refresh.
+    let refreshing = futures_util::future::join(
+        Arc::clone(&app).run_ollama_background(),
+        Arc::clone(&app).run_pricing_background(),
+    );
+    // Every future is owned and polled here; stopping the server cancels refresh.
     // A disabled or one-shot refresh may finish first without stopping HTTP service.
     tokio::select! {
         result = &mut serving => result,
-        () = Arc::clone(&app).run_ollama_background() => serving.await,
+        _ = refreshing => serving.await,
     }
 }
 
@@ -469,9 +474,27 @@ struct FinalizerContext {
     prompt: String,
     estimated_tokens: usize,
     has_tools: bool,
+    bill: Bill,
+    begun: Instant,
 }
 
 impl FinalizerContext {
+    fn summary(&self) -> Event {
+        Event::Text(pricing::summary_text(
+            self.begun.elapsed(),
+            &self.bill.total(),
+        ))
+    }
+
+    /// Puts the summary before the final `Done`, so it closes the visible answer.
+    fn add_summary(&self, events: &mut Vec<Event>) {
+        let at = events
+            .iter()
+            .rposition(|event| matches!(event, Event::Done(_)))
+            .unwrap_or(events.len());
+        events.insert(at, self.summary());
+    }
+
     fn make(
         &self,
         profile: Option<String>,
@@ -562,7 +585,14 @@ async fn run_profile_attempt(
     reason: String,
     finalizers: &FinalizerContext,
 ) -> CollectedAttempt {
-    let piped = profiles::run(Arc::clone(&app), profile.clone(), language, conv, params);
+    let piped = profiles::run(
+        Arc::clone(&app),
+        profile.clone(),
+        language,
+        conv,
+        params,
+        finalizers.bill.clone(),
+    );
     let target_cell = Arc::clone(&piped.final_target);
     let (events, error) = collect_events(piped.stream).await;
     let target = lock(&target_cell).clone();
@@ -719,6 +749,7 @@ async fn run_profile_fallback(
         keep_alive: None,
         effort: None,
         with_tools: true,
+        bill: finalizers.bill.clone(),
     };
 
     let auto_result = run_mode_attempt(
@@ -935,11 +966,12 @@ fn profile_fallback_sse(
     let sse = async_stream::stream! {
         yield Ok::<_, Infallible>(SseEvent::default().comment("ai-router is selecting a model"));
         match run_profile_fallback(app.clone(), profile, language, reason, conv, params, &finalizers).await {
-            Ok(outcome) => {
+            Ok(mut outcome) => {
                 let mut writer = ChunkWriter::new(&outcome.model_name, reasoning_field);
                 if outcome.profile_name.is_none() {
                     writer.set_provider(&outcome.attribution_backend);
                 }
+                finalizers.add_summary(&mut outcome.events);
                 for event in &outcome.events {
                     if let Some(value) = writer.chunk(event) {
                         yield Ok(SseEvent::default().data(value.to_string()));
@@ -951,6 +983,7 @@ fn profile_fallback_sse(
                     ChunkWriter::new(&format!("profile/{stream_profile_name}"), reasoning_field);
                 for event in [
                     Event::Text(format!("\n\n[ai-router error: {}]", error.message)),
+                    finalizers.summary(),
                     Event::Done(openai::FinishReason::Stop),
                 ] {
                     if let Some(value) = writer.chunk(&event) {
@@ -1046,6 +1079,7 @@ fn apply_request_style(conv: &mut crate::ir::Conversation, model: &str) {
 }
 
 async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiError> {
+    let begun = Instant::now();
     let mut req: ChatRequest = serde_json::from_slice(&body)
         .map_err(|e| ApiError::bad_request(format!("invalid request body: {e}")))?;
     if req.messages.is_empty() {
@@ -1102,6 +1136,8 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         prompt: conv.last_user_text().to_owned(),
         estimated_tokens: conv.estimated_tokens(),
         has_tools: !conv.tools.is_empty(),
+        bill: Bill::default(),
+        begun,
     };
     let target_cell = Arc::new(Mutex::new(None));
 
@@ -1120,7 +1156,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
                 finalizers,
             ));
         }
-        let outcome = run_profile_fallback(
+        let mut outcome = run_profile_fallback(
             Arc::clone(&app),
             profile,
             language,
@@ -1130,6 +1166,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
             &finalizers,
         )
         .await?;
+        finalizers.add_summary(&mut outcome.events);
         let mut writer = ChunkWriter::new(&outcome.model_name, app.cfg.server.reasoning_field);
         if outcome.profile_name.is_none() {
             writer.set_provider(&outcome.attribution_backend);
@@ -1176,6 +1213,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         keep_alive: None,
         effort: None,
         with_tools: true,
+        bill: finalizers.bill.clone(),
     };
     let opts = base_opts;
     let (mut steps, mut reason) = (decision.steps, decision.reason);
@@ -1244,7 +1282,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
                 Err(error) => {
                     let mut writer = ChunkWriter::new("ai-router", stream_app.cfg.server.reasoning_field);
                     let text = Event::Text(format!("\n\n[ai-router error: {}]", error.message()));
-                    for event in [text, Event::Done(openai::FinishReason::Stop)] {
+                    for event in [text, stream_finalizers.summary(), Event::Done(openai::FinishReason::Stop)] {
                         if let Some(value) = writer.chunk(&event) {
                             yield Ok(SseEvent::default().data(value.to_string()));
                         }
@@ -1266,22 +1304,30 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
                 events,
                 stream_finalizers.make(None, stream_reason, stream_min_tier, stream_target_cell),
             );
+            // `Done` is held back so the summary, settled once the stream ends, precedes it.
+            let mut finish = openai::FinishReason::Stop;
+            let mut closing = Vec::new();
             while let Some(item) = tapped.next().await {
                 match item {
+                    Ok(Event::Done(stop)) => finish = stop,
                     Ok(event) => {
                         if let Some(value) = writer.chunk(&event) {
                             yield Ok(SseEvent::default().data(value.to_string()));
                         }
                     }
                     Err(error) => {
-                        let text = Event::Text(format!("\n\n[ai-router error: {error}]"));
-                        for closing in [text, Event::Done(openai::FinishReason::Stop)] {
-                            if let Some(value) = writer.chunk(&closing) {
-                                yield Ok(SseEvent::default().data(value.to_string()));
-                            }
-                        }
+                        closing.push(Event::Text(format!("\n\n[ai-router error: {error}]")));
+                        finish = openai::FinishReason::Stop;
                         break;
                     }
+                }
+            }
+            drop(tapped);
+            closing.push(stream_finalizers.summary());
+            closing.push(Event::Done(finish));
+            for event in &closing {
+                if let Some(value) = writer.chunk(event) {
+                    yield Ok(SseEvent::default().data(value.to_string()));
                 }
             }
             yield Ok(SseEvent::default().data("[DONE]"));
@@ -1328,6 +1374,8 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
             Err(e) => return Err(ApiError::from_backend(&e)),
         }
     }
+    drop(s);
+    finalizers.add_summary(&mut collected);
     let mut response = Json(writer.complete(&collected)).into_response();
     add_route_headers(response.headers_mut(), &backend, &tier, &reason, None);
     Ok(response)

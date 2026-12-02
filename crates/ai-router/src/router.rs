@@ -23,6 +23,7 @@ use crate::health::{Health, month_index, now_unix};
 use crate::ir::{Conversation, ToolCall, ToolDef, new_tool_call_id};
 use crate::ollama_catalog::OllamaCatalog;
 use crate::openai::{Event, Params};
+use crate::pricing::{Bill, PriceBook, Rate};
 use crate::profiles;
 use crate::render;
 use crate::sync::lock;
@@ -512,6 +513,8 @@ pub struct CallOpts {
     pub effort: Option<String>,
     /// Whether the call may include conversation tools.
     pub with_tools: bool,
+    /// Running cost of the request this call belongs to.
+    pub bill: Bill,
 }
 
 /// A backend response stream after its first event has arrived.
@@ -647,6 +650,8 @@ pub struct App {
     pub cache: Option<Arc<ResponseCache>>,
     /// Shared artifact storage used while preparing requests.
     pub artifacts: Arc<Artifacts>,
+    /// Per-token prices for the cost estimate, refreshed in the background.
+    pub prices: PriceBook,
     pub(crate) auth_token: Option<String>,
     cycle_cursor: std::sync::atomic::AtomicUsize,
 }
@@ -879,6 +884,7 @@ impl App {
                 ))
             }),
             artifacts: Arc::new(Artifacts::new(4096)),
+            prices: PriceBook::default(),
             auth_token,
             cycle_cursor: std::sync::atomic::AtomicUsize::new(0),
             lan,
@@ -946,6 +952,35 @@ impl App {
         loop {
             interval.tick().await;
             self.refresh_ollama_hosts(&hosts, false).await;
+        }
+    }
+
+    /// Fetches the price sources on startup and then every `[pricing].refresh_seconds`.
+    /// A source that fails keeps its previous prices.
+    pub async fn run_pricing_background(self: Arc<Self>) {
+        let sources = crate::pricing::sources(&self.cfg.pricing);
+        if sources.is_empty() {
+            return;
+        }
+        self.refresh_prices(&sources).await;
+        let period_seconds = self.cfg.pricing.refresh_seconds;
+        if period_seconds == 0 {
+            return;
+        }
+        let period = Duration::from_secs(period_seconds);
+        let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        loop {
+            interval.tick().await;
+            self.refresh_prices(&sources).await;
+        }
+    }
+
+    async fn refresh_prices(&self, sources: &[(crate::pricing::Source, &str)]) {
+        for &(source, url) in sources {
+            match self.prices.refresh_source(&self.cloud, source, url).await {
+                Ok(count) => info!("pricing: {count} models from {url}"),
+                Err(e) => warn!("pricing refresh failed: {e}; keeping the previous prices"),
+            }
         }
     }
 
@@ -2007,7 +2042,9 @@ impl App {
         endpoint: Option<&Endpoint<'_>>,
     ) -> Option<Try> {
         let (cache, key) = self.chat_key(t, conv, opts, ollama_provider, endpoint)?;
-        replay(cache.get_async(key).await?)
+        let hit = replay(cache.get_async(key).await?)?;
+        opts.bill.add_cache_hit();
+        Some(hit)
     }
 
     /// The cache first, then the target itself.
@@ -2140,7 +2177,15 @@ impl App {
                         Duration::from_secs,
                     );
                 let r = start(timeout, is_answer, ollama.chat(conv, &chat)).await;
-                self.finish_try(&key, model, r, self.cfg.router.breaker_failures, record)
+                let charge = (Rate::Local, &opts.bill);
+                self.finish_try(
+                    &key,
+                    model,
+                    r,
+                    self.cfg.router.breaker_failures,
+                    record,
+                    charge,
+                )
             }
             Target::Compat {
                 tier,
@@ -2302,7 +2347,12 @@ impl App {
                         retry_after.unwrap_or_else(|| Duration::from_secs(self.quota_cooldown()));
                     self.health.mark_quota(cd, &e.to_string());
                 }
-                self.finish_try(&key, model, r, 1, record)
+                let rate = if on_lan && ep.kind == BackendKind::OpenaiCompat {
+                    Rate::Local
+                } else {
+                    self.prices.rate(ep.kind, ep.dialect, model)
+                };
+                self.finish_try(&key, model, r, 1, record, (rate, &opts.bill))
             }
         }
     }
@@ -2314,14 +2364,16 @@ impl App {
         r: Result<(Event, EventStream), BackendError>,
         threshold: u32,
         record: Option<(&Arc<ResponseCache>, Key)>,
+        (rate, bill): (Rate, &Bill),
     ) -> Try {
         match r {
             Ok((first, rest)) => {
                 self.health.success(key);
-                let recorded = match record {
+                let teed = match record {
                     Some((cache, k)) => tee(Arc::clone(cache), k, &first, rest),
                     None => rest,
                 };
+                let recorded = crate::pricing::meter(rate, model, bill, &first, teed);
                 Try::Started(StartedResponse {
                     first,
                     rest: recorded,

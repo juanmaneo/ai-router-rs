@@ -339,13 +339,10 @@ async fn cycle_reachable_host_keeps_later_models_after_http_or_stream_failure() 
                     .await;
                 assert_eq!(r.status, 200, "{}", r.body);
                 let content = if stream {
-                    r.sse_text("content")
+                    r.streamed_answer()
                 } else {
                     assert_eq!(r.json()["model"], expected);
-                    r.json()["choices"][0]["message"]["content"]
-                        .as_str()
-                        .expect("answer")
-                        .to_owned()
+                    r.answer()
                 };
                 assert_eq!(
                     content,

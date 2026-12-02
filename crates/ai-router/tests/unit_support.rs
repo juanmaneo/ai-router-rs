@@ -620,6 +620,14 @@ name = "max"
   model = "gpt-6-luna"
 "#;
 
+/// Empty price URLs, so a served test config never fetches the real vendor pages.
+pub const NO_PRICING: &str = r#"[pricing]
+openai_url = ""
+anthropic_url = ""
+gemini_url = ""
+openrouter_url = ""
+"#;
+
 /// A four-backend config with alternate-only level pools; appends `extra` verbatim.
 pub fn config(local: &str, remote: &str, cloud: &str, gemini: &str, extra: &str) -> String {
     config_with_levels(local, remote, cloud, gemini, DISABLED_LEVEL_PROFILES, extra)
@@ -643,6 +651,8 @@ first_event_timeout_seconds = 20
 
 [router.timeout_estimator]
 enabled = false
+
+{NO_PRICING}
 
 [[tiers]]
 name = "local"
@@ -748,19 +758,24 @@ impl Resp {
             .collect()
     }
 
-    /// The non-streaming answer text without the last stage's trailing timing line.
+    /// The streamed answer text without its closing summary.
+    pub fn streamed_answer(&self) -> String {
+        without_summary(&self.sse_text("content")).to_owned()
+    }
+
+    /// The non-streaming answer text without its closing summary.
     pub fn answer(&self) -> String {
         let content = self.json()["choices"][0]["message"]["content"]
             .as_str()
             .expect("message content is a string")
             .to_owned();
-        without_stage_time(&content).to_owned()
+        without_summary(&content).to_owned()
     }
 }
 
-/// Strips the `*done in X*` line that the last pipeline stage appends to its answer.
-pub fn without_stage_time(text: &str) -> &str {
-    text.rsplit_once("\n\n*done in ")
+/// Strips the `Time:` / `Cost:` summary that closes every chat answer.
+pub fn without_summary(text: &str) -> &str {
+    text.rsplit_once("\n\nTime: ")
         .map_or(text, |(answer, _)| answer)
 }
 

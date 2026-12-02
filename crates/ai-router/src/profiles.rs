@@ -12,6 +12,7 @@ use crate::effort::EffortLevel;
 use crate::ir::{Conversation, Message, Role};
 use crate::lang;
 use crate::openai::{Event, FinishReason, Params};
+use crate::pricing::Bill;
 use crate::prompts;
 use crate::router::{App, CallOpts, Step, Target};
 use crate::sync::lock;
@@ -310,8 +311,6 @@ pub struct Piped {
     pub stream: EventStream,
     /// Set when the last stage started; read after the stream ended.
     pub final_target: Arc<Mutex<Option<Target>>>,
-    /// Per-stage summary strings collected while the pipeline runs.
-    pub summary: Arc<Mutex<Vec<String>>>,
 }
 
 fn stage_conversation(
@@ -420,16 +419,8 @@ async fn collect_text(mut stream: EventStream, first: Event) -> Result<String, B
     Ok(text)
 }
 
-fn fmt_secs(d: Duration) -> String {
-    format!("{:.1}s", d.as_secs_f32())
-}
-
-fn done_text(begun: Instant) -> String {
-    format!("done in {}", fmt_secs(begun.elapsed()))
-}
-
 fn done_line(begun: Instant) -> String {
-    format!("  {}\n", done_text(begun))
+    format!("  done in {}\n", crate::pricing::fmt_secs(begun.elapsed()))
 }
 
 /// Why the estimator gave no answer; callers then use their fixed default.
@@ -634,10 +625,10 @@ pub fn run(
     language: Option<&'static str>,
     mut conv: Conversation,
     mut params: Params,
+    bill: Bill,
 ) -> Piped {
     let final_target = Arc::new(Mutex::new(None));
-    let summary = Arc::new(Mutex::new(Vec::new()));
-    let (ft, sm) = (Arc::clone(&final_target), Arc::clone(&summary));
+    let ft = Arc::clone(&final_target);
     let stream = async_stream::stream! {
         let n = profile.stages.len();
         let lang_name = language.unwrap_or("the language of the request");
@@ -663,6 +654,7 @@ pub fn run(
                 keep_alive: stage.keep_alive.clone(),
                 effort: stage.effort.clone(),
                 with_tools: last && stage.tools,
+                bill: bill.clone(),
             };
             let stage_timeout = estimated_stage_timeout(&app, stage, &sconv).await;
             let begun = Instant::now();
@@ -682,7 +674,6 @@ pub fn run(
                 };
                 match started {
                     Ok(s) => {
-                        lock(&sm).push(format!("{label}: {}", s.who()));
                         *lock(&ft) = Some(s.target);
                         yield Ok(s.first);
                         let mut rest = s.rest;
@@ -704,12 +695,7 @@ pub fn run(
                                 yield Ok(Event::Progress(done_line(begun)));
                                 yield Err(error);
                             }
-                            None => {
-                                // Clients stop showing reasoning once answer text has started, so the
-                                // last stage's timing must travel in the answer itself.
-                                yield Ok(Event::Text(format!("\n\n*{}*\n", done_text(begun))));
-                                yield Ok(Event::Done(finish.unwrap_or(FinishReason::Stop)));
-                            }
+                            None => yield Ok(Event::Done(finish.unwrap_or(FinishReason::Stop))),
                         }
                     }
                     Err(f) => {
@@ -727,23 +713,20 @@ pub fn run(
             .await;
             let result = match attempt {
                 Ok(Ok((text, who))) if text.trim().is_empty() => Err(StageFailure::NoText(who)),
-                Ok(Ok((text, who))) => match stage.guard.and_then(|g| guard_rejects(g, &previous, &text)) {
+                Ok(Ok((text, _))) => match stage.guard.and_then(|g| guard_rejects(g, &previous, &text)) {
                     Some(why) if i > 0 => Err(StageFailure::GuardRejected(why)),
-                    _ => Ok((text, who)),
+                    _ => Ok(text),
                 },
                 Ok(Err(e)) => Err(StageFailure::from(e)),
                 Err(_) => Err(StageFailure::TimedOut(stage_timeout.as_secs())),
             };
             match result {
-                Ok((text, who)) => {
-                    let note = format!("{label}: {who}, {}, {} chars", fmt_secs(begun.elapsed()), text.chars().count());
-                    lock(&sm).push(note);
+                Ok(text) => {
                     yield Ok(Event::Progress(done_line(begun)));
                     previous = text;
                 }
                 Err(why) => {
                     yield Ok(Event::Progress(done_line(begun)));
-                    lock(&sm).push(format!("{label}: FAILED {why}"));
                     yield Ok(Event::Progress(format!(
                         "  {label} failed ({why}); skipping to the next stage\n"
                     )));
@@ -755,7 +738,6 @@ pub fn run(
     Piped {
         stream: Box::pin(stream),
         final_target,
-        summary,
     }
 }
 

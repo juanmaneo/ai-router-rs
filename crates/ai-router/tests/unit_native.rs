@@ -413,7 +413,7 @@ async fn claude_thinks_streams_reasoning_and_caches_the_prompt() {
     assert!(reasoning.contains("Provider: anthropic"), "{reasoning}");
     assert!(reasoning.contains("Model: claude-haiku-5-5"), "{reasoning}");
     assert!(reasoning.ends_with("Pondering"), "{reasoning}");
-    assert_eq!(r.sse_text("content"), "Hello");
+    assert_eq!(r.streamed_answer(), "Hello");
     let usage: Vec<Value> = r
         .sse()
         .iter()
@@ -466,10 +466,7 @@ async fn thinking_blocks_go_back_to_claude_in_a_tool_loop_and_to_no_one_else() {
 
     cloud.reply(200, claude_text("There is a.rs."));
     let second = ask("cloud/claude-haiku-5-5", after_tool(&call)).await;
-    assert_eq!(
-        second.json()["choices"][0]["message"]["content"],
-        "There is a.rs."
-    );
+    assert_eq!(second.answer(), "There is a.rs.");
     let sent = &cloud.calls("/v1/messages")[1].body["messages"];
     assert_eq!(
         sent[1]["content"],
@@ -530,10 +527,7 @@ async fn gemini_streams_thoughts_and_gets_its_signatures_back() {
             json!({"model": "gemini/gemini-x", "messages": after_tool(&call), "tools": tools}),
         )
         .await;
-    assert_eq!(
-        second.json()["choices"][0]["message"]["content"],
-        "There is a.rs."
-    );
+    assert_eq!(second.answer(), "There is a.rs.");
     let calls = cloud.calls("/v1beta");
     assert_eq!(
         calls[0].uri,

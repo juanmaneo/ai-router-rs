@@ -1,0 +1,660 @@
+#![allow(clippy::expect_used)]
+//! Price pages parsed into per-token prices, the cost estimate, and the closing
+//! Time / Cost summary of every answer.
+
+use crate::support as common;
+
+use ai_router::config::{BackendKind, Config, Dialect, PricingConfig};
+use ai_router::pricing::{
+    Cost, PriceBook, PricingError, Rate, Source, TokenPrice, sources, strip_summary, summary_text,
+};
+use axum::Router;
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::routing::get;
+use common::*;
+use serde_json::{Value, json};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const HAIKU_PAGE: &str =
+    "| Model | Input | Output |\n|---|---|---|\n| Claude Haiku 5.5 | $1 / MTok | $5 / MTok |\n";
+
+/// Pages served by path; any other path is a 404. Counts every request.
+#[derive(Clone, Default)]
+struct Pages {
+    bodies: Arc<HashMap<String, (u16, String)>>,
+    hits: Arc<AtomicUsize>,
+}
+
+async fn page(State(pages): State<Pages>, Path(path): Path<String>) -> (StatusCode, String) {
+    pages.hits.fetch_add(1, Ordering::SeqCst);
+    let (status, body) = pages
+        .bodies
+        .get(&path)
+        .cloned()
+        .unwrap_or((404, "not found".into()));
+    (
+        StatusCode::from_u16(status).expect("scripted status must be valid"),
+        body,
+    )
+}
+
+async fn serve_pages(bodies: &[(&str, &str)]) -> (String, Pages) {
+    let pages = Pages {
+        bodies: Arc::new(
+            bodies
+                .iter()
+                .map(|(path, body)| ((*path).to_owned(), (200, (*body).to_owned())))
+                .collect(),
+        ),
+        hits: Arc::default(),
+    };
+    let app = Router::new()
+        .route("/{*path}", get(page))
+        .with_state(pages.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback must be available");
+    let addr = listener
+        .local_addr()
+        .expect("listener must have an address");
+    tokio::spawn(async move {
+        if let Err(error) = axum::serve(listener, app).await {
+            eprintln!("page server stopped: {error}");
+        }
+    });
+    (format!("http://{addr}"), pages)
+}
+
+fn client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("test client must build")
+}
+
+/// Refreshes `source` from a page holding `body` and returns the outcome.
+async fn refresh(source: Source, body: &str) -> (PriceBook, Result<usize, PricingError>) {
+    let (base, _) = serve_pages(&[("page", body)]).await;
+    let book = PriceBook::default();
+    let outcome = book
+        .refresh_source(&client(), source, &format!("{base}/page"))
+        .await;
+    (book, outcome)
+}
+
+fn price(input_pico: u128, output_pico: u128) -> TokenPrice {
+    TokenPrice {
+        input_pico,
+        output_pico,
+    }
+}
+
+#[tokio::test]
+async fn markdown_tables_give_per_token_prices_keyed_like_configured_ids() {
+    let page = "# Pricing\n\n| Model | Base Input Tokens | Cache Hits | Output Tokens |\n|:--|--:|--:|--:|\n| Claude Haiku 5.5 (notes) | $2 / MTok | $0.2 / MTok | $10 / MTok |\n| `gpt-6.1-terra` | $0.25 | $0.03 | $2.5 |\n";
+    let (book, outcome) = refresh(Source::Anthropic, page).await;
+    assert_eq!(outcome.expect("the table must parse"), 2, "two priced rows");
+    assert_eq!(
+        book.lookup(Source::Anthropic, "claude-haiku-5-5"),
+        Some(price(2_000_000, 10_000_000)),
+        "a display name with notes must match the configured id"
+    );
+    assert_eq!(
+        book.lookup(Source::Anthropic, "gpt-6-1-terra"),
+        Some(price(250_000, 2_500_000)),
+        "backticks are dropped and dots become dashes"
+    );
+    assert_eq!(
+        book.lookup(Source::Openai, "claude-haiku-5-5"),
+        None,
+        "a table belongs to its source only"
+    );
+}
+
+#[tokio::test]
+async fn the_first_markdown_row_of_a_model_wins() {
+    let page = "| Model | Input | Output |\n|---|---|---|\n| m | $1 | $2 |\n\n| Model | Input | Output |\n|---|---|---|\n| m | $5 | $6 |\n";
+    let (book, _) = refresh(Source::Openai, page).await;
+    assert_eq!(
+        book.lookup(Source::Openai, "m"),
+        Some(price(1_000_000, 2_000_000)),
+        "the standard-tier row comes first and must win over batch tables"
+    );
+}
+
+#[tokio::test]
+async fn markdown_rows_and_tables_that_are_not_prices_are_skipped() {
+    let page = [
+        "| Model | Input | Output |",
+        "|---|---|---|",
+        "| no-price | Not available | $1 |",
+        "| short |",
+        "| dot-only | $.5 | $1 |",
+        "| no-dollar | 1 | $1 |",
+        "| two-dots | $1.2.3 | $1 |",
+        "| huge | $999999999999999999999999999999999999 | $1 |",
+        "| ok | $1.5 | $2 |",
+        "between tables",
+        "| after-reset | $1 | $1 |",
+        "| Name | Input | Output |",
+        "|---|---|---|",
+        "| no-model-column | $1 | $1 |",
+        "",
+        "| Model | Cached input | Output |",
+        "|---|---|---|",
+        "| no-input-column | $1 | $1 |",
+        "",
+        "| Model | Input | Notes |",
+        "|---|---|---|",
+        "| no-output-column | $1 | $1 |",
+        "",
+        "|---|---|---|",
+        "| no-header | $1 | $1 |",
+    ]
+    .join("\n");
+    let (book, outcome) = refresh(Source::Openai, &page).await;
+    assert_eq!(outcome.expect("one row is valid"), 1, "only `ok` is priced");
+    assert_eq!(
+        book.lookup(Source::Openai, "ok"),
+        Some(price(1_500_000, 2_000_000)),
+        "a decimal dollar price must parse"
+    );
+}
+
+#[tokio::test]
+async fn a_page_without_prices_is_empty_and_keeps_the_previous_table() {
+    let (base, _) = serve_pages(&[("good", HAIKU_PAGE), ("bad", "# moved\n")]).await;
+    let book = PriceBook::default();
+    let http = client();
+    book.refresh_source(&http, Source::Anthropic, &format!("{base}/good"))
+        .await
+        .expect("the first refresh must succeed");
+    let url = format!("{base}/bad");
+    let error = book
+        .refresh_source(&http, Source::Anthropic, &url)
+        .await
+        .expect_err("a page without a table must fail");
+    assert!(
+        matches!(&error, PricingError::Empty { url: u } if *u == url),
+        "expected Empty for {url}, got {error}"
+    );
+    assert!(
+        book.lookup(Source::Anthropic, "claude-haiku-5-5").is_some(),
+        "a failed refresh must keep the previous prices"
+    );
+}
+
+#[tokio::test]
+async fn gemini_sections_give_the_first_input_and_output_bullets() {
+    let page = [
+        "## Gemini 4 Hydrogen {% id=\"gemini-4-hydrogen\" %}",
+        "* Input price",
+        "* Free of charge",
+        "* $0.10, prompts <= 200k tokens",
+        "* $0.20, prompts > 200k tokens",
+        "* Output price",
+        "* $0.40",
+        "* Input price (batch)",
+        "* $5",
+        "## Batch {% no id %}",
+        "* Input price",
+        "* $9",
+        "## One Price {% id=\"one-price\" %}",
+        "* Input price",
+        "* $1",
+    ]
+    .join("\n");
+    let (book, outcome) = refresh(Source::Gemini, &page).await;
+    assert_eq!(outcome.expect("one model is priced"), 1, "only hydrogen");
+    assert_eq!(
+        book.lookup(Source::Gemini, "gemini-4-hydrogen"),
+        Some(price(100_000, 400_000)),
+        "the first dollar bullet after each label must be used"
+    );
+    assert_eq!(
+        book.lookup(Source::Gemini, "one-price"),
+        None,
+        "a model needs both prices"
+    );
+}
+
+#[tokio::test]
+async fn openrouter_prices_are_usd_per_token_and_variable_prices_are_skipped() {
+    let body = json!({"data": [
+        {"id": "openai/gpt-6-luna", "pricing": {"prompt": "0.0000005", "completion": "0.000002"}},
+        {"id": "openrouter/auto", "pricing": {"prompt": "-1", "completion": "-1"}},
+        {"id": "no/pricing"},
+        {"id": "half/pricing", "pricing": {"prompt": "0.1"}},
+    ]});
+    let (book, outcome) = refresh(Source::Openrouter, &body.to_string()).await;
+    assert_eq!(outcome.expect("one model is priced"), 1, "only luna");
+    assert_eq!(
+        book.lookup(Source::Openrouter, "openai/gpt-6-luna"),
+        Some(price(500_000, 2_000_000)),
+        "USD per token must scale to pico-USD"
+    );
+}
+
+#[tokio::test]
+async fn openrouter_bodies_that_are_not_a_model_list_fail() {
+    let (_, invalid) = refresh(Source::Openrouter, "<html>").await;
+    assert!(
+        matches!(invalid, Err(PricingError::Json { .. })),
+        "HTML must be a JSON error: {invalid:?}"
+    );
+    let (_, empty) = refresh(Source::Openrouter, "{\"data\":[]}").await;
+    assert!(
+        matches!(empty, Err(PricingError::Empty { .. })),
+        "an empty list must be Empty: {empty:?}"
+    );
+}
+
+#[tokio::test]
+async fn unreachable_missing_and_truncated_pages_are_fetch_errors() {
+    let book = PriceBook::default();
+    let http = client();
+    let refused = book
+        .refresh_source(&http, Source::Openai, &dead_url().await)
+        .await;
+    assert!(
+        matches!(refused, Err(PricingError::Fetch { .. })),
+        "a refused connection must be a fetch error: {refused:?}"
+    );
+
+    let (base, _) = serve_pages(&[]).await;
+    let missing = book
+        .refresh_source(&http, Source::Openai, &format!("{base}/nope"))
+        .await;
+    assert!(
+        matches!(&missing, Err(PricingError::Fetch { source, .. }) if source.status() == Some(reqwest::StatusCode::NOT_FOUND)),
+        "a 404 must be a fetch error: {missing:?}"
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback must be available");
+    let addr = listener
+        .local_addr()
+        .expect("listener must have an address");
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("the client must connect");
+        let mut request = [0_u8; 1024];
+        let read = socket
+            .read(&mut request)
+            .await
+            .expect("the request must be readable");
+        assert!(read > 0, "the client must send a request before the reply");
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort")
+            .await
+            .expect("the truncated reply must be written");
+    });
+    let truncated = book
+        .refresh_source(&http, Source::Openai, &format!("http://{addr}/"))
+        .await;
+    server.await.expect("the raw server must finish");
+    assert!(
+        matches!(truncated, Err(PricingError::Fetch { .. })),
+        "a body shorter than its length must be a fetch error: {truncated:?}"
+    );
+}
+
+#[test]
+fn cost_lines_show_every_case() {
+    let unknown = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect();
+    let cases = [
+        (
+            Cost {
+                priced_pico: Some(0),
+                ..Cost::default()
+            },
+            "$0",
+        ),
+        (
+            Cost {
+                priced_pico: Some(1),
+                ..Cost::default()
+            },
+            "<$0.0001",
+        ),
+        (
+            Cost {
+                priced_pico: Some(370_000_000),
+                ..Cost::default()
+            },
+            "~$0.0004",
+        ),
+        (
+            Cost {
+                priced_pico: Some(12_345_678_900_000_000),
+                ..Cost::default()
+            },
+            "~$12345.6789",
+        ),
+        (
+            Cost {
+                priced_pico: Some(370_000_000),
+                unknown: unknown(&["b", "a"]),
+                ..Cost::default()
+            },
+            "~$0.0004 + unknown (a, b)",
+        ),
+        (
+            Cost {
+                unknown: unknown(&["a"]),
+                ..Cost::default()
+            },
+            "unknown (a)",
+        ),
+        (
+            Cost {
+                local: true,
+                cache_hit: true,
+                ..Cost::default()
+            },
+            "$0 (local, cache hit)",
+        ),
+        (
+            Cost {
+                local: true,
+                ..Cost::default()
+            },
+            "$0 (local)",
+        ),
+        (
+            Cost {
+                cache_hit: true,
+                ..Cost::default()
+            },
+            "$0 (cache hit)",
+        ),
+        (Cost::default(), "$0 (no model call)"),
+    ];
+    for (cost, shown) in cases {
+        assert_eq!(cost.to_string(), shown, "for {cost:?}");
+    }
+    assert_eq!(
+        Cost::default().unknown,
+        BTreeSet::new(),
+        "a fresh cost lists no unknown model"
+    );
+}
+
+#[test]
+fn a_call_cost_saturates_instead_of_overflowing() {
+    assert_eq!(price(3, 5).cost(2, 1), 11, "2*3 + 1*5");
+    assert_eq!(
+        price(u128::MAX, 1).cost(2, 1),
+        u128::MAX,
+        "an overflowing cost must saturate"
+    );
+}
+
+#[tokio::test]
+async fn backends_are_rated_by_their_vendor_price_list() {
+    let (base, _) = serve_pages(&[
+        (
+            "anthropic",
+            "| Model | Input | Output |\n|---|---|---|\n| a | $1 | $1 |\n",
+        ),
+        (
+            "gemini",
+            "## G {% id=\"g\" %}\n* Input price\n* $2\n* Output price\n* $2\n",
+        ),
+        (
+            "openai",
+            "| Model | Input | Output |\n|---|---|---|\n| o | $3 | $3 |\n",
+        ),
+        (
+            "openrouter",
+            r#"{"data":[{"id":"r","pricing":{"prompt":"0.000004","completion":"0.000004"}}]}"#,
+        ),
+    ])
+    .await;
+    let book = PriceBook::default();
+    let http = client();
+    for (source, path) in [
+        (Source::Anthropic, "anthropic"),
+        (Source::Gemini, "gemini"),
+        (Source::Openai, "openai"),
+        (Source::Openrouter, "openrouter"),
+    ] {
+        book.refresh_source(&http, source, &format!("{base}/{path}"))
+            .await
+            .expect("every source page must parse");
+    }
+    let per = |dollars: u128| Rate::PerToken(price(dollars * 1_000_000, dollars * 1_000_000));
+    let cases = [
+        (BackendKind::Ollama, Dialect::Generic, "a", Rate::Local),
+        (BackendKind::Mistral, Dialect::Generic, "a", Rate::Unpriced),
+        (BackendKind::Anthropic, Dialect::Generic, "a", per(1)),
+        (BackendKind::OpenaiCompat, Dialect::Anthropic, "a", per(1)),
+        (BackendKind::Gemini, Dialect::Generic, "g", per(2)),
+        (BackendKind::OpenaiCompat, Dialect::Gemini, "g", per(2)),
+        (BackendKind::Openai, Dialect::Generic, "o", per(3)),
+        (BackendKind::OpenaiCompat, Dialect::Openai, "o", per(3)),
+        (BackendKind::OpenaiCompat, Dialect::Generic, "r", per(4)),
+        (
+            BackendKind::Openai,
+            Dialect::Openai,
+            "missing",
+            Rate::Unpriced,
+        ),
+    ];
+    for (kind, dialect, model, rate) in cases {
+        assert_eq!(
+            book.rate(kind, dialect, model),
+            rate,
+            "{kind:?}/{dialect:?} {model}"
+        );
+    }
+}
+
+#[test]
+fn only_the_router_summary_is_stripped_from_returned_messages() {
+    let cases = [
+        ("answer\n\nTime: 1.0s  \nCost: $0\n", "answer"),
+        ("Time: 1.0s  \nCost: $0\n", ""),
+        ("x Time: 1s\nCost: $0", "x Time: 1s\nCost: $0"),
+        ("a\nTime: 1s\nNot cost", "a\nTime: 1s\nNot cost"),
+        ("a\nTime: 1s\nCost: $0\nmore", "a\nTime: 1s\nCost: $0\nmore"),
+        ("a\nTime: 1s", "a\nTime: 1s"),
+    ];
+    for (text, kept) in cases {
+        let mut message = text.to_owned();
+        strip_summary(&mut message);
+        assert_eq!(message, kept, "for {text:?}");
+    }
+}
+
+#[test]
+fn the_summary_puts_time_one_line_above_cost() {
+    assert_eq!(
+        summary_text(Duration::from_millis(1500), &Cost::default()),
+        "\n\nTime: 1.5s  \nCost: $0 (no model call)\n",
+        "the summary must close with Time then Cost"
+    );
+}
+
+#[test]
+fn sources_without_a_url_are_disabled() {
+    let cfg = PricingConfig {
+        openai_url: String::new(),
+        gemini_url: String::new(),
+        ..PricingConfig::default()
+    };
+    let enabled: Vec<Source> = sources(&cfg).into_iter().map(|(s, _)| s).collect();
+    assert_eq!(
+        enabled,
+        [Source::Anthropic, Source::Openrouter],
+        "empty URLs must be skipped in refresh order"
+    );
+}
+
+#[test]
+fn a_pricing_url_must_be_http() {
+    let error = Config::from_toml_str(&priced_config(
+        "http://127.0.0.1:9",
+        "[pricing]\nopenai_url = \"ftp://x\"\n",
+    ))
+    .expect_err("an ftp price URL must be refused");
+    assert!(
+        error
+            .to_string()
+            .contains("pricing.openai_url must start with http:// or https://"),
+        "{error}"
+    );
+}
+
+fn priced_config(cloud: &str, pricing: &str) -> String {
+    format!(
+        r#"
+[router]
+log_decisions = ""
+breaker_failures = 1
+first_event_timeout_seconds = 20
+
+{pricing}
+
+[[tiers]]
+name = "cloud"
+backend = "anthropic"
+base_url = "{cloud}/v1"
+api_key = "anthropic-key"
+models = ["claude-haiku-5-5"]
+{DISABLED_LEVEL_PROFILES}"#
+    )
+}
+
+fn user(t: &str) -> Value {
+    json!([{"role": "user", "content": t}])
+}
+
+fn claude_text(text: &str) -> String {
+    sse(&[
+        json!({"type": "message_start", "message": {"usage": {"input_tokens": 5, "cache_read_input_tokens": 300, "cache_creation_input_tokens": 20}}}),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 9}}),
+        json!({"type": "message_stop"}),
+    ])
+}
+
+async fn priced_world() -> (NativeMock, Harness) {
+    let cloud = spawn_native().await;
+    let h = start(&priced_config(&cloud.url, NO_PRICING)).await;
+    let (base, _) = serve_pages(&[("anthropic", HAIKU_PAGE)]).await;
+    h.app
+        .prices
+        .refresh_source(&h.client, Source::Anthropic, &format!("{base}/anthropic"))
+        .await
+        .expect("the price page must parse");
+    (cloud, h)
+}
+
+#[tokio::test]
+async fn a_priced_call_ends_with_its_estimated_cost() {
+    let (cloud, h) = priced_world().await;
+    cloud.reply(200, claude_text("Hello."));
+    let r = h.chat("cloud/claude-haiku-5-5", user("hi"), false).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let content = r.json()["choices"][0]["message"]["content"]
+        .as_str()
+        .expect("message content is a string")
+        .to_owned();
+    assert!(
+        content.starts_with("Hello.") && content.ends_with("Cost: ~$0.0004\n"),
+        "325 prompt and 9 output tokens at $1/$5 per MTok must cost ~$0.0004: {content:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_call_failing_mid_stream_has_an_unknown_cost() {
+    let (cloud, h) = priced_world().await;
+    cloud.reply(
+        200,
+        sse(&[
+            json!({"type": "message_start", "message": {"usage": {"input_tokens": 5}}}),
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "partial"}}),
+            json!({"type": "error", "error": {"type": "api_error", "message": "x"}}),
+        ]),
+    );
+    let r = h.chat("cloud/claude-haiku-5-5", user("hi"), true).await;
+    let text = r.sse_text("content");
+    assert!(
+        text.starts_with("partial") && text.ends_with("Cost: unknown (claude-haiku-5-5)\n"),
+        "a call without a usage report must list its model as unknown: {text:?}"
+    );
+}
+
+async fn background(pricing: &str) -> Harness {
+    let cloud = spawn_native().await;
+    start(&priced_config(&cloud.url, pricing)).await
+}
+
+#[tokio::test]
+async fn startup_refresh_loads_good_sources_and_survives_failing_ones() {
+    let (base, pages) = serve_pages(&[("anthropic", HAIKU_PAGE)]).await;
+    let dead = dead_url().await;
+    let h = background(&format!(
+        "[pricing]\nrefresh_seconds = 0\nopenai_url = \"{dead}\"\nanthropic_url = \"{base}/anthropic\"\ngemini_url = \"\"\nopenrouter_url = \"\"\n"
+    ))
+    .await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::spawn(h.app.clone().run_pricing_background()),
+    )
+    .await
+    .expect("a startup-only refresh must return")
+    .expect("the refresh task must not panic");
+    assert_eq!(pages.hits.load(Ordering::SeqCst), 1, "one startup fetch");
+    assert!(
+        h.app
+            .prices
+            .lookup(Source::Anthropic, "claude-haiku-5-5")
+            .is_some(),
+        "the good source must be loaded despite the failing one"
+    );
+}
+
+#[tokio::test]
+async fn prices_are_refreshed_periodically() {
+    let (base, pages) = serve_pages(&[("anthropic", HAIKU_PAGE)]).await;
+    let h = background(&format!(
+        "[pricing]\nrefresh_seconds = 1\nopenai_url = \"\"\nanthropic_url = \"{base}/anthropic\"\ngemini_url = \"\"\nopenrouter_url = \"\"\n"
+    ))
+    .await;
+    let task = tokio::spawn(h.app.clone().run_pricing_background());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while pages.hits.load(Ordering::SeqCst) < 2 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the page must be fetched again after one period");
+    task.abort();
+    assert!(
+        task.await
+            .expect_err("the loop only ends when aborted")
+            .is_cancelled(),
+        "the refresh loop must have been cancelled"
+    );
+}
+
+#[tokio::test]
+async fn no_price_source_means_no_refresh() {
+    let h = background(NO_PRICING).await;
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        h.app.clone().run_pricing_background(),
+    )
+    .await
+    .expect("without sources the refresh must return at once");
+}

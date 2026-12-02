@@ -36,6 +36,14 @@ timeout_seconds = 10
 min_stage_timeout_seconds = 15
 max_stage_timeout_seconds = 120
 
+# Price sources for the Cost line; unset URLs use the vendor defaults, "" disables one.
+# [pricing]
+# refresh_seconds = 86400 # 0 = startup only
+# openai_url = "https://developers.openai.com/api/docs/pricing.md"
+# anthropic_url = "https://platform.claude.com/docs/en/about-claude/pricing.md"
+# gemini_url = "https://ai.google.dev/gemini-api/docs/pricing.md.txt"
+# openrouter_url = "https://openrouter.ai/api/v1/models"
+
 # Fable 5.2 was unreliable when mixed with older models.
 [global]
 deny_models = ["claude-fable-5-2"]

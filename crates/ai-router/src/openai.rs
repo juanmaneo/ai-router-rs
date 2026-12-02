@@ -222,6 +222,7 @@ pub fn ingest(messages: Vec<Value>, tools: Option<Vec<Value>>) -> (Conversation,
                         });
                     }
                 }
+                crate::pricing::strip_summary(&mut msg.text);
                 if msg.is_empty() {
                     dropped.empty_assistant_messages += 1;
                     continue;
