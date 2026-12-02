@@ -137,10 +137,8 @@ fn textualize_rewrites_only_the_pending_turn() {
 
     c.textualize_pending_tool_loop();
     assert_eq!(c.messages.len(), 6);
-    // old exchange untouched
     assert_eq!(c.messages[1].tool_calls.len(), 1);
     assert_eq!(c.messages[2].role, Role::Tool);
-    // pending exchange is now one user message with everything in it
     let last = c.messages.last().expect("test setup failed");
     assert_eq!(last.role, Role::User);
     assert!(last.text.contains("let me look"));

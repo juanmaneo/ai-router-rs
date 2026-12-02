@@ -1,7 +1,6 @@
 #![allow(clippy::expect_used)]
 //! Test harness: mock Ollama and mock OpenAI-compatible servers on loopback,
 //! plus the real router served on an ephemeral port.
-#![allow(dead_code)]
 
 #[path = "unit_process.rs"]
 pub mod process;
@@ -16,7 +15,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
@@ -158,8 +157,6 @@ fn reply_text(b: &Behavior, model: &str) -> String {
         Reply::ToolCall { .. } => String::new(),
     }
 }
-
-// ------------------------------------------------------------ mock Ollama
 
 async fn tags(State(s): State<Arc<MockState>>) -> Json<Value> {
     Json(json!({"models": s.models.iter().map(|m| json!({"name": m})).collect::<Vec<_>>()}))
@@ -348,8 +345,6 @@ pub async fn spawn_ollama_with_vision(
     }
 }
 
-// ------------------------------------------------ mock OpenAI-compatible
-
 async fn compat_chat(State(s): State<Arc<MockState>>, Json(body): Json<Value>) -> Response {
     s.seen
         .lock()
@@ -460,8 +455,6 @@ pub async fn spawn_llama_cpp() -> Mock {
     }
 }
 
-// ------------------------------------------------ mock native cloud APIs
-
 /// One request the native mock received.
 #[derive(Clone, Debug)]
 pub struct NativeCall {
@@ -557,29 +550,10 @@ pub fn sse(events: &[Value]) -> String {
         .collect()
 }
 
-/// Ports `dead_url` has handed out. A dead port is free again the moment `dead_url` returns, so
-/// a listener that a parallel test binds meanwhile could land on it and turn "connection
-/// refused" into a live server. Every listener in this harness skips these ports.
-static DEAD_PORTS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
-
-async fn bind_loopback() -> tokio::net::TcpListener {
-    loop {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("loopback must be available");
-        let port = listener.local_addr().expect("test setup failed").port();
-        if !DEAD_PORTS
-            .lock()
-            .expect("test setup failed")
-            .contains(&port)
-        {
-            return listener;
-        }
-    }
-}
-
 async fn serve(app: Router) -> String {
-    let listener = bind_loopback().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback must be available");
     let addr = listener.local_addr().expect("test setup failed");
     tokio::spawn(async move {
         if let Err(error) = axum::serve(listener, app).await {
@@ -589,20 +563,10 @@ async fn serve(app: Router) -> String {
     format!("http://{addr}")
 }
 
-/// A URL nothing listens on (connection refused).
+/// A non-listening loopback address for connection-refused tests.
 pub async fn dead_url() -> String {
-    let l = bind_loopback().await;
-    let addr = l.local_addr().expect("test setup failed");
-    // Registered while still bound, so nobody can have taken the port yet.
-    DEAD_PORTS
-        .lock()
-        .expect("test setup failed")
-        .push(addr.port());
-    drop(l);
-    format!("http://{addr}")
+    "http://127.0.0.1:0".to_owned()
 }
-
-// ------------------------------------------------------------- the router
 
 pub struct Harness {
     pub base: String,
@@ -612,8 +576,7 @@ pub struct Harness {
 
 pub const QWEN: &str = "qwen3.6:35b-a3b";
 
-/// Auto effort needs one profile per level. These stages name a provider that is
-/// disabled, so the level pools stay empty and no test reaches a real endpoint.
+/// Level profiles with disabled primaries and an enabled mock Anthropic alternate.
 pub const DISABLED_LEVEL_PROFILES: &str = r#"
 [[provider.definition]]
 name = "unused"
@@ -626,6 +589,7 @@ name = "standard"
   [[profiles.stages]]
   name = "standard-disabled"
   provider = "unused"
+  alternate_provider = "anthropic"
   model = "gpt-6-luna"
 
 [[profiles]]
@@ -634,6 +598,7 @@ name = "extra"
   [[profiles.stages]]
   name = "extra-disabled"
   provider = "unused"
+  alternate_provider = "anthropic"
   model = "gpt-6-luna"
 
 [[profiles]]
@@ -642,12 +607,11 @@ name = "max"
   [[profiles.stages]]
   name = "max-disabled"
   provider = "unused"
+  alternate_provider = "anthropic"
   model = "gpt-6-luna"
 "#;
 
-/// A config with the four standard backends and disabled level profiles. `extra` is
-/// appended verbatim (profiles, completion, ...). Use `config_with_levels` when a test
-/// needs real auto effort pools.
+/// A four-backend config with alternate-only level pools; appends `extra` verbatim.
 pub fn config(local: &str, remote: &str, cloud: &str, gemini: &str, extra: &str) -> String {
     config_with_levels(local, remote, cloud, gemini, DISABLED_LEVEL_PROFILES, extra)
 }
@@ -709,32 +673,29 @@ image_models = ["gemini-flash-latest"]
 }
 
 pub async fn start(toml: &str) -> Harness {
-    static NEXT_CATALOG_ID: AtomicU64 = AtomicU64::new(0);
-
     let mut cfg = match Config::from_toml_str(toml) {
         Ok(config) => config,
         Err(error) => panic!("test config invalid: {error}\n{toml}"),
     };
     // Each app gets its own Ollama catalog file: the default path is shared with
     // the user's live service, and parallel tests would read each other's hosts.
-    let catalog_id = NEXT_CATALOG_ID.fetch_add(1, Ordering::Relaxed);
+    let catalog_id = uuid::Uuid::new_v4();
     cfg.router.ollama_catalog_path = std::env::temp_dir()
-        .join(format!(
-            "ai-router-test-{}-{catalog_id}-ollama-models.json",
-            std::process::id()
-        ))
+        .join(format!("ai-router-test-{catalog_id}-ollama-models.json"))
         .to_string_lossy()
         .into_owned();
-    let app = match App::new(cfg) {
-        Ok(app) => Arc::new(app),
-        Err(error) => panic!("could not construct test app: {error}"),
-    };
+    let (app, client) = tokio::task::spawn_blocking(move || {
+        let app = Arc::new(App::new(cfg).expect("could not construct test app"));
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("could not construct test client");
+        (app, client)
+    })
+    .await
+    .expect("test app initialization task should complete");
     let router = ai_router::server::build_router(app.clone());
     let base = serve(router).await;
-    let client = match reqwest::Client::builder().no_proxy().build() {
-        Ok(client) => client,
-        Err(error) => panic!("could not construct test client: {error}"),
-    };
     Harness { base, app, client }
 }
 
@@ -748,7 +709,10 @@ impl Resp {
     pub fn header(&self, name: &str) -> String {
         self.headers
             .get(name)
-            .and_then(|v| v.to_str().ok())
+            .map(|v| {
+                v.to_str()
+                    .expect("response header should contain valid text")
+            })
             .unwrap_or("")
             .to_owned()
     }
@@ -789,6 +753,13 @@ impl Resp {
 pub fn without_stage_time(text: &str) -> &str {
     text.rsplit_once("\n\n*done in ")
         .map_or(text, |(answer, _)| answer)
+}
+
+/// The HTTP client error at the root of a backend failure's `source()` chain.
+pub fn reqwest_source(error: &(impl std::error::Error + 'static)) -> &reqwest::Error {
+    std::iter::successors(Some(error as &dyn std::error::Error), |e| e.source())
+        .find_map(|e| e.downcast_ref::<reqwest::Error>())
+        .expect("the backend error should keep its reqwest cause")
 }
 
 impl Harness {

@@ -1,9 +1,7 @@
 #![allow(clippy::expect_used)]
-//! The debug log lines, with a subscriber installed. Most other test binaries run without
-//! one, so between them every log call is exercised both with logging on and with it off.
+//! Debug log lines with a subscriber isolated from the tests that run without one.
 
-#[path = "unit_support.rs"]
-mod common;
+use crate::support as common;
 
 use common::*;
 use serde_json::json;
@@ -11,7 +9,6 @@ use std::io::Write;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Everything the subscriber has written so far.
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<u8>>>);
 
@@ -35,7 +32,6 @@ impl Write for Captured {
     }
 }
 
-/// Installs the debug-level subscriber once for this process and returns what it writes.
 fn user(text: &str) -> serde_json::Value {
     json!([{"role": "user", "content": text}])
 }
@@ -107,6 +103,12 @@ tasks = ["codegen"]
 
 #[tokio::test]
 async fn completions_are_logged_with_their_backend_and_sizes() {
+    if process::run_isolated(concat!(
+        module_path!(),
+        "::completions_are_logged_with_their_backend_and_sizes"
+    )) {
+        return;
+    }
     let log = install();
     let local = spawn_ollama(&[QWEN, "mellum:latest"], &[QWEN]).await;
     let remote = spawn_ollama(&[QWEN, "mellum:latest"], &[QWEN]).await;
@@ -132,6 +134,9 @@ async fn completions_are_logged_with_their_backend_and_sizes() {
 
 #[tokio::test]
 async fn dropped_history_is_logged() {
+    if process::run_isolated(concat!(module_path!(), "::dropped_history_is_logged")) {
+        return;
+    }
     let log = install();
     let local = spawn_ollama(&[QWEN], &[QWEN]).await;
     let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
@@ -146,6 +151,12 @@ async fn dropped_history_is_logged() {
 
 #[tokio::test]
 async fn re_warming_the_autocomplete_model_is_logged() {
+    if process::run_isolated(concat!(
+        module_path!(),
+        "::re_warming_the_autocomplete_model_is_logged"
+    )) {
+        return;
+    }
     let log = install();
     let local = spawn_ollama(&[QWEN, "draft-m:latest", "mellum:latest"], &[QWEN]).await;
     let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
@@ -173,6 +184,12 @@ async fn re_warming_the_autocomplete_model_is_logged() {
 
 #[tokio::test]
 async fn a_failed_capability_probe_does_not_block_auto_routing() {
+    if process::run_isolated(concat!(
+        module_path!(),
+        "::a_failed_capability_probe_does_not_block_auto_routing"
+    )) {
+        return;
+    }
     let log = install();
     let local = spawn_ollama(&[QWEN], &[QWEN]).await;
     local.set(|b| b.show_status = Some(500));

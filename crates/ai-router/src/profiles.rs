@@ -191,8 +191,6 @@ pub async fn tools_ok(app: &App, p: &ProfileConfig, conv: &Conversation) -> bool
     }
 }
 
-// ------------------------------------------------------------------ guard
-
 fn bracket_counts(s: &str) -> [i64; 3] {
     let mut c = [0i64; 3];
     for ch in s.chars() {
@@ -259,8 +257,6 @@ pub fn guard_rejects(guard: Guard, input: &str, output: &str) -> Option<String> 
         }
     }
 }
-
-// -------------------------------------------------------------- execution
 
 pub(crate) const AUTO_STYLE_PROMPT: &str = concat!(
     "Be concise. Do not explain your reasoning or add extra explanation unless the user explicitly asks for it. ",
@@ -376,21 +372,27 @@ pub(crate) fn built_in_provider(name: &str) -> Option<crate::config::ProfileProv
     }
 }
 
+fn provider_step(provider_name: &str, model: &str) -> Step {
+    match built_in_provider(provider_name) {
+        Some(provider) => Step::ProfileProvider {
+            provider,
+            model: model.to_owned(),
+            effort: None,
+        },
+        None => Step::Provider {
+            name: provider_name.to_owned(),
+            model: model.to_owned(),
+            effort: None,
+        },
+    }
+}
+
 pub(crate) fn stage_steps(stage: &StageConfig) -> Vec<Step> {
     if let Some(provider_name) = &stage.provider {
-        let profile_provider = built_in_provider(provider_name);
-        return match profile_provider {
-            Some(provider) => vec![Step::ProfileProvider {
-                provider,
-                model: stage.model.clone(),
-                effort: None,
-            }],
-            None => vec![Step::Provider {
-                name: provider_name.clone(),
-                model: stage.model.clone(),
-                effort: None,
-            }],
-        };
+        return std::iter::once(provider_name.as_str())
+            .chain(stage.alternate_provider.as_deref())
+            .map(|name| provider_step(name, &stage.model))
+            .collect();
     }
     let Some(tier) = stage.tier else {
         return vec![];
@@ -538,7 +540,7 @@ async fn estimated_stage_timeout(app: &App, stage: &StageConfig, conv: &Conversa
         let started = app
             .walk(steps, &classifier_conv, &opts)
             .await
-            .map_err(|failure| BackendError::Stream(failure.message()))?;
+            .map_err(|failure| BackendError::Stream(failure.message().into()))?;
         collect_text(started.rest, started.first).await
     })
     .await;
@@ -622,11 +624,10 @@ pub fn run(
                 .await;
                 let started = match attempt {
                     Ok(Ok(started)) => Ok(started),
-                    Ok(Err(failure)) => Err(BackendError::Stream(failure.message())),
-                    Err(_) => Err(BackendError::Timeout(format!(
-                        "timed out after {}s",
-                        stage_timeout.as_secs()
-                    ))),
+                    Ok(Err(failure)) => Err(BackendError::Stream(failure.message().into())),
+                    Err(_) => Err(BackendError::Timeout(
+                        format!("timed out after {}s", stage_timeout.as_secs()).into(),
+                    )),
                 };
                 match started {
                     Ok(s) => {
@@ -641,10 +642,10 @@ pub fn run(
                                 Ok(Some(Ok(event))) => yield Ok(event),
                                 Ok(Some(Err(error))) => break Some(error),
                                 Ok(None) => break None,
-                                Err(_) => break Some(BackendError::Timeout(format!(
-                                    "{label} timed out after {}s",
-                                    stage_timeout.as_secs()
-                                ))),
+                                Err(_) => break Some(BackendError::Timeout(
+                                    format!("{label} timed out after {}s", stage_timeout.as_secs())
+                                        .into(),
+                                )),
                             }
                         };
                         match failure {
@@ -662,14 +663,13 @@ pub fn run(
                     }
                     Err(f) => {
                         yield Ok(Event::Progress(done_line(begun)));
-                        yield Err(BackendError::Stream(format!("{label} failed: {f}")));
+                        yield Err(BackendError::Stream(format!("{label} failed: {f}").into()));
                     }
                 }
                 break;
             }
-            // intermediate stage: run to completion, keep the text
             let attempt = tokio::time::timeout(stage_timeout, async {
-                let s = app.walk(stage_steps(stage), &sconv, &opts).await.map_err(|f| BackendError::Stream(f.message()))?;
+                let s = app.walk(stage_steps(stage), &sconv, &opts).await.map_err(|f| BackendError::Stream(f.message().into()))?;
                 let who = s.who();
                 collect_text(s.rest, s.first).await.map(|text| (text, who))
             })
@@ -699,7 +699,7 @@ pub fn run(
                 }
             }
         }
-        app.rewarm_completion_model(&profile);
+        app.rewarm_completion_model(&profile).await;
     };
     Piped {
         stream: Box::pin(stream),
@@ -709,9 +709,10 @@ pub fn run(
 }
 
 impl App {
-    /// A pipeline stage may have evicted the autocomplete model; load it again
-    /// in the background.
-    pub fn rewarm_completion_model(self: &Arc<Self>, profile: &ProfileConfig) {
+    /// Reloads the autocomplete model after a pipeline may have evicted it.
+    /// The caller owns the warmup: cancellation stops it, and completion waits for it.
+    /// A failed reload is logged, not returned: the next completion reloads the model anyway.
+    pub async fn rewarm_completion_model(&self, profile: &ProfileConfig) {
         let Some(c) = &self.cfg.completion else {
             return;
         };
@@ -721,17 +722,16 @@ impl App {
         let Some(tc) = self.cfg.tier(c.tier) else {
             return;
         };
-        let Some(host) = tc.hosts.first().cloned() else {
+        let Some(host) = tc.hosts.first() else {
             return;
         };
-        let ollama = self.ollama(&host);
-        let (model, keep, gpu) = (
-            crate::backends::ollama::normalize_model(&c.model),
-            c.keep_alive.clone(),
-            c.num_gpu,
-        );
-        // Best-effort and detached on purpose: `warm` logs its own failures and the
-        // response must not wait for the model load.
-        tokio::spawn(async move { ollama.warm(&model, &keep, Some(gpu)).await });
+        let model = crate::backends::ollama::normalize_model(&c.model);
+        if let Err(error) = self
+            .ollama(host)
+            .warm(&model, &c.keep_alive, Some(c.num_gpu))
+            .await
+        {
+            warn!("autocomplete model {model} could not be reloaded on {host}: {error}");
+        }
     }
 }

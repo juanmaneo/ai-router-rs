@@ -153,7 +153,6 @@ fn buddhist_and_taoist_passages_are_in_the_general_citation_pool() {
 
 #[test]
 fn substituted_text_is_not_reinterpreted() {
-    // user code containing a placeholder-looking token must survive as-is
     let out = render("{request}\n{previous}", "use {previous} here", "x", "rust");
     assert_eq!(out, "use {previous} here\nx");
 }

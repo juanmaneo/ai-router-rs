@@ -1,8 +1,7 @@
 #![allow(clippy::expect_used)]
 //! `server::run`: the startup checks, bind, serving and shutdown, in process.
 
-#[path = "unit_support.rs"]
-mod common;
+use crate::support as common;
 
 use ai_router::config::Config;
 use ai_router::server;
@@ -11,7 +10,6 @@ use std::future::pending;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
-/// A validated config that listens on `listen`, with `extra` appended.
 fn cfg(listen: &str, extra: &str) -> Config {
     let server = format!("[server]\nlisten = \"{listen}\"\n{extra}");
     let text = config(
@@ -32,7 +30,6 @@ fn free_port() -> u16 {
         .port()
 }
 
-/// Polls `/health` until the server answers, or gives up after ten seconds.
 async fn wait_healthy(port: u16) {
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -70,6 +67,53 @@ async fn refuses_weights_that_do_not_load() {
     assert!(format!("{e:#}").contains("weights.toml"), "{e:#}");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn application_initialization_does_not_block_the_async_executor() {
+    let directory = tempfile::tempdir().expect("weights directory should be created");
+    let weights = directory.path().join("weights.fifo");
+    let created = std::process::Command::new("mkfifo")
+        .arg(&weights)
+        .status()
+        .expect("mkfifo should be available on Linux");
+    assert!(created.success(), "the weights FIFO should be created");
+    let mut settings = cfg("127.0.0.1:0", "");
+    settings.router.weights = Some(weights.display().to_string());
+    let (progress, progressed) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        // A watchdog releases even a regressed synchronous startup instead of hanging the test.
+        let responsive = progressed.recv_timeout(Duration::from_secs(3));
+        std::fs::write(weights, b"invalid weights")
+            .expect("the blocked scorer read should be released");
+        responsive
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("the single-thread runtime should build");
+    let result = runtime.block_on(async {
+        let startup = server::run(settings, pending());
+        tokio::pin!(startup);
+        match futures_util::poll!(&mut startup) {
+            std::task::Poll::Pending => {
+                progress
+                    .send(())
+                    .expect("the watchdog should await progress");
+                startup.await
+            }
+            std::task::Poll::Ready(finished) => finished,
+        }
+    });
+    writer
+        .join()
+        .expect("the weights writer should finish normally")
+        .expect("async startup should yield while blocking scorer I/O is pending");
+    assert!(
+        matches!(result, Err(server::ServerError::App(_))),
+        "invalid scorer data must retain its application error: {result:?}"
+    );
+}
+
 #[tokio::test]
 async fn reports_a_listen_address_that_is_taken() {
     let busy = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -104,6 +148,96 @@ async fn serves_until_shutdown_then_returns_ok() {
         .await
         .expect("test setup failed")
         .expect("test setup failed");
+}
+
+#[tokio::test]
+async fn one_shot_catalog_refresh_finishes_without_stopping_the_server() {
+    let backend = common::spawn_ollama(&["startup-model"], &[]).await;
+    let directory = tempfile::tempdir().expect("catalog directory should be created");
+    let port = free_port();
+    let mut settings = cfg(&format!("127.0.0.1:{port}"), "");
+    settings
+        .tiers
+        .retain(|tier| tier.name == router_shared::Tier::Local);
+    settings.tiers[0].hosts = vec![backend.url.clone()];
+    settings.tiers[0].models = vec!["startup-model".into()];
+    settings.router.ollama_catalog_path =
+        directory.path().join("catalog.json").display().to_string();
+    settings.router.ollama_catalog_refresh_seconds = 0;
+    let (stop, stopped) = oneshot::channel();
+    let serving = server::run(settings, async move {
+        stopped
+            .await
+            .expect("the controller should signal shutdown");
+    });
+    let controller = async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while backend.count("/api/generate") == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            wait_healthy(port).await;
+        })
+        .await
+        .expect("one-shot catalog refresh and warmup should run alongside HTTP");
+        stop.send(())
+            .expect("the server should still be running after refresh");
+    };
+    let (result, ()) = tokio::join!(serving, controller);
+    result.expect("shutdown should succeed after the refresh future has finished");
+    assert_eq!(
+        backend.count("/api/generate"),
+        1,
+        "one-shot refresh should warm once"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_cancels_an_in_flight_catalog_refresh() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("mock listener should bind");
+    let address = listener
+        .local_addr()
+        .expect("mock address should be available");
+    let requested = std::sync::Arc::new(tokio::sync::Notify::new());
+    let request_signal = std::sync::Arc::clone(&requested);
+    let mock = axum::Router::new().route(
+        "/api/tags",
+        axum::routing::get(move || async move {
+            request_signal.notify_one();
+            pending::<String>().await
+        }),
+    );
+    let mock_serving = async { axum::serve(listener, mock).await };
+    tokio::pin!(mock_serving);
+    let directory = tempfile::tempdir().expect("catalog directory should be created");
+    let port = free_port();
+    let mut settings = cfg(&format!("127.0.0.1:{port}"), "");
+    settings
+        .tiers
+        .retain(|tier| tier.name == router_shared::Tier::Local);
+    settings.tiers[0].hosts = vec![format!("http://{address}")];
+    settings.router.ollama_catalog_path =
+        directory.path().join("catalog.json").display().to_string();
+    let (stop, stopped) = oneshot::channel();
+    let serving = server::run(settings, async move {
+        stopped
+            .await
+            .expect("the controller should signal shutdown");
+    });
+    let controller = async {
+        requested.notified().await;
+        wait_healthy(port).await;
+        stop.send(())
+            .expect("the server should be serving during refresh");
+    };
+    tokio::select! {
+        result = &mut mock_serving => panic!("mock server stopped early: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(5), async {
+            let (served, ()) = tokio::join!(serving, controller);
+            served.expect("shutdown should not wait for the hung catalog probe");
+        }) => result.expect("shutdown must cancel the in-flight catalog probe"),
+    }
 }
 
 #[tokio::test]

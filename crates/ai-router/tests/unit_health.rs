@@ -168,7 +168,10 @@ fn cached_answers_expire_with_their_ttl() {
     no_cache.store_net("host", true);
     assert_eq!(no_cache.cached_net("host"), None);
     no_cache.store_tags("host", Ok(std::sync::Arc::from(["m".into()])));
-    assert_eq!(no_cache.cached_tags("host"), None);
+    assert!(
+        no_cache.cached_tags("host").is_none(),
+        "a zero TTL should cache no tags"
+    );
 }
 
 #[test]

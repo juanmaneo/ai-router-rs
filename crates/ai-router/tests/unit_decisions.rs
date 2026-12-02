@@ -1,8 +1,9 @@
 #![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::decisions`, exercising the public API.
 
-use ai_router::config::CryptoError;
+use ai_router::config::{Config, CryptoError};
 use ai_router::decisions::*;
+use ai_router::router::{App, AppError};
 
 use router_shared::{DecisionRecord, Tier};
 use std::path::{Path, PathBuf};
@@ -152,6 +153,185 @@ fn crypto_decision_log_errors_have_no_io_kind_or_os_code() {
         error.raw_os_error(),
         None,
         "crypto failures have no operating-system error code"
+    );
+}
+
+const LOG_SECRET_ENV: &str = "AI_ROUTER_DECISION_LOG_TEST_SECRET";
+
+fn run_with_log_secret(test: &str) -> bool {
+    const CHILD: &str = "AI_ROUTER_DECISION_LOG_TEST";
+    if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new(test)) {
+        return false;
+    }
+    let output = std::process::Command::new(
+        std::env::current_exe().expect("the test executable should be available"),
+    )
+    .args(["--exact", test, "--nocapture"])
+    .env(CHILD, test)
+    .env(LOG_SECRET_ENV, "decision-log-validation-fixture")
+    .output()
+    .expect("the encrypted-log test process should start");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{test}: {stdout}\n{stderr}");
+    assert!(
+        stdout.contains("1 passed; 0 failed; 0 ignored"),
+        "the child must run the requested test: {stdout}\n{stderr}"
+    );
+    true
+}
+
+fn encrypted_config(dir: &Path, path: &Path) -> Config {
+    let mut cfg = Config::from_toml_str(include_str!("../../../config.example.toml"))
+        .expect("the example configuration should parse");
+    cfg.server.auth_secret_env = Some(LOG_SECRET_ENV.into());
+    cfg.server.encrypt_storage = true;
+    cfg.router.log_decisions = path.display().to_string();
+    cfg.router.ollama_catalog_path = dir.join("catalog.json").display().to_string();
+    cfg.cache = None;
+    cfg
+}
+
+fn rejected_log(cfg: Config) -> DecisionLogError {
+    match App::new(cfg) {
+        Err(AppError::DecisionLog(error)) => error,
+        Err(error) => panic!("startup must fail specifically for the decision log: {error}"),
+        Ok(_) => panic!("the invalid decision log must prevent startup"),
+    }
+}
+
+#[test]
+fn encrypted_log_validation_preserves_typed_causes_and_existing_bytes() {
+    use std::error::Error;
+
+    if run_with_log_secret("encrypted_log_validation_preserves_typed_causes_and_existing_bytes") {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("the encrypted-log directory should be created");
+    let path = dir.path().join("decisions.jsonl");
+    let cfg = encrypted_config(dir.path(), &path);
+    let app = App::new(cfg.clone()).expect("a missing encrypted log should be accepted");
+    app.log.record(rec(1));
+    drop(app);
+    let original = std::fs::read_to_string(&path).expect("the encrypted log should be flushed");
+    let encoded = original
+        .strip_prefix("ai-router-v1:")
+        .expect("records should carry the encrypted prefix");
+    let uppercase = format!("ai-router-v1:{}", encoded.to_ascii_uppercase());
+    std::fs::write(&path, &uppercase).expect("the uppercase envelope should be written");
+    let reopened = App::new(cfg.clone()).expect("uppercase hex should authenticate");
+    reopened.log.record(rec(2));
+    drop(reopened);
+    let appended = std::fs::read_to_string(&path).expect("the appended log should be readable");
+    assert!(
+        appended.starts_with(&uppercase),
+        "existing bytes must be preserved"
+    );
+    assert_eq!(
+        appended.lines().count(),
+        2,
+        "one encrypted record should be appended"
+    );
+    drop(App::new(cfg.clone()).expect("every appended record should authenticate"));
+
+    for (record, authentication_failure) in [
+        ("plaintext sentinel\n".to_owned(), false),
+        ("ai-router-v1:01\n".to_owned(), false),
+        (format!("ai-router-v1:{}\n", "0".repeat(59)), false),
+        (format!("ai-router-v1:g{}\n", "0".repeat(57)), false),
+        (format!("ai-router-v1:0g{}\n", "0".repeat(56)), false),
+        (format!("ai-router-v1:{}\n", "00".repeat(29)), false),
+        (format!("ai-router-v1:01{}", "00".repeat(28)), true),
+    ] {
+        let contents = format!("{original}{record}");
+        std::fs::write(&path, &contents).expect("the malformed record should be written");
+        let error = rejected_log(cfg.clone());
+        assert_eq!(error.kind(), Some(std::io::ErrorKind::InvalidData));
+        assert_eq!(error.raw_os_error(), None);
+        assert!(
+            error
+                .to_string()
+                .contains("refusing to append encrypted records")
+        );
+        assert!(!error.to_string().contains("plaintext sentinel"));
+        let source = error
+            .source()
+            .expect("the validation error should retain its cause")
+            .downcast_ref::<CryptoError>()
+            .expect("the cause should remain a typed crypto error");
+        if authentication_failure {
+            assert!(matches!(source, CryptoError::Open(_)), "{source:?}");
+        } else {
+            assert!(matches!(source, CryptoError::Format), "{source:?}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("rejected bytes should remain readable"),
+            contents,
+            "rejection must not rewrite or append to any existing record"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn encrypted_log_open_and_read_errors_preserve_filesystem_details() {
+    if run_with_log_secret("encrypted_log_open_and_read_errors_preserve_filesystem_details") {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("the encrypted-log directory should be created");
+    let blocker = dir.path().join("blocker");
+    std::fs::write(&blocker, "not a directory").expect("the path blocker should be written");
+    for (path, kind) in [
+        (
+            blocker.join("decisions.jsonl"),
+            std::io::ErrorKind::NotADirectory,
+        ),
+        (dir.path().to_path_buf(), std::io::ErrorKind::IsADirectory),
+    ] {
+        let error = rejected_log(encrypted_config(dir.path(), &path));
+        assert_eq!(error.kind(), Some(kind));
+        assert!(
+            error.raw_os_error().is_some(),
+            "filesystem errors retain their OS code"
+        );
+        assert!(matches!(error, DecisionLogError::Io(_)));
+    }
+    assert_eq!(
+        std::fs::read_to_string(blocker).expect("the blocker should remain readable"),
+        "not a directory",
+        "failed log opens must not modify other files"
+    );
+}
+
+#[test]
+fn decision_records_round_trip_boundary_values_and_escaped_text() {
+    let dir = tempfile::tempdir().expect("the log directory should be created");
+    let path = dir.path().join("decisions.jsonl");
+    let mut record = rec(u64::MAX);
+    record.estimated_tokens = usize::MAX;
+    record.stats = Some(router_shared::scorer::Measures {
+        chars: usize::MAX,
+        files: usize::MAX,
+        code_lines: usize::MAX,
+    });
+    record.backend = Some("backend\n\"quoted\"".into());
+    record.model = Some("model\\with\ttabs".into());
+    record.profile = Some("unicode: \u{1f980}".into());
+    record.prompt = "\0\n\r\t\"\\\u{1f980}".into();
+    let log = DecisionLog::new(Some(path.clone()));
+    log.record(record.clone());
+    drop(log);
+    let contents = std::fs::read_to_string(path).expect("the log should be flushed");
+    assert_eq!(
+        contents.lines().count(),
+        1,
+        "embedded newlines must be escaped"
+    );
+    assert_eq!(
+        serde_json::from_str::<DecisionRecord>(&contents)
+            .expect("the full record should deserialize"),
+        record,
+        "serialization must preserve every boundary value"
     );
 }
 

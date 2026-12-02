@@ -2,8 +2,7 @@
 //! The native Anthropic and Gemini backends: thinking streamed as reasoning, provider
 //! prompt caching, and each provider's own blocks sent back to it, and only to it.
 
-#[path = "unit_support.rs"]
-mod common;
+use crate::support as common;
 
 use common::*;
 use serde_json::{Value, json};
@@ -48,7 +47,7 @@ thinking_level = "low"
 }
 
 /// Level profiles for auto effort. `standard` runs `standard_stages` over `providers`, and
-/// `extra` and `max` use the disabled `unused` provider.
+/// `extra` and `max` name the disabled `unused` provider with an enabled `anthropic` alternate.
 fn level_profiles(providers: &str, standard_stages: &str) -> String {
     format!(
         r#"{providers}
@@ -66,6 +65,7 @@ name = "extra"
   [[profiles.stages]]
   name = "extra-disabled"
   provider = "unused"
+  alternate_provider = "anthropic"
   model = "gpt-6-luna"
 
 [[profiles]]
@@ -74,12 +74,12 @@ name = "max"
   [[profiles.stages]]
   name = "max-disabled"
   provider = "unused"
+  alternate_provider = "anthropic"
   model = "gpt-6-luna"
 "#
     )
 }
 
-/// A `claude-cloud` provider definition: the native Anthropic endpoint at `base`.
 fn claude_provider(base: &str) -> String {
     format!(
         r#"
@@ -93,7 +93,6 @@ models = [{{ id = "claude-haiku-5-5" }}]
     )
 }
 
-/// A `lan` provider definition: the Ollama host `local`, serving `QWEN`.
 fn lan_provider(local: &str) -> String {
     format!(
         r#"
@@ -186,13 +185,11 @@ fn gemini_tool_call() -> String {
     })])
 }
 
-/// The tool call of a non-streaming answer.
 fn tool_call_of(r: &Resp) -> Value {
     let v = r.json();
     v["choices"][0]["message"]["tool_calls"][0].clone()
 }
 
-/// The history after one tool call and its result.
 fn after_tool(call: &Value) -> Value {
     json!([
         {"role": "user", "content": "list the files"},
@@ -474,7 +471,6 @@ async fn thinking_blocks_go_back_to_claude_in_a_tool_loop_and_to_no_one_else() {
         "the turn goes back exactly as Claude wrote it"
     );
 
-    // the same history on another backend carries no trace of Claude's blocks
     ask(&format!("local/{QWEN}"), after_tool(&call)).await;
     let ollama = local.seen("/api/chat")[0].to_string();
     assert!(

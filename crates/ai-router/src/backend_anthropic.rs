@@ -12,8 +12,8 @@
 //! `temperature` and `top_p` are not sent: Claude 5 models reject any non-default value.
 
 use super::{
-    BackendError, EventStream, NativeOpts, classify_http_error, from_reqwest, lines,
-    read_error_body, retry_after,
+    BackendError, EventStream, NativeOpts, classify_http_error, from_json, from_reqwest, lines,
+    read_http_error, retry_after,
 };
 use crate::artifacts::{Artifacts, Finished};
 use crate::config::{Dialect, PromptCache};
@@ -79,12 +79,11 @@ impl Anthropic {
             .json(&body)
             .send()
             .await
-            .map_err(|e| from_reqwest(&e, &what))?;
+            .map_err(|e| from_reqwest(e, &what))?;
         let status = r.status().as_u16();
         if status >= 400 {
             let ra = retry_after(r.headers());
-            let text = read_error_body(r, &what).await;
-            return Err(classify_http_error(status, &text, ra));
+            return Err(read_http_error(r, &what, ra).await);
         }
         let mut ls = Box::pin(lines(r.bytes_stream()));
         let (artifacts, before) = (
@@ -112,8 +111,6 @@ impl Anthropic {
         }))
     }
 }
-
-// ------------------------------------------------------------------ request
 
 /// The full request body. Pure.
 pub fn request_body(model: &str, conv: &Conversation, params: &Params, opts: &NativeOpts) -> Value {
@@ -260,8 +257,6 @@ fn assistant_blocks(m: &Message) -> Vec<Value> {
     blocks
 }
 
-// ----------------------------------------------------------------- response
-
 /// What the stream has said so far.
 #[derive(Default)]
 pub struct State {
@@ -317,8 +312,8 @@ pub fn parse_line(line: &str, st: &mut State) -> Result<Vec<Event>, BackendError
     let Some(data) = line.strip_prefix("data:") else {
         return Ok(vec![]);
     };
-    let mut v: Value = serde_json::from_str(data.trim())
-        .map_err(|e| BackendError::Stream(format!("bad SSE data: {e}")))?;
+    let mut v: Value =
+        serde_json::from_str(data.trim()).map_err(|error| from_json(error, "bad SSE data"))?;
     let mut out = Vec::new();
     match v["type"].as_str().unwrap_or("") {
         "message_start" => {
@@ -411,7 +406,7 @@ pub fn parse_line(line: &str, st: &mut State) -> Result<Vec<Event>, BackendError
                 None,
             ));
         }
-        _ => {} // ping
+        _ => {}
     }
     Ok(out)
 }

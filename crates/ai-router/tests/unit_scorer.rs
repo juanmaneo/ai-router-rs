@@ -2,8 +2,7 @@
 //! The routing scorer end to end: a weights file changes where `auto` goes,
 //! and the decision log records what the fit needs.
 
-#[path = "unit_support.rs"]
-mod common;
+use crate::support as common;
 
 use common::*;
 use router_shared::Tier;

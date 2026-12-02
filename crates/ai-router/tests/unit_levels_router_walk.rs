@@ -2,8 +2,7 @@
 //! Auto effort failing over to the coverage ladder, and quota skips on the primary cloud
 //! tier: the cooldown a 429 starts with and without a configured quota fallback.
 
-#[path = "unit_support.rs"]
-mod support;
+use crate::support;
 
 use serde_json::{Value, json};
 use support::*;
@@ -17,7 +16,6 @@ fn quoted(items: &[&str]) -> String {
     format!("[{}]", inner.join(", "))
 }
 
-/// Router settings, then the given `[[tiers]]` and extra tables.
 fn base(tiers: &str, extra: &str) -> String {
     format!(
         r#"
@@ -49,7 +47,6 @@ fn anthropic_tier(name: &str, url: &str, models: &[&str]) -> String {
     )
 }
 
-/// The seconds in a `retry in Ns` quota message.
 fn retry_seconds(body: &str) -> u64 {
     let after = body
         .split("retry in ")

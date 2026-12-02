@@ -1,9 +1,9 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Persistent Ollama model snapshots and their smallest-first startup order.
 
-use futures_util::TryFutureExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -44,7 +44,7 @@ where
     Vec::<String>::deserialize(deserializer).map(Arc::from)
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct CatalogFile {
     version: u32,
     hosts: HashMap<String, HostCatalog>,
@@ -52,10 +52,14 @@ struct CatalogFile {
 
 /// Persistent per-host Ollama model snapshots and ranked names.
 pub struct OllamaCatalog {
+    state: Arc<CatalogState>,
+}
+
+struct CatalogState {
     path: PathBuf,
     file: Mutex<CatalogFile>,
-    /// Serializes disk writes so the last writer always saves the newest snapshot.
-    writer: tokio::sync::Mutex<()>,
+    /// Serializes the entire blocking write, including when the awaiting caller is cancelled.
+    writer: Mutex<()>,
 }
 
 impl OllamaCatalog {
@@ -69,24 +73,37 @@ impl OllamaCatalog {
 
     /// Loads the catalog, starting empty when the file is missing, unreadable,
     /// malformed, or from another version; the next refresh rewrites it.
-    /// Blocking I/O is fine here: it runs once at startup, before requests are served.
+    /// Must be called outside async tasks or on the blocking pool.
     pub(crate) fn open(path: PathBuf) -> Self {
         let file = read_catalog(&path)
-            .filter(|file| file.version == 1)
+            .filter(|file| {
+                if file.version == 1 {
+                    return true;
+                }
+                tracing::warn!(
+                    "ignoring unsupported Ollama model catalog version {} at {}; starting empty",
+                    file.version,
+                    path.display()
+                );
+                false
+            })
             .unwrap_or_else(|| CatalogFile {
                 version: 1,
                 hosts: HashMap::new(),
             });
         Self {
-            path,
-            file: Mutex::new(file),
-            writer: tokio::sync::Mutex::new(()),
+            state: Arc::new(CatalogState {
+                path,
+                file: Mutex::new(file),
+                writer: Mutex::new(()),
+            }),
         }
     }
 
     /// Returns the saved model order for a host, if present.
+    #[must_use]
     pub fn cached_names(&self, host: &str) -> Option<Arc<[String]>> {
-        crate::sync::lock(&self.file)
+        crate::sync::lock(&self.state.file)
             .hosts
             .get(host)
             .map(|catalog| Arc::clone(&catalog.ranked))
@@ -96,11 +113,24 @@ impl OllamaCatalog {
     /// A changed name, digest, or size produces a new size-ascending ranking.
     pub async fn update(&self, host: &str, models: Vec<OllamaModelInfo>) -> (Arc<[String]>, bool) {
         let (ranked, changed) = self.record(host, models);
-        if changed && let Err(error) = self.persist().await {
-            tracing::warn!(
-                "could not persist Ollama model catalog {}: {error}",
-                self.path.display()
-            );
+        if changed {
+            let state = Arc::clone(&self.state);
+            // The worker holds the writer lock until rename completes, even if this future is dropped.
+            // Report I/O errors here too so cancellation cannot hide a failed write.
+            let write = tokio::task::spawn_blocking(move || {
+                if let Err(error) = state.persist() {
+                    tracing::warn!(
+                        "could not persist Ollama model catalog {}: {error}",
+                        state.path.display()
+                    );
+                }
+            });
+            if let Err(error) = write.await {
+                tracing::warn!(
+                    "Ollama model catalog writer failed for {}: {error}",
+                    self.state.path.display()
+                );
+            }
         }
         (ranked, changed)
     }
@@ -110,7 +140,7 @@ impl OllamaCatalog {
         let mut snapshot = models;
         snapshot.sort_by(|a, b| a.name.cmp(&b.name));
 
-        let mut file = crate::sync::lock(&self.file);
+        let mut file = crate::sync::lock(&self.state.file);
         if let Some(cached) = file.hosts.get(host)
             && cached.snapshot == snapshot
         {
@@ -139,24 +169,25 @@ impl OllamaCatalog {
         );
         (ranked, true)
     }
+}
 
+impl CatalogState {
     /// Atomically rewrites the file with the current in-memory catalog.
-    async fn persist(&self) -> std::io::Result<()> {
+    fn persist(&self) -> std::io::Result<()> {
         let Some(parent) = self.path.parent() else {
             return Ok(());
         };
-        // Serializing after taking the writer lock means the last write holds the newest state.
-        let _writer = self.writer.lock().await;
-        // The catalog is plain data with string keys, so its serialization error only travels
-        // along with the write's.
-        let bytes = serde_json::to_vec_pretty(&*crate::sync::lock(&self.file))
-            .map_err(std::io::Error::from);
-        tokio::fs::create_dir_all(parent).await?;
+        // Snapshot under the writer lock so the last write is newest; release the catalog lock
+        // before disk I/O so cached reads and updates do not wait on the filesystem.
+        let _writer = crate::sync::lock(&self.writer);
+        let snapshot = crate::sync::lock(&self.file).clone();
+        std::fs::create_dir_all(parent)?;
         let temporary = self.path.with_extension("json.tmp");
-        futures_util::future::ready(bytes)
-            .and_then(|contents| tokio::fs::write(&temporary, contents))
-            .await?;
-        tokio::fs::rename(&temporary, &self.path).await
+        let mut writer = BufWriter::new(std::fs::File::create(&temporary)?);
+        serde_json::to_writer_pretty(&mut writer, &snapshot)?;
+        // Buffered write failures must be reported before replacing the last good catalog.
+        writer.flush()?;
+        std::fs::rename(&temporary, &self.path)
     }
 }
 

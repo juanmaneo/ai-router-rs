@@ -168,7 +168,6 @@ fn anthropic(conv: &Conversation) -> Conversation {
             }
         }
         match out.last_mut() {
-            // merge consecutive user turns (tool results do not count as user here)
             Some(p) if p.role == m.role && m.role == Role::User => {
                 if !m.text.is_empty() {
                     if !p.text.is_empty() {

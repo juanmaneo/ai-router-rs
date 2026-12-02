@@ -137,8 +137,6 @@ impl Health {
         v
     }
 
-    // ------------------------------------------------------------ Ollama cache
-
     /// Returns a host's cached tag probe while it remains within `ttl`.
     pub fn cached_tags(&self, host: &str) -> Option<TagsResult> {
         let g = self.lock();
@@ -176,8 +174,6 @@ impl Health {
         self.lock().caps.remove(host);
     }
 
-    // ------------------------------------------------------------ network probe
-
     /// Returns a host's cached network state while it remains within `net_ttl`.
     pub fn cached_net(&self, host: &str) -> Option<bool> {
         let g = self.lock();
@@ -191,8 +187,6 @@ impl Health {
             .net
             .insert(host.to_owned(), (Instant::now(), up));
     }
-
-    // ------------------------------------------------------------ Anthropic quota
 
     /// Returns the remaining quota cooldown and its reason, when active.
     pub fn quota_exhausted_for(&self) -> Option<(Duration, String)> {

@@ -1,0 +1,1138 @@
+//! Cycle scheduling and inferred effort through the public HTTP API and mock backends.
+
+#![allow(clippy::expect_used)]
+
+use crate::support::{
+    Harness, Mock, NativeMock, spawn_compat, spawn_native, spawn_ollama, sse, start,
+};
+use serde_json::{Value, json};
+
+const MODELS: &[(&str, &str)] = &[
+    ("first", "one"),
+    ("second", "two"),
+    ("third", "three"),
+    ("denied", "blocked"),
+];
+
+fn messages(repeats: usize) -> Value {
+    let mut history = vec![json!({"role": "user", "content": "fix the build"})];
+    for index in 0..repeats {
+        history.push(json!({
+            "role": "assistant", "content": null,
+            "tool_calls": [{"id": format!("call-{index}"), "type": "function",
+                "function": {"name": "run_build", "arguments": "{}"}}]
+        }));
+        history.push(json!({
+            "role": "tool", "tool_call_id": format!("call-{index}"), "content": "build failed"
+        }));
+    }
+    Value::Array(history)
+}
+
+fn provider(name: &str, backend: &str, url: &str, models: &[(&str, &str)]) -> String {
+    let entries = models
+        .iter()
+        .map(|(id, alias)| format!("{{ id = {id:?}, alias = {alias:?} }}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "\n[[provider.definition]]\nname = {name:?}\nenabled = true\nbackend = {backend:?}\nbase_url = {url:?}\napi_key = \"mock-only\"\nmodels = [{entries}]\n"
+    )
+}
+
+fn levels(provider_name: &str, stages: &[(&str, Option<&str>)]) -> String {
+    ["standard", "extra", "max"]
+        .iter()
+        .map(|level| {
+            let definitions: String = stages
+                .iter()
+                .enumerate()
+                .map(|(index, (model, effort))| {
+                    let effort_line =
+                        effort.map_or_else(String::new, |value| format!("effort = {value:?}\n"));
+                    format!(
+                        "[[profiles.stages]]\nname = \"stage-{index}\"\nprovider = {provider_name:?}\nmodel = {model:?}\nprompt = \"draft\"\n{effort_line}"
+                    )
+                })
+                .collect();
+            format!("\n[[profiles]]\nname = {level:?}\n{definitions}")
+        })
+        .collect()
+}
+
+fn alternate_levels(primary: &str, alternate: &str, model: &str, effort: Option<&str>) -> String {
+    ["standard", "extra", "max"]
+        .iter()
+        .map(|level| {
+            let effort_line = effort.map_or_else(String::new, |value| format!("effort = {value:?}\n"));
+            format!(
+                "\n[[profiles]]\nname = {level:?}\n[[profiles.stages]]\nname = \"alternate-stage\"\nprovider = {primary:?}\nalternate_provider = {alternate:?}\nmodel = {model:?}\nprompt = \"draft\"\n{effort_line}"
+            )
+        })
+        .collect()
+}
+
+fn ollama_provider(name: &str, host: &str, model: &str, alias: &str) -> String {
+    format!(
+        "\n[[provider.definition]]\nname = {name:?}\nenabled = true\nbackend = \"ollama\"\nhosts = [{host:?}]\nmodels = [{{ id = {model:?}, alias = {alias:?} }}]\n"
+    )
+}
+
+fn configuration(order: &[&str], definitions: &str, profiles: &str, denied: &[&str]) -> String {
+    format!(
+        r#"
+[router]
+log_decisions = ""
+breaker_failures = 1
+first_event_timeout_seconds = 20
+
+[router.timeout_estimator]
+enabled = false
+
+[global]
+cycling_models_order = {order:?}
+deny_models = {denied:?}
+{definitions}
+{profiles}
+"#
+    )
+}
+
+async fn gateway(mock: &Mock, order: &[&str]) -> Harness {
+    start(&configuration(
+        order,
+        &provider("gateway", "openai_compat", &mock.url, MODELS),
+        &levels("gateway", &[("one", None), ("three", None)]),
+        &[],
+    ))
+    .await
+}
+
+fn asked_models(mock: &Mock) -> Vec<String> {
+    mock.seen("/v1/chat/completions")
+        .iter()
+        .map(|body| {
+            body["model"]
+                .as_str()
+                .expect("every completion request should identify its model")
+                .to_owned()
+        })
+        .collect()
+}
+
+async fn assert_turn(harness: &Harness, repeats: usize, expected: &str) {
+    let response = harness.chat("cycle", messages(repeats), false).await;
+    assert_eq!(
+        response.status, 200,
+        "cycle should serve {expected}: {}",
+        response.body
+    );
+    assert_eq!(
+        response.json()["model"],
+        expected,
+        "cycle should serve the next scheduled model, regardless of the active effort level"
+    );
+}
+
+fn anthropic_reply() -> String {
+    sse(&[
+        json!({"type":"message_start","message":{"usage":{"input_tokens":5}}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"answer"}}),
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}),
+        json!({"type":"message_stop"}),
+    ])
+}
+
+fn gemini_reply() -> String {
+    sse(&[json!({
+        "candidates":[{"content":{"role":"model","parts":[{"text":"answer"}]},"finishReason":"STOP"}]
+    })])
+}
+
+fn mocked_example(local: &Mock, openai: &Mock, native: &NativeMock) -> String {
+    let mut example: toml::Value = toml::from_str(include_str!("../../../config.example.toml"))
+        .expect("the checked-in example should be valid TOML");
+    example["router"]["log_decisions"] = "".into();
+    example["router"]["timeout_estimator"]["enabled"] = false.into();
+    example
+        .as_table_mut()
+        .expect("the example should be a TOML table")
+        .remove("cache")
+        .expect("the example cache must be disabled so every turn reaches its mock");
+    for definition in example["provider"]["definition"]
+        .as_array_mut()
+        .expect("the example should define providers")
+    {
+        if definition["backend"].as_str() == Some("ollama") {
+            definition["enabled"] = true.into();
+            definition["hosts"] = toml::Value::Array(vec![local.url.clone().into()]);
+        } else {
+            let url = match definition["backend"].as_str() {
+                Some("anthropic") => format!("{}/v1", native.url),
+                Some("gemini") => format!("{}/v1beta", native.url),
+                Some("openai" | "openai_compat") => openai.url.clone(),
+                other => panic!("the example needs a mock for backend {other:?}"),
+            };
+            let fields = definition
+                .as_table_mut()
+                .expect("each provider should be a TOML table");
+            fields.insert("base_url".into(), url.into());
+            fields.insert("api_key".into(), "mock-only".into());
+        }
+    }
+    toml::to_string(&example).expect("the mocked example should serialize")
+}
+
+#[tokio::test]
+async fn example_cycles_all_interleaved_models_and_wraps_at_every_effort_level() {
+    let locals = [
+        "lfm3:latest",
+        "nemotron-3.5-lightning:latest",
+        "granite4.2:latest",
+        "gemma4:26b",
+    ];
+    let local = spawn_ollama(&locals, &locals).await;
+    let openai = spawn_compat().await;
+    let native = spawn_native().await;
+    let harness = start(&mocked_example(&local, &openai, &native)).await;
+    let expected = [
+        ("ollama", "lfm3:latest"),
+        ("ollama", "nemotron-3.5-lightning:latest"),
+        ("ollama", "granite4.2:latest"),
+        ("ollama", "gemma4:26b"),
+        ("gemini", "gemini-4-hydrogen"),
+        ("openai", "gpt-6-luna"),
+        ("anthropic", "claude-haiku-5-5"),
+        ("gemini", "gemini-4-neon"),
+        ("openai", "gpt-6.1-terra"),
+        ("anthropic", "claude-sonnet-5-5"),
+        ("gemini", "gemini-4-argon"),
+        ("openai", "gpt-6.2-sol"),
+        ("anthropic", "claude-opus-5-5"),
+        ("gemini", "gemini-4-carbon"),
+        ("openai", "gpt-6.2-astra"),
+        ("anthropic", "claude-fable-5-1"),
+    ];
+    // Each model runs at all three levels, with the level also changing mid-cycle.
+    for round in 0..3 {
+        for (index, (provider_name, model)) in expected.iter().enumerate() {
+            let (repeats, effort) = [(0, "low"), (2, "high"), (3, "medium")][(round + index) % 3];
+            match *provider_name {
+                "anthropic" => native.reply(200, anthropic_reply()),
+                "gemini" => native.reply(200, gemini_reply()),
+                _ => {}
+            }
+            assert_turn(&harness, repeats, model).await;
+            match *provider_name {
+                "openai" => {
+                    let requests = openai.seen("/v1/chat/completions");
+                    let body = requests.last().expect("OpenAI should receive its turn");
+                    assert_eq!(
+                        body["model"], *model,
+                        "the alias should resolve on the wire"
+                    );
+                    assert_eq!(
+                        body["reasoning_effort"], effort,
+                        "OpenAI should inherit the active provider stage's effort"
+                    );
+                }
+                "anthropic" => {
+                    let requests = native.calls("/v1/messages");
+                    let call = requests.last().expect("Anthropic should receive its turn");
+                    assert_eq!(
+                        call.body["model"], *model,
+                        "the alias should resolve on the wire"
+                    );
+                    assert_eq!(
+                        call.body["output_config"]["effort"], effort,
+                        "Anthropic should inherit the active provider stage's effort"
+                    );
+                }
+                "gemini" => {
+                    let requests = native.calls("/v1beta/models/");
+                    let call = requests.last().expect("Gemini should receive its turn");
+                    assert!(
+                        call.uri.contains(model),
+                        "Gemini should receive the listed model: {}",
+                        call.uri
+                    );
+                    assert!(
+                        call.body["generationConfig"]["thinkingConfig"]
+                            .get("thinkingLevel")
+                            .is_none(),
+                        "Gemini must not receive inferred thinking effort: {}",
+                        call.body
+                    );
+                    assert!(
+                        call.body.get("reasoning_effort").is_none(),
+                        "Gemini must not receive OpenAI effort: {}",
+                        call.body
+                    );
+                }
+                "ollama" => {
+                    let requests = local.seen("/api/chat");
+                    let body = requests.last().expect("Ollama should receive its turn");
+                    assert_eq!(
+                        body["model"], *model,
+                        "the alias should resolve on the wire"
+                    );
+                    assert!(
+                        body.get("effort").is_none()
+                            && body.get("reasoning_effort").is_none()
+                            && body["options"].get("reasoning_effort").is_none(),
+                        "Ollama must not receive inferred effort: {body}"
+                    );
+                }
+                other => panic!("missing wire assertion for {other}"),
+            }
+        }
+    }
+    assert_turn(&harness, 0, "lfm3:latest").await;
+    assert_eq!(
+        local.seen("/api/chat").len(),
+        13,
+        "all four local models should run once per cycle, then wrap"
+    );
+    assert_eq!(
+        openai.seen("/v1/chat/completions").len(),
+        12,
+        "disabled OpenRouter entries must not add requests or turns"
+    );
+    assert_eq!(
+        native.calls("/v1/messages").len(),
+        12,
+        "all four Anthropic models should run once per cycle"
+    );
+    assert_eq!(
+        native.calls("/v1beta/models/").len(),
+        12,
+        "all four Gemini models should run once per cycle"
+    );
+}
+
+#[tokio::test]
+async fn explicit_order_skips_disabled_denied_unknown_and_unlisted_candidates() {
+    let mock = spawn_compat().await;
+    let native = spawn_native().await;
+    let disabled = format!(
+        "{}{}",
+        provider("disabled", "openai", &mock.url, &[("hidden", "hidden")]),
+        provider(
+            "anthropic",
+            "anthropic",
+            &native.url,
+            &[("claude-haiku-5-5", "haiku")]
+        )
+    )
+    .replace("enabled = true", "enabled = false");
+    let harness = start(&configuration(
+        &[
+            "unknown.model",
+            "disabled.hidden",
+            "anthropic.haiku",
+            "gateway.blocked",
+            "gateway.missing",
+            "gateway.two",
+            "gateway.one",
+        ],
+        &format!(
+            "{}{disabled}",
+            provider("gateway", "openai_compat", &mock.url, MODELS)
+        ),
+        &levels("gateway", &[("one", None), ("three", None)]),
+        &["denied"],
+    ))
+    .await;
+    for (repeats, model) in [(0, "second"), (2, "first"), (3, "second"), (0, "first")] {
+        assert_turn(&harness, repeats, model).await;
+    }
+    assert_eq!(
+        asked_models(&mock),
+        ["second", "first", "second", "first"],
+        "only allowed listed models should be attempted; the profile's third model must not be appended"
+    );
+    assert!(
+        native.calls("/v1/messages").is_empty(),
+        "a disabled built-in provider should never be contacted"
+    );
+}
+
+#[tokio::test]
+async fn unusable_explicit_order_does_not_fall_back_to_profile_models() {
+    let mock = spawn_compat().await;
+    let harness = gateway(&mock, &["gateway.missing", "unknown.model"]).await;
+    let response = harness.chat("cycle", messages(0), false).await;
+    assert_eq!(
+        response.status, 404,
+        "an unusable configured order should fail before dispatch: {}",
+        response.body
+    );
+    assert!(
+        response.body.contains("no enabled model"),
+        "the error should explain why no cycle candidate can run: {}",
+        response.body
+    );
+    assert!(
+        asked_models(&mock).is_empty(),
+        "valid but unlisted profile models must not be attempted"
+    );
+}
+
+#[tokio::test]
+async fn empty_order_preserves_profile_fallback_and_wraps() {
+    let mock = spawn_compat().await;
+    let harness = gateway(&mock, &[]).await;
+    for model in ["first", "third", "first"] {
+        assert_turn(&harness, 0, model).await;
+    }
+    assert_eq!(
+        asked_models(&mock),
+        ["first", "third", "first"],
+        "only an empty configured order should fall back to profile candidates"
+    );
+}
+
+#[tokio::test]
+async fn failover_and_explicit_requests_do_not_consume_scheduled_turns() {
+    let mock = spawn_compat().await;
+    mock.set(|behavior| {
+        for model in ["first", "second"] {
+            behavior.model_error_sequences.insert(
+                model.into(),
+                vec![(401, r#"{"error":{"message":"model denied"}}"#.into())],
+            );
+        }
+    });
+    let harness = gateway(&mock, &["gateway.one", "gateway.two", "gateway.three"]).await;
+    assert_turn(&harness, 0, "third").await;
+    let explicit = harness.chat("gateway.three", messages(0), false).await;
+    assert_eq!(
+        explicit.status, 200,
+        "the intervening explicit request should succeed: {}",
+        explicit.body
+    );
+    for model in ["second", "third", "first"] {
+        assert_turn(&harness, 0, model).await;
+    }
+    assert_eq!(
+        asked_models(&mock),
+        [
+            "first", "second", "third", "third", "second", "third", "first"
+        ],
+        "failover should try the remaining order without consuming the next request's turn, even after opening breakers"
+    );
+}
+
+#[tokio::test]
+async fn exhausted_cycle_consumes_only_one_scheduled_turn() {
+    let mock = spawn_compat().await;
+    mock.set(|behavior| {
+        for model in ["first", "second", "third"] {
+            behavior.model_error_sequences.insert(
+                model.into(),
+                vec![(401, r#"{"error":{"message":"model denied"}}"#.into())],
+            );
+        }
+    });
+    let harness = gateway(&mock, &["gateway.one", "gateway.two", "gateway.three"]).await;
+    let exhausted = harness.chat("cycle", messages(0), false).await;
+    assert_eq!(
+        exhausted.status, 502,
+        "all failed candidates should exhaust the cycle: {}",
+        exhausted.body
+    );
+    assert!(
+        exhausted.body.contains("cycle exhausted"),
+        "the failure should identify cycle exhaustion: {}",
+        exhausted.body
+    );
+    for model in ["second", "third", "first"] {
+        assert_turn(&harness, 0, model).await;
+    }
+    assert_eq!(
+        asked_models(&mock),
+        ["first", "second", "third", "second", "third", "first"],
+        "a completely failed walk must advance the schedule only once"
+    );
+}
+
+#[tokio::test]
+async fn repeated_selectors_weight_turns_but_failover_follows_the_scheduled_position() {
+    let mock = spawn_compat().await;
+    let harness = gateway(
+        &mock,
+        &["gateway.one", "gateway.two", "gateway.one", "gateway.three"],
+    )
+    .await;
+    for model in ["first", "second", "first", "third", "first", "second"] {
+        assert_turn(&harness, 0, model).await;
+    }
+    mock.set(|behavior| {
+        behavior.model_errors.insert(
+            "first".into(),
+            (401, r#"{"error":{"message":"model denied"}}"#.into()),
+        );
+    });
+    assert_turn(&harness, 0, "third").await;
+    assert_turn(&harness, 0, "third").await;
+    assert_eq!(
+        asked_models(&mock),
+        [
+            "first", "second", "first", "third", "first", "second", "first", "third", "third"
+        ],
+        "failure at the second occurrence of first should continue at third, not restart at second"
+    );
+    mock.set(|behavior| {
+        for model in ["second", "third"] {
+            behavior.model_errors.insert(
+                model.into(),
+                (401, r#"{"error":{"message":"model denied"}}"#.into()),
+            );
+        }
+    });
+    let exhausted = harness.chat("cycle", messages(0), false).await;
+    assert_eq!(
+        exhausted.status, 502,
+        "the failed weighted cycle should exhaust: {}",
+        exhausted.body
+    );
+    assert_eq!(
+        &asked_models(&mock)[9..],
+        ["first", "second", "third"],
+        "duplicate selectors must not duplicate failure attempts within one walk"
+    );
+}
+
+#[tokio::test]
+async fn compat_effort_prefers_exact_stages_then_extrapolates_only_to_supported_models() {
+    let mock = spawn_compat().await;
+    let models = [
+        ("openai/gpt-6-luna", "anchor"),
+        ("openai/gpt-6.1-terra", "exact"),
+        ("openai/o1", "o1"),
+        ("openai/o3-mini", "o3"),
+        ("openai/o4-mini", "o4"),
+        ("anthropic/claude-haiku-5.5", "haiku"),
+        ("google/gemini-4-hydrogen", "hydrogen"),
+        ("mistralai/devstral-2512", "other"),
+        ("some/o10-model", "near"),
+        ("openai/gpt-6.2-astra", "silent"),
+    ];
+    let harness = start(&configuration(
+        &[
+            "openrouter.anchor",
+            "openrouter.exact",
+            "openrouter.o1",
+            "openrouter.o3",
+            "openrouter.o4",
+            "anthropic/claude-haiku-5.5",
+            "openrouter.hydrogen",
+            "openrouter.other",
+            "openrouter.near",
+            "openrouter.silent",
+        ],
+        &provider("openrouter", "openai_compat", &mock.url, &models),
+        &levels(
+            "openrouter",
+            &[
+                ("anchor", Some("low")),
+                ("exact", Some("high")),
+                ("silent", None),
+            ],
+        ),
+        &[],
+    ))
+    .await;
+    let efforts = [
+        Some("low"),
+        Some("high"),
+        Some("low"),
+        Some("low"),
+        Some("low"),
+        Some("low"),
+        None,
+        None,
+        None,
+        None,
+    ];
+    for ((model, _), effort) in models.iter().zip(efforts) {
+        let response = harness
+            .post(
+                "/v1/chat/completions",
+                json!({"model": "cycle", "messages": messages(0), "max_tokens": 128}),
+            )
+            .await;
+        assert_eq!(
+            response.status, 200,
+            "the listed compat model should respond: {}",
+            response.body
+        );
+        assert_eq!(
+            response.json()["model"],
+            *model,
+            "raw OpenRouter IDs containing dots and aliases should preserve order"
+        );
+        let requests = mock.seen("/v1/chat/completions");
+        let body = requests
+            .last()
+            .expect("the compat model should receive a request");
+        assert_eq!(
+            body.get("reasoning_effort").and_then(Value::as_str),
+            effort,
+            "{model} should use exact stage effort (including none), otherwise the provider's first stage only if supported"
+        );
+        assert_eq!(
+            body["max_tokens"], 128,
+            "generic compat endpoints must retain their generic token-limit format"
+        );
+        assert!(
+            body.get("max_completion_tokens").is_none(),
+            "adding compat effort must not force the OpenAI dialect"
+        );
+    }
+}
+
+#[tokio::test]
+async fn provider_without_an_active_stage_receives_no_inferred_effort() {
+    let mock = spawn_compat().await;
+    let harness = start(&configuration(
+        &["gateway.luna"],
+        &format!(
+            "{}{}",
+            provider(
+                "gateway",
+                "openai_compat",
+                &mock.url,
+                &[("gpt-6-luna", "luna")]
+            ),
+            provider("openai", "openai", &mock.url, &[("gpt-6-luna", "luna")])
+        ),
+        &levels("openai", &[("luna", Some("high"))]),
+        &[],
+    ))
+    .await;
+    assert_turn(&harness, 0, "gpt-6-luna").await;
+    let requests = mock.seen("/v1/chat/completions");
+    let body = requests
+        .first()
+        .expect("the stage-less provider should still be cycled");
+    assert!(
+        body.get("reasoning_effort").is_none(),
+        "effort must not leak from another provider's stage, even for the same model"
+    );
+}
+
+#[tokio::test]
+async fn auto_uses_enabled_alternate_and_resolves_its_own_model_alias() {
+    let primary = spawn_compat().await;
+    let alternate = spawn_compat().await;
+    let primary_definition = provider(
+        "primary",
+        "openai_compat",
+        &primary.url,
+        &[("gpt-6-luna", "shared")],
+    )
+    .replace("enabled = true", "enabled = false");
+    let alternate_definition = provider(
+        "alternate",
+        "openai_compat",
+        &alternate.url,
+        &[("gpt-6.1-terra", "shared")],
+    );
+    let harness = start(&configuration(
+        &[],
+        &format!("{primary_definition}{alternate_definition}"),
+        &alternate_levels("primary", "alternate", "shared", Some("high")),
+        &[],
+    ))
+    .await;
+
+    let response = harness.chat("auto", messages(0), false).await;
+    assert_eq!(
+        response.status, 200,
+        "auto should use the enabled alternate: {}",
+        response.body
+    );
+    assert_eq!(response.json()["model"], "gpt-6.1-terra");
+    assert!(
+        primary.seen("/v1/chat/completions").is_empty(),
+        "a disabled primary must not receive a request"
+    );
+    let alternate_calls = alternate.seen("/v1/chat/completions");
+    assert_eq!(alternate_calls.len(), 1, "the alternate should run once");
+    assert_eq!(alternate_calls[0]["model"], "gpt-6.1-terra");
+    assert_eq!(
+        alternate_calls[0]["reasoning_effort"], "high",
+        "the alternate should receive the effort inferred from its own stage"
+    );
+}
+
+#[tokio::test]
+async fn auto_skips_a_disabled_alternate_provider() {
+    let primary = spawn_compat().await;
+    let alternate = spawn_compat().await;
+    primary.set(|behavior| {
+        behavior.model_errors.insert(
+            "gpt-6-luna".into(),
+            (401, r#"{"error":{"message":"primary unavailable"}}"#.into()),
+        );
+    });
+    let alternate_definition = provider(
+        "alternate",
+        "openai_compat",
+        &alternate.url,
+        &[("gpt-6.1-terra", "shared")],
+    )
+    .replace("enabled = true", "enabled = false");
+    let harness = start(&configuration(
+        &[],
+        &format!(
+            "{}{}",
+            provider(
+                "primary",
+                "openai_compat",
+                &primary.url,
+                &[("gpt-6-luna", "shared")]
+            ),
+            alternate_definition
+        ),
+        &alternate_levels("primary", "alternate", "shared", None),
+        &[],
+    ))
+    .await;
+
+    let response = harness.chat("auto", messages(0), false).await;
+    assert_eq!(
+        response.status, 502,
+        "auto must not select a disabled alternate provider: {}",
+        response.body
+    );
+    assert_eq!(
+        primary.seen("/v1/chat/completions").len(),
+        2,
+        "the primary is tried once by auto and once by its cycle fallback"
+    );
+    assert!(
+        alternate.seen("/v1/chat/completions").is_empty(),
+        "a disabled alternate provider is not a candidate"
+    );
+}
+
+#[tokio::test]
+async fn auto_cloud_tries_alternate_after_primary_failure_with_stage_effort() {
+    let primary = spawn_compat().await;
+    let alternate = spawn_compat().await;
+    primary.set(|behavior| {
+        behavior.model_errors.insert(
+            "gpt-6-luna".into(),
+            (401, r#"{"error":{"message":"primary unavailable"}}"#.into()),
+        );
+    });
+    let harness = start(&configuration(
+        &[],
+        &format!(
+            "{}{}",
+            provider(
+                "primary",
+                "openai_compat",
+                &primary.url,
+                &[("gpt-6-luna", "shared")]
+            ),
+            provider(
+                "alternate",
+                "openai_compat",
+                &alternate.url,
+                &[("gpt-6.1-terra", "shared")]
+            ),
+        ),
+        &alternate_levels("primary", "alternate", "shared", Some("medium")),
+        &[],
+    ))
+    .await;
+
+    let response = harness.chat("auto:cloud", messages(0), false).await;
+    assert_eq!(
+        response.status, 200,
+        "auto:cloud should fail over to the alternate: {}",
+        response.body
+    );
+    assert_eq!(response.json()["model"], "gpt-6.1-terra");
+    assert_eq!(
+        primary
+            .seen("/v1/chat/completions")
+            .first()
+            .expect("primary should be tried")["model"],
+        "gpt-6-luna",
+        "the primary alias should resolve independently"
+    );
+    let alternate_calls = alternate.seen("/v1/chat/completions");
+    assert_eq!(
+        alternate_calls.len(),
+        1,
+        "the alternate should be tried once after failure"
+    );
+    assert_eq!(alternate_calls[0]["model"], "gpt-6.1-terra");
+    assert_eq!(alternate_calls[0]["reasoning_effort"], "medium");
+}
+
+#[tokio::test]
+async fn empty_order_cycle_tries_alternate_after_primary_failure() {
+    let primary = spawn_compat().await;
+    let alternate = spawn_compat().await;
+    primary.set(|behavior| {
+        behavior.model_errors.insert(
+            "gpt-6-luna".into(),
+            (401, r#"{"error":{"message":"primary unavailable"}}"#.into()),
+        );
+    });
+    let harness = start(&configuration(
+        &[],
+        &format!(
+            "{}{}",
+            provider(
+                "primary",
+                "openai_compat",
+                &primary.url,
+                &[("gpt-6-luna", "shared")]
+            ),
+            provider(
+                "alternate",
+                "openai_compat",
+                &alternate.url,
+                &[("gpt-6.1-terra", "shared")]
+            ),
+        ),
+        &alternate_levels("primary", "alternate", "shared", Some("low")),
+        &[],
+    ))
+    .await;
+
+    let response = harness.chat("cycle", messages(0), false).await;
+    assert_eq!(
+        response.status, 200,
+        "empty-order cycle should try the stage alternate: {}",
+        response.body
+    );
+    assert_eq!(response.json()["model"], "gpt-6.1-terra");
+    assert_eq!(primary.seen("/v1/chat/completions").len(), 1);
+    let alternate_calls = alternate.seen("/v1/chat/completions");
+    assert_eq!(alternate_calls.len(), 1);
+    assert_eq!(
+        alternate_calls[0]["reasoning_effort"], "low",
+        "the alternate cycle attempt should use effort from this stage"
+    );
+}
+
+#[tokio::test]
+async fn explicit_cycle_order_does_not_append_a_stage_alternate() {
+    let primary = spawn_compat().await;
+    let alternate = spawn_compat().await;
+    primary.set(|behavior| {
+        behavior.model_errors.insert(
+            "gpt-6-luna".into(),
+            (401, r#"{"error":{"message":"primary unavailable"}}"#.into()),
+        );
+    });
+    let harness = start(&configuration(
+        &["primary.shared"],
+        &format!(
+            "{}{}",
+            provider(
+                "primary",
+                "openai_compat",
+                &primary.url,
+                &[("gpt-6-luna", "shared")]
+            ),
+            provider(
+                "alternate",
+                "openai_compat",
+                &alternate.url,
+                &[("gpt-6.1-terra", "shared")]
+            ),
+        ),
+        &alternate_levels("primary", "alternate", "shared", None),
+        &[],
+    ))
+    .await;
+
+    let response = harness.chat("cycle", messages(0), false).await;
+    assert_eq!(
+        response.status, 502,
+        "the listed primary alone should exhaust: {}",
+        response.body
+    );
+    assert_eq!(primary.seen("/v1/chat/completions").len(), 1);
+    assert!(
+        alternate.seen("/v1/chat/completions").is_empty(),
+        "an explicit order is authoritative and must not inherit profile alternates"
+    );
+}
+
+#[tokio::test]
+async fn inferred_effort_is_not_sent_to_gemini_alternate() {
+    let primary = spawn_compat().await;
+    let native = spawn_native().await;
+    let primary_definition = provider(
+        "primary",
+        "openai_compat",
+        &primary.url,
+        &[("gpt-6-luna", "shared")],
+    )
+    .replace("enabled = true", "enabled = false");
+    let gemini_definition = provider(
+        "alternate",
+        "gemini",
+        &format!("{}/v1beta", native.url),
+        &[("gemini-4-hydrogen", "shared")],
+    );
+    let harness = start(&configuration(
+        &[],
+        &format!("{primary_definition}{gemini_definition}"),
+        &alternate_levels("primary", "alternate", "shared", Some("high")),
+        &[],
+    ))
+    .await;
+    native.reply(200, gemini_reply());
+
+    let response = harness.chat("auto", messages(0), false).await;
+    assert_eq!(
+        response.status, 200,
+        "Gemini alternate should serve auto: {}",
+        response.body
+    );
+    assert!(primary.seen("/v1/chat/completions").is_empty());
+    let requests = native.calls("/v1beta/models/");
+    assert_eq!(
+        requests.len(),
+        1,
+        "the Gemini alternate should receive one request"
+    );
+    assert!(
+        requests[0].body["generationConfig"]["thinkingConfig"]
+            .get("thinkingLevel")
+            .is_none(),
+        "a stage effort must not be inferred as Gemini thinking effort"
+    );
+    assert!(
+        requests[0].body.get("reasoning_effort").is_none(),
+        "a stage effort must not be sent using OpenAI's effort field"
+    );
+}
+
+#[tokio::test]
+async fn ollama_alternate_receives_no_inferred_effort() {
+    let local = spawn_ollama(&["qwen3:latest"], &[]).await;
+    let primary = spawn_compat().await;
+    let primary_definition = provider(
+        "primary",
+        "openai_compat",
+        &primary.url,
+        &[("gpt-6-luna", "shared")],
+    )
+    .replace("enabled = true", "enabled = false");
+    let harness = start(&configuration(
+        &[],
+        &format!(
+            "{primary_definition}{}",
+            ollama_provider("local-alt", &local.url, "qwen3:latest", "shared")
+        ),
+        &alternate_levels("primary", "local-alt", "shared", None),
+        &[],
+    ))
+    .await;
+
+    let response = harness.chat("auto", messages(0), false).await;
+    assert_eq!(
+        response.status, 200,
+        "Ollama alternate should serve auto: {}",
+        response.body
+    );
+    assert!(primary.seen("/v1/chat/completions").is_empty());
+    let requests = local.seen("/api/chat");
+    assert_eq!(
+        requests.len(),
+        1,
+        "the Ollama alternate should receive one request"
+    );
+    assert_eq!(requests[0]["model"], "qwen3:latest");
+    assert!(
+        requests[0].get("effort").is_none()
+            && requests[0].get("reasoning_effort").is_none()
+            && requests[0]["options"].get("reasoning_effort").is_none(),
+        "Ollama must not receive inferred effort"
+    );
+}
+
+#[tokio::test]
+async fn auto_effort_does_not_add_gemini_thinking_effort() {
+    let native = spawn_native().await;
+    let harness = start(&configuration(
+        &[],
+        &provider(
+            "google",
+            "gemini",
+            &format!("{}/v1beta", native.url),
+            &[("gemini-4-hydrogen", "hydrogen")],
+        ),
+        &levels("google", &[("hydrogen", Some("high"))]),
+        &[],
+    ))
+    .await;
+    for repeats in [0, 2, 3] {
+        native.reply(200, gemini_reply());
+        let response = harness.chat("auto", messages(repeats), false).await;
+        assert_eq!(
+            response.status, 200,
+            "Gemini should serve auto at every effort level: {}",
+            response.body
+        );
+    }
+    let requests = native.calls("/v1beta/models/");
+    assert_eq!(
+        requests.len(),
+        3,
+        "each auto request should reach Gemini exactly once"
+    );
+    for call in requests {
+        assert!(
+            call.body["generationConfig"]["thinkingConfig"]
+                .get("thinkingLevel")
+                .is_none(),
+            "auto must not turn a profile's effort into Gemini thinking effort: {}",
+            call.body
+        );
+    }
+}
+
+fn stage_pairs_levels(stages: &[(&str, &str)]) -> String {
+    ["standard", "extra", "max"]
+        .iter()
+        .map(|level| {
+            let definitions: String = stages
+                .iter()
+                .enumerate()
+                .map(|(index, (primary, alternate))| {
+                    format!(
+                        "[[profiles.stages]]\nname = \"stage-{index}\"\nprovider = {primary:?}\nalternate_provider = {alternate:?}\nmodel = \"shared\"\nprompt = \"draft\"\n"
+                    )
+                })
+                .collect();
+            format!("\n[[profiles]]\nname = {level:?}\n{definitions}")
+        })
+        .collect()
+}
+
+fn refusing(mock: &Mock, model: &str) {
+    mock.set(|behavior| {
+        behavior.model_errors.insert(
+            model.into(),
+            (401, r#"{"error":{"message":"unavailable"}}"#.into()),
+        );
+    });
+}
+
+#[tokio::test]
+async fn stages_sharing_a_primary_pool_their_alternates_in_order() {
+    let primary = spawn_compat().await;
+    let first = spawn_compat().await;
+    let second = spawn_compat().await;
+    refusing(&primary, "model-p");
+    refusing(&first, "model-a");
+    let definitions = [
+        provider(
+            "primary",
+            "openai_compat",
+            &primary.url,
+            &[("model-p", "shared")],
+        ),
+        provider(
+            "first",
+            "openai_compat",
+            &first.url,
+            &[("model-a", "shared")],
+        ),
+        provider(
+            "second",
+            "openai_compat",
+            &second.url,
+            &[("model-b", "shared")],
+        ),
+    ]
+    .concat();
+    let harness = start(&configuration(
+        &[],
+        &definitions,
+        &stage_pairs_levels(&[("primary", "first"), ("primary", "second")]),
+        &[],
+    ))
+    .await;
+
+    let response = harness.chat("cycle", messages(0), false).await;
+    assert_eq!(
+        response.status, 200,
+        "the second stage's alternate should serve after the primary and first alternate fail: {}",
+        response.body
+    );
+    assert_eq!(response.json()["model"], "model-b");
+    for (name, mock) in [
+        ("primary", &primary),
+        ("first", &first),
+        ("second", &second),
+    ] {
+        assert_eq!(
+            mock.seen("/v1/chat/completions").len(),
+            1,
+            "{name} should be tried exactly once"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_alternate_shared_by_two_stages_is_tried_once() {
+    // auto:cloud walks once, then falls back to a cycle walk, so it reaches the model twice.
+    for (model, walks) in [("cycle", 1), ("auto:cloud", 2)] {
+        let left = spawn_compat().await;
+        let right = spawn_compat().await;
+        let shared = spawn_compat().await;
+        refusing(&left, "model-l");
+        refusing(&right, "model-r");
+        refusing(&shared, "model-x");
+        let definitions = [
+            provider("left", "openai_compat", &left.url, &[("model-l", "shared")]),
+            provider(
+                "right",
+                "openai_compat",
+                &right.url,
+                &[("model-r", "shared")],
+            ),
+            provider(
+                "common",
+                "openai_compat",
+                &shared.url,
+                &[("model-x", "shared")],
+            ),
+        ]
+        .concat();
+        let harness = start(&configuration(
+            &[],
+            &definitions,
+            &stage_pairs_levels(&[("left", "common"), ("right", "common")]),
+            &[],
+        ))
+        .await;
+
+        let response = harness.chat(model, messages(0), false).await;
+        assert_eq!(
+            response.status, 502,
+            "{model} should report failure when every model refuses: {}",
+            response.body
+        );
+        assert_eq!(
+            shared.seen("/v1/chat/completions").len(),
+            walks,
+            "{model} must try an alternate shared by two stages only once per walk"
+        );
+    }
+}

@@ -2,8 +2,7 @@
 //! The native Gemini backend: request bodies, the streamed response, and the turns it keeps.
 use ai_router::backends::gemini::*;
 
-#[path = "unit_support.rs"]
-mod common;
+use crate::support as common;
 
 use ai_router::artifacts::Artifacts;
 use ai_router::backends::{BackendError, NativeOpts};
@@ -273,7 +272,6 @@ fn backend(mock: &NativeMock, artifacts: &Arc<Artifacts>) -> Gemini {
     )
 }
 
-/// Streams one scripted response body to `conv` and collects every item of the stream.
 async fn stream_body(
     body: String,
     conv: &Conversation,
@@ -522,12 +520,13 @@ async fn a_stream_without_a_finish_reason_is_an_error() {
     )
     .await;
     assert_eq!(
-        items,
+        items
+            .iter()
+            .map(|item| item.as_ref().map_err(ToString::to_string))
+            .collect::<Vec<_>>(),
         [
-            Ok(Event::Text("par".into())),
-            Err(BackendError::Stream(
-                "the stream ended without a finish reason".into()
-            ))
+            Ok(&Event::Text("par".into())),
+            Err("stream error: the stream ended without a finish reason".into())
         ]
     );
 }
@@ -570,11 +569,8 @@ fn other_lines_bad_data_and_errors_in_the_stream() {
     };
     assert!(error(json!({"code": 429, "message": "Resource has been exhausted", "status": "RESOURCE_EXHAUSTED"})).is_quota());
     assert_eq!(
-        error(json!({"code": 503, "message": "overloaded"})),
-        BackendError::Server {
-            status: 503,
-            message: "overloaded".into()
-        }
+        error(json!({"code": 503, "message": "overloaded"})).to_string(),
+        "server error (HTTP 503): overloaded"
     );
     // no usable code: a server error
     assert_eq!(error(json!({"code": 7, "message": "m"})).kind(), "server");
@@ -608,7 +604,7 @@ async fn a_refused_gemini_connection_is_reported_as_unreachable() {
         panic!("a refused connection should be unreachable: {error:?}");
     };
     assert!(
-        message.starts_with(&format!("{url} m: ")),
+        message.to_string().starts_with(&format!("{url} m: ")),
         "the failure should name the endpoint and model: {message}"
     );
 }

@@ -13,8 +13,8 @@
 //! it read from its cache as `cachedContentTokenCount`.
 
 use super::{
-    BackendError, EventStream, NativeOpts, classify_http_error, from_reqwest, lines,
-    read_error_body, retry_after,
+    BackendError, EventStream, NativeOpts, classify_http_error, from_json, from_reqwest, lines,
+    read_http_error, retry_after,
 };
 use crate::artifacts::{Artifacts, Finished};
 use crate::config::Dialect;
@@ -78,12 +78,11 @@ impl Gemini {
             .json(&body)
             .send()
             .await
-            .map_err(|e| from_reqwest(&e, &what))?;
+            .map_err(|e| from_reqwest(e, &what))?;
         let status = r.status().as_u16();
         if status >= 400 {
             let ra = retry_after(r.headers());
-            let text = read_error_body(r, &what).await;
-            return Err(classify_http_error(status, &text, ra));
+            return Err(read_http_error(r, &what, ra).await);
         }
         let mut ls = Box::pin(lines(r.bytes_stream()));
         let (artifacts, before) = (
@@ -111,8 +110,6 @@ impl Gemini {
         }))
     }
 }
-
-// ------------------------------------------------------------------ request
 
 /// The full request body. Pure.
 pub fn request_body(conv: &Conversation, params: &Params, opts: &NativeOpts) -> Value {
@@ -279,8 +276,6 @@ fn model_parts(m: &Message) -> Vec<Value> {
     parts
 }
 
-// ----------------------------------------------------------------- response
-
 /// Accumulates parts and usage across Gemini response chunks.
 #[derive(Default)]
 pub struct State {
@@ -350,8 +345,8 @@ pub fn parse_line(line: &str, st: &mut State) -> Result<Vec<Event>, BackendError
     let Some(data) = line.strip_prefix("data:") else {
         return Ok(vec![]);
     };
-    let mut v: Value = serde_json::from_str(data.trim())
-        .map_err(|e| BackendError::Stream(format!("bad SSE data: {e}")))?;
+    let mut v: Value =
+        serde_json::from_str(data.trim()).map_err(|error| from_json(error, "bad SSE data"))?;
     if let Some(e) = v.get("error") {
         // An out-of-range provider code cannot identify an HTTP response class.
         let status = e

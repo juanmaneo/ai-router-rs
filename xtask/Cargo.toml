@@ -7,6 +7,8 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 publish = false
+# Compile the suites together so they share one support module, not partial copies.
+autotests = false
 
 [lints]
 workspace = true
@@ -14,8 +16,11 @@ workspace = true
 [[bin]]
 name = "xtask"
 path = "src/main.rs"
-# No unit tests in the binary (see ai-router's Cargo.toml).
 test = false
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
 
 [dependencies]
 serde.workspace = true

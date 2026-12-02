@@ -14,9 +14,6 @@ unsafe_code = "forbid"
 warnings = "deny"
 missing_docs = "deny"
 
-# Enforces crates/ai-router/rules/rust_rules.md: no shadowing (4.1), no lossy
-# casts (4.3), #[must_use] results (4.4), documented errors and panics (8.1),
-# no swallowed errors (2.3), borrow before cloning (3.1, 3.2).
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"

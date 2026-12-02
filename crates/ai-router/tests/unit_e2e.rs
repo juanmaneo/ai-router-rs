@@ -1,8 +1,7 @@
 #![allow(clippy::expect_used)]
 //! End-to-end tests: the whole router against mock Ollama and OpenAI-compatible servers.
 
-#[path = "unit_support.rs"]
-mod common;
+use crate::support as common;
 
 use common::*;
 use serde_json::{Value, json};
@@ -14,7 +13,6 @@ fn compat_provider(name: &str, base_url: &str, model: &str) -> String {
     )
 }
 
-/// A `[[provider.definition]]` for an Ollama mock that serves `models`.
 fn ollama_provider(name: &str, host: &str, models: &[&str]) -> String {
     let ids: Vec<String> = models
         .iter()
@@ -46,8 +44,6 @@ fn compat_backend(mock: &Mock) -> &str {
     mock.url.trim_start_matches("http://")
 }
 
-/// Starts the router with `stages` as the level pool. `providers` defines the providers
-/// those stages name.
 async fn start_pool(
     local: &str,
     remote: &str,
@@ -925,7 +921,6 @@ async fn a_history_with_model_bound_artifacts_is_replayable_on_every_backend() {
             "{name}: tool ids must be router ids: {s}"
         );
     }
-    // Anthropic: system first, strict alternation, never ends on assistant, max_tokens set
     let a = w.cloud.seen("/v1/chat/completions").remove(0);
     assert_eq!(a["messages"][0]["role"], "system");
     assert_eq!(a["max_tokens"], 8192);
@@ -943,7 +938,6 @@ async fn a_history_with_model_bound_artifacts_is_replayable_on_every_backend() {
             w2[0]
         );
     }
-    // Ollama: the image became base64 and the tool result knows its tool
     let l = w.local.seen("/api/chat").remove(0);
     assert_eq!(l["messages"][1]["images"][0], "AAAA");
     assert!(
@@ -982,7 +976,6 @@ async fn tool_loop_is_sticky_and_a_forced_switch_is_textualized() {
     let body =
         |m: &Value| json!({"model": "auto", "stream": false, "tools": tools(), "messages": m});
 
-    // continuation stays on the model that made the call, with structured tool messages
     w.local.set(|b| b.reply = Reply::Text("two files".into()));
     let second = w.h.post("/v1/chat/completions", body(&history)).await;
     assert_eq!(
@@ -1156,7 +1149,6 @@ fn per_model(pairs: &[(&str, &str)]) -> Reply {
 
 const ASK: &str = "Write a function in Rust that adds two numbers";
 
-/// Every attempted stage reports its time, and only the failed final stage ends the profile.
 #[tokio::test]
 async fn every_attempted_pipeline_stage_reports_its_time_when_the_profile_fails() {
     let (local, h) = pipeline_world(RUST_PIPELINE).await;
@@ -2562,11 +2554,11 @@ async fn auto_local_does_not_cycle_to_the_cloud_pool_when_local_fails() {
 }
 
 #[tokio::test]
-async fn failed_profile_and_auto_report_when_cycle_has_no_candidates() {
+async fn failed_profile_and_auto_report_when_cycle_alternates_also_fail() {
     let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
     cloud.set(|behavior| behavior.status = Some(503));
     gem.set(|behavior| behavior.status = Some(503));
-    // `config` leaves the standard level without an enabled model, so auto and cycle have no candidates.
+
     let extra = "\n[[profiles]]\nname = \"javascript\"\nlanguages = [\"javascript\"]\n  [[profiles.stages]]\n  name = \"main\"\n  tier = \"cloud\"\n  model = \"claude-haiku-5-5\"\n  prompt = \"passthrough\"\n";
     let h = start(&config(
         &dead_url().await,
@@ -2581,11 +2573,11 @@ async fn failed_profile_and_auto_report_when_cycle_has_no_candidates() {
         .chat("auto", user("write a javascript function"), false)
         .await;
 
-    assert_eq!(response.status, 404, "{}", response.body);
+    assert_eq!(response.status, 502, "{}", response.body);
     assert!(
         response
             .body
-            .contains("cycle could not start (auto effort level `standard` has no enabled model)"),
+            .contains("cycle could not start (cycle exhausted after one full circle"),
         "{}",
         response.body
     );

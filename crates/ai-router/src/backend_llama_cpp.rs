@@ -4,7 +4,7 @@
 //! trained with: suffix first, then the prefix, then the middle marker. That is also the
 //! layout of Ollama's template for the model.
 
-use super::{BackendError, classify_http_error, from_reqwest};
+use super::{BackendError, classify_http_error, from_json, from_reqwest};
 use crate::openai::FinishReason;
 use serde_json::{Map, Value, json};
 use std::time::Duration;
@@ -54,14 +54,14 @@ impl LlamaCpp {
             .json(&body)
             .send()
             .await
-            .map_err(|e| from_reqwest(&e, &what))?;
+            .map_err(|e| from_reqwest(e, &what))?;
         let status = r.status().as_u16();
-        let text = r.text().await.map_err(|e| from_reqwest(&e, &what))?;
+        let text = r.text().await.map_err(|e| from_reqwest(e, &what))?;
         if status >= 400 {
             return Err(classify_http_error(status, &text, None));
         }
-        let v: Value =
-            serde_json::from_str(&text).map_err(|e| BackendError::Stream(e.to_string()))?;
+        let v: Value = serde_json::from_str(&text)
+            .map_err(|error| from_json(error, "llama.cpp response JSON"))?;
         let finish = match v.get("stop_type").and_then(Value::as_str) {
             Some("limit") => FinishReason::Length,
             _ => FinishReason::Stop,

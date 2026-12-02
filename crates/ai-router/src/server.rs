@@ -50,6 +50,9 @@ pub enum ServerError {
     /// The application state could not be initialized.
     #[error(transparent)]
     App(#[from] AppError),
+    /// The blocking application initialization task failed.
+    #[error("application initialization task failed")]
+    Initialize(#[source] tokio::task::JoinError),
     /// The listener could not bind its address.
     #[error("cannot bind {addr}")]
     Bind {
@@ -75,27 +78,35 @@ pub async fn run(
     cfg: Config,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), ServerError> {
-    let addr = cfg.listen_addr().map_err(AppError::from)?;
-    cfg.validate().map_err(AppError::from)?;
-
-    let app = Arc::new(App::new(cfg)?);
+    let (addr, initialized) = tokio::task::spawn_blocking(move || {
+        let addr = cfg.listen_addr().map_err(AppError::from)?;
+        cfg.validate().map_err(AppError::from)?;
+        App::new(cfg).map(|app| (addr, app))
+    })
+    .await
+    .map_err(ServerError::Initialize)
+    .and_then(|initialized| initialized.map_err(ServerError::App))?;
+    let app = Arc::new(initialized);
     let listener = match tokio::net::TcpListener::bind(addr).await {
         Ok(listener) => listener,
         Err(source) => return Err(ServerError::Bind { addr, source }),
     };
-    // The refresh loop never finishes on its own and logs its own failures; the set
-    // owns it so that it is aborted when the server stops instead of leaking.
-    let mut background = tokio::task::JoinSet::new();
-    background.spawn(Arc::clone(&app).run_ollama_background());
     info!("ai-router listening on http://{addr}  (OpenAI base URL: http://{addr}/v1)");
-    // axum documents that this future never fails; the error type is only kept for its API.
-    axum::serve(listener, build_router(app))
-        .with_graceful_shutdown(shutdown)
-        .await
-        .map_err(ServerError::Serve)
+    let serving = async {
+        // axum documents that this future never fails; the error type is only kept for its API.
+        axum::serve(listener, build_router(Arc::clone(&app)))
+            .with_graceful_shutdown(shutdown)
+            .await
+            .map_err(ServerError::Serve)
+    };
+    tokio::pin!(serving);
+    // Both futures are owned and polled here; stopping the server cancels refresh.
+    // A disabled or one-shot refresh may finish first without stopping HTTP service.
+    tokio::select! {
+        result = &mut serving => result,
+        () = Arc::clone(&app).run_ollama_background() => serving.await,
+    }
 }
-
-// ------------------------------------------------------------------ errors
 
 /// An HTTP error response with a status, error kind, message, and routing attempts.
 pub struct ApiError {
@@ -157,8 +168,6 @@ impl IntoResponse for ApiError {
     }
 }
 
-// -------------------------------------------------------------------- auth
-
 fn ct_eq(a: &str, b: &str) -> bool {
     a.len() == b.len()
         && a.bytes()
@@ -189,8 +198,6 @@ async fn auth(State(app): State<Arc<App>>, req: Request, next: Next) -> Response
     }
     next.run(req).await
 }
-
-// ---------------------------------------------------------------- headers
 
 fn header_value(s: &str) -> HeaderValue {
     let clean: String = s
@@ -229,8 +236,6 @@ fn add_route_headers(
         );
     }
 }
-
-// ------------------------------------------------------------------ simple
 
 async fn health() -> Json<Value> {
     Json(json!({"status": "ok"}))
@@ -309,26 +314,36 @@ async fn status(State(app): State<Arc<App>>) -> Json<Value> {
             let models = t.models.as_slice();
             probes.push(async move {
                 let tags = app_ref.ollama_tags(host).await;
-                // Status is a read-only view: a failed `/api/ps` probe shows every model
-                // as cold, and reachability is already reported from the tags probe.
-                let loaded = app_ref.ollama(host).loaded().await.unwrap_or_default();
+                let loaded = app_ref.ollama(host).loaded().await;
+                let errors: Vec<String> = [
+                    tags.as_ref()
+                        .err()
+                        .map(|error| format!("/api/tags: {error}")),
+                    loaded
+                        .as_ref()
+                        .err()
+                        .map(|error| format!("/api/ps: {error}")),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
                 let model_status: Vec<Value> = models
                     .iter()
                     .map(|m| {
                         let n = crate::backends::ollama::normalize_model(m);
-                        // An unknown pull state is `null`; the probe error itself is
-                        // reported once per host in `error` below.
+                        // Failed probes leave their state unknown (`null`), not false.
+                        // Both probe errors are retained once per host below.
                         json!({
                             "model": m,
                             "pulled": tags.as_ref().map(|names| names.contains(&n)).ok(),
-                            "warm": loaded.contains(&n),
+                            "warm": loaded.as_ref().map(|names| names.contains(&n)).ok(),
                         })
                     })
                     .collect();
                 json!({
                     "tier": tier.as_str(), "host": host,
                     "reachable": tags.is_ok(),
-                    "error": tags.as_ref().err().map(ToString::to_string),
+                    "error": (!errors.is_empty()).then(|| errors.join("; ")),
                     "models": model_status,
                 })
             });
@@ -372,8 +387,6 @@ async fn status(State(app): State<Arc<App>>) -> Json<Value> {
         "recent_decisions": app.log.recent(),
     }))
 }
-
-// -------------------------------------------------------------- finalizer
 
 /// Records the outcome of a request when its stream ends or is dropped (a
 /// client disconnect must still update the sticky map and the log).
@@ -975,8 +988,6 @@ fn apply_request_style(conv: &mut crate::ir::Conversation, model: &str) {
     }
 }
 
-// ------------------------------------------------------------------- chat
-
 async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiError> {
     let mut req: ChatRequest = serde_json::from_slice(&body)
         .map_err(|e| ApiError::bad_request(format!("invalid request body: {e}")))?;
@@ -1272,8 +1283,6 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     add_route_headers(response.headers_mut(), &backend, &tier, &reason, None);
     Ok(response)
 }
-
-// ------------------------------------------------------------ completions
 
 async fn completions(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiError> {
     let req: CompletionRequest = serde_json::from_slice(&body)

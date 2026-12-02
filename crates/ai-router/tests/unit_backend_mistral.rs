@@ -1,6 +1,6 @@
 #![allow(clippy::expect_used)]
 //! The Mistral backend: fill-in-the-middle requests and their streamed answers.
-use ai_router::backends::BackendError;
+
 use ai_router::backends::mistral::*;
 
 use ai_router::openai::Event;
@@ -121,8 +121,9 @@ async fn rejects_an_empty_successful_stream() {
             .next()
             .await
             .expect("test setup failed")
-            .expect_err("test setup failed"),
-        BackendError::Stream("empty response".into())
+            .expect_err("test setup failed")
+            .to_string(),
+        "stream error: empty response"
     );
     server.join().expect("test setup failed");
 }

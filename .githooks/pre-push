@@ -1,5 +1,4 @@
 #!/bin/sh
-# Run the CI formatter, Clippy, tests, and dependency-audit checks before pushing.
 # Enable once per clone:
 #   git config core.hooksPath .githooks
 set -eu

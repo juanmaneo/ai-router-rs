@@ -26,6 +26,7 @@ use crate::openai::Event;
 use bytes::Bytes;
 use futures_util::stream::BoxStream;
 use futures_util::{Stream, StreamExt};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// A backend event stream that preserves typed backend errors.
@@ -44,23 +45,96 @@ pub struct NativeOpts {
     pub max_tokens: Option<u32>,
 }
 
+/// A backend failure's explanation, retaining transport and probe causes until display.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum BackendCause {
+    /// A provider message or a locally detected protocol failure.
+    Message(String),
+    /// A transport or response-read failure, shared by cached probe results.
+    Transport {
+        /// Endpoint or operation that failed.
+        context: String,
+        /// Original HTTP client error.
+        source: Arc<reqwest::Error>,
+    },
+    /// A failed probe, reclassified as unreachable without losing its original category.
+    Probe(Box<BackendError>),
+    /// Invalid JSON with the parsing context and original serde error.
+    Json {
+        /// Operation or payload that could not be parsed.
+        context: String,
+        /// Original JSON deserialization error.
+        source: Arc<serde_json::Error>,
+    },
+    /// An unreadable HTTP error body; the response status still determines the category.
+    ErrorBody {
+        /// Endpoint or operation that failed.
+        context: String,
+        /// Original body-read error.
+        source: Arc<reqwest::Error>,
+    },
+}
+
+impl std::fmt::Display for BackendCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Message(message) => f.write_str(message),
+            Self::Transport { context, source } => write!(f, "{context}: {source}"),
+            Self::Probe(error) => write!(f, "{error}"),
+            Self::Json { context, source } => write!(f, "{context}: {source}"),
+            Self::ErrorBody { context, source } => f.write_str(&truncate(
+                &format!("{context}: could not read the error body: {source}"),
+                500,
+            )),
+        }
+    }
+}
+
+impl std::error::Error for BackendCause {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Message(_) => None,
+            // Expose reqwest itself, not Arc's Error impl, which skips to its source.
+            Self::Transport { source, .. } | Self::ErrorBody { source, .. } => {
+                Some(source.as_ref())
+            }
+            Self::Probe(error) => Some(error.as_ref()),
+            Self::Json { source, .. } => Some(source.as_ref()),
+        }
+    }
+}
+
+impl From<String> for BackendCause {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+
+impl From<&str> for BackendCause {
+    fn from(message: &str) -> Self {
+        Self::Message(message.to_owned())
+    }
+}
+
 /// Categorizes failures produced while selecting or calling a backend.
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum BackendError {
     /// The backend cannot be used until required configuration is supplied.
     #[error("not configured: {0}")]
     NotConfigured(String),
     /// The request could not reach the backend.
     #[error("unreachable: {0}")]
-    Unreachable(String),
+    Unreachable(#[source] BackendCause),
     /// The backend request exceeded its time limit.
     #[error("timed out: {0}")]
-    Timeout(String),
+    Timeout(#[source] BackendCause),
     /// The provider rejected the request because quota is unavailable.
     #[error("out of quota: {message}")]
     Quota {
-        /// Provider-supplied quota explanation.
-        message: String,
+        /// Provider explanation or the cause of an unreadable error body.
+        #[source]
+        message: BackendCause,
         /// Provider-supplied delay before retrying, if available.
         retry_after: Option<Duration>,
     },
@@ -69,16 +143,18 @@ pub enum BackendError {
     Auth {
         /// HTTP response status.
         status: u16,
-        /// Provider-supplied explanation.
-        message: String,
+        /// Provider explanation or the cause of an unreadable error body.
+        #[source]
+        message: BackendCause,
     },
     /// The provider failed while serving an otherwise valid request.
     #[error("server error (HTTP {status}): {message}")]
     Server {
         /// HTTP response status.
         status: u16,
-        /// Provider-supplied explanation.
-        message: String,
+        /// Provider explanation or the cause of an unreadable error body.
+        #[source]
+        message: BackendCause,
     },
     /// The requested model is unavailable from this provider.
     #[error("model `{0}` not found")]
@@ -88,21 +164,20 @@ pub enum BackendError {
     Rejected {
         /// HTTP response status.
         status: u16,
-        /// Provider-supplied explanation.
-        message: String,
+        /// Provider explanation or the cause of an unreadable error body.
+        #[source]
+        message: BackendCause,
     },
     /// The response stream or payload could not be processed.
     #[error("stream error: {0}")]
-    Stream(String),
+    Stream(#[source] BackendCause),
 }
 
 impl BackendError {
-    /// Reclassifies a failed host probe as the host being unreachable. The
-    /// variants carry messages rather than sources, so the probe's description
-    /// becomes the message.
+    /// Reclassifies a failed host probe while preserving its original cause.
     #[must_use]
     pub fn into_unreachable(self) -> Self {
-        BackendError::Unreachable(self.to_string())
+        BackendError::Unreachable(BackendCause::Probe(Box::new(self)))
     }
 
     /// Returns whether this error represents exhausted provider quota.
@@ -116,7 +191,7 @@ impl BackendError {
     pub fn is_unsupported_parameter(&self) -> bool {
         matches!(
             self,
-            BackendError::Rejected { message, .. }
+            BackendError::Rejected { message: BackendCause::Message(message), .. }
                 if message.to_ascii_lowercase().contains("unsupported parameter")
         )
     }
@@ -167,16 +242,31 @@ impl BackendError {
     }
 }
 
-/// Classifies a reqwest transport failure while preserving its message.
+/// Classifies a reqwest failure while retaining the original error as a source.
 #[must_use]
-pub fn from_reqwest(e: &reqwest::Error, what: &str) -> BackendError {
-    if e.is_timeout() {
-        BackendError::Timeout(format!("{what}: {e}"))
-    } else if e.is_connect() || e.is_request() {
-        BackendError::Unreachable(format!("{what}: {e}"))
+pub fn from_reqwest(e: reqwest::Error, what: &str) -> BackendError {
+    let timeout = e.is_timeout();
+    let unreachable = e.is_connect() || e.is_request();
+    let cause = BackendCause::Transport {
+        context: what.to_owned(),
+        source: Arc::new(e),
+    };
+    if timeout {
+        BackendError::Timeout(cause)
+    } else if unreachable {
+        BackendError::Unreachable(cause)
     } else {
-        BackendError::Stream(format!("{what}: {e}"))
+        BackendError::Stream(cause)
     }
+}
+
+/// Classifies a JSON parsing failure while retaining serde's error as a source.
+#[must_use]
+pub fn from_json(error: serde_json::Error, context: &str) -> BackendError {
+    BackendError::Stream(BackendCause::Json {
+        context: context.to_owned(),
+        source: Arc::new(error),
+    })
 }
 
 const QUOTA_MARKERS: &[&str] = &[
@@ -195,7 +285,7 @@ const QUOTA_MARKERS: &[&str] = &[
 /// generous on purpose: a false positive only routes this request to another eligible provider.
 #[must_use]
 pub fn classify_http_error(status: u16, body: &str, retry_after: Option<Duration>) -> BackendError {
-    let message = error_message(body);
+    let message = BackendCause::Message(error_message(body));
     let lower = body.to_ascii_lowercase();
     let quota_hint = QUOTA_MARKERS.iter().any(|m| lower.contains(m));
     match status {
@@ -208,19 +298,37 @@ pub fn classify_http_error(status: u16, body: &str, retry_after: Option<Duration
             retry_after,
         },
         401 | 403 => BackendError::Auth { status, message },
-        404 if lower.contains("model") => BackendError::ModelMissing(message),
+        404 if lower.contains("model") => BackendError::ModelMissing(error_message(body)),
         500..=599 => BackendError::Server { status, message },
         _ => BackendError::Rejected { status, message },
     }
 }
 
-/// Reads an error response body for [`classify_http_error`]. A body that cannot be read
-/// must not change the error kind, which comes from the status: the read cause goes into
-/// the body text instead.
-pub async fn read_error_body(response: reqwest::Response, what: &str) -> String {
+/// Classifies an HTTP error response, retaining an unreadable body's cause without
+/// replacing the response's status category with a transport category.
+pub async fn read_http_error(
+    response: reqwest::Response,
+    what: &str,
+    retry_after: Option<Duration>,
+) -> BackendError {
+    let status = response.status().as_u16();
     match response.text().await {
-        Ok(body) => body,
-        Err(error) => format!("{what}: could not read the error body: {error}"),
+        Ok(body) => classify_http_error(status, &body, retry_after),
+        Err(error) => {
+            let message = BackendCause::ErrorBody {
+                context: what.to_owned(),
+                source: Arc::new(error),
+            };
+            match status {
+                402 | 429 => BackendError::Quota {
+                    message,
+                    retry_after,
+                },
+                401 | 403 => BackendError::Auth { status, message },
+                500..=599 => BackendError::Server { status, message },
+                _ => BackendError::Rejected { status, message },
+            }
+        }
     }
 }
 
@@ -283,7 +391,7 @@ where
         let mut buf: Vec<u8> = Vec::new();
         futures_util::pin_mut!(body);
         while let Some(next) = body.next().await {
-            let chunk = next.map_err(|e| from_reqwest(&e, "reading response"))?;
+            let chunk = next.map_err(|e| from_reqwest(e, "reading response"))?;
             buf.extend_from_slice(&chunk);
             while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
                 let mut line: Vec<u8> = buf.drain(..=pos).collect();

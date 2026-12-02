@@ -1,30 +1,15 @@
-# ai-router example configuration. Copy to ~/.ai-router-rs/config.toml
-# (or pass --config). Providers are defined once; profile stages select a
-# provider and model directly. No routing tiers are needed for this setup.
-#
-# `auto` and `cycle` start at standard effort and can escalate when a request is stuck.
-# `auto` follows provider priority; `cycle` rotates through the active profile's models.
-# Each profile stage sets its model thinking effort explicitly.
+# Copy to ~/.ai-router-rs/config.toml or pass --config.
 
 [server]
 listen = "127.0.0.1:8787"
-# Required for non-loopback listeners; enables client bearer authentication.
-# Put the master secret under this name in ~/.ai-router-rs/apikeys.toml or the environment.
-# Get the client bearer token with --print-token.
-# auth_secret_env = "AI_ROUTER_AUTH_SECRET"
-# Opt-in encryption for decision logs and disk-cache values (disabled by default;
-# requires auth_secret_env).
-# encrypt_storage = false
-# Which JSON field carries backend reasoning to the client:
 # "citation" (default) | "reasoning" | "none" (hide it)
 reasoning_field = "citation"
 
 [router]
-# Scoring weights that pick the minimum tier for an `auto` request, in-process
-# (no model call). Unset = the built-in weights.
+# Unset uses the built-in scoring weights.
 # weights = "~/.config/ai-router/weights.toml"
-# Decision log: JSONL, file mode 0600. Plaintext by default; encrypted only when
-# [server].encrypt_storage = true. Set to "" to disable.
+# Decision log: JSONL, file mode 0600, stores the last user message in clear.
+# Doubles as training data. Set to "" to disable.
 log_decisions = "~/.local/share/ai-router/decisions.jsonl"
 health_ttl_seconds = 10
 breaker_failures = 3
@@ -34,10 +19,9 @@ sticky_ttl_seconds = 1800
 connect_timeout_seconds = 3
 # Allow enough time for slow cloud API first responses.
 first_event_timeout_seconds = 120
-# Refresh the persistent Ollama model snapshot in the background; 3600 = hourly,
-# 86400 = daily, and 0 = only at startup.
+# 0 = refresh only at startup.
 ollama_catalog_refresh_seconds = 86400
-# Keep the fastest-starting installed model loaded for 30 minutes; use "-1" for forever.
+# Preload the fastest-starting installed model; "-1" keeps it loaded indefinitely.
 ollama_startup_keep_alive = "30m"
 
 [router.timeout_estimator]
@@ -48,11 +32,10 @@ timeout_seconds = 10
 min_stage_timeout_seconds = 15
 max_stage_timeout_seconds = 120
 
-# Fable 5.2 is excluded because it behaved unreliably when mixed with older models.
+# Fable 5.2 was unreliable when mixed with older models.
 [global]
 deny_models = ["claude-fable-5-2"]
 
-# Provider-qualified selectors set model order within providers.
 cycling_models_order = [
     "ollama.lfm",
     "ollama.nemotron",
@@ -71,15 +54,17 @@ cycling_models_order = [
     "gemini.carbon",
     "openai.astra",
     "anthropic.fable",
-    "openrouter.luna",
-    "openrouter.haiku",
+    "openrouter.nemo",
+    "openrouter.ergo",
+    "openrouter.devstral",
     "openrouter.hydrogen",
+    "openrouter.luna",
     "openrouter.le-chonk",
+    "openrouter.haiku",
     "openrouter.auto",
 ]
 
-# Coverage-goal requests advance through the configured providers in order.
-# After this many below-100 coverage reports in tool output, advance one rung.
+# Advance one rung after this many below-100 coverage reports in tool output.
 [coverage]
 attempts_per_rung = 5
 
@@ -91,12 +76,9 @@ model = "gpt-6-luna"
 provider = "anthropic"
 model = "claude-haiku-5-5"
 
-# Provider definitions own enablement, endpoints, credentials and model allowlists.
-# OpenAI-compatible entries with models can supply auto candidates; profiles can
-# select providers directly.
 [[provider.definition]]
 name = "ollama"
-enabled = true
+enabled = false
 priority = 10
 backend = "ollama"
 hosts = ["http://127.0.0.1:11434"]
@@ -118,11 +100,23 @@ backend = "openai_compat"
 api_key_env = "OPENROUTER_API_KEY"
 models = [
     { id = "openrouter/free", alias = "free" },
-    { id = "openai/gpt-6-luna", alias = "luna", support_image = true },
-    { id = "anthropic/claude-haiku-5.5", alias = "haiku", support_image = true },
-    { id = "google/gemini-4-hydrogen", alias = "hydrogen" },
-    { id = "mistralai/mistral-large-4-0", alias = "le-chonk" },
     { id = "openrouter/auto-code", alias = "auto" },
+    { id = "openai/gpt-6-luna", alias = "luna", support_image = true },
+    { id = "openai/gpt-6.1-terra", alias = "terra", support_image = true },
+    { id = "openai/gpt-6.2-sol", alias = "sol", support_image = true },
+    { id = "openai/gpt-6.2-astra", alias = "astra", support_image = true },
+    { id = "anthropic/claude-haiku-5-5", alias = "haiku", support_image = true },
+    { id = "anthropic/claude-sonnet-5-5", alias = "sonnet", support_image = true },
+    { id = "anthropic/claude-opus-5-5", alias = "opus", support_image = true },
+    { id = "anthropic/claude-fable-5-1", alias = "fable", support_image = true },
+    { id = "google/gemini-4-hydrogen", alias = "hydrogen", support_image = true },
+    { id = "google/gemini-4-neon", alias = "neon", support_image = true },
+    { id = "google/gemini-4-argon", alias = "argon", support_image = true },
+    { id = "google/gemini-4-carbon", alias = "carbon", support_image = true },
+    { id = "amazon/ergo-1.0", alias = "ergo" },
+    { id = "mistralai/mistral-large-4-0", alias = "le-chonk" },
+    { id = "mistralai/devstral-2512", alias = "devstral" },
+    { id = "mistralai/mistral-nemo", alias = "nemo" }
 ]
 
 [[provider.definition]]
@@ -133,8 +127,8 @@ backend = "openai"
 api_key_env = "OPENAI_API_KEY"
 models = [
     { id = "gpt-6-luna", alias = "luna", support_image = true },
-    { id = "gpt-6.2-sol", alias = "sol", support_image = true },
     { id = "gpt-6.1-terra", alias = "terra", support_image = true },
+    { id = "gpt-6.2-sol", alias = "sol", support_image = true },
     { id = "gpt-6.2-astra", alias = "astra", support_image = true },
 ]
 
@@ -164,13 +158,7 @@ models = [
     { id = "gemini-4-carbon", alias = "carbon", support_image = true },
 ]
 
-
-# ------------------------------------------------------- profiles / pipelines
-# A profile maps a kind of request (language and/or task) to one stage, configured
-# directly on [[profiles]], or a multi-stage pipeline under [[profiles.stages]].
-# Providers above are selected by name in each profile stage; `model` is an ID or
-# that provider's alias. Profiles can also be selected explicitly with `profile/<name>`.
-#
+# Profiles can be selected explicitly with `profile/<name>`.
 # Selection: explicit id > task "docs" > language + task > normal routing.
 # Earlier stages are internal text steps; if the final stage is skipped, the last
 # successful stage's output is returned instead.
@@ -182,25 +170,104 @@ models = [
 # prompt:   "passthrough" (forward conversation as is; first stage only), a
 #           key under [prompts], or one of draft/refine/cleanup/optimize/plan/docs.
 
-# Auto-effort profiles are required. Their model allowlists define the candidates
-# for each level; every stage explicitly sets the provider thinking effort.
+# Auto-effort profiles are required; their models define each level's candidates.
 [[profiles]]
-name = "standard"
+name = "code"
+# Only one profile may claim codegen.
+tasks = ["codegen"]
 
   [[profiles.stages]]
-  name = "standard-luna"
-  provider = "openai"
-  model = "luna"
-  effort = "xhigh"
+  name = "cloud-draft"
+  provider = "gemini"
+  alternate_provider = "openrouter"
+  model = "hydrogen"
+  effort = "low"
   prompt = "passthrough"
   input = "request"
   timeout_seconds = 120
 
   [[profiles.stages]]
-  name = "standard-haiku"
+  name = "cloud-code"
+  provider = "openai"
+  alternate_provider = "openrouter"
+  model = "luna"
+  effort = "high"
+  prompt = "refine"
+  input = "request+previous"
+  timeout_seconds = 120
+
+  [[profiles.stages]]
+  name = "cloud-review"
   provider = "anthropic"
+  alternate_provider = "openrouter"
   model = "haiku"
   effort = "xhigh"
+  prompt = "refine"
+  input = "request+previous"
+  timeout_seconds = 120
+
+[[profiles]]
+name = "standard"
+
+  [[profiles.stages]]
+  name = "low-hydrogen-code"
+  provider = "gemini"
+  alternate_provider = "openrouter"
+  model = "hydrogen"
+  effort = "low"
+  prompt = "passthrough"
+  input = "request"
+  timeout_seconds = 120
+
+  [[profiles.stages]]
+  name = "low-luna-code"
+  provider = "openai"
+  alternate_provider = "openrouter"
+  model = "luna"
+  effort = "low"
+  prompt = "refine"
+  input = "request+previous"
+  timeout_seconds = 120
+
+  [[profiles.stages]]
+  name = "low-haiku-review"
+  provider = "anthropic"
+  alternate_provider = "openrouter"
+  model = "haiku"
+  effort = "low"
+  prompt = "refine"
+  input = "request+previous"
+  timeout_seconds = 120
+
+[[profiles]]
+name = "medium"
+
+  [[profiles.stages]]
+  name = "medium-neon-code"
+  provider = "gemini"
+  alternate_provider = "openrouter"
+  model = "neon"
+  effort = "medium"
+  prompt = "passthrough"
+  input = "request"
+  timeout_seconds = 120
+
+  [[profiles.stages]]
+  name = "medium-terra-code"
+  provider = "openai"
+  alternate_provider = "openrouter"
+  model = "terra"
+  effort = "medium"
+  prompt = "refine"
+  input = "request+previous"
+  timeout_seconds = 120
+
+  [[profiles.stages]]
+  name = "medium-sonnet-review"
+  provider = "anthropic"
+  alternate_provider = "openrouter"
+  model = "sonnet"
+  effort = "medium"
   prompt = "refine"
   input = "request+previous"
   timeout_seconds = 120
@@ -209,17 +276,29 @@ name = "standard"
 name = "extra"
 
   [[profiles.stages]]
-  name = "extra-sol"
-  provider = "openai"
-  model = "sol"
+  name = "high-argon-code"
+  provider = "gemini"
+  alternate_provider = "openrouter"
+  model = "argon"
   effort = "high"
   prompt = "passthrough"
   input = "request"
   timeout_seconds = 120
 
   [[profiles.stages]]
-  name = "extra-opus"
+  name = "high-sol-code"
+  provider = "openai"
+  alternate_provider = "openrouter"
+  model = "sol"
+  effort = "high"
+  prompt = "refine"
+  input = "request+previous"
+  timeout_seconds = 120
+
+  [[profiles.stages]]
+  name = "high-opus-review"
   provider = "anthropic"
+  alternate_provider = "openrouter"
   model = "opus"
   effort = "high"
   prompt = "refine"
@@ -230,49 +309,36 @@ name = "extra"
 name = "max"
 
   [[profiles.stages]]
-  name = "max-astra"
-  provider = "openai"
-  model = "astra"
-  effort = "medium"
+  name = "max-carbon-code"
+  provider = "gemini"
+  alternate_provider = "openrouter"
+  model = "carbon"
+  effort = "high"
   prompt = "passthrough"
   input = "request"
   timeout_seconds = 120
 
   [[profiles.stages]]
-  name = "max-fable"
+  name = "max-astra-code"
+  provider = "openai"
+  alternate_provider = "openrouter"
+  model = "astra"
+  effort = "medium"
+  prompt = "refine"
+  input = "request+previous"
+  timeout_seconds = 120
+
+  [[profiles.stages]]
+  name = "max-fable-review"
   provider = "anthropic"
+  alternate_provider = "openrouter"
   model = "fable"
   effort = "medium"
   prompt = "refine"
   input = "request+previous"
   timeout_seconds = 120
 
-# Multi-stage pipeline example. The second stage reviews the first stage's result.
-[[profiles]]
-name = "code"
-tasks = ["codegen"]
-
-  [[profiles.stages]]
-  name = "cloud-code"
-  provider = "openai"
-  model = "luna"
-  effort = "max"
-  prompt = "refine"
-  input = "request"
-  timeout_seconds = 120
-
-  [[profiles.stages]]
-  name = "cloud-final-review"
-  provider = "anthropic"
-  model = "haiku"
-  effort = "max"
-  prompt = "refine"
-  input = "request+previous"
-  timeout_seconds = 120
-
-# --------------------------------------------------------------- cache
-# Prompt/response cache in front of every model call. Remove this section to
-# turn caching off.
+# Remove this section to disable caching.
 [cache]
 entries = 1024
 ttl_seconds = 86400

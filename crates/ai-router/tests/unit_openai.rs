@@ -73,7 +73,6 @@ fn ingest_sanitizes_everything_model_bound() {
         );
     }
 
-    // nothing model-bound survives a round trip to the wire
     let wire = serde_json::to_string(&render_messages(&conv)).expect("test setup failed");
     for forbidden in [
         "reasoning",
@@ -397,7 +396,6 @@ fn an_assistant_turn_with_text_and_calls_keeps_its_text() {
 
 #[test]
 fn edge_shapes_of_tool_calls_and_images_render_as_expected() {
-    // a call with no id from the client gets a fresh router id
     let messages = vec![
         json!({"role": "assistant", "content": "checking", "tool_calls": [
             {"type": "function", "function": {"name": "ls", "arguments": "{}"}},
@@ -408,7 +406,6 @@ fn edge_shapes_of_tool_calls_and_images_render_as_expected() {
     assert!(conv.messages[0].tool_calls[0].id.starts_with("rt_"));
     assert_eq!(conv.messages[0].tool_calls[1].name, "flat_ls");
 
-    // an image without text renders as image parts only
     let mut images = Conversation::default();
     let mut picture = Message::text(Role::User, "");
     picture.images.push(Image {
@@ -425,7 +422,6 @@ fn edge_shapes_of_tool_calls_and_images_render_as_expected() {
         1
     );
 
-    // a text answer that also made calls keeps its text
     let mut with_text = ChunkWriter::new("m", ReasoningField::None).complete(&[
         Event::Text("here".into()),
         Event::ToolCall(ToolCall {

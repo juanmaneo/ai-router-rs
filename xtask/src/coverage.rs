@@ -25,6 +25,7 @@ use std::ops::Add;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 
 use crate::Error;
 use crate::cli::CoverageOptions;
@@ -182,8 +183,6 @@ pub fn report(args: &[&str]) -> Cmd {
     Cmd::cargo(&all)
 }
 
-// ---- the export ------------------------------------------------------------------------
-
 /// `cargo llvm-cov report --json`, reduced to the records the gate merges.
 #[derive(Debug, Deserialize)]
 pub struct Export {
@@ -210,12 +209,9 @@ pub struct Function {
 }
 
 /// `[line_start, col_start, line_end, col_end, count, file_id, expanded_file_id, kind]`. The
-/// expanded file id is part of the record but the gate has no use for it.
-// The expanded file id (field 6) must be deserialized to keep the tuple positions right, but
-// nothing reads it, which `dead_code` would otherwise reject.
-#[allow(dead_code)]
-#[derive(Debug, Deserialize)]
-pub struct Region(u64, u64, u64, u64, u64, usize, usize, u8);
+/// expanded file id is skipped: it must be consumed to keep the tuple positions right, and the
+/// gate never reads it.
+pub type Region = (u64, u64, u64, u64, u64, usize, IgnoredAny, u8);
 
 /// A source span as llvm-cov writes it: start line, start column, end line, end column.
 pub type Span = (u64, u64, u64, u64);
@@ -292,8 +288,6 @@ pub fn slashed(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-// ---- per-file coverage -----------------------------------------------------------------
-
 /// Counts, not percentages: "covered == count" is the exact statement the gate wants.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Metric {
@@ -324,7 +318,7 @@ impl Metric {
         }
         // Float math for the two-decimal report only: counts above 2^52 would lose precision,
         // far beyond any source tree, and the gate itself compares the exact integer counts.
-        #[allow(clippy::cast_precision_loss)] // display-only float math, see above
+        #[allow(clippy::cast_precision_loss)]
         let percent = self.covered as f64 * 100.0 / self.count as f64;
         (percent * 100.0).floor() / 100.0
     }
@@ -443,8 +437,6 @@ pub fn snippet(source: &str, line: u64) -> String {
     }
 }
 
-// ---- source discovery ------------------------------------------------------------------
-
 /// Every product source file under `root` that has code in it, keyed by its `/`-separated
 /// relative path, with its text.
 ///
@@ -535,8 +527,6 @@ pub fn only_declarations(source: &str) -> bool {
             declaration || line.starts_with("#[") || line.starts_with("#![")
         })
 }
-
-// ---- verdict ---------------------------------------------------------------------------
 
 pub(crate) fn summary(below_files: usize, missing_sources: usize) -> String {
     format!(

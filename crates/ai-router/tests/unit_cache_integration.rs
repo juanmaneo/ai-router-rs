@@ -2,8 +2,7 @@
 //! The prompt/response cache in front of every model call: a call identical to an
 //! earlier one is answered without reaching the model.
 
-#[path = "unit_support.rs"]
-mod common;
+use crate::support as common;
 
 use common::*;
 use serde_json::{Value, json};
@@ -112,7 +111,6 @@ async fn a_repeated_completion_is_answered_from_the_cache() {
         first.header("x-ai-router-backend")
     );
 
-    // another hole is another prompt
     w.h.post("/v1/completions", fim("};")).await;
     assert_eq!(generated(&w.local), 2);
     let s = w.h.get("/v1/router/status").await.json();
@@ -280,6 +278,346 @@ async fn broken_and_empty_answers_are_not_cached() {
     w.h.chat(&format!("local/{QWEN}"), user("hello"), true)
         .await;
     assert_eq!(w.local.count("/api/chat"), 4);
+}
+
+#[tokio::test]
+async fn chat_stream_stores_are_joined_and_survive_restart() {
+    use ai_router::config::{CacheConfig, Config};
+    use ai_router::ir::{Conversation, Message, Role};
+    use ai_router::router::{App, CallOpts};
+    use futures_util::StreamExt;
+
+    let dir = tokio::task::spawn_blocking(tempfile::tempdir)
+        .await
+        .expect("cache directory creation should join")
+        .expect("the cache directory should be created");
+    let local = spawn_ollama(&[QWEN], &[]).await;
+    let text = config(&local.url, &local.url, &local.url, &local.url, "");
+    let mut cfg = Config::from_toml_str(&text).expect("the router config should parse");
+    cfg.router.ollama_catalog_path = dir.path().join("catalog.json").display().to_string();
+    cfg.cache = Some(CacheConfig {
+        path: dir.path().join("cache").display().to_string(),
+        ..CacheConfig::default()
+    });
+    let conversation = Conversation {
+        messages: vec![Message::text(Role::User, "persist this answer")],
+        ..Conversation::default()
+    };
+    let opts = CallOpts::default();
+    for cached in [false, true] {
+        let router_cfg = cfg.clone();
+        let app = tokio::task::spawn_blocking(move || App::new(router_cfg))
+            .await
+            .expect("router initialization should join")
+            .expect("the router should open its cache");
+        let decision = app
+            .chain_for(&format!("local/{QWEN}"), &conversation)
+            .expect("the explicit local route should resolve");
+        let mut started = app
+            .walk(decision.steps, &conversation, &opts)
+            .await
+            .expect("the backend or cache should answer");
+        assert_eq!(
+            started.cached, cached,
+            "the second router should replay from disk"
+        );
+        while let Some(event) = started.rest.next().await {
+            event.expect("the response stream should finish normally");
+        }
+        assert_eq!(
+            app.cache.as_ref().expect("cache configured").stats()["stores"],
+            u64::from(!cached),
+            "the store should finish before the stream ends, not run detached"
+        );
+        tokio::task::spawn_blocking(move || drop((started, app)))
+            .await
+            .expect("router shutdown should join before reopening");
+    }
+    assert_eq!(
+        local.count("/api/chat"),
+        1,
+        "reopening should not call the model again"
+    );
+    tokio::task::spawn_blocking(move || dir.close())
+        .await
+        .expect("cache directory cleanup should join")
+        .expect("the cache directory should be removed");
+}
+
+struct CacheTripwire(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+impl std::io::Write for CacheTripwire {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let line = String::from_utf8_lossy(bytes).into_owned();
+        let failed_write = line.contains("cache: disk write failed:");
+        self.0
+            .lock()
+            .expect("the captured log should be accessible")
+            .push(line);
+        assert!(!failed_write, "the cache worker's logging sink failed");
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+enum CacheFailure {
+    Lookup,
+    Store,
+}
+
+async fn assert_cache_chat(app: &ai_router::router::App, cached: bool) {
+    use ai_router::ir::{Conversation, Message, Role};
+    use ai_router::openai::Event;
+    use ai_router::router::CallOpts;
+    use futures_util::StreamExt;
+
+    let conversation = Conversation {
+        messages: vec![Message::text(
+            Role::User,
+            "answer despite the cache worker failure",
+        )],
+        ..Conversation::default()
+    };
+    let decision = app
+        .chain_for(&format!("local/{QWEN}"), &conversation)
+        .expect("the explicit local route should resolve");
+    let mut started = app
+        .walk(decision.steps, &conversation, &CallOpts::default())
+        .await
+        .expect("a cache worker panic must not prevent the backend from answering");
+    assert_eq!(started.cached, cached);
+    let mut events = vec![started.first];
+    while let Some(event) = started.rest.next().await {
+        events.push(event.expect("a cache worker panic must not interrupt the response"));
+    }
+    let text: String = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        text,
+        format!("reply from {QWEN}"),
+        "the entire answer should arrive"
+    );
+    assert!(
+        events.iter().any(|event| matches!(event, Event::Done(_))),
+        "the response should finish normally"
+    );
+}
+
+fn cache_worker_panic(failure: &CacheFailure) {
+    use ai_router::cache::Key;
+    use ai_router::config::{CacheConfig, Config};
+    use ai_router::router::App;
+    use std::sync::{Arc, Mutex};
+
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let captured = Arc::clone(&lines);
+    tracing::subscriber::set_global_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || CacheTripwire(Arc::clone(&captured)))
+            .finish(),
+    )
+    .expect("the isolated process should have only one subscriber");
+    let dir = tempfile::tempdir().expect("the cache fixture directory should be created");
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("the router runtime should start");
+    runtime.block_on(async {
+        let local = spawn_ollama(&[QWEN], &[]).await;
+        let text = config(&local.url, &local.url, &local.url, &local.url, "");
+        let mut cfg = Config::from_toml_str(&text).expect("the cache router config should parse");
+        cfg.router.ollama_catalog_path = dir.path().join("catalog.json").display().to_string();
+        let cache_path = dir.path().join("cache");
+        let displaced = dir.path().join("displaced-cache");
+        cfg.cache = Some(CacheConfig {
+            path: cache_path.display().to_string(),
+            ttl_seconds: match failure {
+                CacheFailure::Lookup => 0,
+                CacheFailure::Store => 3600,
+            },
+            max_value_bytes: 8 << 20,
+            ..CacheConfig::default()
+        });
+        let app = tokio::task::spawn_blocking(move || App::new(cfg))
+            .await
+            .expect("cache router startup should join")
+            .expect("the cache router should start");
+        if matches!(failure, CacheFailure::Lookup) {
+            assert_cache_chat(&app, false).await;
+        }
+        let cache = Arc::clone(
+            app.cache
+                .as_ref()
+                .expect("the disk cache should be configured"),
+        );
+        tokio::task::spawn_blocking(move || {
+            // The open WAL remains writable, but its next rotation must fail even as root.
+            std::fs::rename(&cache_path, displaced)
+                .expect("the active cache directory should move");
+            std::fs::write(cache_path, "not a directory")
+                .expect("the rotation path should be blocked");
+            cache.put(Key(1), &"x".repeat(5 << 20));
+            assert_eq!(
+                cache.stats()["on_disk"],
+                true,
+                "the existing WAL should accept the fill"
+            );
+        })
+        .await
+        .expect("the disk failure setup should join");
+        assert_cache_chat(&app, false).await;
+        assert_eq!(
+            app.cache
+                .as_ref()
+                .expect("the cache should remain configured")
+                .stats()["on_disk"],
+            false,
+            "the failed disk must be disabled before the worker panics"
+        );
+        match failure {
+            CacheFailure::Lookup => {
+                assert_eq!(
+                    local.count("/api/chat"),
+                    2,
+                    "a failed lookup should retry the backend"
+                );
+            }
+            CacheFailure::Store => {
+                assert_cache_chat(&app, true).await;
+                assert_eq!(
+                    local.count("/api/chat"),
+                    1,
+                    "the in-memory answer should survive a failed store"
+                );
+            }
+        }
+        tokio::task::spawn_blocking(move || drop(app))
+            .await
+            .expect("router shutdown should join");
+    });
+    let logged = lines
+        .lock()
+        .expect("captured cache warnings should remain readable");
+    assert_eq!(
+        logged
+            .iter()
+            .filter(|line| line.contains("cache: disk write failed:"))
+            .count(),
+        1,
+        "only the first failed disk write should reach the logging tripwire"
+    );
+    let (expected, unexpected) = match failure {
+        CacheFailure::Lookup => ("cache: lookup task failed:", "cache: store task failed:"),
+        CacheFailure::Store => ("cache: store task failed:", "cache: lookup task failed:"),
+    };
+    assert!(
+        logged
+            .iter()
+            .any(|line| line.contains(expected) && line.contains("panicked")),
+        "the worker JoinError should be reported: {logged:?}"
+    );
+    assert!(
+        !logged.iter().any(|line| line.contains(unexpected)),
+        "{logged:?}"
+    );
+}
+
+#[test]
+fn cache_lookup_worker_panic_falls_back_to_the_backend() {
+    if common::process::run_isolated(concat!(
+        module_path!(),
+        "::cache_lookup_worker_panic_falls_back_to_the_backend"
+    )) {
+        return;
+    }
+    cache_worker_panic(&CacheFailure::Lookup);
+}
+
+#[test]
+fn cache_store_worker_panic_preserves_the_answer() {
+    if common::process::run_isolated(concat!(
+        module_path!(),
+        "::cache_store_worker_panic_preserves_the_answer"
+    )) {
+        return;
+    }
+    cache_worker_panic(&CacheFailure::Store);
+}
+
+#[test]
+fn encrypted_cache_open_failures_are_logged_and_purged() {
+    use super::unit_cache::store;
+    use common::process::{Scratch, Server, ai_router, free_port, wait_healthy};
+
+    let scratch = Scratch::new("cache-decryption-warning");
+    let cache_path = scratch.path("cache");
+    let db = store(&cache_path);
+    db.put(&1_u128.to_be_bytes(), b"unsupported-envelope-sentinel")
+        .expect("the unsupported envelope should be written");
+    let mut forged = vec![0; 29];
+    forged[0] = 1;
+    db.put(&2_u128.to_be_bytes(), &forged)
+        .expect("the forged authentication tag should be written");
+    drop(db);
+
+    let port = free_port();
+    let config_path = scratch.write("router.toml", &format!(
+        "[server]\nlisten = \"127.0.0.1:{port}\"\nauth_secret_env = \"CACHE_TEST_SECRET\"\nencrypt_storage = true\n\
+         [router]\nlog_decisions = \"\"\n\
+         [[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"http://127.0.0.1:1\"]\nmodels = [\"{QWEN}\"]\n\
+         {}\n[cache]\npath = \"{}\"\n",
+        DISABLED_LEVEL_PROFILES, cache_path.display()
+    ));
+    let mut command = ai_router(&scratch);
+    command
+        .arg("--config")
+        .arg(config_path)
+        .env("CACHE_TEST_SECRET", "cache-test-secret-not-for-logs");
+    let server = Server::start(&mut command, &scratch);
+    wait_healthy(port);
+    let (exit, stderr) = server.stop();
+    assert!(
+        exit.success(),
+        "bad cache rows must not fail startup: {stderr}"
+    );
+    assert!(
+        stderr.contains("cache: cannot decrypt row"),
+        "the purge should be observable: {stderr}"
+    );
+    assert!(
+        stderr.contains("unsupported format"),
+        "the format failure should be logged: {stderr}"
+    );
+    assert!(
+        stderr.contains("record is invalid"),
+        "the authentication failure should be logged: {stderr}"
+    );
+    assert!(
+        !stderr.contains("unsupported-envelope-sentinel"),
+        "row contents must not be logged"
+    );
+    assert!(
+        !stderr.contains("cache-test-secret-not-for-logs"),
+        "secrets must not be logged"
+    );
+    let reopened = store(&cache_path);
+    assert!(
+        reopened
+            .scan(&[], None)
+            .expect("the rows should be readable")
+            .is_empty(),
+        "both unusable encrypted rows should still be purged"
+    );
 }
 
 #[tokio::test]

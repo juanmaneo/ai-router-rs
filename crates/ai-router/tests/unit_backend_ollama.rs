@@ -279,8 +279,11 @@ async fn model_catalog_reads_identity_and_rejects_missing_models_array() {
 async fn an_empty_chat_answer_is_a_failure() {
     let items = chat_items("").await;
     assert_eq!(
-        items,
-        [Err(BackendError::Stream("empty response".into()))],
+        items
+            .iter()
+            .map(|item| item.as_ref().map_err(ToString::to_string))
+            .collect::<Vec<_>>(),
+        [Err("stream error: empty response".into())],
         "nothing at all is a failure to fall back from"
     );
 }
@@ -327,7 +330,23 @@ async fn listing_models_reports_errors_by_kind() {
     ));
     assert_eq!(failed.tags().await.expect_err("status").kind(), "server");
     let not_json = host(&response("200 OK", "not json"));
-    assert_eq!(not_json.tags().await.expect_err("json").kind(), "stream");
+    let json_error = not_json.tags().await.expect_err("invalid JSON");
+    assert_eq!(json_error.kind(), "stream");
+    assert!(
+        matches!(
+            json_error,
+            BackendError::Stream(ai_router::backends::BackendCause::Json { .. })
+        ),
+        "JSON errors should retain their typed serde cause"
+    );
+    let source = std::error::Error::source(&json_error).expect("the JSON cause should be exposed");
+    let json_source = std::error::Error::source(source);
+    assert!(
+        json_source
+            .and_then(|cause| cause.downcast_ref::<serde_json::Error>())
+            .is_some(),
+        "the source chain should retain serde_json::Error"
+    );
     let cut = host(CUT_SHORT);
     assert!(cut.loaded().await.is_err(), "a cut-off body is an error");
 
@@ -438,22 +457,30 @@ async fn fill_in_the_middle_reports_each_failure_and_knows_length() {
 }
 
 #[tokio::test]
-async fn warm_logs_a_successful_response_body_read_failure() {
-    host(CUT_SHORT).warm("m", "-1", None).await;
+async fn a_cut_off_warm_up_body_is_a_stream_error() {
+    let failure = host(CUT_SHORT).warm("m", "-1", None).await;
+    assert_eq!(
+        failure
+            .expect_err("a cut-off body must not look warm")
+            .kind(),
+        "stream"
+    );
 }
 
 #[tokio::test]
-async fn a_failed_warm_up_is_logged_and_never_raised() {
-    host(&response("500 Internal Server Error", "{}"))
+async fn a_failed_warm_up_is_an_error() {
+    let failure = host(&response("500 Internal Server Error", "{}"))
         .warm("m", "-1", None)
         .await;
+    assert_eq!(failure.expect_err("status 500").kind(), "server");
     let client = reqwest::Client::builder()
         .no_proxy()
         .build()
         .expect("test setup failed");
-    Ollama::new(client, "http://127.0.0.1:1")
+    let refused = Ollama::new(client, "http://127.0.0.1:1")
         .warm("m", "-1", None)
         .await;
+    assert_eq!(refused.expect_err("refused").kind(), "unreachable");
 }
 
 #[test]

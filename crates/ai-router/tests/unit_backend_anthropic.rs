@@ -2,8 +2,7 @@
 //! The native Anthropic backend: request bodies, the streamed response, and the turns it keeps.
 use ai_router::backends::anthropic::*;
 
-#[path = "unit_support.rs"]
-mod common;
+use crate::support as common;
 
 use ai_router::artifacts::Artifacts;
 use ai_router::backends::{BackendError, NativeOpts};
@@ -275,7 +274,6 @@ fn run(lines: &[Value]) -> (Vec<Event>, State) {
     (out, st)
 }
 
-/// The backend under test, talking to `mock`, keeping its turns in `artifacts`.
 fn backend(mock: &NativeMock, opts: NativeOpts, artifacts: &Arc<Artifacts>) -> Anthropic {
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -290,7 +288,6 @@ fn backend(mock: &NativeMock, opts: NativeOpts, artifacts: &Arc<Artifacts>) -> A
     )
 }
 
-/// Streams one scripted answer to `conv` and collects every item of the stream.
 async fn stream_turn(
     events: &[Value],
     conv: &Conversation,
@@ -479,13 +476,14 @@ async fn an_http_error_is_classified_with_its_retry_hint_body() {
     else {
         panic!("an HTTP 429 should fail the request");
     };
-    assert_eq!(
-        error,
+    assert!(matches!(
+        &error,
         BackendError::Quota {
-            message: "slow down".into(),
-            retry_after: None
+            retry_after: None,
+            ..
         }
-    );
+    ));
+    assert_eq!(error.to_string(), "out of quota: slow down");
 }
 
 #[tokio::test]
@@ -528,12 +526,13 @@ async fn a_stream_that_ends_before_message_stop_is_an_error() {
     )
     .await;
     assert_eq!(
-        items,
+        items
+            .iter()
+            .map(|item| item.as_ref().map_err(ToString::to_string))
+            .collect::<Vec<_>>(),
         [
-            Ok(Event::Text("par".into())),
-            Err(BackendError::Stream(
-                "the stream ended before message_stop".into()
-            ))
+            Ok(&Event::Text("par".into())),
+            Err("stream error: the stream ended before message_stop".into())
         ]
     );
     assert_eq!(
@@ -667,19 +666,10 @@ fn other_lines_bad_data_and_stream_errors() {
         parse_line(&format!("data: {e}"), &mut State::default()).expect_err("test setup failed")
     };
     assert!(error("overloaded_error").is_unavailable());
-    assert_eq!(
-        error("api_error"),
-        BackendError::Server {
-            status: 500,
-            message: "m".into()
-        }
-    );
+    assert_eq!(error("api_error").to_string(), "server error (HTTP 500): m");
     assert!(error("rate_limit_error").is_quota());
     assert_eq!(
-        error("invalid_request_error"),
-        BackendError::Rejected {
-            status: 400,
-            message: "m".into()
-        }
+        error("invalid_request_error").to_string(),
+        "request rejected (HTTP 400): m"
     );
 }

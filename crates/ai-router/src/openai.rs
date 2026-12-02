@@ -386,8 +386,6 @@ pub fn render_tools(conv: &Conversation) -> Vec<Value> {
         .collect()
 }
 
-// ------------------------------------------------------------- responses
-
 /// One streamed event in the router's internal, backend-neutral form.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Event {

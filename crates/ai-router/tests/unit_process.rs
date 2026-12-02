@@ -8,21 +8,45 @@ use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
+/// Runs one test in a child to isolate process-global state; returns false in that child.
+pub fn run_isolated(qualified_test: &str) -> bool {
+    const CHILD: &str = "AI_ROUTER_ISOLATED_TEST";
+    let (_, test) = qualified_test
+        .split_once("::")
+        .expect("the test name should include its crate");
+    if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new(test)) {
+        return false;
+    }
+    let output =
+        Command::new(std::env::current_exe().expect("test executable should be available"))
+            .args(["--exact", test, "--nocapture", "--test-threads=1"])
+            .env(CHILD, test)
+            .output()
+            .expect("the isolated test process should start");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "isolated test {test} failed: {stdout}\n{stderr}"
+    );
+    assert!(
+        stdout.contains(&format!("test {test} ... ok"))
+            && stdout.contains("1 passed; 0 failed; 0 ignored"),
+        "the child must execute and pass exactly the named test: {stdout}\n{stderr}"
+    );
+    true
+}
+
 /// A directory that is removed when the test ends.
 pub struct Scratch(pub PathBuf);
 
 impl Scratch {
     pub fn new(name: &str) -> Scratch {
-        let dir = std::env::temp_dir().join(format!("ai-router-{}-{name}", std::process::id()));
-        if let Err(error) = std::fs::remove_dir_all(&dir) {
-            assert_eq!(
-                error.kind(),
-                std::io::ErrorKind::NotFound,
-                "a scratch dir left by an earlier run should be removable: {error}"
-            );
-        }
-        std::fs::create_dir_all(&dir).expect("test setup failed");
-        Scratch(dir)
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("ai-router-{name}-"))
+            .tempdir()
+            .expect("a unique scratch directory should be created");
+        Scratch(dir.keep())
     }
 
     pub fn path(&self, name: &str) -> PathBuf {
@@ -136,15 +160,25 @@ pub fn free_port() -> u16 {
 
 /// A raw HTTP/1.1 GET. `None` while nothing is listening.
 pub fn get(port: u16, path: &str) -> Option<String> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
-    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
+    let mut stream = match TcpStream::connect(("127.0.0.1", port)) {
+        Ok(stream) => stream,
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => return None,
+        Err(error) => panic!("could not connect to HTTP fixture on port {port}: {error}"),
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("the HTTP fixture read timeout should be set");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("the HTTP fixture write timeout should be set");
     std::io::Write::write_all(
         &mut stream,
         format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").as_bytes(),
     )
-    .ok()?;
+    .expect("the request should reach the listening HTTP fixture");
     let mut response = String::new();
-    std::io::Read::read_to_string(&mut stream, &mut response).ok()?;
+    std::io::Read::read_to_string(&mut stream, &mut response)
+        .expect("the HTTP fixture should send a complete response");
     Some(response)
 }
 

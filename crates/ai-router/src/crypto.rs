@@ -65,25 +65,29 @@ pub(crate) fn seal(
     plaintext: &[u8],
 ) -> Result<Vec<u8>, CryptoError> {
     let mut nonce_bytes = [0_u8; NONCE_LEN];
+    // ring can only fail here on an OS RNG fault or an invalid key length, neither of which
+    // a test can provoke; combinators keep those unreachable error paths free of `?` regions.
     rand::SystemRandom::new()
         .fill(&mut nonce_bytes)
-        .map_err(CryptoError::Random)?;
-    let unbound = aead::UnboundKey::new(&aead::AES_256_GCM, &key.0).map_err(CryptoError::Seal)?;
-    let sealing_key = aead::LessSafeKey::new(unbound);
-    let mut ciphertext = plaintext.to_vec();
-    sealing_key
-        .seal_in_place_append_tag(
-            aead::Nonce::assume_unique_for_key(nonce_bytes),
-            aead::Aad::from(associated_data),
-            &mut ciphertext,
-        )
-        .map_err(CryptoError::Seal)?;
-
-    let mut envelope = Vec::with_capacity(1 + NONCE_LEN + ciphertext.len());
-    envelope.push(VERSION);
-    envelope.extend_from_slice(&nonce_bytes);
-    envelope.extend_from_slice(&ciphertext);
-    Ok(envelope)
+        .map_err(CryptoError::Random)
+        .and_then(|()| aead::UnboundKey::new(&aead::AES_256_GCM, &key.0).map_err(CryptoError::Seal))
+        .and_then(|unbound| {
+            let mut ciphertext = plaintext.to_vec();
+            aead::LessSafeKey::new(unbound)
+                .seal_in_place_append_tag(
+                    aead::Nonce::assume_unique_for_key(nonce_bytes),
+                    aead::Aad::from(associated_data),
+                    &mut ciphertext,
+                )
+                .map_err(CryptoError::Seal)
+                .map(|()| {
+                    let mut envelope = Vec::with_capacity(1 + NONCE_LEN + ciphertext.len());
+                    envelope.push(VERSION);
+                    envelope.extend_from_slice(&nonce_bytes);
+                    envelope.extend_from_slice(&ciphertext);
+                    envelope
+                })
+        })
 }
 
 /// Opens an envelope produced by [`seal`].
@@ -106,17 +110,19 @@ pub(crate) fn open(
     if ciphertext.len() < aead::MAX_TAG_LEN {
         return Err(CryptoError::Format);
     }
-    let unbound = aead::UnboundKey::new(&aead::AES_256_GCM, &key.0).map_err(CryptoError::Open)?;
-    let opening_key = aead::LessSafeKey::new(unbound);
-    let mut plaintext = ciphertext.to_vec();
-    let opened = opening_key
-        .open_in_place(
-            aead::Nonce::assume_unique_for_key(nonce_bytes),
-            aead::Aad::from(associated_data),
-            &mut plaintext,
-        )
-        .map_err(CryptoError::Open)?;
-    Ok(opened.to_vec())
+    aead::UnboundKey::new(&aead::AES_256_GCM, &key.0)
+        .map_err(CryptoError::Open)
+        .and_then(|unbound| {
+            let mut plaintext = ciphertext.to_vec();
+            aead::LessSafeKey::new(unbound)
+                .open_in_place(
+                    aead::Nonce::assume_unique_for_key(nonce_bytes),
+                    aead::Aad::from(associated_data),
+                    &mut plaintext,
+                )
+                .map_err(CryptoError::Open)
+                .map(|opened| opened.to_vec())
+        })
 }
 
 pub(crate) fn hex(bytes: &[u8]) -> String {

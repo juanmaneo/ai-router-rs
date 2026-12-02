@@ -2,8 +2,7 @@
 //! Tests for `ai_router::profiles` through its public API: profile selection, the
 //! cleanup guard, and pipeline execution (`profiles::run`) observed from mock backends.
 
-#[path = "unit_support.rs"]
-mod support;
+use crate::support;
 
 use ai_router::config::{
     Config, Guard, InputMode, ProfileConfig, StageConfig, Task, TimeoutEstimatorModel,
@@ -98,13 +97,14 @@ fn codegen_goes_to_the_code_pipeline() {
             .iter()
             .map(|stage| stage.model.as_str())
             .collect::<Vec<_>>(),
-        ["luna", "haiku"]
+        ["hydrogen", "luna", "haiku"]
     );
 
-    assert_eq!(code.stages[0].provider.as_deref(), Some("openai"));
+    assert_eq!(code.stages[0].provider.as_deref(), Some("gemini"));
     assert_eq!(code.stages[1].tier, None);
-    assert_eq!(code.stages[1].provider.as_deref(), Some("anthropic"));
-    assert_eq!(code.stages[1].input, InputMode::RequestAndPrevious);
+    assert_eq!(code.stages[1].provider.as_deref(), Some("openai"));
+    assert_eq!(code.stages[2].provider.as_deref(), Some("anthropic"));
+    assert_eq!(code.stages[2].input, InputMode::RequestAndPrevious);
 }
 
 #[test]
@@ -259,7 +259,6 @@ fn guard_accepts_cosmetic_changes_and_rejects_mangling() {
 fn guard_flags_unbalanced_output_when_input_was_balanced() {
     let input = "```rust\nfn a() { b(); }\nfn c() { d(); }\n```";
     let out = "```rust\nfn a() { b(; }\nfn c() { d(); }\n```";
-    // ( and ) counts differ: balanced input vs unbalanced output
     assert!(
         guard_rejects(Guard::CodePreserving, input, out)
             .expect("test setup failed")
@@ -319,10 +318,11 @@ async fn tools_and_completion_rewarm_handle_missing_stage_configuration() {
         keep_alive: None,
         timeout_seconds: 1,
         provider: None,
+        alternate_provider: None,
         guard: None,
     });
     assert!(!tools_ok(&app, &profile, &conversation).await);
-    app.rewarm_completion_model(&profile);
+    app.rewarm_completion_model(&profile).await;
 
     let mut completion_config = cfg();
     completion_config
@@ -340,7 +340,7 @@ async fn tools_and_completion_rewarm_handle_missing_stage_configuration() {
         fallback_tiers: Vec::new(),
     });
     let completion_app = std::sync::Arc::new(App::new(completion_config).expect("test app builds"));
-    completion_app.rewarm_completion_model(&profile);
+    completion_app.rewarm_completion_model(&profile).await;
 }
 
 #[test]
@@ -381,7 +381,67 @@ fn the_most_specific_matching_profile_wins_whatever_the_order() {
     }
 }
 
-// ------------------------------------------------------- pipeline execution
+#[tokio::test]
+async fn pipeline_eof_waits_for_completion_rewarm() {
+    let w = world(
+        "",
+        r#"
+[completion]
+tier = "local"
+model = "completion-model"
+keep_alive = "5m"
+num_gpu = 3
+
+[[profiles]]
+name = "rewarm"
+[[profiles.stages]]
+name = "draft"
+tier = "local"
+model = "draft-m"
+prompt = "passthrough"
+"#,
+    )
+    .await;
+    let outcome = run_profile(&w, "rewarm", conv("hello")).await;
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    let request = only_request(&w.local, "/api/generate", "completion-model:latest");
+    assert_eq!(
+        request["keep_alive"], "5m",
+        "EOF must wait for the warmup with the configured retention"
+    );
+    assert_eq!(
+        request["options"]["num_gpu"], 3,
+        "warmup must retain GPU settings"
+    );
+}
+
+#[tokio::test]
+async fn completion_rewarm_skips_a_profile_using_only_the_completion_model() {
+    let w = world(
+        "",
+        r#"
+[completion]
+tier = "local"
+model = "draft-m"
+
+[[profiles]]
+name = "already-warm"
+[[profiles.stages]]
+name = "draft"
+tier = "local"
+model = "draft-m"
+prompt = "passthrough"
+"#,
+    )
+    .await;
+    let outcome = run_profile(&w, "already-warm", conv("hello")).await;
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(
+        w.local.count("/api/generate"),
+        0,
+        "a pipeline using only the completion model must not reload it"
+    );
+}
 
 const ASK: &str = "Write a function in Rust that adds two numbers";
 const NEMOTRON: &str = "nemotron-3.5-lightning:latest";
@@ -489,7 +549,6 @@ fn only_request(mock: &Mock, path: &str, model: &str) -> Value {
         .expect("one request was checked")
 }
 
-/// `(role, text)` of every message in a backend request body.
 fn messages_of(body: &Value) -> Vec<(String, String)> {
     body["messages"]
         .as_array()
@@ -790,6 +849,41 @@ async fn anthropic_and_mistral_stages_call_their_providers_and_glm_flash_is_told
     );
 }
 
+const DISABLED_PRIMARY_STAGE: &str = r#"
+[[provider.definition]]
+name = "mistral"
+enabled = false
+backend = "openai_compat"
+base_url = "CLOUD_URL"
+api_key = "mistral-key"
+
+[[profiles]]
+name = "fallback"
+
+  [[profiles.stages]]
+  name = "only"
+  provider = "mistral"
+  alternate_provider = "anthropic"
+  model = "claude-haiku-5-5"
+  prompt = "passthrough"
+  input = "request"
+"#;
+
+#[tokio::test]
+async fn a_disabled_primary_provider_hands_the_stage_to_its_alternate() {
+    let w = world("", DISABLED_PRIMARY_STAGE).await;
+
+    let outcome = run_profile(&w, "fallback", conv(ASK)).await;
+
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    only_request(&w.gem, "/v1/chat/completions", "claude-haiku-5-5");
+    assert_eq!(
+        w.cloud.count("/v1/chat/completions"),
+        0,
+        "a disabled primary provider must not receive any request"
+    );
+}
+
 #[tokio::test]
 async fn a_stage_without_provider_or_tier_fails_without_calling_any_backend() {
     let w = world("", "").await;
@@ -808,6 +902,7 @@ async fn a_stage_without_provider_or_tier_fails_without_calling_any_backend() {
             keep_alive: None,
             timeout_seconds: 5,
             provider: None,
+            alternate_provider: None,
             guard: None,
         }],
         ..ProfileConfig::default()

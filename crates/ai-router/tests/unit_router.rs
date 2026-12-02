@@ -13,8 +13,7 @@ use futures_util::StreamExt;
 use router_shared::Tier;
 use serde_json::{Value, json};
 
-#[path = "unit_support.rs"]
-mod unit_support;
+use crate::support as unit_support;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -183,8 +182,6 @@ fn model_definition(id: &str) -> ModelDefinition {
     }
 }
 
-/// Find or create a `[[provider.definition]]` entry, for tests that flip
-/// enable switches, priorities or whitelists.
 fn provider_mut<'a>(
     c: &'a mut Config,
     name: &str,
@@ -274,8 +271,9 @@ fn mock_http(
     (format!("http://{address}"), server)
 }
 
-/// Auto effort needs one profile per level. These stages name a disabled provider, so the
-/// level pools stay empty and no test reaches a real cloud endpoint.
+/// Auto effort needs one profile per level. These stages name a disabled provider with an
+/// enabled `anthropic` alternate, so the level pools stay empty and no test reaches a real
+/// cloud endpoint.
 const DISABLED_LEVEL_PROFILES: &str = r#"
 [[provider.definition]]
 name = "openai"
@@ -288,6 +286,7 @@ name = "standard"
   [[profiles.stages]]
   name = "standard-disabled"
   provider = "openai"
+  alternate_provider = "anthropic"
   model = "gpt-6-luna"
 
 [[profiles]]
@@ -296,6 +295,7 @@ name = "extra"
   [[profiles.stages]]
   name = "extra-disabled"
   provider = "openai"
+  alternate_provider = "anthropic"
   model = "gpt-6-luna"
 
 [[profiles]]
@@ -304,6 +304,7 @@ name = "max"
   [[profiles.stages]]
   name = "max-disabled"
   provider = "openai"
+  alternate_provider = "anthropic"
   model = "gpt-6-luna"
 "#;
 
@@ -657,7 +658,7 @@ async fn direct_compat_calls_honor_a_disabled_provider_host() {
         failure
             .attempts
             .iter()
-            .any(|attempt| attempt.contains("provider api.cortecs.invalid is disabled")),
+            .any(|attempt| attempt.contains("provider https://api.cortecs.invalid/v1 is disabled")),
         "disabled compat host should be visible in attempts: {failure:?}"
     );
 }
@@ -1353,17 +1354,14 @@ fn step_entry(step: &Step) -> (String, Option<&str>) {
     }
 }
 
-/// The `provider/model` pairs of a chain's steps, in chain order.
 fn pool_names(steps: &[Step]) -> Vec<String> {
     steps.iter().map(|step| step_entry(step).0).collect()
 }
 
-/// The `provider/model` pairs of a chain's steps with their effort, in chain order.
 fn pool_efforts(steps: &[Step]) -> Vec<(String, Option<&str>)> {
     steps.iter().map(step_entry).collect()
 }
 
-/// The sorted `provider/model` pool that `auto` draws from at this conversation's level.
 fn auto_pool(app: &App, conv: &Conversation) -> Vec<String> {
     let mut names = pool_names(
         &app.chain_for("auto", conv)
@@ -1427,7 +1425,11 @@ fn standard_level_pool_holds_only_the_standard_profile_models() {
     let app = App::new(example_cfg()).expect("test setup failed");
     assert_eq!(
         auto_pool(&app, &Conversation::default()),
-        ["anthropic/claude-haiku-5-5", "openai/gpt-6-luna"],
+        [
+            "anthropic/claude-haiku-5-5",
+            "gemini/gemini-4-hydrogen",
+            "openai/gpt-6-luna"
+        ],
         "the standard level should draw only from the standard profile"
     );
 }
@@ -1437,7 +1439,11 @@ fn extra_level_pool_holds_only_the_extra_profile_models() {
     let app = App::new(example_cfg()).expect("test setup failed");
     assert_eq!(
         auto_pool(&app, &conversation_with_batches(&["{}", "{}"])),
-        ["anthropic/claude-opus-5-5", "openai/gpt-6.2-sol"],
+        [
+            "anthropic/claude-opus-5-5",
+            "gemini/gemini-4-argon",
+            "openai/gpt-6.2-sol"
+        ],
         "the extra level should draw only from the extra profile"
     );
 }
@@ -1447,7 +1453,11 @@ fn max_level_pool_holds_only_the_max_profile_models() {
     let app = App::new(example_cfg()).expect("test setup failed");
     assert_eq!(
         auto_pool(&app, &conversation_with_batches(&["{}", "{}", "{}"])),
-        ["anthropic/claude-fable-5-1", "openai/gpt-6.2-astra"],
+        [
+            "anthropic/claude-fable-5-1",
+            "gemini/gemini-4-carbon",
+            "openai/gpt-6.2-astra"
+        ],
         "the max level should draw only from the max profile"
     );
 }
@@ -1459,7 +1469,7 @@ fn disabled_provider_leaves_the_level_pool() {
     let app = App::new(config).expect("test setup failed");
     assert_eq!(
         auto_pool(&app, &Conversation::default()),
-        ["openai/gpt-6-luna"],
+        ["gemini/gemini-4-hydrogen", "openai/gpt-6-luna"],
         "models of a disabled provider should not be level candidates"
     );
 }
@@ -1471,7 +1481,7 @@ fn denied_models_leave_the_level_pool() {
     let app = App::new(config).expect("test setup failed");
     assert_eq!(
         auto_pool(&app, &Conversation::default()),
-        ["openai/gpt-6-luna"],
+        ["gemini/gemini-4-hydrogen", "openai/gpt-6-luna"],
         "a model listed in deny_models should not be a level candidate"
     );
 }
@@ -1479,7 +1489,11 @@ fn denied_models_leave_the_level_pool() {
 #[test]
 fn auto_at_the_max_level_is_refused_when_no_max_model_is_enabled() {
     let mut config = example_cfg();
-    config.global.deny_models = vec!["claude-fable-5-1".into(), "gpt-6.2-astra".into()];
+    config.global.deny_models = vec![
+        "claude-fable-5-1".into(),
+        "gpt-6.2-astra".into(),
+        "gemini-4-carbon".into(),
+    ];
     let app = App::new(config).expect("test setup failed");
     let error = app
         .chain_for("auto", &conversation_with_batches(&["{}", "{}", "{}"]))
@@ -1511,12 +1525,15 @@ fn set_stage_effort(config: &mut Config, profile_name: &str, stage_name: &str, e
 #[test]
 fn auto_effort_uses_the_selected_profile_stages_configured_effort() {
     let mut config = example_cfg();
-    set_stage_effort(&mut config, "standard", "standard-luna", "low");
-    set_stage_effort(&mut config, "standard", "standard-haiku", "low");
-    set_stage_effort(&mut config, "extra", "extra-opus", "xhigh");
-    set_stage_effort(&mut config, "extra", "extra-sol", "xhigh");
-    set_stage_effort(&mut config, "max", "max-fable", "high");
-    set_stage_effort(&mut config, "max", "max-astra", "high");
+    set_stage_effort(&mut config, "standard", "low-hydrogen-code", "low");
+    set_stage_effort(&mut config, "standard", "low-luna-code", "low");
+    set_stage_effort(&mut config, "standard", "low-haiku-review", "low");
+    set_stage_effort(&mut config, "extra", "high-argon-code", "xhigh");
+    set_stage_effort(&mut config, "extra", "high-sol-code", "xhigh");
+    set_stage_effort(&mut config, "extra", "high-opus-review", "xhigh");
+    set_stage_effort(&mut config, "max", "max-carbon-code", "high");
+    set_stage_effort(&mut config, "max", "max-astra-code", "high");
+    set_stage_effort(&mut config, "max", "max-fable-review", "high");
     let app = App::new(config).expect("test setup failed");
     let cases: [(Vec<&str>, &str); 3] = [
         (vec![], "low"),
@@ -1527,30 +1544,50 @@ fn auto_effort_uses_the_selected_profile_stages_configured_effort() {
         let decision = app
             .chain_for("auto", &conversation_with_batches(&arguments))
             .expect("auto should route");
-        let mut efforts: Vec<&str> = decision
+        assert_eq!(
+            decision.steps.len(),
+            3,
+            "all three level providers should remain"
+        );
+        for provider in [ProfileProvider::Anthropic, ProfileProvider::Openai] {
+            let efforts: Vec<Option<&str>> = decision
+                .steps
+                .iter()
+                .filter_map(|step| match step {
+                    Step::ProfileProvider {
+                        provider: candidate,
+                        effort,
+                        ..
+                    } if *candidate == provider => Some(effort.as_deref()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                efforts,
+                [Some(expected)],
+                "auto effort {:?} should apply stage settings for {provider:?}",
+                decision.effort
+            );
+        }
+        let gemini_efforts: Vec<Option<&str>> = decision
             .steps
             .iter()
             .filter_map(|step| match step {
-                Step::ProfileProvider {
-                    effort: Some(effort),
-                    ..
-                } => Some(effort.as_str()),
+                Step::Provider { name, effort, .. } if name == "gemini" => Some(effort.as_deref()),
                 _ => None,
             })
             .collect();
-        efforts.sort_unstable();
         assert_eq!(
-            efforts,
-            [expected, expected],
-            "auto effort {:?} should use the selected profile stage settings",
-            decision.effort
+            gemini_efforts,
+            [None],
+            "Gemini should remain a candidate without unsupported automatic effort"
         );
     }
 }
 
 #[test]
 fn cycle_starts_each_request_at_the_next_model_and_wraps_around() {
-    let mut config = example_cfg();
+    let mut config = example_cfg_with_ollama();
     config.global.cycling_models_order = vec![
         "ollama.lfm".into(),
         "gemini.hydrogen".into(),
@@ -1608,7 +1645,7 @@ fn cycle_starts_each_request_at_the_next_model_and_wraps_around() {
 
 #[test]
 fn cycle_pool_lists_every_enabled_model_in_configured_order() {
-    let app = App::new(example_cfg()).expect("test setup failed");
+    let app = App::new(example_cfg_with_ollama()).expect("test setup failed");
     let names = pool_names(
         &app.chain_for("cycle", &Conversation::default())
             .expect("cycle should route")
@@ -1639,24 +1676,22 @@ fn cycle_pool_lists_every_enabled_model_in_configured_order() {
 }
 
 #[test]
-fn cycle_pool_appends_unlisted_level_models_after_the_listed_ones() {
-    let mut config = example_cfg();
+fn cycle_pool_excludes_unlisted_level_models() {
+    let mut config = example_cfg_with_ollama();
     config.global.cycling_models_order = vec!["ollama.lfm".into()];
     let app = App::new(config).expect("test setup failed");
-    let names = pool_names(
-        &app.chain_for("cycle", &Conversation::default())
-            .expect("cycle should route")
-            .steps,
-    );
-    assert_eq!(
-        names,
-        [
-            "ollama/lfm3:latest",
-            "openai/gpt-6-luna",
-            "anthropic/claude-haiku-5-5",
-        ],
-        "level models missing from the order should follow it in profile order"
-    );
+    for arguments in [vec![], vec!["{}", "{}"], vec!["{}", "{}", "{}"], vec![]] {
+        let names = pool_names(
+            &app.chain_for("cycle", &conversation_with_batches(&arguments))
+                .expect("cycle should route")
+                .steps,
+        );
+        assert_eq!(
+            names,
+            ["ollama/lfm3:latest"],
+            "unlisted level models must not change the configured cycle membership or turns"
+        );
+    }
 }
 
 #[test]
@@ -1675,8 +1710,8 @@ fn cycle_skips_selectors_naming_an_unknown_provider_without_openrouter() {
     );
     assert_eq!(
         names,
-        ["openai/gpt-6-luna", "anthropic/claude-haiku-5-5"],
-        "a selector whose provider is not configured should be skipped, not sent to OpenRouter"
+        ["openai/gpt-6-luna"],
+        "an unknown provider must be skipped without substituting OpenRouter or unlisted level models"
     );
 }
 
@@ -1698,19 +1733,27 @@ fn cycle_without_an_order_rotates_over_the_standard_level() {
     );
     assert_eq!(
         first,
-        ["openai/gpt-6-luna", "anthropic/claude-haiku-5-5"],
+        [
+            "gemini/gemini-4-hydrogen",
+            "openai/gpt-6-luna",
+            "anthropic/claude-haiku-5-5",
+        ],
         "without an order the first request should start at the first standard model"
     );
     assert_eq!(
         second,
-        ["anthropic/claude-haiku-5-5", "openai/gpt-6-luna"],
+        [
+            "openai/gpt-6-luna",
+            "anthropic/claude-haiku-5-5",
+            "gemini/gemini-4-hydrogen",
+        ],
         "without an order the second request should start at the next standard model"
     );
 }
 
 #[test]
 fn cycle_effort_follows_the_active_level_for_each_provider() {
-    let mut config = example_cfg();
+    let mut config = example_cfg_with_ollama();
     config.global.cycling_models_order = vec![
         "ollama.lfm".into(),
         "gemini.hydrogen".into(),
@@ -1734,23 +1777,25 @@ fn cycle_effort_follows_the_active_level_for_each_provider() {
         [
             ("ollama/lfm3:latest", None),
             ("gemini/gemini-4-hydrogen", None),
-            ("openai/gpt-6-luna", Some("xhigh")),
-            ("openai/gpt-6.1-terra", Some("xhigh")),
-            ("anthropic/claude-haiku-5-5", Some("xhigh")),
-            ("anthropic/claude-fable-5-1", Some("xhigh")),
+            ("openai/gpt-6-luna", Some("low")),
+            ("openai/gpt-6.1-terra", Some("low")),
+            ("anthropic/claude-haiku-5-5", Some("low")),
+            ("anthropic/claude-fable-5-1", Some("low")),
         ],
-        "cycle should take each provider's effort from the standard profile, and leave providers without effort unset"
+        "cycle should take supported effort from the standard profile, leaving Ollama and Gemini without effort"
     );
 }
 
 #[test]
-fn extra_level_cycle_efforts_are_high_for_every_model() {
+fn extra_level_cycle_efforts_respect_each_providers_capabilities() {
     let mut config = example_cfg();
     config.global.cycling_models_order = vec![
         "openai.luna".into(),
         "anthropic.haiku".into(),
         "anthropic.sonnet".into(),
         "openai.sol".into(),
+        "gemini.argon".into(),
+        "anthropic.opus".into(),
     ];
     let app = App::new(config).expect("test setup failed");
     let steps = app
@@ -1769,15 +1814,16 @@ fn extra_level_cycle_efforts_are_high_for_every_model() {
             ("anthropic/claude-haiku-5-5", Some("high")),
             ("anthropic/claude-sonnet-5-5", Some("high")),
             ("openai/gpt-6.2-sol", Some("high")),
+            ("gemini/gemini-4-argon", None),
             ("anthropic/claude-opus-5-5", Some("high")),
         ],
-        "the extra level should give every cycled model the extra profile's effort"
+        "the extra level should apply high effort to supported providers without adding effort to Gemini"
     );
 }
 
 #[test]
 fn disabled_providers_leave_the_cycle_pool() {
-    let mut config = example_cfg();
+    let mut config = example_cfg_with_ollama();
     provider_mut(&mut config, "openai", BackendKind::Openai, "").enabled = false;
     provider_mut(&mut config, "anthropic", BackendKind::Anthropic, "").enabled = false;
     let app = App::new(config).expect("test setup failed");
@@ -2207,6 +2253,12 @@ fn example_cfg() -> Config {
     config
 }
 
+fn example_cfg_with_ollama() -> Config {
+    let mut config = example_cfg();
+    provider_mut(&mut config, "ollama", BackendKind::Ollama, "").enabled = true;
+    config
+}
+
 /// The example config with only OpenAI and Anthropic enabled and a two-model cycle, so
 /// cycle tests that reach upstream never touch a real local Ollama or Gemini.
 fn cycle_pair_cfg() -> Config {
@@ -2218,7 +2270,6 @@ fn cycle_pair_cfg() -> Config {
     config
 }
 
-/// `error.attempts` of a failed chat response, in order.
 fn error_attempts(response: &unit_support::Resp) -> Vec<String> {
     response.json()["error"]["attempts"]
         .as_array()
@@ -2345,9 +2396,9 @@ async fn configured_effort_reaches_upstream_in_auto_and_cycle_modes() {
     }
     let mut config = cycle_pair_cfg();
     config.cache = None;
-    set_stage_effort(&mut config, "standard", "standard-haiku", "low");
-    set_stage_effort(&mut config, "extra", "extra-opus", "xhigh");
-    set_stage_effort(&mut config, "max", "max-fable", "high");
+    set_stage_effort(&mut config, "standard", "low-haiku-review", "low");
+    set_stage_effort(&mut config, "extra", "high-opus-review", "xhigh");
+    set_stage_effort(&mut config, "max", "max-fable-review", "high");
     provider_mut(&mut config, "openai", BackendKind::Openai, "").enabled = false;
     let anthropic = provider_mut(&mut config, "anthropic", BackendKind::Anthropic, "");
     anthropic.base_url = Some(format!("{}/v1", native.url));
@@ -2386,7 +2437,8 @@ async fn explicit_profile_sends_its_stage_configured_effort_upstream() {
     let mut config = example_cfg();
     config.cache = None;
     config.router.timeout_estimator.enabled = false;
-    set_stage_effort(&mut config, "standard", "standard-haiku", "low");
+    set_stage_effort(&mut config, "standard", "low-haiku-review", "low");
+    provider_mut(&mut config, "gemini", BackendKind::Gemini, "").enabled = false;
     provider_mut(&mut config, "openai", BackendKind::Openai, "").enabled = false;
     let anthropic = provider_mut(&mut config, "anthropic", BackendKind::Anthropic, "");
     anthropic.base_url = Some(format!("{}/v1", native.url));

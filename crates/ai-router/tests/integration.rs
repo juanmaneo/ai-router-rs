@@ -1,0 +1,54 @@
+//! Public API and binary tests sharing one mock-server and process harness.
+
+#[path = "unit_support.rs"]
+mod support;
+
+mod unit_artifacts;
+mod unit_auth_storage;
+mod unit_autocomplete;
+mod unit_backend_anthropic;
+mod unit_backend_compat;
+mod unit_backend_gemini;
+mod unit_backend_llama_cpp;
+mod unit_backend_mistral;
+mod unit_backend_mod;
+mod unit_backend_ollama;
+mod unit_backend_openai;
+mod unit_backend_response_errors;
+mod unit_backend_think;
+mod unit_binary;
+mod unit_cache;
+mod unit_cache_integration;
+mod unit_classify;
+mod unit_code_rules;
+mod unit_completion;
+mod unit_config;
+mod unit_cycle_order;
+mod unit_e2e;
+mod unit_health;
+mod unit_http;
+mod unit_ir;
+mod unit_lang;
+mod unit_levels_config;
+mod unit_levels_router;
+mod unit_levels_router_walk;
+mod unit_levels_server;
+mod unit_llama_cpp;
+mod unit_logging;
+mod unit_native;
+mod unit_network;
+mod unit_ollama_warmth;
+mod unit_openai;
+mod unit_profiles;
+mod unit_profiles_integration;
+mod unit_prompts;
+mod unit_provider_models;
+mod unit_render;
+mod unit_router;
+mod unit_router_safety;
+mod unit_router_sticky;
+mod unit_router_walk;
+mod unit_routing;
+mod unit_scorer;
+mod unit_serve;
+mod unit_server;

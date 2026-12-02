@@ -3,8 +3,7 @@
 //! model, keeping a sticky target while it is not stuck, level stages on providers without
 //! an endpoint, and the endpoint labels of coverage-goal requests.
 
-#[path = "unit_support.rs"]
-mod support;
+use crate::support;
 
 use serde_json::{Value, json};
 use support::*;
@@ -35,7 +34,6 @@ fn tool_batches(count: usize) -> Value {
     Value::Array(messages)
 }
 
-/// The attribution and citation that lead a non-streaming answer.
 fn reasoning_content(response: &Resp) -> String {
     response.json()["choices"][0]["message"]["reasoning_content"]
         .as_str()
@@ -48,7 +46,6 @@ fn quoted(items: &[&str]) -> String {
     format!("[{}]", inner.join(", "))
 }
 
-/// Router settings, then the given `[[tiers]]` and extra tables.
 fn base(tiers: &str, extra: &str) -> String {
     format!(
         r#"
@@ -79,7 +76,6 @@ fn compat_tier(name: &str, url: &str, models: &[&str]) -> String {
     )
 }
 
-/// A level profile with one stage per `(provider, model)` pair, in order.
 fn level(name: &str, stages: &[(&str, &str)]) -> String {
     let body: String = stages
         .iter()

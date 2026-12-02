@@ -60,12 +60,16 @@ name = "max"
 #[test]
 fn example_enables_configured_providers_and_model_aliases() {
     let config = Config::from_toml_str(EXAMPLE).expect("config.example.toml must stay valid");
-    for provider in ["ollama", "openai", "anthropic", "gemini"] {
+    for provider in ["openai", "anthropic", "gemini"] {
         assert!(
             config.provider_enabled(provider),
             "{provider} should be enabled"
         );
     }
+    assert!(
+        !config.provider_enabled("ollama"),
+        "Ollama should be configured but disabled"
+    );
     assert!(
         !config.provider_enabled("openrouter"),
         "OpenRouter should be configured but disabled"
@@ -105,11 +109,23 @@ fn example_enables_configured_providers_and_model_aliases() {
             .collect::<Vec<_>>(),
         [
             "openrouter/free",
+            "openrouter/auto-code",
             "openai/gpt-6-luna",
-            "anthropic/claude-haiku-5.5",
+            "openai/gpt-6.1-terra",
+            "openai/gpt-6.2-sol",
+            "openai/gpt-6.2-astra",
+            "anthropic/claude-haiku-5-5",
+            "anthropic/claude-sonnet-5-5",
+            "anthropic/claude-opus-5-5",
+            "anthropic/claude-fable-5-1",
             "google/gemini-4-hydrogen",
+            "google/gemini-4-neon",
+            "google/gemini-4-argon",
+            "google/gemini-4-carbon",
+            "amazon/ergo-1.0",
             "mistralai/mistral-large-4-0",
-            "openrouter/auto-code"
+            "mistralai/devstral-2512",
+            "mistralai/mistral-nemo"
         ]
     );
     assert_eq!(
@@ -129,14 +145,14 @@ fn example_config_parses_and_matches_the_decisions() {
     assert!(c.tier(Tier::Local).is_none());
     assert!(
         c.provider("ollama")
-            .is_some_and(|provider| provider.enabled)
+            .is_some_and(|provider| !provider.enabled)
     );
     assert!(
         c.provider_enabled("openai")
             && c.provider_enabled("anthropic")
             && c.provider_enabled("gemini")
     );
-    assert!(c.provider_enabled("ollama"));
+    assert!(!c.provider_enabled("ollama"));
     assert!(!c.openrouter_enabled());
     assert!(c.provider("mistral").is_none());
     assert!(c.model_allowed("openai", "gpt-6-luna"));
@@ -148,8 +164,8 @@ fn example_config_parses_and_matches_the_decisions() {
             .collect::<Vec<_>>(),
         [
             "gpt-6-luna",
-            "gpt-6.2-sol",
             "gpt-6.1-terra",
+            "gpt-6.2-sol",
             "gpt-6.2-astra"
         ]
     );
@@ -179,11 +195,23 @@ fn example_config_parses_and_matches_the_decisions() {
             .collect::<Vec<_>>(),
         [
             "openrouter/free",
-            "openai/gpt-6-luna",
-            "anthropic/claude-haiku-5.5",
-            "google/gemini-4-hydrogen",
-            "mistralai/mistral-large-4-0",
             "openrouter/auto-code",
+            "openai/gpt-6-luna",
+            "openai/gpt-6.1-terra",
+            "openai/gpt-6.2-sol",
+            "openai/gpt-6.2-astra",
+            "anthropic/claude-haiku-5-5",
+            "anthropic/claude-sonnet-5-5",
+            "anthropic/claude-opus-5-5",
+            "anthropic/claude-fable-5-1",
+            "google/gemini-4-hydrogen",
+            "google/gemini-4-neon",
+            "google/gemini-4-argon",
+            "google/gemini-4-carbon",
+            "amazon/ergo-1.0",
+            "mistralai/mistral-large-4-0",
+            "mistralai/devstral-2512",
+            "mistralai/mistral-nemo",
         ],
         "OpenRouter models should match the latest configured allowlist"
     );
@@ -207,10 +235,13 @@ fn example_config_parses_and_matches_the_decisions() {
             "gemini.carbon",
             "openai.astra",
             "anthropic.fable",
-            "openrouter.luna",
-            "openrouter.haiku",
+            "openrouter.nemo",
+            "openrouter.ergo",
+            "openrouter.devstral",
             "openrouter.hydrogen",
+            "openrouter.luna",
             "openrouter.le-chonk",
+            "openrouter.haiku",
             "openrouter.auto",
         ],
         "the example should preserve the configured cross-provider cycle order"
@@ -236,17 +267,18 @@ fn example_config_parses_and_matches_the_decisions() {
         .iter()
         .map(|stage| stage.model.as_str())
         .collect();
-    assert_eq!(models, ["luna", "haiku"]);
+    assert_eq!(models, ["hydrogen", "luna", "haiku"]);
     assert_eq!(code.tasks, [Task::Codegen]);
     assert_eq!(code.languages, Vec::<String>::new());
     let names: Vec<_> = c.profiles.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(
         names,
-        ["standard", "extra", "max", "code"],
-        "the example should define the three auto effort levels and the code pipeline"
+        ["code", "standard", "medium", "extra", "max"],
+        "the example should define the code pipeline, the auto effort profiles and the medium profile"
     );
-    assert_eq!(code.stages[0].provider.as_deref(), Some("openai"));
-    assert_eq!(code.stages[1].provider.as_deref(), Some("anthropic"));
+    assert_eq!(code.stages[0].provider.as_deref(), Some("gemini"));
+    assert_eq!(code.stages[1].provider.as_deref(), Some("openai"));
+    assert_eq!(code.stages[2].provider.as_deref(), Some("anthropic"));
     let extra = c
         .profiles
         .iter()
@@ -259,8 +291,8 @@ fn example_config_parses_and_matches_the_decisions() {
         .collect();
     assert_eq!(
         extra_models,
-        ["sol", "opus"],
-        "extra effort should use GPT-6 Sol and Claude Opus"
+        ["argon", "sol", "opus"],
+        "extra effort should use Gemini Argon, GPT-6 Sol and Claude Opus"
     );
     for profile in &c.profiles {
         for stage in &profile.stages {
@@ -405,14 +437,12 @@ fn the_weights_file_is_loaded_and_checked_at_startup() {
     let with =
         |p: &std::path::Path| format!("[router]\nweights = {:?}\n{MIN}", p.display().to_string());
 
-    // unset: the built-in weights
     let c = Config::from_toml_str(MIN).expect("test setup failed");
     assert_eq!(
         c.load_scorer().expect("test setup failed").weights(),
         &Default::default()
     );
 
-    // a file with a changed weight is used
     let mut w = router_shared::scorer::Weights::default();
     w.local.bias = 7.0;
     std::fs::write(&path, w.to_toml_string()).expect("test setup failed");
@@ -427,7 +457,6 @@ fn the_weights_file_is_loaded_and_checked_at_startup() {
         7.0
     );
 
-    // a missing or invalid file is a config error that names the file
     let missing = dir.join("nope.toml");
     assert!(err(&with(&missing)).contains("nope.toml"));
     let e = Config::from_toml_str(&with(&missing)).expect_err("test setup failed");
@@ -620,7 +649,8 @@ fn an_empty_auth_secret_environment_name_is_rejected() {
 #[test]
 fn auth_resolution_rejects_bad_key_files_and_redacts_resolved_secrets() {
     const CHILD: &str = "AI_ROUTER_CONFIG_AUTH_RESOLUTION_CHILD";
-    const TEST: &str = "auth_resolution_rejects_bad_key_files_and_redacts_resolved_secrets";
+    const TEST: &str =
+        "unit_config::auth_resolution_rejects_bad_key_files_and_redacts_resolved_secrets";
     if let Some(mode) = std::env::var_os(CHILD) {
         let mut config = Config::from_toml_str(MIN).expect("the minimal config should parse");
         config.server.auth_secret_env = Some("AI_ROUTER_TEST_MASTER".into());
@@ -772,6 +802,64 @@ fn stage_effort_is_provider_configured_and_must_be_supported() {
 }
 
 #[test]
+fn alternate_provider_must_be_a_different_defined_provider() {
+    let same = example_with_stage(
+        "provider = \"openai\"\nmodel = \"luna\"\nalternate_provider = \"openai\"",
+    );
+    assert!(err(&same).contains("alternate_provider must differ from provider"));
+
+    let undefined = example_with_stage(
+        "provider = \"openai\"\nmodel = \"luna\"\nalternate_provider = \"nowhere\"",
+    );
+    assert!(err(&undefined).contains("provider `nowhere` is not defined"));
+}
+
+#[test]
+fn profile_needs_at_least_one_enabled_provider() {
+    let only_disabled =
+        example_with_stage("provider = \"openrouter\"\nmodel = \"openrouter/free\"");
+    assert!(err(&only_disabled).contains("has no enabled provider"));
+
+    let disabled_primary = example_with_stage(
+        "provider = \"openrouter\"\nmodel = \"luna\"\nalternate_provider = \"openai\"",
+    );
+    let mut config = Config::from_toml_str(&disabled_primary)
+        .expect("a disabled primary with an enabled alternate is a valid fail-over setup");
+    assert!(!config.provider_enabled("openrouter"));
+    assert!(config.provider_enabled("openai"));
+    config
+        .provider
+        .definition
+        .iter_mut()
+        .find(|definition| definition.name == "openai")
+        .expect("the alternate provider should be defined")
+        .enabled = false;
+    let error = config
+        .validate()
+        .expect_err("a profile with both providers disabled must be rejected");
+    assert!(
+        error
+            .to_string()
+            .contains("profile `custom` has no enabled provider"),
+        "the diagnostic should identify the unusable profile: {error}"
+    );
+}
+
+#[test]
+fn inline_profile_maps_alternate_provider_onto_its_stage() {
+    let text = format!(
+        "{EXAMPLE}\n[[profiles]]\nname = \"inline\"\nprovider = \"openai\"\nmodel = \"luna\"\nalternate_provider = \"openrouter\"\n"
+    );
+    let config = Config::from_toml_str(&text).expect("test setup failed");
+    assert_eq!(
+        profile_named(&config, "inline").stages[0]
+            .alternate_provider
+            .as_deref(),
+        Some("openrouter")
+    );
+}
+
+#[test]
 fn profile_needs_a_stage_on_a_known_tier() {
     assert!(err(&profile("")).contains("at least one"));
     let e = err(&profile(
@@ -860,7 +948,6 @@ fn duplicate_claims_are_rejected_but_aliases_collapse() {
         "{MIN}\n[[profiles]]\nname=\"a\"\nlanguages=[\"js\"]\ntasks=[\"codegen\"]\n{stage}\n[[profiles]]\nname=\"b\"\nlanguages=[\"javascript\"]\ntasks=[\"codegen\"]\n{stage}"
     );
     assert!(err(&duplicate_task).contains("already claims"));
-    // same language, different task: fine
     let different_tasks = format!(
         "{MIN}\n[[profiles]]\nname=\"a\"\nlanguages=[\"js\"]\ntasks=[\"codegen\"]\n{stage}\n[[profiles]]\nname=\"b\"\nlanguages=[\"js\"]\ntasks=[\"chat\"]\n{stage}"
     );
@@ -915,7 +1002,7 @@ fn malformed_api_key_file_falls_back_to_environment_in_public_resolver() {
     let test_binary = std::env::current_exe().expect("integration test executable should be known");
     let child = Command::new(test_binary)
         .arg("--exact")
-        .arg("malformed_api_key_file_falls_back_to_environment_in_public_resolver")
+        .arg("unit_config::malformed_api_key_file_falls_back_to_environment_in_public_resolver")
         .arg("--nocapture")
         .env("HOME", home.path())
         .env("AI_ROUTER_RESOLVE_SECRET_CHILD", "1")
@@ -927,6 +1014,10 @@ fn malformed_api_key_file_falls_back_to_environment_in_public_resolver() {
         "public resolver should fall back to the trimmed environment key; stdout: {}; stderr: {}",
         String::from_utf8_lossy(&child.stdout),
         String::from_utf8_lossy(&child.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&child.stdout).contains("1 passed; 0 failed; 0 ignored"),
+        "the child must execute the resolver regression test"
     );
 }
 
@@ -1144,7 +1235,6 @@ fn quota_fallback_is_an_https_cloud_endpoint_with_models() {
         "{empty_models_error}"
     );
 
-    // no dialect given: the Gemini wire format is the default
     let c = Config::from_toml_str(&q("")).expect("test setup failed");
     let qf = c
         .cloud
@@ -1153,7 +1243,6 @@ fn quota_fallback_is_an_https_cloud_endpoint_with_models() {
         .expect("test setup failed");
     assert_eq!(qf.dialect, Dialect::Gemini);
 
-    // the native backends, with their settings
     let native =
         q("thinking_level = \"low\"\nmax_tokens = 900\nprompt_cache = \"1h\"\neffort = \"low\"")
             .replace("openai_compat", "gemini");
@@ -1210,7 +1299,6 @@ fn native_tiers_need_a_base_url_and_take_their_settings() {
     );
     assert_eq!(BackendKind::Ollama.as_str(), "ollama");
 
-    // The example uses provider definitions directly; it no longer needs tiers.
     let example = Config::from_toml_str(EXAMPLE).expect("test setup failed");
     assert!(example.tiers.is_empty());
     assert!(example.cloud.is_none());
@@ -1259,18 +1347,25 @@ fn completion_needs_a_model_and_configured_fallbacks() {
 #[test]
 fn provider_switches_and_host_specific_model_whitelists_work() {
     let config = Config::from_toml_str(&format!(
-        "{MIN}\n[[provider.definition]]\nname=\"openai\"\nbackend=\"openai\"\nenabled=false\n[[provider.definition]]\nname=\"cortecs\"\nbackend=\"openai_compat\"\nbase_url=\"https://api.cortecs.ai/v1\"\nenabled=false\n[[provider.definition]]\nname=\"zenmux\"\nbackend=\"openai_compat\"\nbase_url=\"https://zenmux.ai/api/v1\"\nenabled=true\nmodels=[{{ id = \"zen-model\" }}]\n[[provider.definition]]\nname=\"tensorx\"\nbackend=\"openai_compat\"\nbase_url=\"https://api.tensorx.ai/v1\"\nenabled=true\nmodels=[{{ id = \"tensor-model\" }}]\n"
+        "{MIN}\n[[provider.definition]]\nname=\"openai\"\nbackend=\"openai\"\nenabled=true\n[[provider.definition]]\nname=\"cortecs\"\nbackend=\"openai_compat\"\nbase_url=\"https://api.cortecs.ai/v1\"\nenabled=false\n[[provider.definition]]\nname=\"zenmux\"\nbackend=\"openai_compat\"\nbase_url=\"https://zenmux.ai/api/v1\"\nenabled=true\nmodels=[{{ id = \"zen-model\" }}]\n[[provider.definition]]\nname=\"tensorx\"\nbackend=\"openai_compat\"\nbase_url=\"https://api.tensorx.ai/v1\"\nenabled=true\nmodels=[{{ id = \"tensor-model\" }}]\n"
     ))
     .expect("test setup failed");
-    assert!(!config.provider_enabled("openai"));
-    assert!(!config.compat_host_enabled("api.cortecs.ai"));
-    assert!(config.compat_host_enabled("zenmux.ai"));
-    assert!(config.compat_host_enabled("api.tensorx.ai"));
-    assert!(config.compat_model_allowed("zenmux.ai", "zen-model"));
-    assert!(!config.compat_model_allowed("zenmux.ai", "zen-model-v2"));
-    assert!(!config.compat_model_allowed("zenmux.ai", "other-model"));
-    assert!(config.compat_model_allowed("api.tensorx.ai", "tensor-model"));
-    assert!(!config.compat_model_allowed("api.tensorx.ai", "shared-model"));
+    assert!(config.provider_enabled("openai"));
+    let disabled_openai = format!(
+        "{MIN}\n[[provider.definition]]\nname=\"openai\"\nbackend=\"openai\"\nenabled=false\n"
+    );
+    assert!(
+        err(&disabled_openai).contains("has no enabled provider"),
+        "profiles whose only provider is disabled must be refused"
+    );
+    assert!(!config.compat_host_enabled("https://api.cortecs.ai/v1"));
+    assert!(config.compat_host_enabled("https://zenmux.ai/api/v1"));
+    assert!(config.compat_host_enabled("https://api.tensorx.ai/v1"));
+    assert!(config.compat_model_allowed("https://zenmux.ai/api/v1", "zen-model"));
+    assert!(!config.compat_model_allowed("https://zenmux.ai/api/v1", "zen-model-v2"));
+    assert!(!config.compat_model_allowed("https://zenmux.ai/api/v1", "other-model"));
+    assert!(config.compat_model_allowed("https://api.tensorx.ai/v1", "tensor-model"));
+    assert!(!config.compat_model_allowed("https://api.tensorx.ai/v1", "shared-model"));
 }
 
 #[test]
@@ -1365,8 +1460,11 @@ fn an_ollama_backend_under_another_name_is_not_routable() {
     let with_ollama_stage = format!(
         "{EXAMPLE}\n[[profiles]]\nname = \"local-stage\"\nprovider = \"ollama\"\nmodel = \"lfm3:latest\"\nprompt = \"draft\"\n"
     );
-    let renamed_definition =
-        with_ollama_stage.replace("name = \"ollama\"", "name = \"local-ollama\"");
+    let enabled_ollama = with_ollama_stage.replace(
+        "name = \"ollama\"\nenabled = false",
+        "name = \"ollama\"\nenabled = true",
+    );
+    let renamed_definition = enabled_ollama.replace("name = \"ollama\"", "name = \"local-ollama\"");
     let error = err(&renamed_definition);
     assert!(
         error.contains("provider `ollama` is not defined under [[provider.definition]]"),
@@ -1391,18 +1489,9 @@ fn ollama_startup_keep_alive_must_not_be_blank() {
 
 #[test]
 fn explicit_anthropic_profile_models_must_be_whitelisted() {
-    let missing_sonnet =
-        example_with_stage("provider = \"anthropic\"\nmodel = \"claude-sonnet-5-5\"")
-            .replace(
-                "    { id = \"claude-sonnet-5-5\", alias = \"sonnet\", support_image = true },\n",
-                "",
-            )
-            .replace(
-                "deny_models = [\"claude-sonnet-5-5\", \"claude-fable-5-2\"]",
-                "deny_models = []",
-            );
-    let error = err(&missing_sonnet);
-    assert!(error.contains("claude-sonnet-5-5"), "{error}");
+    let unlisted = example_with_stage("provider = \"anthropic\"\nmodel = \"claude-unlisted-5-5\"");
+    let error = err(&unlisted);
+    assert!(error.contains("claude-unlisted-5-5"), "{error}");
     assert!(
         error.contains("not allowed by provider whitelist"),
         "{error}"
@@ -1542,7 +1631,7 @@ fn provider_and_global_validation_cover_rejections() {
         .expect_err("a denied model used by a level profile must fail validation")
         .to_string();
     assert!(
-        message.contains("extra-opus") && message.contains("claude-opus-5-5"),
+        message.contains("high-opus-review") && message.contains("claude-opus-5-5"),
         "{message}"
     );
 
@@ -1553,6 +1642,7 @@ fn provider_and_global_validation_cover_rejections() {
         .iter_mut()
         .find(|provider| provider.name == "ollama")
         .expect("example defines Ollama");
+    ollama.enabled = true;
     ollama.hosts.clear();
     assert!(ollama_without_hosts.validate().is_err());
 }
@@ -1828,9 +1918,9 @@ fn config_errors_expose_io_details_only_for_io_causes() {
 
     let no_os_code = ConfigError::WeightsRead(
         PathBuf::from("weights.toml"),
-        std::io::Error::other("no OS code"),
+        std::io::Error::from(std::io::ErrorKind::NotFound),
     );
-    assert_eq!(no_os_code.kind(), Some(std::io::ErrorKind::Other));
+    assert_eq!(no_os_code.kind(), Some(std::io::ErrorKind::NotFound));
     assert_eq!(no_os_code.raw_os_error(), None);
 
     let parse = Config::from_toml_str("[server\n").expect_err("malformed TOML must not load");
@@ -1848,7 +1938,7 @@ fn config_errors_expose_io_details_only_for_io_causes() {
 #[test]
 fn cached_api_key_file_failures_keep_their_typed_causes() {
     const CHILD: &str = "AI_ROUTER_CACHED_API_KEYS_CHILD";
-    const TEST: &str = "cached_api_key_file_failures_keep_their_typed_causes";
+    const TEST: &str = "unit_config::cached_api_key_file_failures_keep_their_typed_causes";
     if let Some(mode) = std::env::var_os(CHILD) {
         let key_file = PathBuf::from(std::env::var_os("HOME").expect("HOME should be set"))
             .join(".ai-router-rs/apikeys.toml");

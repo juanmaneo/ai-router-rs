@@ -1,8 +1,7 @@
 #![allow(clippy::expect_used)]
 //! Profiles and pipelines, where the chain's shape decides what happens after the answer.
 
-#[path = "unit_support.rs"]
-mod common;
+use crate::support as common;
 
 use ai_router::ir::{Conversation, ToolDef};
 use common::*;
@@ -15,7 +14,6 @@ fn user(text: &str) -> Value {
 
 const ASK: &str = "Write a function in Rust that adds two numbers";
 
-/// A one-stage Rust profile on the local draft model.
 const RUST_ONE_STAGE: &str = r#"
 [[profiles]]
 name = "rust"

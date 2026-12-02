@@ -30,14 +30,20 @@ pub enum DecisionLogError {
     /// A decision record could not be encrypted.
     #[error(transparent)]
     Crypto(#[from] CryptoError),
+    /// An existing record failed validation; encrypted appends are refused.
+    #[error(
+        "existing decision log contains plaintext or unauthenticated records; refusing to append encrypted records: {0}"
+    )]
+    InvalidRecord(#[source] CryptoError),
 }
 
 impl DecisionLogError {
-    /// Returns the underlying I/O error kind when the error came from the filesystem.
+    /// Returns the filesystem error kind, or `InvalidData` for an invalid existing record.
     #[must_use]
     pub fn kind(&self) -> Option<std::io::ErrorKind> {
         match self {
             Self::Io(error) => Some(error.kind()),
+            Self::InvalidRecord(_) => Some(std::io::ErrorKind::InvalidData),
             Self::Crypto(_) => None,
         }
     }
@@ -47,7 +53,7 @@ impl DecisionLogError {
     pub fn raw_os_error(&self) -> Option<i32> {
         match self {
             Self::Io(error) => error.raw_os_error(),
-            Self::Crypto(_) => None,
+            Self::Crypto(_) | Self::InvalidRecord(_) => None,
         }
     }
 }
@@ -187,24 +193,29 @@ fn write_line(
     record: &DecisionRecord,
     storage_key: Option<&StorageKey>,
 ) -> Result<(), DecisionLogError> {
-    let serialized = serde_json::to_vec(record).map_err(std::io::Error::from)?;
-    let line = match storage_key {
-        Some(key) => {
-            let encrypted = crypto::seal(key, LOG_ASSOCIATED_DATA, &serialized)?;
-            let mut line = Vec::with_capacity(ENCRYPTED_PREFIX.len() + encrypted.len() * 2 + 1);
-            line.extend_from_slice(ENCRYPTED_PREFIX);
-            line.extend_from_slice(crypto::hex(&encrypted).as_bytes());
-            line.push(b'\n');
-            line
-        }
-        None => {
-            let mut line = serialized;
-            line.push(b'\n');
-            line
-        }
-    };
-    file.write_all(&line)?;
-    Ok(())
+    // DecisionRecord is plain JSON scalars/strings and AES-GCM sealing only fails on an OS RNG
+    // fault; combinators propagate both errors without dead `?` branches.
+    serde_json::to_vec(record)
+        .map_err(std::io::Error::from)
+        .map_err(DecisionLogError::Io)
+        .and_then(|serialized| match storage_key {
+            Some(key) => crypto::seal(key, LOG_ASSOCIATED_DATA, &serialized)
+                .map_err(DecisionLogError::Crypto)
+                .map(|encrypted| {
+                    let mut line =
+                        Vec::with_capacity(ENCRYPTED_PREFIX.len() + encrypted.len() * 2 + 1);
+                    line.extend_from_slice(ENCRYPTED_PREFIX);
+                    line.extend_from_slice(crypto::hex(&encrypted).as_bytes());
+                    line.push(b'\n');
+                    line
+                }),
+            None => {
+                let mut line = serialized;
+                line.push(b'\n');
+                Ok(line)
+            }
+        })
+        .and_then(|line| file.write_all(&line).map_err(DecisionLogError::Io))
 }
 
 /// Refuses to mix plaintext or malformed records with encrypted decision-log entries.
@@ -224,27 +235,21 @@ fn validate_encrypted_log(path: &Path, storage_key: &StorageKey) -> Result<(), D
         if reader.read_until(b'\n', &mut line)? == 0 {
             return Ok(());
         }
-        if !is_authenticated_record(&line, storage_key) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "existing decision log contains plaintext or unauthenticated records; refusing to append encrypted records",
-            )
-            .into());
-        }
+        authenticate_record(&line, storage_key).map_err(DecisionLogError::InvalidRecord)?;
     }
 }
 
-fn is_authenticated_record(line: &[u8], storage_key: &StorageKey) -> bool {
+fn authenticate_record(line: &[u8], storage_key: &StorageKey) -> Result<(), CryptoError> {
     let record = line.strip_suffix(b"\n").unwrap_or(line);
-    let Some(encoded) = record.strip_prefix(ENCRYPTED_PREFIX) else {
-        return false;
-    };
+    let encoded = record
+        .strip_prefix(ENCRYPTED_PREFIX)
+        .ok_or(CryptoError::Format)?;
     if encoded.len() < MIN_ENVELOPE_HEX_LEN {
-        return false;
+        return Err(CryptoError::Format);
     }
-    crypto::unhex(encoded)
-        .and_then(|envelope| crypto::open(storage_key, LOG_ASSOCIATED_DATA, &envelope))
-        .is_ok()
+    let envelope = crypto::unhex(encoded)?;
+    crypto::open(storage_key, LOG_ASSOCIATED_DATA, &envelope)?;
+    Ok(())
 }
 
 /// Opens the log for appending, readable by its owner only. A file that already exists with

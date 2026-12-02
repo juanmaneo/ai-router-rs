@@ -3,8 +3,8 @@
 //! compatibility endpoints, llama-server, vLLM, OpenRouter, ...).
 
 use super::{
-    BackendError, EventStream, ThinkSplitter, classify_http_error, from_reqwest, lines,
-    read_error_body, retry_after,
+    BackendError, EventStream, ThinkSplitter, classify_http_error, from_json, from_reqwest, lines,
+    read_http_error, retry_after,
 };
 use crate::config::Dialect;
 use crate::ir::{ToolCall, new_tool_call_id};
@@ -92,12 +92,11 @@ impl Compat {
                 .header("x-api-key", key)
                 .header("anthropic-version", "2023-06-01");
         }
-        let r = req.send().await.map_err(|e| from_reqwest(&e, &what))?;
+        let r = req.send().await.map_err(|e| from_reqwest(e, &what))?;
         let status = r.status().as_u16();
         if status >= 400 {
             let ra = retry_after(r.headers());
-            let text = read_error_body(r, &what).await;
-            return Err(classify_http_error(status, &text, ra));
+            return Err(read_http_error(r, &what, ra).await);
         }
         let mut st = SseState::default();
         let mut ls = Box::pin(lines(r.bytes_stream()));
@@ -214,8 +213,7 @@ pub fn parse_sse_line(line: &str, st: &mut SseState) -> Result<Vec<Event>, Backe
     if data.is_empty() || data == "[DONE]" {
         return Ok(vec![]);
     }
-    let v: Value = serde_json::from_str(data)
-        .map_err(|e| BackendError::Stream(format!("bad SSE data: {e}")))?;
+    let v: Value = serde_json::from_str(data).map_err(|error| from_json(error, "bad SSE data"))?;
     if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
         let body = serde_json::json!({ "error": err }).to_string();
         let code_status = err.get("code").and_then(Value::as_u64).map_or(500, |code| {
@@ -229,7 +227,7 @@ pub fn parse_sse_line(line: &str, st: &mut SseState) -> Result<Vec<Event>, Backe
         };
         return Err(match classify_http_error(status, &body, None) {
             e @ BackendError::Quota { .. } => e,
-            e => BackendError::Stream(e.to_string()),
+            e => BackendError::Stream(e.to_string().into()),
         });
     }
     let mut out = Vec::new();

@@ -1,6 +1,5 @@
 //! The `router-model` commands, run as the real binary.
 
-// WHY: in tests `expect("what should have happened")` is the assertion.
 #![allow(clippy::expect_used)]
 
 use router_model::data::{Example, is_holdout};
@@ -54,14 +53,12 @@ fn err(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
 }
 
-/// Runs the command, which must succeed, and returns its stdout.
 fn ok(args: &[&str]) -> String {
     let o = run(args);
     assert!(o.status.success(), "{args:?} failed: {}", err(&o));
     out(&o)
 }
 
-/// Runs the command, which must fail, and returns its stderr.
 fn fails(args: &[&str]) -> String {
     let o = run(args);
     assert!(
@@ -288,7 +285,6 @@ fn fit_then_eval_improves_on_the_built_in_weights() {
     assert!(built_in.contains("accuracy 50.0%"), "{evaluated}");
     assert!(fitted_part.contains("accuracy 100.0%"), "{evaluated}");
 
-    // Existing outputs are protected.
     let e = fails(&["fit", "--data", &d.arg("labels.jsonl"), "--out", &w]);
     assert!(e.contains("exists"), "{e}");
 }

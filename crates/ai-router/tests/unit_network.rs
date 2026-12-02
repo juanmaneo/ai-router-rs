@@ -3,8 +3,7 @@
 //! the binary with that environment set explicitly, instead of inheriting the developer's.
 //! The hostname is under `.invalid`, which never resolves, so the probe fails everywhere.
 
-#[path = "unit_support.rs"]
-mod common;
+use crate::support as common;
 
 use common::process::*;
 use common::*;
@@ -31,9 +30,9 @@ async fn start_child(scratch: &Scratch, env: &[(&str, &str)], unset: &[&str]) ->
              [[profiles]]\nname = \"standard\"\n\n\
              [[profiles.stages]]\nname = \"cloud\"\nprovider = \"cloud\"\nmodel = \"claude-haiku-5-5\"\n\n\
              [[profiles]]\nname = \"extra\"\n\n\
-             [[profiles.stages]]\nname = \"extra-disabled\"\nprovider = \"unused\"\nmodel = \"gpt-6-luna\"\n\n\
+             [[profiles.stages]]\nname = \"extra-disabled\"\nprovider = \"unused\"\nalternate_provider = \"anthropic\"\nmodel = \"gpt-6-luna\"\n\n\
              [[profiles]]\nname = \"max\"\n\n\
-             [[profiles.stages]]\nname = \"max-disabled\"\nprovider = \"unused\"\nmodel = \"gpt-6-luna\"\n",
+             [[profiles.stages]]\nname = \"max-disabled\"\nprovider = \"unused\"\nalternate_provider = \"anthropic\"\nmodel = \"gpt-6-luna\"\n",
             local = local.url,
         ),
     );
@@ -62,7 +61,6 @@ async fn ask_cloud(port: u16) -> reqwest::Response {
         .expect("test setup failed")
 }
 
-/// The routing attempts that the error body of a failed request lists.
 async fn attempts_of(response: reqwest::Response) -> String {
     let body: serde_json::Value = response.json().await.expect("test setup failed");
     body["error"]["attempts"].to_string()

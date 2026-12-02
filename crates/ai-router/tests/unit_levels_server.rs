@@ -2,8 +2,7 @@
 //! Server behaviour for auto effort: the quota status shown on `/v1/router/status`, and a
 //! sticky tool loop that is no longer stuck.
 
-#[path = "unit_support.rs"]
-mod support;
+use crate::support;
 
 use serde_json::{Value, json};
 use support::*;
@@ -28,7 +27,6 @@ fn effort_levels(gateway: &str) -> String {
     )
 }
 
-/// A conversation whose user turn is followed by one tool-call batch per name in `names`.
 fn tool_loop(names: &[&str]) -> Value {
     let mut messages = vec![json!({"role": "user", "content": "fix the build"})];
     for (n, name) in names.iter().enumerate() {
@@ -63,8 +61,6 @@ fn gateway_on_its_own_host(gateway: &Mock) -> String {
     gateway.url.replace("127.0.0.1", "localhost")
 }
 
-/// The primary cloud (`anthropic`), its quota fallback (`gem`) and the auto effort
-/// `gateway` are three separate mocks, so each can be inspected on its own.
 async fn world() -> World {
     let local = spawn_ollama(&[QWEN], &[QWEN]).await;
     let remote = spawn_ollama(&[QWEN], &[QWEN]).await;

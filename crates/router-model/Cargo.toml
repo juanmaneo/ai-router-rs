@@ -14,8 +14,7 @@ workspace = true
 [[bin]]
 name = "router-model"
 path = "src/main.rs"
-# The binary is covered by the CLI integration tests in tests/unit_cli.rs, which
-# run it as a child process.
+
 
 [dependencies]
 anyhow.workspace = true

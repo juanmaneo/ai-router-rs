@@ -111,10 +111,101 @@ fn an_openai_compat_host_takes_the_priority_of_the_definition_serving_its_endpoi
         "a URL matching the zenmux endpoint should use zenmux's priority"
     );
     assert_eq!(
-        config.compat_host_priority("zenmux.ai"),
-        5,
-        "a bare host name matching the zenmux endpoint should use zenmux's priority"
+        config.compat_host_priority("https://zenmux.ai:8443/api/v1"),
+        100,
+        "the same host on another port is another endpoint and takes the default priority"
     );
+}
+
+#[test]
+fn a_disabled_compat_endpoint_does_not_disable_a_sibling_on_the_same_host_and_another_port() {
+    let config = load(
+        "[[provider.definition]]\nname = \"off\"\nbackend = \"openai_compat\"\nbase_url = \"http://127.0.0.1:9001/v1\"\nenabled = false\n[[provider.definition]]\nname = \"on\"\nbackend = \"openai_compat\"\nbase_url = \"http://127.0.0.1:9002/v1\"\nenabled = true\n",
+    );
+    assert!(
+        !config.compat_host_enabled("http://127.0.0.1:9001/v1"),
+        "the disabled endpoint should stay disabled"
+    );
+    assert!(
+        config.compat_host_enabled("http://127.0.0.1:9002/v1"),
+        "an enabled endpoint must not inherit the disabled state of a sibling on the same host"
+    );
+}
+
+#[test]
+fn hostless_urls_do_not_match_an_openai_compat_endpoint_policy() {
+    let config = load(
+        "[[provider.definition]]\nname = \"restricted\"\nbackend = \"openai_compat\"\nbase_url = \"https://restricted.example/v1\"\nenabled = false\npriority = 7\nmodels = [{ id = \"allowed\" }]\n[[provider.definition]]\nname = \"zenmux\"\nbackend = \"openai_compat\"\nbase_url = \"https://zenmux.ai/api/v1\"\n",
+    );
+    assert_eq!(
+        config.compat_host_priority("https://restricted.example/v1"),
+        7
+    );
+    assert!(!config.compat_host_enabled("https://restricted.example/v1"));
+    assert!(!config.compat_model_allowed("https://restricted.example/v1", "unlisted"));
+    for endpoint in [
+        "mailto:admin@restricted.example",
+        "file:///restricted.example/v1",
+        "data:text/plain,restricted.example",
+    ] {
+        let parsed = reqwest::Url::parse(endpoint).expect("the endpoint should be a valid URL");
+        assert!(parsed.host_str().is_none(), "this URL should have no host");
+        assert_eq!(config.compat_host_priority(endpoint), 100, "{endpoint}");
+        assert!(config.compat_host_enabled(endpoint), "{endpoint}");
+        assert!(
+            config.compat_model_allowed(endpoint, "unlisted"),
+            "{endpoint}"
+        );
+    }
+}
+
+#[test]
+fn level_effort_is_allowed_with_an_ollama_or_gemini_alternate() {
+    for (backend, hosts) in [
+        ("ollama", "hosts = [\"http://127.0.0.1:11434\"]"),
+        ("gemini", ""),
+    ] {
+        let stages = LEVELS
+            .replace("model = \"gpt-6-luna\"", "model = \"shared\"")
+            .replace(
+                "provider = \"openai\"",
+                &format!(
+                    "provider = \"openai\"\nalternate_provider = \"{backend}\"\neffort = \"high\""
+                ),
+            );
+        let text = format!(
+            r#"{stages}
+[[provider.definition]]
+name = "openai"
+backend = "openai"
+enabled = false
+models = [{{ id = "gpt-6-luna", alias = "shared" }}]
+
+[[provider.definition]]
+name = "{backend}"
+backend = "{backend}"
+{hosts}
+models = [{{ id = "alternate-model", alias = "shared" }}]
+"#
+        );
+        let config = Config::from_toml_str(&text)
+            .expect("an alternate that does not infer effort must not reject the primary's effort");
+        assert!(!config.provider_enabled("openai"));
+        assert!(config.provider_enabled(backend));
+        for profile in &config.profiles {
+            let stage = &profile.stages[0];
+            assert_eq!(stage.effort.as_deref(), Some("high"));
+            assert_eq!(stage.alternate_provider.as_deref(), Some(backend));
+            assert_eq!(
+                config
+                    .provider(backend)
+                    .expect("the alternate should be defined")
+                    .resolve_model(&stage.model)
+                    .as_deref(),
+                Some("alternate-model")
+            );
+        }
+    }
 }
 
 #[test]
@@ -123,8 +214,8 @@ fn an_openai_compat_host_without_a_definition_takes_the_default_priority() {
         "[[provider.definition]]\nname = \"zenmux\"\nbackend = \"openai_compat\"\nbase_url = \"https://zenmux.ai/api/v1\"\npriority = 5\n",
     );
     assert_eq!(
-        config.compat_host_priority("unknown.example"),
+        config.compat_host_priority("https://unknown.example/v1"),
         100,
-        "a host no definition serves should take the default priority of 100"
+        "an endpoint no definition serves should take the default priority of 100"
     );
 }

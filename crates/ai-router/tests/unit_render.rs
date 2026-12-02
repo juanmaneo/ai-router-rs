@@ -66,7 +66,6 @@ fn anthropic_alternates_and_keeps_tool_pairs() {
             Role::User
         ]
     );
-    // the tool result still points at the call
     let call_id = &c.messages[2].tool_calls[0].id;
     assert_eq!(
         c.messages[3].tool_call_id.as_deref(),
@@ -151,7 +150,6 @@ fn body_has_required_fields_per_dialect() {
     assert!(g.get("max_tokens").is_none());
     assert_eq!(g["parallel_tool_calls"], false);
     assert!(g.get("stream_options").is_none());
-    // nothing model-bound in any body
     for b in [&a, &g] {
         let s = b.to_string();
         assert!(!s.contains("reasoning") && !s.contains("signature"), "{s}");
@@ -254,7 +252,6 @@ fn explicit_sampling_params_and_tool_choice_reach_the_body() {
     assert_eq!(g["stop"], json!(["END"]));
     assert_eq!(g["tool_choice"], "required");
     assert_eq!(g["parallel_tool_calls"], true);
-    // Anthropic keeps the caller's max_tokens, and gets no parallel-calls flag
     let a = openai_body(Dialect::Anthropic, "m", &c, &p, false);
     assert_eq!(a["max_tokens"], 321);
     assert_eq!(a["tool_choice"], "required");

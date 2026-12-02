@@ -54,8 +54,6 @@ pub const FEATURES: [&str; N_FEATURES] = [
     "big_code",
 ];
 
-// ------------------------------------------------------------- measurements
-
 /// Size measurements of the last user message. They are logged next to each
 /// decision, because the log keeps only the first 4000 characters of the text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -110,8 +108,6 @@ fn count_code_lines(text: &str) -> usize {
     }
     n
 }
-
-// ------------------------------------------------------------------ weights
 
 /// Where the 0/1 features switch on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -314,7 +310,6 @@ impl Weights {
     ///
     /// Never: every field is a number, a string or a list of strings, which TOML
     /// always encodes.
-    // Serialization cannot fail (see above), so the signature stays infallible.
     #[allow(clippy::expect_used)]
     #[must_use]
     pub fn to_toml_string(&self) -> String {
@@ -345,8 +340,6 @@ impl Weights {
         Ok(())
     }
 }
-
-// ------------------------------------------------------------------- scorer
 
 /// A selected tier and the explanation for that decision.
 #[derive(Debug, Clone, PartialEq, Eq)]

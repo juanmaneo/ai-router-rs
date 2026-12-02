@@ -2,8 +2,7 @@
 //! Autocomplete through llama.cpp's `llama-server` (`[completion] llama_cpp_url`), and how it
 //! hands over to the Ollama tiers when it cannot answer.
 
-#[path = "unit_support.rs"]
-mod common;
+use crate::support as common;
 
 use common::*;
 use serde_json::json;
@@ -17,7 +16,6 @@ fn completion(llama_url: &str) -> String {
     )
 }
 
-/// The backend label the router prints for a llama-server URL.
 fn label(url: &str) -> String {
     format!("llama_cpp@{}", url.trim_start_matches("http://"))
 }

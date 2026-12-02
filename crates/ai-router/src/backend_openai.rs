@@ -3,10 +3,7 @@
 //! [`super::compat`] so provider auth, endpoint, and future OpenAI-specific
 //! behavior do not leak into third-party compatibility hosts.
 
-use super::{
-    BackendError, EventStream, classify_http_error, from_reqwest, lines, read_error_body,
-    retry_after,
-};
+use super::{BackendError, EventStream, from_reqwest, lines, read_http_error, retry_after};
 use crate::backends::compat::{self, SseState};
 use futures_util::StreamExt;
 use serde_json::Value;
@@ -50,12 +47,11 @@ impl Openai {
             .json(&body)
             .send()
             .await
-            .map_err(|error| from_reqwest(&error, &what))?;
+            .map_err(|error| from_reqwest(error, &what))?;
         let status = response.status().as_u16();
         if status >= 400 {
             let retry_after = retry_after(response.headers());
-            let text = read_error_body(response, &what).await;
-            return Err(classify_http_error(status, &text, retry_after));
+            return Err(read_http_error(response, &what, retry_after).await);
         }
 
         let mut stream = Box::pin(lines(response.bytes_stream()));

@@ -2,8 +2,12 @@
 //! Shared backend helpers: error classification, retry hints and line splitting.
 use ai_router::backends::*;
 
+use crate::support as common;
+use common::reqwest_source;
+
 use bytes::Bytes;
 use futures_util::StreamExt;
+use std::error::Error;
 use std::time::Duration;
 
 #[test]
@@ -11,12 +15,12 @@ fn quota_and_availability_classification() {
     let anthropic_rl = r#"{"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit"}}"#;
     let e = classify_http_error(429, anthropic_rl, Some(Duration::from_secs(7)));
     assert!(e.is_quota());
+    assert!(
+        matches!(&e, BackendError::Quota { retry_after: Some(delay), .. } if *delay == Duration::from_secs(7))
+    );
     assert_eq!(
-        e,
-        BackendError::Quota {
-            message: "Number of request tokens has exceeded your per-minute rate limit".into(),
-            retry_after: Some(Duration::from_secs(7))
-        }
+        e.to_string(),
+        "out of quota: Number of request tokens has exceeded your per-minute rate limit"
     );
 
     let gemini = r#"[{"error":{"code":429,"message":"Resource has been exhausted","status":"RESOURCE_EXHAUSTED"}}]"#;
@@ -36,8 +40,8 @@ fn quota_and_availability_classification() {
     );
     assert!(classify_http_error(401, "{}", None).is_unavailable());
     assert_eq!(
-        classify_http_error(404, r#"{"error":"model 'x' not found"}"#, None),
-        BackendError::ModelMissing("model 'x' not found".into())
+        classify_http_error(404, r#"{"error":"model 'x' not found"}"#, None).to_string(),
+        "model `model 'x' not found` not found"
     );
     let rej = classify_http_error(400, r#"{"error":{"message":"bad tool schema"}}"#, None);
     assert!(!rej.is_quota() && !rej.is_unavailable());
@@ -55,7 +59,7 @@ fn retry_and_breaker_rules() {
     assert!(
         BackendError::Server {
             status: 503,
-            message: String::new()
+            message: String::new().into()
         }
         .retry_once()
     );
@@ -63,7 +67,7 @@ fn retry_and_breaker_rules() {
     assert!(BackendError::Unreachable("x".into()).trips_breaker());
     assert!(
         !BackendError::Quota {
-            message: String::new(),
+            message: String::new().into(),
             retry_after: None
         }
         .trips_breaker()
@@ -94,11 +98,14 @@ async fn lines_split_across_chunks() {
 fn every_error_has_a_stable_kind() {
     let cases = [
         (BackendError::NotConfigured(String::new()), "not_configured"),
-        (BackendError::Unreachable(String::new()), "unreachable"),
-        (BackendError::Timeout(String::new()), "timeout"),
+        (
+            BackendError::Unreachable(String::new().into()),
+            "unreachable",
+        ),
+        (BackendError::Timeout(String::new().into()), "timeout"),
         (
             BackendError::Quota {
-                message: String::new(),
+                message: String::new().into(),
                 retry_after: None,
             },
             "quota",
@@ -106,14 +113,14 @@ fn every_error_has_a_stable_kind() {
         (
             BackendError::Auth {
                 status: 401,
-                message: String::new(),
+                message: String::new().into(),
             },
             "auth",
         ),
         (
             BackendError::Server {
                 status: 500,
-                message: String::new(),
+                message: String::new().into(),
             },
             "server",
         ),
@@ -121,11 +128,11 @@ fn every_error_has_a_stable_kind() {
         (
             BackendError::Rejected {
                 status: 400,
-                message: String::new(),
+                message: String::new().into(),
             },
             "rejected",
         ),
-        (BackendError::Stream(String::new()), "stream"),
+        (BackendError::Stream(String::new().into()), "stream"),
     ];
     for (error, kind) in cases {
         assert_eq!(error.kind(), kind);
@@ -135,11 +142,26 @@ fn every_error_has_a_stable_kind() {
 #[test]
 fn a_plain_text_error_body_is_the_message() {
     assert_eq!(
-        classify_http_error(500, "  upstream exploded  ", None),
-        BackendError::Server {
-            status: 500,
-            message: "upstream exploded".into()
-        }
+        classify_http_error(500, "  upstream exploded  ", None).to_string(),
+        "server error (HTTP 500): upstream exploded"
+    );
+}
+
+#[test]
+fn provider_messages_terminate_the_error_source_chain() {
+    let error = classify_http_error(400, r#"{"error":{"message":"bad tool schema"}}"#, None);
+    let cause = error
+        .source()
+        .expect("a rejected request should retain its provider message")
+        .downcast_ref::<BackendCause>()
+        .expect("the rejection source should be a typed backend cause");
+    assert!(
+        matches!(cause, BackendCause::Message(message) if message == "bad tool schema"),
+        "the provider explanation should survive classification: {cause:?}"
+    );
+    assert!(
+        cause.source().is_none(),
+        "a provider message has no underlying transport or parsing error"
     );
 }
 
@@ -182,7 +204,19 @@ async fn a_silent_server_is_a_timeout() {
         .send()
         .await
         .expect_err("silence times out");
-    assert_eq!(from_reqwest(&error, "probe").kind(), "timeout");
+    let failure = from_reqwest(error, "probe");
+    assert_eq!(failure.kind(), "timeout");
+    assert!(failure.retry_once() && failure.trips_breaker() && failure.is_unavailable());
+    assert!(reqwest_source(&failure).is_timeout());
+    let probe = failure.into_unreachable();
+    assert_eq!(probe.kind(), "unreachable");
+    assert!(!probe.retry_once() && probe.trips_breaker());
+    assert!(
+        probe
+            .to_string()
+            .starts_with("unreachable: timed out: probe: ")
+    );
+    assert!(reqwest_source(&probe).is_timeout());
 }
 
 #[tokio::test]
@@ -201,7 +235,15 @@ async fn a_refused_connection_is_unreachable() {
         .send()
         .await
         .expect_err("nothing listens there");
-    assert_eq!(from_reqwest(&error, "probe").kind(), "unreachable");
+    let failure = from_reqwest(error, "probe");
+    assert_eq!(failure.kind(), "unreachable");
+    assert!(!failure.retry_once() && failure.trips_breaker() && failure.is_unavailable());
+    assert!(reqwest_source(&failure).is_connect());
+    let shared = failure.clone();
+    assert!(std::ptr::eq(
+        reqwest_source(&failure),
+        reqwest_source(&shared)
+    ));
 }
 
 #[tokio::test]
@@ -231,4 +273,9 @@ async fn a_body_cut_short_is_a_stream_error() {
     let error = first.expect_err("a cut-off body is an error");
     assert_eq!(error.kind(), "stream");
     assert!(error.to_string().contains("reading response"), "{error}");
+    assert!(
+        reqwest_source(&error).is_decode(),
+        "a truncated body is a decode error: {error:?}"
+    );
+    assert!(!error.retry_once() && !error.trips_breaker() && !error.is_unavailable());
 }

@@ -1,7 +1,6 @@
 //! Task dispatch, argument parsing, commands, the system runner and the step helper, through
 //! the library API with a fake runner.
 
-// Tests are the exception to the no-`expect` rule: `expect("...")` is the assertion.
 #![allow(clippy::expect_used)]
 
 use std::io::{self, Write};
@@ -10,15 +9,12 @@ use xtask::cli::{CoverageOptions, HELP, Task, parse};
 use xtask::runner::{say, step};
 use xtask::{Cmd, Error, Runner, System, execute, workspace_root};
 
-#[path = "unit_support.rs"]
-mod support;
-use support::{Fake, captured, error_message};
+use crate::unit_support::{Fake, captured, error_message};
 
 fn args(list: &[&str]) -> Vec<String> {
     list.iter().map(ToString::to_string).collect()
 }
 
-/// Runs a task against a fake runner; returns (status, stdout, stderr).
 fn exec(list: &[&str], fake: &mut Fake) -> (u8, String, String) {
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = execute(&args(list), Path::new("."), fake, &mut out, &mut err);

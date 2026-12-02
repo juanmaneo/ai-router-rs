@@ -1,8 +1,7 @@
 #![allow(clippy::expect_used)]
 //! Provider model schema contracts through public configuration and HTTP APIs.
 
-#[path = "unit_support.rs"]
-mod support;
+use crate::support;
 
 use ai_router::config::{Config, ConfigError, ModelDefinition};
 use serde_json::{Value, json};
@@ -332,6 +331,156 @@ fn profile_stages_accept_inline_aliases_but_reject_unlisted_models() {
     let error =
         Config::from_toml_str(&invalid).expect_err("an unlisted profile model should be rejected");
     assert!(error.to_string().contains("not allowed"), "{error}");
+}
+
+fn alternate_profile_config(primary_enabled: bool, alternate_fields: &str) -> String {
+    format!(
+        r#"{}
+[[provider.definition]]
+name = "backup"
+backend = "openai_compat"
+base_url = "https://backup.example/v1"
+{alternate_fields}
+
+[[profiles]]
+name = "writer"
+provider = "openai"
+alternate_provider = "backup"
+model = "shared"
+prompt = "passthrough"
+tools = false
+"#,
+        config_text(&format!(
+            "enabled = {primary_enabled}\nmodels = [{{ id = \"primary-model\", alias = \"shared\" }}]"
+        ))
+    )
+}
+
+#[test]
+fn alternate_stage_models_must_resolve_and_obey_their_own_allowlist_and_global_denials() {
+    for enabled in [true, false] {
+        for (models, denied, shown) in [
+            (
+                r#"[{ id = "backup-model", alias = "other" }]"#,
+                "[]",
+                "shared",
+            ),
+            (r#"[{ id = "primary-model" }]"#, "[]", "shared"),
+            (
+                r#"[{ id = "backup-model", alias = "shared" }]"#,
+                r#"["backup-model"]"#,
+                "shared (`backup-model`)",
+            ),
+            ("[]", r#"["shared"]"#, "shared"),
+        ] {
+            let text = format!(
+                "{}\n[global]\ndeny_models = {denied}\n",
+                alternate_profile_config(true, &format!("enabled = {enabled}\nmodels = {models}"))
+            );
+            let error = Config::from_toml_str(&text).expect_err(
+                "invalid alternate model mappings must fail at configuration load time",
+            );
+            assert!(matches!(error, ConfigError::Invalid(_)), "{error}");
+            let message = error.to_string();
+            assert!(message.contains("profile `writer` stage 1"), "{message}");
+            assert!(
+                message.contains(&format!(
+                    "model `{shown}` is not allowed by provider whitelist `backup`"
+                )),
+                "the diagnostic should identify the alternate and resolved model: {message}"
+            );
+        }
+    }
+}
+
+#[test]
+fn alternate_stage_models_accept_aliases_exact_ids_and_unrestricted_allowlists() {
+    for primary_enabled in [true, false] {
+        for (models, resolved) in [
+            (
+                r#"[{ id = "backup-model", alias = "shared" }]"#,
+                "backup-model",
+            ),
+            (r#"[{ id = "shared" }]"#, "shared"),
+            ("[]", "shared"),
+        ] {
+            let text = alternate_profile_config(primary_enabled, &format!("models = {models}"));
+            let config = Config::from_toml_str(&text)
+                .expect("an enabled alternate with a valid mapping should keep the profile usable");
+            let backup = config
+                .provider("backup")
+                .expect("the alternate should be defined");
+            assert_eq!(backup.resolve_model("shared").as_deref(), Some(resolved));
+            assert!(config.model_allowed("backup", resolved));
+            assert_eq!(config.provider_enabled("openai"), primary_enabled);
+            assert!(config.provider_enabled("backup"));
+        }
+    }
+}
+
+#[test]
+fn alternate_ollama_model_validation_preserves_implicit_latest_matching() {
+    let text = alternate_profile_config(true, r#"models = [{ id = "shared:latest" }]"#)
+        .replace("name = \"backup\"", "name = \"ollama\"")
+        .replace("backend = \"openai_compat\"", "backend = \"ollama\"")
+        .replace(
+            "base_url = \"https://backup.example/v1\"",
+            "hosts = [\"http://127.0.0.1:11434\"]",
+        )
+        .replace(
+            "alternate_provider = \"backup\"",
+            "alternate_provider = \"ollama\"",
+        );
+    let config = Config::from_toml_str(&text)
+        .expect("an untagged Ollama alternate model should match an allowlisted latest tag");
+    assert!(config.model_allowed("ollama", "shared"));
+    let error = Config::from_toml_str(&format!("{text}\n[global]\ndeny_models = [\"shared\"]"))
+        .expect_err("a global denial must also match the alternate's implicit latest tag");
+    assert!(
+        error
+            .to_string()
+            .contains("not allowed by provider whitelist `ollama`"),
+        "the primary alias remains allowed, but the Ollama alternate is denied: {error}"
+    );
+}
+
+#[tokio::test]
+async fn http_profile_uses_the_enabled_alternates_alias_when_the_primary_is_disabled() {
+    let primary = spawn_compat().await;
+    let backup = spawn_compat().await;
+    let text = alternate_profile_config(
+        false,
+        r#"models = [{ id = "backup-model", alias = "shared" }]
+api_key = "test-key""#,
+    )
+    .replace("https://backup.example/v1", &backup.url)
+    .replace(
+        "name = \"openai\"\nbackend = \"openai\"",
+        &format!(
+            "name = \"openai\"\nbackend = \"openai\"\nbase_url = {:?}",
+            primary.url
+        ),
+    );
+    let harness = start(&text).await;
+    let response = harness
+        .chat(
+            "profile/writer",
+            json!([{"role": "user", "content": "hello"}]),
+            false,
+        )
+        .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(
+        primary.count("/v1/chat/completions"),
+        0,
+        "the disabled primary must not be called"
+    );
+    let calls = backup.seen("/v1/chat/completions");
+    assert_eq!(calls.len(), 1, "the enabled alternate should answer once");
+    assert_eq!(
+        calls[0]["model"], "backup-model",
+        "the alternate must use its own alias target"
+    );
 }
 
 #[tokio::test]

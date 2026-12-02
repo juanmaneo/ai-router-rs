@@ -1,5 +1,7 @@
 #![allow(clippy::expect_used)]
-//! Each native backend keeps a server error when the body of a failed response cannot be read.
+//! Backend failures keep their HTTP category and cause when an error body cannot be read.
+
+use crate::support as common;
 
 use ai_router::artifacts::Artifacts;
 use ai_router::backends::anthropic::Anthropic;
@@ -7,15 +9,18 @@ use ai_router::backends::compat::Compat;
 use ai_router::backends::gemini::Gemini;
 use ai_router::backends::ollama::{ChatOptions, Ollama};
 use ai_router::backends::openai::Openai;
-use ai_router::backends::{BackendError, NativeOpts};
+use ai_router::backends::{BackendCause, BackendError, NativeOpts};
 use ai_router::config::Dialect;
 use ai_router::ir::{Conversation, Message, Role};
 use ai_router::openai::Params;
+use common::reqwest_source;
 use serde_json::json;
+use std::error::Error;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 fn truncated_error_server() -> (String, thread::JoinHandle<()>) {
     one_shot_server(
@@ -25,7 +30,8 @@ fn truncated_error_server() -> (String, thread::JoinHandle<()>) {
 
 /// Answers the first request with `response`, then closes the connection. An empty
 /// `response` closes it without any answer.
-fn one_shot_server(response: &'static [u8]) -> (String, thread::JoinHandle<()>) {
+fn one_shot_server(response: &[u8]) -> (String, thread::JoinHandle<()>) {
+    let response_bytes = response.to_vec();
     let listener = TcpListener::bind("127.0.0.1:0").expect("test setup failed");
     let address = listener.local_addr().expect("test setup failed");
     let server = thread::spawn(move || {
@@ -36,7 +42,9 @@ fn one_shot_server(response: &'static [u8]) -> (String, thread::JoinHandle<()>) 
             read > 0,
             "the client should send its request before the server answers"
         );
-        socket.write_all(response).expect("test setup failed");
+        socket
+            .write_all(&response_bytes)
+            .expect("test setup failed");
     });
     (format!("http://{address}"), server)
 }
@@ -62,9 +70,89 @@ fn assert_body_read_error(error: &BackendError, server: thread::JoinHandle<()>) 
     };
     assert_eq!(*status, 500, "{error:?}");
     assert!(
-        message.contains("could not read the error body"),
+        reqwest_source(error).is_decode(),
+        "the original body-read error should survive"
+    );
+    assert!(error.retry_once() && error.trips_breaker() && error.is_unavailable());
+    assert!(
+        message
+            .to_string()
+            .contains("could not read the error body"),
         "the body read failure should be kept in the message: {message}"
     );
+}
+
+#[tokio::test]
+async fn unreadable_client_error_bodies_preserve_status_category_and_retry_hints() {
+    for (status, kind, retry_delay) in [
+        (402, "quota", None),
+        (429, "quota", Some(7)),
+        (401, "auth", None),
+        (403, "auth", None),
+        (400, "rejected", None),
+        (404, "rejected", None),
+        (422, "rejected", None),
+    ] {
+        let retry_header =
+            retry_delay.map_or_else(String::new, |seconds| format!("Retry-After: {seconds}\r\n"));
+        let response = format!(
+            "HTTP/1.1 {status} Error\r\nContent-Length: 100\r\n{retry_header}Connection: close\r\n\r\nshort"
+        );
+        let (base_url, server) = one_shot_server(response.as_bytes());
+        let backend = Openai::new(client(), &base_url, "secret".into());
+        let result = backend.chat(json!({"model": "gpt-test"})).await;
+        server
+            .join()
+            .expect("the truncated response server should finish");
+        let Err(error) = result else {
+            panic!("an HTTP {status} response must fail even when its body is truncated");
+        };
+        assert_eq!(
+            error.kind(),
+            kind,
+            "HTTP {status} must determine the category"
+        );
+        match &error {
+            BackendError::Quota { retry_after, .. } => assert_eq!(
+                *retry_after,
+                retry_delay.map(Duration::from_secs),
+                "body-read errors must not discard Retry-After"
+            ),
+            BackendError::Auth { status: actual, .. }
+            | BackendError::Rejected { status: actual, .. } => {
+                assert_eq!(*actual, status, "the original HTTP status should survive");
+            }
+            other => panic!("a truncated client error must retain its category: {other:?}"),
+        }
+        assert!(
+            !error.retry_once(),
+            "client errors should not be retried immediately"
+        );
+        assert!(
+            !error.trips_breaker(),
+            "body-read failures must not reclassify client errors"
+        );
+        assert_eq!(error.is_unavailable(), kind == "auth");
+        assert_eq!(error.is_quota(), kind == "quota");
+        let cause = error
+            .source()
+            .expect("the error should retain the unreadable body cause")
+            .downcast_ref::<BackendCause>()
+            .expect("the response error should have a typed backend cause");
+        let BackendCause::ErrorBody { context, source } = cause else {
+            panic!("the original body-read error should survive: {cause:?}");
+        };
+        assert_eq!(context, &format!("{base_url} gpt-test"));
+        assert!(
+            source.is_decode(),
+            "a truncated body should retain its decode error"
+        );
+        assert!(std::ptr::eq(source.as_ref(), reqwest_source(&error)));
+        assert!(
+            error.to_string().contains("could not read the error body"),
+            "the display message should explain the body-read failure: {error}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -146,7 +234,7 @@ async fn anthropic_reports_a_server_that_closes_without_answering() {
         panic!("a request that gets no response should be reported as unreachable: {error:?}");
     };
     assert!(
-        message.starts_with(&base_url),
+        message.to_string().starts_with(&base_url),
         "the failure should name the endpoint it could not reach: {message}"
     );
 }

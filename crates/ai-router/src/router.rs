@@ -242,14 +242,14 @@ pub fn auto_chain(cfg: &Config, min: Tier) -> Vec<Step> {
             |tc| (tc.backend.as_str().to_owned(), tier_priority(cfg, tc)),
         );
         Candidate {
-            step: Step::Tier {
+            steps: vec![Step::Tier {
                 tier: t,
                 models: if allowed.is_empty() {
                     None
                 } else {
                     Some(allowed)
                 },
-            },
+            }],
             provider,
             priority,
         }
@@ -283,9 +283,9 @@ enum Attempt {
     Step(Step),
 }
 
-/// An auto-chain step with the provider it is weighted under.
+/// A weighted routing candidate and its ordered failover steps.
 struct Candidate {
-    step: Step,
+    steps: Vec<Step>,
     /// Models sharing this key split their provider's weight.
     provider: String,
     /// Lower values are preferred.
@@ -305,6 +305,12 @@ impl CycleProvider {
             Self::Defined(name) => name,
         }
     }
+}
+
+#[derive(PartialEq, Eq)]
+struct LevelCandidate {
+    attempts: Vec<CycleCandidate>,
+    provider: String,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -336,8 +342,30 @@ impl CycleCandidate {
     }
 }
 
-/// Adds `candidate` to `pool` unless an equal candidate is already there; returns its position.
-fn intern_candidate(pool: &mut Vec<CycleCandidate>, candidate: CycleCandidate) -> usize {
+fn supports_auto_effort(kind: BackendKind, dialect: Dialect, model: &str) -> bool {
+    match kind {
+        BackendKind::Openai | BackendKind::Anthropic => true,
+        BackendKind::OpenaiCompat => {
+            let model_name = model.rsplit('/').next().unwrap_or(model);
+            if model_name.starts_with("gemini-") || dialect == Dialect::Gemini {
+                return false;
+            }
+            matches!(dialect, Dialect::Openai | Dialect::Anthropic)
+                || model_name.starts_with("gpt-")
+                || model_name.starts_with("claude-")
+                || ["o1", "o3", "o4"].iter().any(|family| {
+                    model_name == *family
+                        || model_name
+                            .strip_prefix(family)
+                            .is_some_and(|suffix| suffix.starts_with('-'))
+                })
+        }
+        BackendKind::Gemini | BackendKind::Ollama | BackendKind::Mistral => false,
+    }
+}
+
+/// Adds `candidate` to `pool` unless an equal stage group is already there; returns its position.
+fn intern_level_candidate(pool: &mut Vec<LevelCandidate>, candidate: LevelCandidate) -> usize {
     match pool.iter().position(|existing| existing == &candidate) {
         Some(position) => position,
         None => {
@@ -362,22 +390,24 @@ fn tier_priority(cfg: &Config, tc: &TierConfig) -> u32 {
 fn individualize_tier_models(candidates: Vec<Candidate>) -> Vec<Candidate> {
     candidates
         .into_iter()
-        .flat_map(|candidate| match candidate.step {
-            Step::Tier {
-                tier,
-                models: Some(models),
-            } => models
-                .into_iter()
+        .flat_map(|candidate| match candidate.steps.as_slice() {
+            [
+                Step::Tier {
+                    tier,
+                    models: Some(models),
+                },
+            ] => models
+                .iter()
                 .map(|model| Candidate {
-                    step: Step::Tier {
-                        tier,
-                        models: Some(vec![model]),
-                    },
+                    steps: vec![Step::Tier {
+                        tier: *tier,
+                        models: Some(vec![model.clone()]),
+                    }],
                     provider: candidate.provider.clone(),
                     priority: candidate.priority,
                 })
                 .collect(),
-            step => vec![Candidate { step, ..candidate }],
+            _ => vec![candidate],
         })
         .collect()
 }
@@ -392,7 +422,7 @@ fn weighted_shuffle_steps(candidates: Vec<Candidate>) -> Vec<Step> {
             .entry(candidate.provider.clone())
             .or_insert(0u32) += 1;
     }
-    let mut remaining: Vec<(Step, f64)> = candidates
+    let mut remaining: Vec<(Vec<Step>, f64)> = candidates
         .into_iter()
         .map(|candidate| {
             let model_count = provider_counts
@@ -400,7 +430,7 @@ fn weighted_shuffle_steps(candidates: Vec<Candidate>) -> Vec<Step> {
                 .copied()
                 .unwrap_or(1);
             let weight = 1.0 / f64::from(candidate.priority.max(1)) / f64::from(model_count);
-            (candidate.step, weight)
+            (candidate.steps, weight)
         })
         .collect();
     let mut shuffled = Vec::with_capacity(remaining.len());
@@ -425,7 +455,14 @@ fn weighted_shuffle_steps(candidates: Vec<Candidate>) -> Vec<Step> {
             .unwrap_or(remaining.len() - 1);
         shuffled.push(remaining.swap_remove(selected).0);
     }
-    shuffled
+    let mut steps = Vec::new();
+    for step in shuffled.into_iter().flatten() {
+        // One model can be a stage's alternate and another stage's primary.
+        if !steps.contains(&step) {
+            steps.push(step);
+        }
+    }
+    steps
 }
 
 /// Combines ChaCha output from the OS-seeded thread RNG with an independent
@@ -759,6 +796,7 @@ fn exceeds_context(estimated_tokens: usize, num_ctx: u32) -> bool {
 
 impl App {
     /// Initializes shared clients and runtime state from configuration.
+    /// Performs blocking configuration and storage I/O; async callers must use the blocking pool.
     ///
     /// # Errors
     ///
@@ -805,7 +843,7 @@ impl App {
                 Duration::from_secs(r.health_ttl_seconds),
                 Duration::from_secs(r.network_probe_ttl_seconds),
             ),
-            // One-time startup read, before the server accepts requests.
+
             ollama_catalog: OllamaCatalog::open(if r.ollama_catalog_path.trim().is_empty() {
                 OllamaCatalog::default_path()
             } else {
@@ -991,20 +1029,32 @@ impl App {
             return;
         };
 
-        // An unknown load state only costs a redundant preload request.
-        if self.ollama(host).loaded().await.is_ok_and(|loaded| {
-            loaded
-                .iter()
-                .any(|name| ollama::normalize_model(name) == model)
-        }) {
-            info!("Ollama startup model already warm: {model} on {host}");
-            return;
+        match self.ollama(host).loaded().await {
+            Ok(loaded)
+                if loaded
+                    .iter()
+                    .any(|name| ollama::normalize_model(name) == model) =>
+            {
+                info!("Ollama startup model already warm: {model} on {host}");
+                return;
+            }
+            Ok(_) => {}
+            // A failed inventory probe need not prevent generation. Preloading is
+            // best-effort and safe even when the model is already loaded.
+            Err(error) => warn!(
+                "Ollama warmth unknown for {model} on {host}: /api/ps probe failed: {error}; attempting best-effort preload"
+            ),
         }
 
         info!("preloading Ollama model {model} on {host} in the background");
-        self.ollama(host)
+        // Preloading is an optimisation; the first real request reports any failure again.
+        if let Err(error) = self
+            .ollama(host)
             .warm(&model, &self.cfg.router.ollama_startup_keep_alive, None)
-            .await;
+            .await
+        {
+            warn!("Ollama preload of {model} on {host} failed: {error}");
+        }
     }
 
     /// Whether `model` on `host` can take tools: config override first, then
@@ -1382,14 +1432,13 @@ impl App {
                         .as_ref()
                         .and_then(|cloud| cloud.quota_fallback.as_ref())
                         .is_some_and(|fallback| {
-                            let fallback_host = crate::config::url_host(&fallback.base_url);
                             self.cfg.provider_enabled(fallback.backend.as_str())
                                 && self.cfg.model_allowed_for(fallback.backend, &model)
                                 && (fallback.backend != BackendKind::OpenaiCompat
-                                    || fallback_host.as_deref().is_none_or(|host| {
-                                        self.cfg.compat_host_enabled(host)
-                                            && self.cfg.compat_model_allowed(host, &model)
-                                    }))
+                                    || (self.cfg.compat_host_enabled(&fallback.base_url)
+                                        && self
+                                            .cfg
+                                            .compat_model_allowed(&fallback.base_url, &model)))
                         });
                     let Some(t) = self.fallback_target(model) else {
                         continue;
@@ -1535,12 +1584,11 @@ impl App {
         if backend != BackendKind::OpenaiCompat && !self.cfg.provider_enabled(backend.as_str()) {
             return vec![];
         }
-        let compat_host = tc
+        let compat_url = tc
             .filter(|config| config.backend == BackendKind::OpenaiCompat)
-            .and_then(|config| config.base_url.as_deref())
-            .and_then(crate::config::url_host);
-        if let Some(host) = compat_host.as_deref()
-            && !self.cfg.compat_host_enabled(host)
+            .and_then(|config| config.base_url.as_deref());
+        if let Some(url) = compat_url
+            && !self.cfg.compat_host_enabled(url)
         {
             return vec![];
         }
@@ -1558,9 +1606,7 @@ impl App {
             .iter()
             .filter(|model| {
                 self.cfg.model_allowed_for(backend, model)
-                    && compat_host
-                        .as_deref()
-                        .is_none_or(|host| self.cfg.compat_model_allowed(host, model))
+                    && compat_url.is_none_or(|url| self.cfg.compat_model_allowed(url, model))
             })
             .map(String::as_str)
             .collect();
@@ -1715,7 +1761,7 @@ impl App {
                 host: host.into(),
                 model: ollama::normalize_model(m),
             };
-            if let Some(hit) = self.cached_try(&t, conv, opts, provider) {
+            if let Some(hit) = self.cached_try(&t, conv, opts, provider).await {
                 return vec![(t, hit)];
             }
         }
@@ -1870,7 +1916,7 @@ impl App {
 
     /// The stored answer of this exact call, replayed as if `t` had just started it. No
     /// health check runs first: a cached answer is served even when `t` is down.
-    fn cached_try(
+    async fn cached_try(
         &self,
         t: &Target,
         conv: &Conversation,
@@ -1878,7 +1924,7 @@ impl App {
         ollama_provider: Option<&str>,
     ) -> Option<Try> {
         let (cache, key) = self.chat_key(t, conv, opts, ollama_provider)?;
-        replay(cache.get(key)?)
+        replay(cache.get_async(key).await?)
     }
 
     /// The cache first, then the target itself.
@@ -1889,7 +1935,7 @@ impl App {
         opts: &CallOpts,
         policy: WalkPolicy,
     ) -> Try {
-        match self.cached_try(t, conv, opts, None) {
+        match self.cached_try(t, conv, opts, None).await {
             Some(hit) => hit,
             None => self.call_target(t, conv, opts, policy).await,
         }
@@ -1903,7 +1949,7 @@ impl App {
         endpoint: &Endpoint<'_>,
         policy: WalkPolicy,
     ) -> Try {
-        match self.cached_try(t, conv, opts, None) {
+        match self.cached_try(t, conv, opts, None).await {
             Some(hit) => hit,
             None => {
                 self.call_target_impl(t, conv, opts, policy.check_breaker(), Some(endpoint), None)
@@ -2065,13 +2111,11 @@ impl App {
                         unavailable: true,
                     };
                 };
-                // Compat hosts (Cortecs, ZenMux, TensorX) can be disabled individually.
                 if ep.kind == BackendKind::OpenaiCompat
-                    && let Some(compat_host) = crate::config::url_host(&ep.base_url)
-                    && !self.cfg.compat_host_enabled(&compat_host)
+                    && !self.cfg.compat_host_enabled(&ep.base_url)
                 {
                     return Try::Skip {
-                        why: format!("provider {compat_host} is disabled"),
+                        why: format!("provider {} is disabled", ep.base_url),
                         unavailable: true,
                     };
                 }
@@ -2088,7 +2132,7 @@ impl App {
                     && !on_lan
                     && !self.net_up(&host).await
                 {
-                    let e = BackendError::Unreachable(format!("{host}: network is down"));
+                    let e = BackendError::Unreachable(format!("{host}: network is down").into());
                     self.health.failure(&key, &e, 1);
                     return Try::Skip {
                         why: "offline".into(),
@@ -2145,17 +2189,19 @@ impl App {
                         Mistral::new(client, &ep.base_url, api_key),
                         render::openai_body(Dialect::Generic, model, c2, &opts.params, true),
                     ),
-                    _ => Cloud::Compat(
-                        Compat::new(client, &ep.base_url, Some(api_key), ep.dialect),
-                        render::openai_body_with_effort(
-                            ep.dialect,
-                            model,
-                            c2,
-                            &opts.params,
-                            true,
-                            opts.effort.as_deref(),
-                        ),
-                    ),
+                    _ => {
+                        let mut body =
+                            render::openai_body(ep.dialect, model, c2, &opts.params, true);
+                        if supports_auto_effort(ep.kind, ep.dialect, model)
+                            && let Some(effort) = opts.effort.as_deref()
+                        {
+                            body["reasoning_effort"] = effort.into();
+                        }
+                        Cloud::Compat(
+                            Compat::new(client, &ep.base_url, Some(api_key), ep.dialect),
+                            body,
+                        )
+                    }
                 };
                 let first_timeout = self.first_event_timeout();
                 let mut r = start(first_timeout, |_| true, cloud.open(model, &opts.params)).await;
@@ -2758,12 +2804,16 @@ impl App {
             let weighted_candidates: Vec<Candidate> = level_candidates
                 .into_iter()
                 .map(|candidate| {
-                    let provider_name = candidate.provider.as_str().to_owned();
-                    let priority = self.cfg.provider_priority(&provider_name);
+                    let provider = candidate.provider;
+                    let priority = self.cfg.provider_priority(&provider);
                     Candidate {
                         priority,
-                        provider: provider_name,
-                        step: candidate.into_step(),
+                        provider,
+                        steps: candidate
+                            .attempts
+                            .into_iter()
+                            .map(CycleCandidate::into_step)
+                            .collect(),
                     }
                 })
                 .collect();
@@ -2791,35 +2841,58 @@ impl App {
 }
 
 impl App {
-    /// The `(provider, model, effort)` of each stage of a level profile that names a
-    /// provider, in stage order. Validation requires every level stage to name one.
+    /// The primary, alternate, model, and effort of each named stage in a level profile.
     fn level_stages(
         &self,
         level: EffortLevel,
-    ) -> impl Iterator<Item = (&str, &str, Option<&str>)> + '_ {
+    ) -> impl Iterator<Item = (&str, Option<&str>, &str, Option<&str>)> + '_ {
         self.cfg
             .profiles
             .iter()
             .filter(move |profile| profile.name == level.profile_name())
             .flat_map(|profile| profile.stages.iter())
             .filter_map(|stage| {
-                stage
-                    .provider
-                    .as_deref()
-                    .map(|name| (name, stage.model.as_str(), stage.effort.as_deref()))
+                stage.provider.as_deref().map(|name| {
+                    (
+                        name,
+                        stage.alternate_provider.as_deref(),
+                        stage.model.as_str(),
+                        stage.effort.as_deref(),
+                    )
+                })
             })
     }
 
-    /// The models of a level profile as walk candidates, in stage order. A model whose
-    /// provider is disabled or not allowed is dropped, so a level only lists models a
-    /// request can reach. Empty when no model of the level is usable.
-    fn level_candidates(&self, level: EffortLevel) -> Vec<CycleCandidate> {
-        let mut candidates: Vec<CycleCandidate> = Vec::new();
-        for (name, model, stage_effort) in self.level_stages(level) {
-            let Some(candidate) = self.level_candidate(name, model, stage_effort) else {
+    /// The models of a level profile as stage-local candidate groups. Each eligible
+    /// alternate follows its primary and shares the stage's auto-routing weight.
+    fn level_candidates(&self, level: EffortLevel) -> Vec<LevelCandidate> {
+        let mut candidates: Vec<LevelCandidate> = Vec::new();
+        for (primary, alternate, model, stage_effort) in self.level_stages(level) {
+            let mut attempts = Vec::new();
+            for name in [Some(primary), alternate].into_iter().flatten() {
+                if let Some(candidate) = self.level_candidate(name, model, stage_effort)
+                    && !attempts.contains(&candidate)
+                {
+                    attempts.push(candidate);
+                }
+            }
+            let Some(provider) = attempts
+                .first()
+                .map(|candidate| candidate.provider.as_str().to_owned())
+            else {
                 continue;
             };
-            if !candidates.contains(&candidate) {
+            let candidate = LevelCandidate { attempts, provider };
+            if let Some(existing) = candidates
+                .iter_mut()
+                .find(|existing| existing.attempts.first() == candidate.attempts.first())
+            {
+                for attempt in candidate.attempts {
+                    if !existing.attempts.contains(&attempt) {
+                        existing.attempts.push(attempt);
+                    }
+                }
+            } else {
                 candidates.push(candidate);
             }
         }
@@ -2852,8 +2925,10 @@ impl App {
         }
         Some(CycleCandidate {
             provider: CycleProvider::BuiltIn(provider),
+            effort: stage_effort
+                .filter(|_| supports_auto_effort(endpoint.kind, endpoint.dialect, &model))
+                .map(str::to_owned),
             model,
-            effort: stage_effort.map(str::to_owned),
         })
     }
 
@@ -2863,14 +2938,23 @@ impl App {
         model: &str,
         stage_effort: Option<&str>,
     ) -> Option<CycleCandidate> {
+        let definition = self.cfg.provider(name)?;
         let resolved = self.resolve_provider_model(name, model);
-        if !self.cfg.provider_enabled(name) || !self.cfg.model_allowed(name, &resolved) {
+        if !definition.enabled || !self.cfg.model_allowed(name, &resolved) {
             return None;
         }
         Some(CycleCandidate {
             provider: CycleProvider::Defined(name.to_owned()),
+            effort: stage_effort
+                .filter(|_| {
+                    supports_auto_effort(
+                        definition.backend,
+                        Dialect::for_openai_base_url(definition.endpoint_url()),
+                        &resolved,
+                    )
+                })
+                .map(str::to_owned),
             model: resolved,
-            effort: stage_effort.map(str::to_owned),
         })
     }
 
@@ -2897,14 +2981,11 @@ impl App {
         endpoint: &Endpoint<'_>,
         model: &str,
     ) -> bool {
-        let host = crate::config::url_host(&endpoint.base_url);
         self.cfg.profile_provider_enabled(provider)
             && self.cfg.profile_model_allowed(provider, model)
             && (endpoint.kind != BackendKind::OpenaiCompat
-                || host.as_deref().is_none_or(|compat_host| {
-                    self.cfg.compat_host_enabled(compat_host)
-                        && self.cfg.compat_model_allowed(compat_host, model)
-                }))
+                || (self.cfg.compat_host_enabled(&endpoint.base_url)
+                    && self.cfg.compat_model_allowed(&endpoint.base_url, model)))
     }
 
     /// The candidate a `cycling_models_order` selector names for `level`. A selector is
@@ -2920,9 +3001,9 @@ impl App {
             _ if self.cfg.provider("openrouter").is_some() => ("openrouter", selector),
             _ => return None,
         };
-        let mut candidate = self.level_candidate(name, requested, None)?;
-        candidate.effort = self.cycle_effort(level, &candidate);
-        Some(candidate)
+        let model = self.resolve_provider_model(name, requested);
+        let effort = self.cycle_effort(level, name, &model);
+        self.level_candidate(name, &model, effort)
     }
 
     fn names_provider(&self, name: &str) -> bool {
@@ -2932,33 +3013,41 @@ impl App {
     /// The thinking effort a cycled model runs with. Cycle has no stage for most models, so
     /// the effort comes from the same provider's stage in the level: the stage that names the
     /// model, otherwise the provider's first stage. A provider without a stage keeps none.
-    fn cycle_effort(&self, level: EffortLevel, candidate: &CycleCandidate) -> Option<String> {
-        let provider = candidate.provider.as_str();
-        let stages: Vec<(&str, &str, Option<&str>)> = self
+    fn cycle_effort(&self, level: EffortLevel, provider: &str, model: &str) -> Option<&str> {
+        let stages: Vec<(&str, Option<&str>, &str, Option<&str>)> = self
             .level_stages(level)
-            .filter(|(name, _, _)| *name == provider)
+            .filter(|(name, alternate, _, _)| *name == provider || *alternate == Some(provider))
             .collect();
         let stage = stages
             .iter()
-            .find(|(_, model, _)| self.resolve_provider_model(provider, model) == candidate.model)
+            .find(|(name, alternate, requested, _)| {
+                (*name == provider || *alternate == Some(provider))
+                    && self.resolve_provider_model(provider, requested) == model
+            })
             .or_else(|| stages.first())?;
-        stage.2.map(str::to_owned)
+        stage.3
     }
 
-    /// Cycle tries the level's models in configured order, one per request. Each request
-    /// starts at the next model in the weighted cycle and tries every model once.
+    /// A configured order is global: levels change effort, never membership or turn count.
+    /// Repeated selectors weight starts, but failure visits each distinct candidate once.
     fn cycle_decision(&self, level: EffortLevel) -> Result<Decision, ChainError> {
-        let mut ordered: Vec<CycleCandidate> = Vec::new();
+        let mut ordered: Vec<LevelCandidate> = Vec::new();
         let mut starts: Vec<usize> = Vec::new();
         for selector in &self.cfg.global.cycling_models_order {
             if let Some(candidate) = self.cycle_selector_candidate(selector, level) {
-                starts.push(intern_candidate(&mut ordered, candidate));
+                let provider = candidate.provider.as_str().to_owned();
+                starts.push(intern_level_candidate(
+                    &mut ordered,
+                    LevelCandidate {
+                        attempts: vec![candidate],
+                        provider,
+                    },
+                ));
             }
         }
-        for candidate in self.level_candidates(level) {
-            if !ordered.contains(&candidate) {
-                ordered.push(candidate);
-                starts.push(ordered.len() - 1);
+        if self.cfg.global.cycling_models_order.is_empty() {
+            for candidate in self.level_candidates(level) {
+                starts.push(intern_level_candidate(&mut ordered, candidate));
             }
         }
         if starts.is_empty() {
@@ -2968,8 +3057,22 @@ impl App {
             .cycle_cursor
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             % starts.len();
-        let mut steps: Vec<Step> = ordered.into_iter().map(CycleCandidate::into_step).collect();
-        steps.rotate_left(starts[start_position]);
+        starts.rotate_left(start_position);
+        let mut remaining: Vec<Option<LevelCandidate>> = ordered.into_iter().map(Some).collect();
+        let mut scheduled = Vec::new();
+        for index in starts {
+            if let Some(candidate) = remaining[index].take() {
+                for attempt in candidate.attempts {
+                    if !scheduled.contains(&attempt) {
+                        scheduled.push(attempt);
+                    }
+                }
+            }
+        }
+        let steps = scheduled
+            .into_iter()
+            .map(CycleCandidate::into_step)
+            .collect();
         Ok(Decision {
             steps,
             reason: format!("cycle: auto effort {}, round-robin", level.profile_name()),
@@ -3115,7 +3218,7 @@ fn tee(cache: Arc<ResponseCache>, key: Key, first: &Event, mut rest: EventStream
             .iter()
             .any(|e| matches!(e, Event::Text(t) if !t.is_empty()) || matches!(e, Event::ToolCall(_)));
         if done && !output_limited && answered && !failed {
-            cache.put(key, &events);
+            cache.put_async(key, events).await;
         }
     })
 }
@@ -3151,10 +3254,9 @@ async fn start(
     };
     match tokio::time::timeout(first_timeout, run).await {
         Ok(r) => r,
-        Err(_) => Err(BackendError::Timeout(format!(
-            "no answer within {}s",
-            first_timeout.as_secs()
-        ))),
+        Err(_) => Err(BackendError::Timeout(
+            format!("no answer within {}s", first_timeout.as_secs()).into(),
+        )),
     }
 }
 

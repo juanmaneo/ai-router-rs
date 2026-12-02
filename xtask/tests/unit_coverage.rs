@@ -1,7 +1,6 @@
 //! The coverage task through its public API: the command plan, the tool preflight, export
 //! parsing and merging, per-file metrics, source discovery and the gate itself.
 
-// Tests are the exception to the no-`expect` rule: `expect("...")` is the assertion.
 #![allow(clippy::expect_used)]
 
 use std::fs;
@@ -14,9 +13,7 @@ use xtask::cli::CoverageOptions;
 use xtask::coverage::*;
 use xtask::{Cmd, Error};
 
-#[path = "unit_support.rs"]
-mod support;
-use support::{FailAfter, Fake, captured, error_message};
+use crate::unit_support::{FailAfter, Fake, captured, error_message};
 
 const RUN_TESTS: &str = "cargo llvm-cov --workspace --no-report";
 const WRITE_JSON: &str = "cargo llvm-cov report --json --output-path target/llvm-cov/export.json";
@@ -42,7 +39,6 @@ fn export(functions: &[Value]) -> String {
     json!({"data": [{"functions": functions}]}).to_string()
 }
 
-/// A throwaway workspace on disk containing the given source files.
 struct Workspace {
     dir: TempDir,
 }
@@ -81,7 +77,6 @@ fn displayed(commands: &[Cmd]) -> Vec<String> {
     commands.iter().map(Cmd::display).collect()
 }
 
-/// Runs the task and returns its result and everything it printed.
 fn run_in(
     workspace: &Workspace,
     options: &CoverageOptions,
@@ -91,8 +86,6 @@ fn run_in(
     let result = run(options, workspace.root(), fake, &mut out);
     (result, String::from_utf8(out).expect("test setup failed"))
 }
-
-// ---- plan ------------------------------------------------------------------------------
 
 #[test]
 fn plan_runs_the_tests_then_writes_the_export_the_gate_reads() {
@@ -138,8 +131,6 @@ fn plan_adds_the_requested_reports_after_the_export() {
         ["cargo llvm-cov report --html"]
     );
 }
-
-// ---- preflight -------------------------------------------------------------------------
 
 #[test]
 fn preflight_passes_when_both_tools_are_there() {
@@ -210,8 +201,6 @@ fn preflight_reports_rustup_probe_errors_and_accepts_a_non_rustup_toolchain() {
     assert_eq!(preflight(&mut rustup_fails), Ok(()));
 }
 
-// ---- metrics ---------------------------------------------------------------------------
-
 #[test]
 fn metric_arithmetic() {
     let metric = Metric {
@@ -252,8 +241,6 @@ fn percent_is_truncated_so_a_gap_never_prints_as_100() {
     assert_eq!(percent(100_000, 99_999), 99.99);
 }
 
-// ---- the export ------------------------------------------------------------------------
-
 #[test]
 fn parse_export_rejects_unusable_input() {
     let error = error_message(parse_export("not json"));
@@ -267,6 +254,68 @@ fn parse_export_rejects_unusable_input() {
     assert_eq!(
         empty.to_string(),
         "target/llvm-cov/export.json contains no coverage data"
+    );
+}
+
+#[test]
+fn parse_export_rejects_malformed_region_records() {
+    for (region, category) in [
+        (
+            json!([3, 2, 4, 9, 7, 0, 42]),
+            serde_json::error::Category::Data,
+        ),
+        (
+            json!([3, 2, 4, 9, 7, 0, 42, 0, 0]),
+            serde_json::error::Category::Syntax,
+        ),
+        (
+            json!([3, 2, 4, 9, 7, 0, 42, 256]),
+            serde_json::error::Category::Data,
+        ),
+    ] {
+        let record = json!({
+            "count": 13,
+            "filenames": ["src/lib.rs"],
+            "regions": [region],
+        });
+        let error = parse_export(&export(&[record]))
+            .expect_err("invalid region length or kind should fail parsing");
+        assert!(
+            matches!(&error, Error::Parse { source, .. } if source.classify() == category),
+            "malformed region {region} should retain its typed deserialization error: {error}"
+        );
+    }
+}
+
+#[test]
+fn merge_ignores_expanded_file_ids_without_shifting_region_fields() {
+    let root = Path::new("/work/repo");
+    let record = json!({
+        "count": 13,
+        "filenames": [
+            root.join("crates/a/src/unused.rs").to_string_lossy(),
+            root.join("crates/a/src/lib.rs").to_string_lossy(),
+        ],
+        "regions": [
+            [3, 2, 4, 9, 7, 1, 42, 0],
+            [5, 1, 5, 8, 99, 1, 0, 1],
+        ],
+    });
+    let parsed = parse_export(&export(&[record]))
+        .expect("nonzero expanded file IDs should be consumed without affecting code regions");
+    let merged = merge(&parsed, root);
+    assert_eq!(
+        merged.len(),
+        1,
+        "only the code region's file should be merged"
+    );
+    assert_eq!(
+        merged["crates/a/src/lib.rs"],
+        Merged {
+            spans: [((3, 2, 4, 9), 7)].into_iter().collect(),
+            functions: [((3, 2), 13)].into_iter().collect(),
+        },
+        "the region's span, count, file ID and kind must retain their tuple positions"
     );
 }
 
@@ -324,8 +373,6 @@ fn slashed_normalizes_separators() {
     assert_eq!(slashed(Path::new("a\\b\\c.rs")), "a/b/c.rs");
     assert_eq!(slashed(Path::new("a/b/c.rs")), "a/b/c.rs");
 }
-
-// ---- per-file coverage -----------------------------------------------------------------
 
 #[test]
 fn coverage_of_counts_lines_regions_and_functions() {
@@ -403,8 +450,6 @@ fn snippets_are_trimmed_shortened_and_empty_past_the_end() {
     );
 }
 
-// ---- source discovery ------------------------------------------------------------------
-
 #[test]
 fn product_sources_are_rs_files_under_src_outside_tests_examples_and_benches() {
     let yes = [
@@ -469,8 +514,6 @@ fn find_sources_walks_the_tree_and_skips_build_output() {
 fn files_that_only_declare_modules_have_no_code_to_cover() {
     let declarations = "\
 //! Crate docs.
-#![allow(dead_code)]
-
 pub mod a;
 mod b;
 pub(crate) mod c;
@@ -525,8 +568,6 @@ fn find_sources_fails_for_a_missing_root_naming_it() {
         "the io::Error should be kept as the source"
     );
 }
-
-// ---- the gate --------------------------------------------------------------------------
 
 #[test]
 fn run_passes_when_every_region_ran_and_every_source_is_reported() {
@@ -776,8 +817,6 @@ fn verdict_summary_reports_incomplete_and_missing_file_counts() {
         "coverage is not 100%: 1 file(s) below it, 1 source file(s) missing from the report"
     );
 }
-
-// ---- errors while reading sources and printing ------------------------------------------
 
 /// A symlink whose target was deleted, so its metadata cannot be read.
 #[cfg(unix)]

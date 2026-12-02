@@ -4,13 +4,14 @@
 //! Ollama's OpenAI shim because it accepts `num_ctx` and `keep_alive`.
 
 use super::{
-    BackendError, EventStream, ThinkSplitter, classify_http_error, from_reqwest, lines,
-    read_error_body,
+    BackendError, EventStream, ThinkSplitter, classify_http_error, from_json, from_reqwest, lines,
+    read_http_error,
 };
+use crate::debug;
 use crate::ir::{Conversation, Role, ToolCall, new_tool_call_id, tool_arguments_object};
 use crate::ollama_catalog::OllamaModelInfo;
 use crate::openai::{Event, FinishReason, Params, render_tools};
-use crate::{debug, warn};
+
 use futures_util::StreamExt;
 use serde_json::{Map, Value, json};
 use std::time::Duration;
@@ -81,14 +82,13 @@ impl Ollama {
             .timeout(PROBE_TIMEOUT)
             .send()
             .await
-            .map_err(|e| from_reqwest(&e, &what))?;
+            .map_err(|e| from_reqwest(e, &what))?;
         let status = r.status().as_u16();
         if status >= 400 {
-            let body = read_error_body(r, &what).await;
-            return Err(classify_http_error(status, &body, None));
+            return Err(read_http_error(r, &what, None).await);
         }
-        let body = r.text().await.map_err(|e| from_reqwest(&e, &what))?;
-        serde_json::from_str(&body).map_err(|e| BackendError::Stream(format!("{what}: {e}")))
+        let body = r.text().await.map_err(|e| from_reqwest(e, &what))?;
+        serde_json::from_str(&body).map_err(|error| from_json(error, &what))
     }
 
     /// Models present on the host (health check).
@@ -129,14 +129,14 @@ impl Ollama {
             .json(&json!({"model": model}))
             .send()
             .await
-            .map_err(|e| from_reqwest(&e, &what))?;
+            .map_err(|e| from_reqwest(e, &what))?;
         let status = r.status().as_u16();
-        let body = r.text().await.map_err(|e| from_reqwest(&e, &what))?;
+        let body = r.text().await.map_err(|e| from_reqwest(e, &what))?;
         if status >= 400 {
             return Err(classify_http_error(status, &body, None));
         }
-        let v: Value =
-            serde_json::from_str(&body).map_err(|e| BackendError::Stream(e.to_string()))?;
+        let v: Value = serde_json::from_str(&body)
+            .map_err(|error| from_json(error, "Ollama capabilities JSON"))?;
         Ok(v.get("capabilities")
             .and_then(Value::as_array)
             .map(|a| {
@@ -164,11 +164,10 @@ impl Ollama {
             .json(&body)
             .send()
             .await
-            .map_err(|e| from_reqwest(&e, &what))?;
+            .map_err(|e| from_reqwest(e, &what))?;
         let status = r.status().as_u16();
         if status >= 400 {
-            let error_body = read_error_body(r, &what).await;
-            return Err(classify_http_error(status, &error_body, None));
+            return Err(read_http_error(r, &what, None).await);
         }
         let mut state = StreamState::default();
         let mut ls = Box::pin(lines(r.bytes_stream()));
@@ -218,16 +217,16 @@ impl Ollama {
             .json(&body)
             .send()
             .await
-            .map_err(|e| from_reqwest(&e, &what))?;
+            .map_err(|e| from_reqwest(e, &what))?;
         let status = r.status().as_u16();
-        let text = r.text().await.map_err(|e| from_reqwest(&e, &what))?;
+        let text = r.text().await.map_err(|e| from_reqwest(e, &what))?;
         if status >= 400 {
             return Err(classify_http_error(status, &text, None));
         }
-        let v: Value =
-            serde_json::from_str(&text).map_err(|e| BackendError::Stream(e.to_string()))?;
+        let v: Value = serde_json::from_str(&text)
+            .map_err(|error| from_json(error, "Ollama generate response JSON"))?;
         if let Some(e) = v.get("error").and_then(Value::as_str) {
-            return Err(BackendError::Stream(e.to_owned()));
+            return Err(BackendError::Stream(e.into()));
         }
         let finish = match v.get("done_reason").and_then(Value::as_str) {
             Some("length") => FinishReason::Length,
@@ -242,8 +241,18 @@ impl Ollama {
         ))
     }
 
-    /// Loads a model without generating. Errors are only logged.
-    pub async fn warm(&self, model: &str, keep_alive: &str, num_gpu: Option<u32>) {
+    /// Loads a model without generating. Returns once the host has read the request to
+    /// completion, so the load has finished.
+    ///
+    /// # Errors
+    /// Returns an error if the request fails, the host answers with an error status, or the
+    /// response body cannot be read.
+    pub async fn warm(
+        &self,
+        model: &str,
+        keep_alive: &str,
+        num_gpu: Option<u32>,
+    ) -> Result<(), BackendError> {
         let mut body = json!({
             "model": model,
             "prompt": "",
@@ -253,24 +262,21 @@ impl Ollama {
         if let Some(gpu_layers) = num_gpu {
             body["options"] = json!({"num_gpu": gpu_layers});
         }
-        match self
+        let what = format!("ollama {} {model}", self.base);
+        let r = self
             .client
             .post(format!("{}/api/generate", self.base))
             .json(&body)
             .send()
             .await
-        {
-            Ok(r) if r.status().is_success() => match r.bytes().await {
-                Ok(_) => debug!("re-warmed {model} on {}", self.base),
-                // Preloading is best-effort; the real request reports a body-read failure.
-                Err(e) => warn!(
-                    "re-warm of {model} on {} failed while reading response: {e}",
-                    self.base
-                ),
-            },
-            Ok(r) => warn!("re-warm of {model} failed: HTTP {}", r.status()),
-            Err(e) => warn!("re-warm of {model} failed: {e}"),
+            .map_err(|e| from_reqwest(e, &what))?;
+        let status = r.status().as_u16();
+        let text = r.text().await.map_err(|e| from_reqwest(e, &what))?;
+        if status >= 400 {
+            return Err(classify_http_error(status, &text, None));
         }
+        debug!("re-warmed {model} on {}", self.base);
+        Ok(())
     }
 }
 
@@ -287,9 +293,9 @@ fn model_catalog(v: &Value) -> Result<Vec<OllamaModelInfo>, BackendError> {
                 .or_else(|| model.get("model"))
                 .and_then(Value::as_str)
                 .ok_or_else(|| {
-                    BackendError::Stream(format!(
-                        "Ollama /api/tags model at index {index} has no name"
-                    ))
+                    BackendError::Stream(
+                        format!("Ollama /api/tags model at index {index} has no name").into(),
+                    )
                 })?
                 .to_owned();
             Ok(OllamaModelInfo {
@@ -433,13 +439,14 @@ pub fn parse_line(line: &str, st: &mut StreamState) -> Result<Vec<Event>, Backen
     if trimmed.is_empty() {
         return Ok(vec![]);
     }
-    let mut v: Value = serde_json::from_str(trimmed)
-        .map_err(|e| BackendError::Stream(format!("bad NDJSON line: {e}")))?;
+    let mut v: Value =
+        serde_json::from_str(trimmed).map_err(|error| from_json(error, "bad NDJSON line"))?;
     if let Some(e) = v.get("error") {
         return Err(BackendError::Stream(
             e.as_str()
                 .map(str::to_owned)
-                .unwrap_or_else(|| e.to_string()),
+                .unwrap_or_else(|| e.to_string())
+                .into(),
         ));
     }
     let mut out = Vec::new();

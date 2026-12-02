@@ -1,6 +1,5 @@
 //! Fitting the tier weights and exporting them as a safetensors linear layer.
 
-// WHY: in tests `expect("what should have happened")` is the assertion.
 #![allow(clippy::expect_used)]
 
 use router_model::data::Example;

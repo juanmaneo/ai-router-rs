@@ -1,8 +1,7 @@
 #![allow(clippy::expect_used)]
 //! `POST /v1/completions`: the fill-in-the-middle endpoint, and how it moves between hosts.
 
-#[path = "unit_support.rs"]
-mod common;
+use crate::support as common;
 
 use common::*;
 use serde_json::{Value, json};
@@ -134,7 +133,6 @@ async fn prompts_as_lists_and_stops_as_one_string_are_understood() {
     let top_p = g["options"]["top_p"].as_f64().expect("test setup failed");
     assert!((top_p - 0.9).abs() < 1e-6, "{top_p}");
 
-    // a prompt that is neither text nor a list is an empty prompt
     let non_text = h.post("/v1/completions", request(&json!(42))).await;
     assert_eq!(non_text.status, 200, "{}", non_text.body);
     assert_eq!(local.seen("/api/generate")[1]["prompt"], "");

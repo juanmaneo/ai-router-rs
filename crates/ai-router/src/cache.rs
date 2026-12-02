@@ -20,11 +20,15 @@ use crate::crypto::{self, StorageKey};
 use crate::health::now_unix;
 use crate::sync::lock;
 use crate::warn;
+use lumen_flashkv::env::{Env, LockGuard, OsEnv, RandomAccessFile, WritableFile};
 use lumen_flashkv::{Db, DbOptions, WriteBatch};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use std::fs::{File, OpenOptions};
 use std::hash::{DefaultHasher, Hasher};
+use std::io;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -239,6 +243,72 @@ struct Counters {
     evictions: AtomicU64,
 }
 
+#[derive(Debug, thiserror::Error)]
+enum DiskError {
+    #[error("cannot encrypt row: {0}")]
+    Encrypt(crypto::CryptoError),
+    #[error("{0}")]
+    Write(lumen_flashkv::Error),
+}
+
+struct CacheEnv;
+
+struct CacheLock(File);
+
+impl Drop for CacheLock {
+    fn drop(&mut self) {
+        // Closing alone leaves the flock held by a concurrently spawned child's
+        // inherited descriptor until exec. Flashkv drops this guard after joining its worker.
+        // Best effort: a Drop cannot report failure, and the OS releases the lock when the
+        // last descriptor closes anyway.
+        drop(self.0.unlock());
+    }
+}
+
+impl Env for CacheEnv {
+    fn create(&self, path: &Path) -> io::Result<Box<dyn WritableFile>> {
+        OsEnv.create(path)
+    }
+
+    fn open(&self, path: &Path) -> io::Result<Arc<dyn RandomAccessFile>> {
+        OsEnv.open(path)
+    }
+
+    fn read_all(&self, path: &Path) -> io::Result<Vec<u8>> {
+        OsEnv.read_all(path)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        OsEnv.rename(from, to)
+    }
+
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        OsEnv.remove(path)
+    }
+
+    fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
+        OsEnv.list(dir)
+    }
+
+    fn create_dir_all(&self, dir: &Path) -> io::Result<()> {
+        OsEnv.create_dir_all(dir)
+    }
+
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        OsEnv.sync_dir(dir)
+    }
+
+    fn lock(&self, path: &Path) -> io::Result<LockGuard> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        file.try_lock().map_err(io::Error::from)?;
+        Ok(Box::new(CacheLock(file)))
+    }
+}
+
 /// Response cache with an in-memory LRU and an optional disk mirror.
 pub struct ResponseCache {
     /// Cache limits and persistence settings used by this instance.
@@ -268,6 +338,7 @@ impl ResponseCache {
             .then(|| expand_home(&cfg.path))
             .and_then(|dir| {
                 let opts = DbOptions {
+                    env: Arc::new(CacheEnv),
                     // a cache can lose its last writes in a power cut; no fsync per answer
                     sync: false,
                     ..DbOptions::default()
@@ -318,7 +389,12 @@ impl ResponseCache {
                                 Ok(plaintext) => Stored::decode(&plaintext),
                                 // A bad tag can mean key rotation or a damaged row; either way,
                                 // this cache entry is unusable and is deliberately purged.
-                                Err(_) => None,
+                                Err(error) => {
+                                    warn!(
+                                        "cache: cannot decrypt row: {error}; purging unusable entry"
+                                    );
+                                    None
+                                }
                             }
                         }
                         None => Stored::decode(&v),
@@ -342,20 +418,50 @@ impl ResponseCache {
                 gone.delete(&old.to_bytes());
             }
         }
-        self.persist(&gone);
+        self.persist(Ok(gone));
     }
 
-    fn persist(&self, batch: &WriteBatch) {
+    // A batch that could not even be built (its row failed to encrypt) shares the failure path of a rejected write: the mirror is dropped, memory stays.
+    fn persist(&self, batch: Result<WriteBatch, crypto::CryptoError>) {
         if let Some(db) = &self.disk
             && !self.disk_failed.load(Relaxed)
-            && let Err(e) = db.write(batch)
+            && let Err(e) = batch
+                .map_err(DiskError::Encrypt)
+                .and_then(|rows| db.write(&rows).map_err(DiskError::Write))
         {
             self.disk_failed.store(true, Relaxed);
             warn!("cache: disk write failed: {e}; keeping it in memory only from now on");
         }
     }
 
+    // Even a lookup can delete a stale or incompatible disk row. Keep the entire
+    // operation off async workers, and join it rather than queueing detached writes.
+    pub(crate) async fn get_async<T>(self: &Arc<Self>, key: Key) -> Option<T>
+    where
+        T: DeserializeOwned + Send + 'static,
+    {
+        let cache = Arc::clone(self);
+        match tokio::task::spawn_blocking(move || cache.get(key)).await {
+            Ok(value) => value,
+            Err(error) => {
+                warn!("cache: lookup task failed: {error}; treating it as a miss");
+                None
+            }
+        }
+    }
+
+    pub(crate) async fn put_async<T>(self: &Arc<Self>, key: Key, value: T)
+    where
+        T: Serialize + Send + 'static,
+    {
+        let cache = Arc::clone(self);
+        if let Err(error) = tokio::task::spawn_blocking(move || cache.put(key, &value)).await {
+            warn!("cache: store task failed: {error}; serving the answer anyway");
+        }
+    }
+
     /// Returns a live cached value that can be deserialized as `T`.
+    /// May synchronously delete an expired or incompatible row from disk.
     pub fn get<T: DeserializeOwned>(&self, key: Key) -> Option<T> {
         let now = now_unix();
         let found = self.lru.get(key);
@@ -370,12 +476,11 @@ impl ResponseCache {
                 Some(v)
             }
             None => {
-                // stale, or written by a version whose answer type was different
                 // Only the remover deletes the disk copy; a concurrent caller may have won.
                 if found.is_some() && self.lru.remove(key) {
                     let mut b = WriteBatch::new();
                     b.delete(&key.to_bytes());
-                    self.persist(&b);
+                    self.persist(Ok(b));
                 }
                 self.counters.misses.fetch_add(1, Relaxed);
                 None
@@ -384,6 +489,7 @@ impl ResponseCache {
     }
 
     /// Stores a serialized value unless it exceeds the configured size limit.
+    /// Synchronously updates the disk mirror when configured; disk failures are best-effort.
     pub fn put<T: Serialize>(&self, key: Key, value: &T) {
         let now = now_unix();
         let body = match serde_json::to_string(value) {
@@ -401,27 +507,23 @@ impl ResponseCache {
             stamp: self.next_stamp.fetch_add(1, Relaxed),
             body: body.into(),
         };
-        let encoded = if self.disk.is_some() {
-            match s.encode_for_disk(key, self.storage_key.as_deref()) {
-                Ok(encoded) => Some(encoded),
-                Err(error) => {
-                    warn!("cache: cannot encrypt row: {error}; not caching it");
-                    return;
-                }
-            }
-        } else {
-            None
-        };
+        let disk_row = self
+            .disk
+            .is_some()
+            .then(|| s.encode_for_disk(key, self.storage_key.as_deref()))
+            .transpose();
         let mut b = WriteBatch::new();
-        if let Some(disk_row) = encoded {
-            b.put(&key.to_bytes(), &disk_row);
-        }
         if let Some(old) = self.lru.insert(key, s) {
             self.counters.evictions.fetch_add(1, Relaxed);
             b.delete(&old.to_bytes());
         }
         self.counters.stores.fetch_add(1, Relaxed);
-        self.persist(&b);
+        self.persist(disk_row.map(|row| {
+            if let Some(bytes) = row {
+                b.put(&key.to_bytes(), &bytes);
+            }
+            b
+        }));
     }
 
     /// For `/v1/router/status`.

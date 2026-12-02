@@ -1,13 +1,15 @@
 #![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::completion`, exercising the public API.
 
-#[path = "unit_support.rs"]
-mod support;
+use crate::support;
 
+use ai_router::backends::BackendError;
 use ai_router::completion::*;
 use ai_router::router::App;
 
 use serde_json::json;
+use std::error::Error;
+use std::time::Duration;
 
 fn fim(p: &str, s: &str) -> Fim {
     Fim {
@@ -173,11 +175,284 @@ model = "autocomplete"
     }
 }
 
+fn cached_config(host: &str, dir: &std::path::Path) -> ai_router::config::Config {
+    let mut cfg = ai_router::config::Config::from_toml_str(&completion_config(host))
+        .expect("the completion config should parse");
+    cfg.router.ollama_catalog_path = dir.join("catalog.json").display().to_string();
+    cfg.cache = Some(ai_router::config::CacheConfig {
+        path: dir.join("cache").display().to_string(),
+        ..ai_router::config::CacheConfig::default()
+    });
+    cfg
+}
+
+#[test]
+fn completion_cache_lookups_wait_for_the_blocking_pool() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .expect("the single-worker runtime should build");
+    for valid in [true, false] {
+        let dir = tempfile::tempdir().expect("the cache directory should be created");
+        let mut cfg = cached_config("http://127.0.0.1:1", dir.path());
+        // A miss must fail locally, without DNS or network work using the blocking pool.
+        cfg.tiers.clear();
+        let c = cfg.completion.as_ref().expect("completion is configured");
+        let key = ai_router::cache::Key::of(&json!([
+            "fim",
+            c.model,
+            "prefix",
+            "",
+            c.max_tokens,
+            c.temperature,
+            null,
+            []
+        ]));
+        let app = App::new(cfg).expect("the app should initialize");
+        let cache = app.cache.as_ref().expect("the cache is configured");
+        let body = if valid {
+            json!({"text": "cached", "finish": "stop", "backend": "offline", "tier": "local"})
+        } else {
+            json!("incompatible completion shape")
+        };
+        cache.put(key, &body);
+        let req: CompletionRequest =
+            serde_json::from_value(json!({"prompt": "prefix"})).expect("the request should parse");
+        runtime.block_on(async {
+            let (release, wait) = std::sync::mpsc::channel();
+            let (ready, started) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                ready.send(()).expect("the test should still be waiting");
+                wait.recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("the blocking worker should be released");
+            });
+            started.await.expect("the blocking worker should start");
+            let pending = complete(&app, &req);
+            tokio::pin!(pending);
+            assert!(
+                futures_util::poll!(&mut pending).is_pending(),
+                "a cache lookup must yield while the blocking pool is occupied"
+            );
+            assert_eq!(cache.stats()["hits"], 0, "the lookup has not run inline");
+            assert_eq!(cache.stats()["misses"], 0, "deletion has not run inline");
+            release
+                .send(())
+                .expect("the blocking worker should be alive");
+            blocker.await.expect("the blocking worker should finish");
+            let result = tokio::time::timeout(std::time::Duration::from_secs(10), pending)
+                .await
+                .expect("the lookup should finish after the pool is released");
+            if valid {
+                let done = result.expect("the cached answer needs no backend");
+                assert!(done.cached, "the answer should be a cache hit");
+                assert_eq!(done.text, "cached");
+            } else {
+                assert!(
+                    matches!(result, Err(CompletionError::TierNotConfigured(_))),
+                    "an incompatible answer should be a miss, not a request-level cache error"
+                );
+            }
+        });
+        drop(app);
+        let db = lumen_flashkv::Db::open(
+            &dir.path().join("cache"),
+            lumen_flashkv::DbOptions::default(),
+        )
+        .expect("no detached cache operation should retain the store");
+        assert_eq!(
+            db.scan(&[], None)
+                .expect("the disk rows should be readable")
+                .len(),
+            usize::from(valid),
+            "an incompatible row should be deleted before the completion returns"
+        );
+    }
+}
+
+#[tokio::test]
+async fn completion_stores_are_finished_before_return_and_survive_restart() {
+    let dir = tempfile::tempdir().expect("the cache directory should be created");
+    let local = support::spawn_ollama(&["mellum:latest"], &[]).await;
+    let cfg = cached_config(&local.url, dir.path());
+    let app = App::new(cfg.clone()).expect("the app should initialize");
+    let req: CompletionRequest =
+        serde_json::from_value(json!({"prompt": "prefix"})).expect("the request should parse");
+    let first = complete(&app, &req)
+        .await
+        .expect("the backend should answer");
+    assert!(!first.cached);
+    assert_eq!(
+        app.cache.as_ref().expect("cache configured").stats()["stores"],
+        1
+    );
+    drop(app);
+
+    let reopened = App::new(cfg).expect("the app should reopen its disk cache");
+    let second = complete(&reopened, &req)
+        .await
+        .expect("the disk cache should answer");
+    assert!(
+        second.cached,
+        "the completed store should survive reopening"
+    );
+    assert_eq!(second.text, first.text);
+    assert_eq!(
+        local.count("/api/generate"),
+        1,
+        "no second generation is needed"
+    );
+}
+
+#[tokio::test]
+async fn completion_source_skips_missing_models_and_exposes_the_first_backend_failure() {
+    let missing = support::spawn_ollama(&[support::QWEN], &[]).await;
+    let first = support::spawn_ollama(&["mellum:latest"], &[]).await;
+    first.set(|behavior| {
+        behavior.status = Some(503);
+        behavior.error_body = "warming up".into();
+    });
+    let last = support::spawn_ollama(&["mellum:latest"], &[]).await;
+    last.set(|behavior| {
+        behavior.status = Some(401);
+        behavior.error_body = "credentials expired".into();
+    });
+    let config = completion_config(&missing.url).replace(
+        &format!("hosts = [\"{}\"]", missing.url),
+        &format!(
+            "hosts = [\"{}\", \"{}\", \"{}\"]",
+            missing.url, first.url, last.url
+        ),
+    );
+    let harness = support::start(&config).await;
+    let request: CompletionRequest = serde_json::from_value(json!({"prompt": "prefix"}))
+        .expect("the completion request should parse");
+    let Err(error) = complete(&harness.app, &request).await else {
+        panic!("missing models and failed generation must exhaust the candidates");
+    };
+    let CompletionError::NoBackend(failures) = &error else {
+        panic!("the completion should retain the failed candidates: {error:?}");
+    };
+    assert_eq!(error.status(), 503);
+    assert_eq!(
+        failures.0.len(),
+        3,
+        "all candidate failures should remain available"
+    );
+    assert!(matches!(
+        failures.0[0],
+        CompletionAttemptError::ModelNotPulled { .. }
+    ));
+    assert!(matches!(
+        failures.0[2],
+        CompletionAttemptError::Backend {
+            source: BackendError::Auth { status: 401, .. },
+            ..
+        }
+    ));
+    let aggregate = error
+        .source()
+        .expect("the completion error should expose its candidate failures")
+        .downcast_ref::<CompletionFailures>()
+        .expect("the first source should be the typed failure collection");
+    assert!(std::ptr::eq(aggregate, failures));
+    let attempt = aggregate
+        .source()
+        .expect("the source should skip missing models and find a backend failure")
+        .downcast_ref::<CompletionAttemptError>()
+        .expect("the source should retain the backend attempt and its label");
+    assert!(
+        std::ptr::eq(attempt, &failures.0[1]),
+        "the first backend failure should win over subsequent failures"
+    );
+    let backend = attempt
+        .source()
+        .expect("the failed attempt should expose its backend error")
+        .downcast_ref::<BackendError>()
+        .expect("the backend failure should remain typed");
+    assert!(matches!(backend, BackendError::Server { status: 503, .. }));
+    let message = backend
+        .source()
+        .expect("the provider message should remain a cause");
+    assert_eq!(message.to_string(), "warming up");
+    assert!(
+        message.source().is_none(),
+        "a provider message should end the chain"
+    );
+    assert_eq!(missing.count("/api/generate"), 0);
+    assert_eq!(first.count("/api/generate"), 1);
+    assert_eq!(last.count("/api/generate"), 1);
+}
+
+#[test]
+fn completion_failures_without_backend_attempts_have_no_source() {
+    let empty = CompletionFailures(vec![]);
+    assert!(
+        empty.source().is_none(),
+        "an empty failure list has no cause"
+    );
+    assert_eq!(empty.to_string(), "");
+
+    let skipped = CompletionFailures(vec![
+        CompletionAttemptError::CircuitOpen {
+            backend: "ollama@offline".into(),
+            remaining: Duration::from_secs(30),
+        },
+        CompletionAttemptError::ModelNotPulled {
+            backend: "ollama@missing".into(),
+            model: "mellum:latest".into(),
+        },
+    ]);
+    assert!(
+        skipped.source().is_none(),
+        "skipped candidates do not invent an underlying backend error"
+    );
+    assert_eq!(
+        skipped.to_string(),
+        "ollama@offline: circuit open for 30s; ollama@missing: mellum:latest is not pulled"
+    );
+}
+
+#[test]
+fn completion_failure_display_propagates_item_and_separator_write_errors() {
+    use std::io::{ErrorKind, Write};
+
+    let failures = CompletionFailures(vec![
+        CompletionAttemptError::ModelNotPulled {
+            backend: "ollama@first".into(),
+            model: "mellum:latest".into(),
+        },
+        CompletionAttemptError::Backend {
+            backend: "ollama@second".into(),
+            source: BackendError::Server {
+                status: 503,
+                message: "warming up".into(),
+            },
+        },
+    ]);
+    let first = "ollama@first: mellum:latest is not pulled";
+    let expected = format!("{first}; ollama@second: server error (HTTP 503): warming up");
+    for capacity in [0, first.len(), first.len() + 2, expected.len() - 1] {
+        let mut buffer = vec![0; capacity];
+        let error = write!(buffer.as_mut_slice(), "{failures}")
+            .expect_err("a full output buffer must propagate a formatting failure");
+        assert_eq!(error.kind(), ErrorKind::WriteZero);
+        assert_eq!(
+            buffer,
+            expected.as_bytes()[..capacity],
+            "formatting should stop at the failed item or separator write"
+        );
+    }
+    let mut complete_buffer = vec![0; expected.len()];
+    write!(complete_buffer.as_mut_slice(), "{failures}")
+        .expect("an exactly sized buffer should hold every failure and separator");
+    assert_eq!(complete_buffer, expected.as_bytes());
+}
+
 #[test]
 fn a_segment_runs_to_the_end_when_no_marker_follows_it() {
     // Codestral has no middle marker, so the trailing prefix segment ends the prompt.
     assert_eq!(parse_fim("[SUFFIX]b[PREFIX]a", None), fim("a", "b"));
-    // an empty segment between adjacent markers stays empty
     assert_eq!(
         parse_fim("<fim_prefix><fim_suffix>tail<fim_middle>", None),
         fim("", "tail")

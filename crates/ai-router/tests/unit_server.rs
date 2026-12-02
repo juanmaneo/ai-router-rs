@@ -3,8 +3,7 @@
 //! checks, response-header sanitizing, the system instructions injected before routing,
 //! and the cycle error and model listing on the example configuration.
 
-#[path = "unit_support.rs"]
-mod support;
+use crate::support;
 
 use ai_router::config::Config;
 use ai_router::router::App;
@@ -58,7 +57,6 @@ fn effort_levels(gateway: &str) -> String {
     )
 }
 
-/// The system and user texts of the last request the local Ollama received.
 fn last_local_messages(local: &Mock) -> Vec<(String, String)> {
     let sent = local
         .seen("/api/chat")
@@ -114,10 +112,6 @@ fn language_rules(language: &str) -> &'static str {
         .expect("the language rules should follow the generic rules")
 }
 
-// -------------------------------------------------------------------- auth
-
-// ----------------------------------------------------------------- headers
-
 fn passthrough_profile(name: &str) -> String {
     format!(
         "[[profiles]]\nname = \"{name}\"\n[[profiles.stages]]\nname = \"only\"\ntier = \"local\"\nmodel = \"{QWEN}\"\nprompt = \"passthrough\"\n"
@@ -165,8 +159,6 @@ async fn route_headers_are_printable_ascii_and_bounded() {
         "the reason is cut at 400 characters"
     );
 }
-
-// ----------------------------------------------------- request instructions
 
 #[tokio::test]
 async fn auto_gets_the_style_instruction_after_the_client_system_prompt() {
@@ -356,8 +348,6 @@ async fn an_explicit_docs_profile_gets_no_router_instruction() {
     );
 }
 
-// ------------------------------------------------------------ auto effort
-
 /// A conversation whose user turn is followed by `count` identical tool-call batches.
 fn tool_batches(count: usize) -> Value {
     let mut messages = vec![json!({"role": "user", "content": "fix the build"})];
@@ -429,8 +419,6 @@ async fn three_identical_tool_call_batches_escalate_auto_to_the_max_level() {
         response.answer()
     );
 }
-
-// ------------------------------------------------- example configuration
 
 /// Serves `cfg` with its own Ollama catalog file and returns the base URL.
 async fn serve(mut cfg: Config) -> String {

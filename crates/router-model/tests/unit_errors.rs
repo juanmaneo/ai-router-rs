@@ -1,7 +1,6 @@
 //! The typed `router_model::Error`: the I/O kinds and OS codes it reports, and the
 //! public calls that produce each failure.
 
-// WHY: in tests `expect("what should have happened")` is the assertion.
 #![allow(clippy::expect_used)]
 
 use router_model::Error;

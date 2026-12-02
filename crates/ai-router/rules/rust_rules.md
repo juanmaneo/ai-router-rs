@@ -7,6 +7,7 @@ Adds to `generic_rules.md`; wins over it for Rust. Baseline: edition 2024, stabl
 2. Full: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and the project
    gate (e.g. `cargo xtask dev-check`) when it exists.
 3. Clippy warnings are errors. Never silence one with `#[allow(...)]` without a comment saying WHY.
+4. NEVER `#[allow(dead_code)]`, anywhere, tests included. Dead code is deleted, not silenced.
 
 ## 2. Errors
 1. Propagate with `?`. Library code NEVER calls `unwrap()`, `expect()` or `panic!` on a `Result` or an

@@ -2,8 +2,7 @@
 //! HTTP details that the chat flows do not reach: the model list, the status page, and the
 //! error answers a client sees when nothing can serve a request.
 
-#[path = "unit_support.rs"]
-mod common;
+use crate::support as common;
 
 use common::*;
 use serde_json::{Value, json};
@@ -20,7 +19,6 @@ fn cloud_tier(base_url: &str) -> String {
     )
 }
 
-/// An OpenAI-compatible provider definition named `name`, serving `claude-haiku-5-5`.
 fn compat_provider(name: &str, base_url: &str) -> String {
     format!(
         "\n[[provider.definition]]\nname = \"{name}\"\nbackend = \"openai_compat\"\n\

@@ -51,7 +51,7 @@ Start the router, then merge this into your existing `~/.config/zed/settings.jso
 }
 ```
 
-Choose **AI Router (auto)** from the model picker for implementation, **AI Router (cycle)** to rotate through `[global].cycling_models_order` one model per request, or **Code pipeline** to run the two-stage `code` profile. 
+Choose **AI Router (auto)** from the model picker for implementation, **AI Router (cycle)** to rotate through `[global].cycling_models_order` one model per request, or **Code pipeline** to run the three-stage `code` profile.
 
 To keep Zed's Thinking blocks expanded (if you want to see citation without click interraction), add this under `agent` in `settings.json`:
 
@@ -70,7 +70,7 @@ For edit predictions, Zed can use the router's `/v1/completions` endpoint with m
 | Model ID | Use |
 |---|---|
 | `auto` | Try candidates in the active effort profile by provider priority; repeated identical tool-call batches can escalate effort. |
-| `cycle` | Rotate the active auto-effort profile's model candidates. Each request starts at the next configured candidate and tries the remaining candidates once if needed; it stops only after a full circle fails. Disabled or unreachable providers are skipped for that request. |
+| `cycle` | Follow `[global].cycling_models_order`, one starting model per request, then wrap. Skip disabled or unavailable candidates; try each remaining candidate on failure. An empty order uses the active effort profile. |
 | `auto:local` | Restrict routing to LAN candidates, such as Ollama. |
 | `auto:cloud` | Start with configured cloud candidates. |
 | `profile/<name>` | Run a configured profile. |
@@ -90,10 +90,10 @@ Each entry requires `id`; `alias` is optional and `support_image` defaults to `f
 
 Profiles in `config.example.toml`:
 
-- **Auto effort:** `standard` uses Luna and Haiku; `extra` uses GPT-6.2 Sol and Opus; `max` uses GPT-6.2 Astra and Fable 5.1. Each stage sets its provider thinking effort explicitly.
-- **Code:** a two-stage `codegen` pipeline runs GPT-6 Luna, then Claude Haiku.
+- **Auto effort:** `standard` runs Gemini Hydrogen, Luna, Haiku; `medium` runs Neon, Terra, Sonnet; `extra` runs Argon, Sol, Opus; `max` runs Carbon, Astra, Fable. Each stage sets its provider thinking effort explicitly.
+- **Code:** a three-stage `codegen` pipeline runs Gemini Hydrogen, then Luna, then Haiku.
 
-Pipeline stages run in order. Failed intermediate stages are skipped; only a failed final stage triggers fallback to `auto`, then `cycle`. Only the final stage streams.
+Pipeline stages run in order. Failed intermediate stages are skipped; only a failed final stage triggers fallback to `auto`, then `cycle`. Only the final stage streams. A stage's `alternate_provider` runs the same model on another provider when its primary is disabled or fails; each profile needs at least one enabled provider.
 
 Auto effort is separate from model thinking effort: repeated identical tool-call batches escalate from `standard` to `extra`, then `max`; a changed batch resets effort to `standard`.
 
@@ -130,7 +130,7 @@ git config core.hooksPath .githooks
 
 The `router-model` crate provides `init`, `explain`, `review`, `fit`, and `eval` commands for the routing scorer.
 
-`cargo test -p ai-router --test unit_router_safety` checks error handling through the public API: HTTP client construction returns typed errors with their original cause, and a tier without an endpoint is skipped without penalizing backend health. The TLS failure test uses the real rustls provider in an isolated process, not a production test hook.
+`cargo test -p ai-router --test integration unit_router_safety::` checks error handling through the public API: HTTP client construction returns typed errors with their original cause, and a tier without an endpoint is skipped without penalizing backend health. The TLS failure test uses the real rustls provider in an isolated process, not a production test hook.
 
 Test coverage must stay at 100% for every source file, for lines, regions, and functions. Run `cargo xtask coverage` to check; a change that lowers coverage must add tests before it is merged.
 

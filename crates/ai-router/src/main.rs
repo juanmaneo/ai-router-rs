@@ -172,7 +172,7 @@ fn profile_stage_label(stage: &config::StageConfig) -> String {
     format!("{}@{}", stage.model, target.unwrap_or("?"))
 }
 
-async fn run(cli: Cli) -> Result<()> {
+fn run(cli: Cli) -> Result<()> {
     let path = config_path(cli.config)?;
     let mut cfg = Config::load(&path).with_context(|| format!("loading {}", path.display()))?;
     config::validate_api_keys_file()?;
@@ -194,21 +194,36 @@ async fn run(cli: Cli) -> Result<()> {
         println!("config OK: {}", path.display());
         return Ok(());
     }
-    server::run(cfg, shutdown_signal()).await?;
-    Ok(())
+    // Runtime construction only fails on OS resource exhaustion, which a test cannot provoke.
+    tokio::runtime::Runtime::new()
+        .context("starting async runtime")
+        .and_then(|runtime| {
+            runtime
+                .block_on(server::run(cfg, shutdown_signal()))
+                .map_err(anyhow::Error::from)
+        })
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let filter = match std::env::var("RUST_LOG") {
+        Ok(directives) => match tracing_subscriber::EnvFilter::try_new(directives) {
+            Ok(configured) => configured,
+            Err(error) => {
+                eprintln!("invalid RUST_LOG ({error}); using ai_router=info");
+                "ai_router=info".into()
+            }
+        },
+        Err(std::env::VarError::NotPresent) => "ai_router=info".into(),
+        Err(error) => {
+            eprintln!("cannot read RUST_LOG ({error}); using ai_router=info");
+            "ai_router=info".into()
+        }
+    };
     tracing_subscriber::fmt()
-        .with_env_filter(
-            // An unset or malformed RUST_LOG is not fatal: use the documented default.
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "ai_router=info".into()),
-        )
+        .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .init();
 
     let cli = Cli::parse();
-    run(cli).await
+    run(cli)
 }

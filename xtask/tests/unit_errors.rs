@@ -1,7 +1,6 @@
 //! Error values as callers see them: equality, the cause chain, the I/O kind and OS code,
 //! the text shown for each, and what a task does when its output cannot be written.
 
-// Tests are the exception to the no-`expect` rule: `expect("...")` is the assertion.
 #![allow(clippy::expect_used)]
 
 use std::io::{self, ErrorKind};
@@ -11,9 +10,7 @@ use serde_json::Value;
 use xtask::runner::{Cmd, step};
 use xtask::{Error, execute};
 
-#[path = "unit_support.rs"]
-mod support;
-use support::{FailAfter, Fake};
+use crate::unit_support::{FailAfter, Fake};
 
 fn args(list: &[&str]) -> Vec<String> {
     list.iter().map(ToString::to_string).collect()
@@ -40,8 +37,6 @@ fn parse_failure(context: &str, text: &str) -> Error {
 fn output_failure(kind: ErrorKind, message: &str) -> Error {
     Error::Output(io::Error::new(kind, message))
 }
-
-// ---- equality --------------------------------------------------------------------------
 
 #[test]
 fn io_errors_with_the_same_context_kind_and_message_are_equal() {
@@ -245,8 +240,6 @@ fn coverage_incomplete_errors_compare_both_counts() {
     );
 }
 
-// ---- cause chain -----------------------------------------------------------------------
-
 #[test]
 fn io_errors_expose_their_io_error_as_the_source() {
     let error = io_error("reading", ErrorKind::NotFound, "missing config");
@@ -291,8 +284,6 @@ fn messages_without_a_cause_have_no_source() {
         );
     }
 }
-
-// ---- conversion and os codes -----------------------------------------------------------
 
 #[test]
 fn an_io_error_converts_into_an_output_error() {
@@ -397,8 +388,6 @@ fn output_errors_say_the_task_output_could_not_be_written() {
     );
 }
 
-// ---- writing output fails --------------------------------------------------------------
-
 #[test]
 fn a_usage_error_that_cannot_be_written_exits_1() {
     let code = execute(
@@ -448,7 +437,6 @@ fn help_that_cannot_be_written_exits_1_and_says_why() {
     );
 }
 
-/// The complete output of a task that passes with a fake runner.
 fn passing_output(task: &str) -> String {
     let mut out = Vec::new();
     let code = execute(

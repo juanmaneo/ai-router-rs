@@ -2,8 +2,7 @@
 //! How a request is routed when backends fail, are missing, or are configured unusually.
 //! These use the mock servers only, and never a network address that could be reached.
 
-#[path = "unit_support.rs"]
-mod common;
+use crate::support as common;
 
 use ai_router::config::ProfileProvider;
 use ai_router::ir::Conversation;
@@ -47,7 +46,6 @@ fn cloud_tier(base_url: &str, key: &str, num_ctx: Option<u32>) -> String {
     )
 }
 
-/// The model named by each request a mock received on `path`, in arrival order.
 fn asked_models(mock: &Mock, path: &str) -> Vec<String> {
     mock.seen(path)
         .iter()
@@ -69,7 +67,6 @@ fn model_list(models: &[&str]) -> String {
         .join(", ")
 }
 
-/// An OpenAI-compatible `[[provider.definition]]` with a literal key.
 fn compat_provider(name: &str, base_url: &str, models: &[&str]) -> String {
     format!(
         "\n[[provider.definition]]\nname = \"{name}\"\nenabled = true\nbackend = \"openai_compat\"\nbase_url = \"{base_url}\"\napi_key = \"test-key\"\nmodels = [{}]\n",
@@ -90,7 +87,6 @@ fn ollama_provider(name: &str, hosts: &[&str], models: &[&str]) -> String {
     )
 }
 
-/// The three auto effort levels, each with one stage per model on `provider`.
 fn effort_levels(provider: &str, models: &[&str]) -> String {
     ["standard", "extra", "max"]
         .iter()
@@ -149,15 +145,15 @@ cycling_models_order = ["gateway.three", "gateway.one", "gateway.one"]
     ))
     .await;
 
-    for expected in ["third", "first", "first", "second"] {
+    for expected in ["third", "first", "first", "third", "first", "first"] {
         let response = h.chat("cycle", user(expected), false).await;
         assert_eq!(response.status, 200, "{}", response.body);
         assert_eq!(response.json()["model"], expected);
     }
     assert_eq!(
         asked_models(&cloud, "/v1/chat/completions"),
-        ["third", "first", "first", "second"],
-        "cycle should honor selector order, aliases, and duplicate start weighting"
+        ["third", "first", "first", "third", "first", "first"],
+        "cycle should wrap with duplicate start weighting without appending the unlisted second model"
     );
 }
 

@@ -1,7 +1,6 @@
 //! Labelled examples: reading them from hand-labelled files and decision logs,
 //! the labels a log record carries, and the hold-out split.
 
-// WHY: in tests `expect("what should have happened")` is the assertion.
 #![allow(clippy::expect_used)]
 
 use router_model::data::*;

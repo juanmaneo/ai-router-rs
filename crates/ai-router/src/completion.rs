@@ -4,8 +4,8 @@
 //! to its `prompt_format`; this module parses them back into (prefix, suffix)
 //! so Ollama's own template for the model can arrange them.
 
-use crate::backends::llama_cpp;
 use crate::backends::ollama::normalize_model;
+use crate::backends::{BackendError, llama_cpp};
 use crate::cache::Key;
 use crate::config::CompletionConfig;
 use crate::openai::FinishReason;
@@ -183,21 +183,12 @@ pub struct Completed {
 }
 
 /// What the cache keeps of a completion.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Remembered {
     text: String,
     finish: FinishReason,
     backend: String,
     tier: String,
-}
-
-/// The borrowed form written to the cache, so storing does not copy the completion.
-#[derive(Serialize)]
-struct RememberedRef<'a> {
-    text: &'a str,
-    finish: FinishReason,
-    backend: &'a str,
-    tier: &'a str,
 }
 
 /// The sampling settings of one completion, after the config's defaults and caps.
@@ -208,8 +199,64 @@ struct Sampling<'a> {
     stops: Vec<&'a str>,
 }
 
+/// Why a candidate autocomplete backend could not answer.
+#[derive(Debug, Clone, thiserror::Error)]
+#[non_exhaustive]
+pub enum CompletionAttemptError {
+    /// A backend call or model probe failed.
+    #[error("{backend}: {source}")]
+    Backend {
+        /// Backend label used by the circuit breaker and response headers.
+        backend: String,
+        /// Original backend failure, including transport causes.
+        source: BackendError,
+    },
+    /// The candidate's circuit breaker is still open.
+    #[error("{backend}: circuit open for {}s", remaining.as_secs())]
+    CircuitOpen {
+        /// Backend label used by the circuit breaker.
+        backend: String,
+        /// Time until the backend can be tried again.
+        remaining: Duration,
+    },
+    /// The host does not have the configured completion model.
+    #[error("{backend}: {model} is not pulled")]
+    ModelNotPulled {
+        /// Backend label for the host that was probed.
+        backend: String,
+        /// Normalized model name.
+        model: String,
+    },
+}
+
+/// Ordered candidate failures. All causes remain available, even though the standard
+/// error source chain can expose only the first backend failure.
+#[derive(Debug, Clone)]
+pub struct CompletionFailures(pub Vec<CompletionAttemptError>);
+
+impl std::fmt::Display for CompletionFailures {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (index, error) in self.0.iter().enumerate() {
+            if index != 0 {
+                f.write_str("; ")?;
+            }
+            write!(f, "{error}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for CompletionFailures {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.iter().find_map(|error| match error {
+            CompletionAttemptError::Backend { .. } => Some(error as &dyn std::error::Error),
+            _ => None,
+        })
+    }
+}
+
 /// Why an autocomplete request could not be answered.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum CompletionError {
     /// No `[completion]` section is configured.
@@ -219,8 +266,8 @@ pub enum CompletionError {
     #[error("completion tier `{}` is not configured", .0.as_str())]
     TierNotConfigured(Tier),
     /// Every candidate backend failed; one entry per backend that was tried.
-    #[error("no autocomplete backend answered: {}", .0.join("; "))]
-    NoBackend(Vec<String>),
+    #[error("no autocomplete backend answered: {0}")]
+    NoBackend(#[source] CompletionFailures),
 }
 
 impl CompletionError {
@@ -247,7 +294,6 @@ pub async fn complete(app: &App, req: &CompletionRequest) -> Result<Completed, C
     };
     let fim = parse_fim(&req.prompt_text(), req.suffix.as_deref());
     let sampling = Sampling {
-        // the request's limit, capped by the configured `max_tokens`
         num_predict: req.max_tokens.map_or(c.max_tokens, |m| m.min(c.max_tokens)),
         temperature: req.temperature.unwrap_or(c.temperature),
         top_p: req.top_p,
@@ -267,7 +313,9 @@ pub async fn complete(app: &App, req: &CompletionRequest) -> Result<Completed, C
         ]);
         (k, Key::of(&material))
     });
-    if let Some(r) = cache.and_then(|(k, key)| k.get::<Remembered>(key)) {
+    if let Some((k, key)) = cache
+        && let Some(r) = k.get_async::<Remembered>(key).await
+    {
         return Ok(Completed {
             text: r.text,
             finish: r.finish,
@@ -281,13 +329,14 @@ pub async fn complete(app: &App, req: &CompletionRequest) -> Result<Completed, C
     if let Some((k, key)) = cache
         && !done.text.is_empty()
     {
-        let r = RememberedRef {
-            text: &done.text,
+        // The blocking task needs owned data; keep the answer available even if it fails.
+        let r = Remembered {
+            text: done.text.clone(),
             finish: done.finish,
-            backend: &done.backend,
-            tier: &done.tier,
+            backend: done.backend.clone(),
+            tier: done.tier.clone(),
         };
-        k.put(key, &r);
+        k.put_async(key, r).await;
     }
     Ok(done)
 }
@@ -310,11 +359,14 @@ async fn call(
     if !stops.is_empty() {
         options.insert("stop".into(), json!(stops));
     }
-    let mut errors: Vec<String> = Vec::new();
+    let mut errors = Vec::new();
     if let Some(url) = &c.llama_cpp_url {
         let backend = format!("llama_cpp@{}", strip_scheme(url));
         if let Some(left) = app.health.open_for(&backend) {
-            errors.push(format!("{backend}: circuit open for {}s", left.as_secs()));
+            errors.push(CompletionAttemptError::CircuitOpen {
+                backend,
+                remaining: left,
+            });
         } else {
             let mut llama = Map::new();
             llama.insert("n_predict".into(), num_predict.into());
@@ -341,7 +393,7 @@ async fn call(
                 Err(e) => {
                     app.health
                         .failure(&backend, &e, app.cfg.router.breaker_failures);
-                    errors.push(format!("{backend}: {e}"));
+                    errors.push(CompletionAttemptError::Backend { backend, source: e });
                 }
             }
         }
@@ -357,20 +409,29 @@ async fn call(
         for host in &tc.hosts {
             let key = format!("ollama@{}", strip_scheme(host));
             if let Some(left) = app.health.open_for(&key) {
-                errors.push(format!("{key}: circuit open for {}s", left.as_secs()));
+                errors.push(CompletionAttemptError::CircuitOpen {
+                    backend: key,
+                    remaining: left,
+                });
                 continue;
             }
             match app.ollama_tags(host).await {
                 Ok(tags) if tags.contains(&model) => {}
                 Ok(_) => {
-                    errors.push(format!("{key}: {model} is not pulled"));
+                    errors.push(CompletionAttemptError::ModelNotPulled {
+                        backend: key,
+                        model: model.clone(),
+                    });
                     continue;
                 }
                 Err(e) => {
                     let error = e.into_unreachable();
                     app.health
                         .failure(&key, &error, app.cfg.router.breaker_failures);
-                    errors.push(format!("{key}: {error}"));
+                    errors.push(CompletionAttemptError::Backend {
+                        backend: key,
+                        source: error,
+                    });
                     continue;
                 }
             }
@@ -400,12 +461,15 @@ async fn call(
                 Err(e) => {
                     app.health
                         .failure(&key, &e, app.cfg.router.breaker_failures);
-                    errors.push(format!("{key}: {e}"));
+                    errors.push(CompletionAttemptError::Backend {
+                        backend: key,
+                        source: e,
+                    });
                 }
             }
         }
     }
-    Err(CompletionError::NoBackend(errors))
+    Err(CompletionError::NoBackend(CompletionFailures(errors)))
 }
 
 /// Builds the OpenAI-compatible JSON response for a completed prompt.

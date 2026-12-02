@@ -1,8 +1,7 @@
 #![allow(clippy::expect_used)]
 //! Router walking tests through public routing and HTTP entry points.
 
-#[path = "unit_support.rs"]
-mod support;
+use crate::support;
 
 use ai_router::cache::Key;
 use ai_router::config::{
@@ -70,16 +69,33 @@ model = "idle-model"
 prompt = "draft"
 "#;
 
-/// The three auto effort levels, each with one stage per model on `provider`.
 fn levels(provider: &str, models: &[&str]) -> String {
     levels_with(
         provider,
+        None,
+        [("standard", models), ("extra", models), ("max", models)],
+    )
+}
+
+/// The three auto effort levels on `provider`, each stage falling back to `alternate`. A
+/// profile needs an enabled provider, so a disabled `provider` must name an enabled alternate.
+fn levels_via(provider: &str, alternate: &str, models: &[&str]) -> String {
+    levels_with(
+        provider,
+        Some(alternate),
         [("standard", models), ("extra", models), ("max", models)],
     )
 }
 
 /// Effort levels with one pool per level; every model of a pool needs a unique name.
-fn levels_with<const N: usize>(provider: &str, pools: [(&str, &[&str]); N]) -> String {
+fn levels_with<const N: usize>(
+    provider: &str,
+    alternate: Option<&str>,
+    pools: [(&str, &[&str]); N],
+) -> String {
+    let fallback = alternate.map_or_else(String::new, |name| {
+        format!("alternate_provider = \"{name}\"\n")
+    });
     pools
         .iter()
         .map(|(level, models)| {
@@ -87,7 +103,7 @@ fn levels_with<const N: usize>(provider: &str, pools: [(&str, &[&str]); N]) -> S
                 .iter()
                 .map(|model| {
                     format!(
-                        "[[profiles.stages]]\nname = \"{model}\"\nprovider = \"{provider}\"\nmodel = \"{model}\"\nprompt = \"draft\"\n"
+                        "[[profiles.stages]]\nname = \"{model}\"\nprovider = \"{provider}\"\nmodel = \"{model}\"\nprompt = \"draft\"\n{fallback}"
                     )
                 })
                 .collect();
@@ -97,12 +113,7 @@ fn levels_with<const N: usize>(provider: &str, pools: [(&str, &[&str]); N]) -> S
 }
 
 fn config(text: &str) -> Config {
-    let fallback = format!(
-        "{text}\n[[provider.definition]]\nname = \"inert\"\nbackend = \"openai_compat\"\nbase_url = \"http://127.0.0.1:1/v1\"\napi_key = \"unused\"\nmodels = []\n"
-    );
-    let mut parsed = Config::from_toml_str(text)
-        .or_else(|_| Config::from_toml_str(&fallback))
-        .expect("the test TOML should be valid");
+    let mut parsed = Config::from_toml_str(text).expect("the test TOML should be valid");
     parsed.router.ollama_catalog_path = std::env::temp_dir()
         .join(format!("router-walk-{}.json", uuid::Uuid::new_v4()))
         .to_str()
@@ -430,8 +441,9 @@ fn explicit_provider_errors_are_reported_by_chain_for() {
             .contains("unknown model or alias `no-such-alias`")
     );
     let no_hosts = app(&format!(
-        "{SETTINGS}\n[[provider.definition]]\nname = \"ollama\"\nbackend = \"ollama\"\nenabled = false\nmodels = [{{ id = \"m:latest\" }}]{}",
-        levels("ollama", &["m:latest"])
+        "{SETTINGS}{}\n[[provider.definition]]\nname = \"ollama\"\nbackend = \"ollama\"\nenabled = false\nmodels = [{{ id = \"m:latest\" }}]{}",
+        compat_definition("other", "http://127.0.0.1:1", &["x"]),
+        levels_via("ollama", "anthropic", &["m:latest"])
     ));
     assert!(
         no_hosts
@@ -512,6 +524,7 @@ fn auto_walks_only_the_standard_level_pool() {
         compat_definition("custom", "http://127.0.0.1:1", &["a", "b", "c", "d"]),
         levels_with(
             "custom",
+            None,
             [
                 ("standard", &["a", "b"][..]),
                 ("extra", &["c"][..]),
@@ -794,7 +807,7 @@ models = [{{ id = "m" }}]
 {}"#,
             compat_root(&mock.url),
             compat_root(&mock.url),
-            levels("openai", &["m"])
+            levels_via("openai", "anthropic", &["m"])
         );
         let disabled = app(&text);
         let rejected = failure(
@@ -1161,18 +1174,20 @@ async fn auto_cycle_success_restarts_auto_and_retains_cycle_on_retry_failure() {
 #[tokio::test]
 async fn auto_failure_preserves_skips_when_cycle_cannot_supply_a_backend() {
     let disabled = start(&format!(
-        "{SETTINGS}\n[[provider.definition]]\nname = \"dead\"\nbackend = \"openai_compat\"\nbase_url = \"http://127.0.0.1:1/v1\"\napi_key = \"mock-key\"\nenabled = false\nmodels = [{{ id = \"m\" }}]\n[[provider.definition]]\nname = \"idle\"\nbackend = \"ollama\"\nhosts = [\"http://127.0.0.1:1\"]\nmodels = [{{ id = \"idle-model\" }}]\n{}",
-        levels("dead", &["m"])
+        "{SETTINGS}\n[[provider.definition]]\nname = \"dead\"\nbackend = \"openai_compat\"\nbase_url = \"http://127.0.0.1:1/v1\"\napi_key = \"mock-key\"\nenabled = false\nmodels = [{{ id = \"m\" }}]\n[[provider.definition]]\nname = \"idle\"\nbackend = \"ollama\"\nhosts = [\"http://127.0.0.1:1\"]\nmodels = [{{ id = \"m\" }}]\n{}",
+        levels_via("dead", "idle", &["m"])
     ))
     .await;
-    let empty = disabled.chat("auto:cloud", messages(), false).await;
-    assert_eq!(empty.status, 404, "{}", empty.body);
+    let unavailable = disabled.chat("auto:cloud", messages(), false).await;
+    assert_eq!(unavailable.status, 503, "{}", unavailable.body);
     assert!(
-        empty
-            .body
-            .contains("auto effort level `standard` has no enabled model"),
-        "{}",
-        empty.body
+        unavailable.body.contains("auto exhausted all models")
+            && unavailable
+                .body
+                .contains("cycle exhausted after one full circle")
+            && unavailable.body.contains("skipped (unreachable:"),
+        "the unreachable alternate should be reported through both fallbacks: {}",
+        unavailable.body
     );
     let missing_key = format!("ROUTER_WALK_MISSING_{}", uuid::Uuid::new_v4().simple());
     let text = format!(
@@ -1334,8 +1349,6 @@ async fn repeated_loop_advances_and_wraps_discovered_ollama_models() {
     );
 }
 
-/// Asserts that a loop-of-death continuation was answered by exactly one request to a
-/// model other than `active`.
 fn assert_advanced_past_active(response: &support::Resp, requested: &[String], active: &str) {
     assert_eq!(response.status, 200, "{}", response.body);
     assert!(
@@ -1462,6 +1475,7 @@ async fn auto_escalates_to_the_extra_and_max_pools_after_repeated_tool_batches()
             compat_definition("custom", &mock.url, &["std", "ext", "max"]),
             levels_with(
                 "custom",
+                None,
                 [
                     ("standard", &["std"][..]),
                     ("extra", &["ext"][..]),
@@ -1938,7 +1952,7 @@ fn cycle_deduplicates_repeated_level_models() {
     let text = format!(
         "{SETTINGS}{}\n[[profiles]]\nname = \"standard\"\n[[profiles.stages]]\nname = \"first\"\nprovider = \"custom\"\nmodel = \"c\"\nprompt = \"draft\"\n[[profiles.stages]]\nname = \"second\"\nprovider = \"custom\"\nmodel = \"c\"\nprompt = \"draft\"\n{}",
         compat_definition("custom", "http://127.0.0.1:1", &["c"]),
-        levels_with("custom", [("extra", &["c"][..]), ("max", &["c"][..])])
+        levels_with("custom", None, [("extra", &["c"][..]), ("max", &["c"][..])])
     );
     let decision = app(&text)
         .chain_for("cycle", &user("hello"))

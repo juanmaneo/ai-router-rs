@@ -6,11 +6,15 @@
 use ai_router::cache::*;
 use ai_router::config::CacheConfig;
 
+use lumen_flashkv::env::{Env, LockGuard, OsEnv, RandomAccessFile, WritableFile};
 use lumen_flashkv::{Db, DbOptions};
 use serde::Serialize;
 use serde_json::json;
+use std::fs::{File, OpenOptions};
+use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::Arc;
 
 /// xorshift64: a fixed pseudo-random sequence, so failures reproduce.
 struct Rng(u64);
@@ -111,12 +115,10 @@ fn a_full_set_evicts_its_least_recently_used_key() {
     assert_eq!(lru.get(k(1)), None);
     assert_eq!(lru.insert(k(9), 9), Some(k(2)));
 
-    // replacing a key keeps its way and evicts nothing
     assert_eq!(lru.insert(k(3), 33), None);
     assert_eq!(lru.get(k(3)), Some(33));
     assert_eq!(lru.len(), 8);
 
-    // a removed key frees its way for the next insert
     assert!(lru.remove(k(4)));
     assert!(!lru.remove(k(4)));
     assert_eq!(lru.insert(k(10), 10), None);
@@ -189,7 +191,6 @@ fn answers_are_served_while_live_and_counted() {
 
 #[test]
 fn an_answer_without_lifetime_is_stale_at_once_and_dropped() {
-    // With a zero ttl an answer expires the second it is stored.
     let c = memory(8, 0);
     let key = Key::of(&json!("q"));
     c.put(key, &"answer");
@@ -262,9 +263,71 @@ fn on_disk(dir: &Path, entries: usize, ttl_seconds: u64) -> ResponseCache {
     })
 }
 
-/// Opens the cache's store directly, as another program would see it.
-fn store(dir: &Path) -> Db {
-    Db::open(dir, DbOptions::default()).expect("the cache store should open")
+struct FixtureEnv;
+
+struct FixtureLock(File);
+
+impl Drop for FixtureLock {
+    fn drop(&mut self) {
+        self.0
+            .unlock()
+            .expect("the fixture should release its lock");
+    }
+}
+
+impl Env for FixtureEnv {
+    fn create(&self, path: &Path) -> io::Result<Box<dyn WritableFile>> {
+        OsEnv.create(path)
+    }
+
+    fn open(&self, path: &Path) -> io::Result<Arc<dyn RandomAccessFile>> {
+        OsEnv.open(path)
+    }
+
+    fn read_all(&self, path: &Path) -> io::Result<Vec<u8>> {
+        OsEnv.read_all(path)
+    }
+
+    fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        OsEnv.rename(from, to)
+    }
+
+    fn remove(&self, path: &Path) -> io::Result<()> {
+        OsEnv.remove(path)
+    }
+
+    fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
+        OsEnv.list(dir)
+    }
+
+    fn create_dir_all(&self, dir: &Path) -> io::Result<()> {
+        OsEnv.create_dir_all(dir)
+    }
+
+    fn sync_dir(&self, dir: &Path) -> io::Result<()> {
+        OsEnv.sync_dir(dir)
+    }
+
+    fn lock(&self, path: &Path) -> io::Result<LockGuard> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        file.try_lock().map_err(io::Error::from)?;
+        Ok(Box::new(FixtureLock(file)))
+    }
+}
+
+pub(super) fn store(dir: &Path) -> Db {
+    Db::open(
+        dir,
+        DbOptions {
+            env: Arc::new(FixtureEnv),
+            ..DbOptions::default()
+        },
+    )
+    .expect("the cache store should open")
 }
 
 fn disk_keys(dir: &Path) -> Vec<Vec<u8>> {
@@ -303,6 +366,62 @@ fn a_restart_keeps_the_answers_and_their_order() -> std::io::Result<()> {
         "the eviction reached the disk"
     );
     Ok(())
+}
+
+#[test]
+fn immediate_reopens_survive_concurrent_process_spawns() {
+    let start = std::sync::Barrier::new(6);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..512 {
+                    assert!(
+                        std::process::Command::new("true")
+                            .status()
+                            .expect("the concurrent child should run")
+                            .success(),
+                        "the concurrent child should exit successfully"
+                    );
+                }
+            });
+        }
+        for worker in 0..4 {
+            let dir = tempfile::tempdir().expect("each cache should have its own directory");
+            let ready = &start;
+            scope.spawn(move || {
+                ready.wait();
+                for round in 0..64 {
+                    let cache = on_disk(dir.path(), 8, 3600);
+                    assert_eq!(
+                        cache.stats()["on_disk"],
+                        true,
+                        "worker {worker}, round {round}: opening must retain disk persistence"
+                    );
+                    for n in 0..8 {
+                        cache.put(k(n), &(round, n));
+                    }
+                    drop(cache);
+                    let reopened = on_disk(dir.path(), 8, 3600);
+                    assert_eq!(
+                        reopened.stats()["on_disk"],
+                        true,
+                        "worker {worker}, round {round}: drop must release the disk lock"
+                    );
+                    assert_eq!(reopened.stats()["entries"], 8);
+                    for n in 0..8 {
+                        assert_eq!(
+                            reopened.get::<(i32, u128)>(k(n)),
+                            Some((round, n)),
+                            "worker {worker}, round {round}: every answer must survive"
+                        );
+                    }
+                    drop(reopened);
+                    assert_eq!(disk_keys(dir.path()).len(), 8);
+                }
+            });
+        }
+    });
 }
 
 #[test]
@@ -372,6 +491,17 @@ fn a_store_another_router_holds_means_memory_only() -> std::io::Result<()> {
 }
 
 #[test]
+fn an_unopenable_lock_file_means_memory_only() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    std::fs::create_dir(dir.path().join("LOCK"))?;
+    let cache = on_disk(dir.path(), 8, 3600);
+    assert_eq!(cache.stats()["on_disk"], false);
+    cache.put(k(1), &"still cached");
+    assert_eq!(cache.get::<String>(k(1)).as_deref(), Some("still cached"));
+    Ok(())
+}
+
+#[test]
 fn a_failing_disk_is_given_up_and_memory_carries_on() -> std::io::Result<()> {
     let dir = tempfile::tempdir()?;
     let c = ResponseCache::open(CacheConfig {
@@ -405,8 +535,9 @@ fn a_disk_read_failure_at_startup_keeps_what_was_read_so_far() -> std::io::Resul
     // Move the answers into a table file, then break its first data block's checksum.
     store(dir.path()).flush().expect("the store flushes");
     let table = std::fs::read_dir(dir.path())?
-        .flatten()
-        .map(|entry| entry.path())
+        .map(|entry| entry.map(|file| file.path()))
+        .collect::<std::io::Result<Vec<_>>>()?
+        .into_iter()
         .find(|path| path.extension().is_some_and(|ext| ext == "sst"))
         .expect("the flush wrote a table");
     let mut bytes = std::fs::read(&table)?;

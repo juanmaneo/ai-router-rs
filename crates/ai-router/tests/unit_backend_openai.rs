@@ -9,7 +9,6 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread;
 
-/// Reads one HTTP request (headers and body) as the mock server sees it.
 fn read_request(reader: &mut BufReader<TcpStream>) -> String {
     let mut request = String::new();
     let mut content_length = 0usize;
@@ -85,13 +84,10 @@ async fn reports_http_errors_and_retry_after() {
     };
     let request = server.join().expect("test setup failed");
     assert!(request.starts_with("POST /v1/chat/completions "));
-    assert_eq!(
-        error,
-        BackendError::Quota {
-            message: "slow down".into(),
-            retry_after: Some(std::time::Duration::from_secs(3)),
-        }
+    assert!(
+        matches!(&error, BackendError::Quota { retry_after: Some(delay), .. } if *delay == std::time::Duration::from_secs(3))
     );
+    assert_eq!(error.to_string(), "out of quota: slow down");
 }
 
 #[tokio::test]

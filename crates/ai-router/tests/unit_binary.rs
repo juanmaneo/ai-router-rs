@@ -2,8 +2,7 @@
 //! The `ai-router` binary as a process: config discovery, `--check`, startup errors and
 //! Ctrl-C shutdown. The serving logic itself is tested in process in `serve.rs`.
 
-#[path = "unit_support.rs"]
-mod common;
+use crate::support as common;
 
 use common::process::*;
 use std::net::TcpListener;
@@ -27,7 +26,6 @@ models = ["model"]
     )
 }
 
-/// Runs the binary against a native mock and checks the key it actually sends.
 async fn assert_runtime_api_key(
     native: &common::NativeMock,
     key_file: Option<&str>,
@@ -223,6 +221,96 @@ base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
 api_key_env = "AI_ROUTER_TEST_NOT_SET_ANYWHERE"
 models = ["gemini-flash-latest"]
 "#;
+
+#[test]
+fn check_does_not_start_an_async_runtime() {
+    let scratch = Scratch::new("check-without-runtime");
+    let config = scratch.write("config.toml", &serve_toml("127.0.0.1:0", ""));
+    let (status, out, err) = run(
+        ai_router(&scratch)
+            .arg("--config")
+            .arg(config)
+            .arg("--check")
+            .env("TOKIO_WORKER_THREADS", "not-a-number"),
+        &scratch,
+    );
+    assert!(
+        status.success() && out.contains("config OK"),
+        "configuration-only startup must not build a Tokio runtime: {out}\n{err}"
+    );
+}
+
+#[test]
+fn malformed_log_filter_reports_recovery_and_still_checks_config() {
+    let scratch = Scratch::new("invalid-log-filter");
+    let config = scratch.write("config.toml", &serve_toml("127.0.0.1:0", ""));
+    let (status, out, err) = run(
+        ai_router(&scratch)
+            .arg("--config")
+            .arg(config)
+            .arg("--check")
+            .env("RUST_LOG", "ai_router=not-a-level"),
+        &scratch,
+    );
+    assert!(
+        status.success(),
+        "an invalid log filter must not stop validation: {err}"
+    );
+    assert!(
+        out.contains("config OK"),
+        "configuration should still be checked: {out}"
+    );
+    assert!(
+        err.contains("invalid RUST_LOG") && err.contains("using ai_router=info"),
+        "log recovery must report the invalid filter and the fallback: {err}"
+    );
+}
+
+#[test]
+fn valid_log_filter_is_used_without_a_recovery_message() {
+    let scratch = Scratch::new("valid-log-filter");
+    let config = scratch.write("config.toml", &serve_toml("127.0.0.1:0", ""));
+    let (status, out, err) = run(
+        ai_router(&scratch)
+            .arg("--config")
+            .arg(config)
+            .arg("--check")
+            .env("RUST_LOG", "ai_router=debug"),
+        &scratch,
+    );
+    assert!(
+        status.success() && out.contains("config OK"),
+        "a valid log filter must not stop validation: {out}\n{err}"
+    );
+    assert!(
+        !err.contains("RUST_LOG"),
+        "a valid log filter must not trigger the recovery message: {err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn non_unicode_log_filter_reports_recovery() {
+    use std::os::unix::ffi::OsStringExt;
+    let scratch = Scratch::new("non-unicode-log-filter");
+    let config = scratch.write("config.toml", &serve_toml("127.0.0.1:0", ""));
+    let (status, _, err) = run(
+        ai_router(&scratch)
+            .arg("--config")
+            .arg(config)
+            .arg("--check")
+            .env("RUST_LOG", std::ffi::OsString::from_vec(vec![0xff])),
+        &scratch,
+    );
+    assert!(
+        status.success(),
+        "a non-Unicode log filter must recover: {err}"
+    );
+    assert!(
+        err.contains("cannot read RUST_LOG") && err.contains("using ai_router=info"),
+        "log recovery must report the unreadable filter and the fallback: {err}"
+    );
+}
 
 #[test]
 fn check_summarizes_every_section_and_says_ok() {

@@ -776,9 +776,9 @@ pub struct GlobalConfig {
     /// Model identifiers excluded from routing across all providers.
     pub deny_models: Vec<String>,
     #[serde(default)]
-    /// Ordered `<provider>.<model-or-alias>` selectors for auto-effort cycle candidates.
-    /// Repeated selectors weight which candidate starts successive requests; unlisted
-    /// candidates are appended in profile order.
+    /// Global ordered `<provider>.<model-or-alias>` selectors for cycle candidates.
+    /// Repeated selectors weight which candidate starts successive requests. A non-empty
+    /// order excludes unlisted models; an empty order uses the active effort profile.
     pub cycling_models_order: Vec<String>,
 }
 
@@ -846,6 +846,8 @@ pub struct StageConfig {
     pub timeout_seconds: u64,
     /// Name of the provider definition used by this stage.
     pub provider: Option<String>,
+    /// Provider tried with the same model when `provider` fails or cannot serve it.
+    pub alternate_provider: Option<String>,
     /// Optional output validation applied before accepting this stage result.
     pub guard: Option<Guard>,
 }
@@ -887,6 +889,8 @@ pub struct ProfileConfig {
     pub timeout_seconds: Option<u64>,
     /// Provider definition name for a single inline stage.
     pub provider: Option<String>,
+    /// Alternate provider for a single inline stage.
+    pub alternate_provider: Option<String>,
     /// Output validation for a single inline stage.
     pub guard: Option<Guard>,
 }
@@ -1225,6 +1229,7 @@ impl Config {
                     .take()
                     .unwrap_or_else(d_stage_timeout),
                 provider: profile.provider.take(),
+                alternate_provider: profile.alternate_provider.take(),
                 guard: profile.guard.take(),
             });
             profile.tier = None;
@@ -1263,34 +1268,34 @@ impl Config {
         self.provider(name).map_or(&[], |d| d.models.as_slice())
     }
 
-    /// The `openai_compat` definition serving `host`, matched by endpoint URL.
-    fn compat_definition(&self, host: &str) -> Option<&ProviderDefinition> {
-        // A bare host name (not a URL) is matched as given.
-        let wanted = url_host(host).unwrap_or_else(|| host.to_owned());
+    /// The `openai_compat` definition serving `base_url`, matched by origin (host and
+    /// port): two endpoints on one host with different ports are different providers.
+    fn compat_definition(&self, base_url: &str) -> Option<&ProviderDefinition> {
+        let wanted = endpoint_origin(base_url)?;
         self.provider.definition.iter().find(|d| {
             d.backend == BackendKind::OpenaiCompat
-                && url_host(d.endpoint_url()).is_some_and(|h| h.eq_ignore_ascii_case(&wanted))
+                && endpoint_origin(d.endpoint_url()).as_ref() == Some(&wanted)
         })
     }
 
-    /// Priority for an OpenAI-compatible host: its definition's priority when
+    /// Priority for an OpenAI-compatible endpoint: its definition's priority when
     /// one is declared, otherwise the default.
-    pub fn compat_host_priority(&self, host: &str) -> u32 {
-        self.compat_definition(host)
+    pub fn compat_host_priority(&self, base_url: &str) -> u32 {
+        self.compat_definition(base_url)
             .map_or_else(d_provider_priority, |d| d.priority)
     }
 
-    /// Check if an OpenAI-compatible host is enabled: true unless a definition
-    /// for its endpoint disables it.
+    /// Whether an OpenAI-compatible endpoint is enabled: true unless a definition
+    /// for its origin disables it.
     #[must_use]
-    pub fn compat_host_enabled(&self, host: &str) -> bool {
-        self.compat_definition(host).is_none_or(|d| d.enabled)
+    pub fn compat_host_enabled(&self, base_url: &str) -> bool {
+        self.compat_definition(base_url).is_none_or(|d| d.enabled)
     }
 
-    /// Model whitelist check for an OpenAI-compatible host.
+    /// Model whitelist check for an OpenAI-compatible endpoint.
     #[must_use]
-    pub fn compat_model_allowed(&self, host: &str, model: &str) -> bool {
-        self.compat_definition(host)
+    pub fn compat_model_allowed(&self, base_url: &str, model: &str) -> bool {
+        self.compat_definition(base_url)
             .is_none_or(|d| self.model_allowed(&d.name, model))
     }
 
@@ -1679,6 +1684,17 @@ impl Config {
             for (i, s) in p.stages.iter().enumerate() {
                 self.validate_stage(pn, i, s, &mut stage_names)?;
             }
+            let providers: Vec<&str> = p
+                .stages
+                .iter()
+                .flat_map(|s| s.provider.iter().chain(s.alternate_provider.iter()))
+                .map(String::as_str)
+                .collect();
+            if !providers.is_empty() && !providers.iter().any(|name| self.provider_enabled(name)) {
+                return invalid(format!(
+                    "profile `{pn}` has no enabled provider; enable at least one provider used by its stages"
+                ));
+            }
         }
         for level in EffortLevel::ALL {
             let Some(profile) = self
@@ -1760,14 +1776,7 @@ impl Config {
         }
 
         if let Some(provider_name) = &s.provider {
-            let definition = self.provider(provider_name);
-            if definition.is_none()
-                && !matches!(provider_name.as_str(), "openai" | "anthropic" | "mistral")
-            {
-                return invalid(format!(
-                    "{at}: provider `{provider_name}` is not defined under [[provider.definition]]"
-                ));
-            }
+            let definition = self.stage_provider(&at, provider_name)?;
             let effort_backend = definition.map(|provider| provider.backend).or_else(|| {
                 s.tier
                     .and_then(|tier| self.tier(tier).map(|config| config.backend))
@@ -1777,22 +1786,57 @@ impl Config {
                     "{at}: effort is not supported by the Ollama backend"
                 ));
             }
-            let resolved_model = definition
-                .and_then(|provider| provider.resolve_model(&s.model))
-                .map_or_else(|| s.model.clone(), |model| model.into_owned());
-            if !self.model_allowed(provider_name, &resolved_model) {
-                let shown = if resolved_model == s.model {
-                    s.model.clone()
-                } else {
-                    format!("{} (`{resolved_model}`)", s.model)
-                };
+            self.validate_stage_model(&at, provider_name, definition, &s.model)?;
+        }
+
+        if let Some(alternate) = &s.alternate_provider {
+            if s.provider.as_deref() == Some(alternate.as_str()) {
                 return invalid(format!(
-                    "{at}: model `{shown}` is not allowed by provider whitelist `{provider_name}`"
+                    "{at}: alternate_provider must differ from provider"
                 ));
             }
+            let definition = self.stage_provider(&at, alternate)?;
+            self.validate_stage_model(&at, alternate, definition, &s.model)?;
         }
 
         Ok(())
+    }
+
+    fn validate_stage_model(
+        &self,
+        at: &str,
+        provider_name: &str,
+        definition: Option<&ProviderDefinition>,
+        model: &str,
+    ) -> Result<(), ConfigError> {
+        let resolved_model = definition
+            .and_then(|provider| provider.resolve_model(model))
+            .map_or_else(|| model.to_owned(), |resolved| resolved.into_owned());
+        if self.model_allowed(provider_name, &resolved_model) {
+            return Ok(());
+        }
+        let shown = if resolved_model == model {
+            model.to_owned()
+        } else {
+            format!("{model} (`{resolved_model}`)")
+        };
+        invalid(format!(
+            "{at}: model `{shown}` is not allowed by provider whitelist `{provider_name}`"
+        ))
+    }
+
+    fn stage_provider(
+        &self,
+        at: &str,
+        name: &str,
+    ) -> Result<Option<&ProviderDefinition>, ConfigError> {
+        let definition = self.provider(name);
+        if definition.is_none() && !matches!(name, "openai" | "anthropic" | "mistral") {
+            return invalid(format!(
+                "{at}: provider `{name}` is not defined under [[provider.definition]]"
+            ));
+        }
+        Ok(definition)
     }
 }
 
@@ -1954,4 +1998,14 @@ pub(crate) fn url_host(url: &str) -> Option<String> {
     reqwest::Url::parse(url)
         .ok()
         .and_then(|parsed| parsed.host_str().map(str::to_owned))
+}
+
+/// The host and port of an absolute URL, with the scheme's default port filled in.
+/// `None` when the value does not parse or has no host.
+fn endpoint_origin(url: &str) -> Option<(String, Option<u16>)> {
+    let parsed = reqwest::Url::parse(url).ok()?;
+    Some((
+        parsed.host_str()?.to_ascii_lowercase(),
+        parsed.port_or_known_default(),
+    ))
 }

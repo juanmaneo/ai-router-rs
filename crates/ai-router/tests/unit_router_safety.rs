@@ -1,9 +1,7 @@
 //! Regression tests for fallible client construction and absent backend endpoints.
-// Test setup failures should explain the failed precondition rather than continue.
 #![allow(clippy::expect_used)]
 
-#[path = "unit_support.rs"]
-mod common;
+use crate::support as common;
 
 use ai_router::config::{BackendKind, Config};
 use ai_router::ir::Conversation;
@@ -33,7 +31,8 @@ fn app_new_returns_client_error_for_invalid_crypto_provider() {
     use std::process::Command;
 
     const CHILD: &str = "AI_ROUTER_TEST_INVALID_CRYPTO_PROVIDER";
-    const TEST: &str = "app_new_returns_client_error_for_invalid_crypto_provider";
+    const TEST: &str =
+        "unit_router_safety::app_new_returns_client_error_for_invalid_crypto_provider";
     if std::env::var_os(CHILD).is_none() {
         // rustls's process-wide default cannot be reset; isolate it from other tests.
         let output =
@@ -103,7 +102,8 @@ fn app_new_returns_cloud_client_error_after_lan_client_succeeds() {
     use rustls::crypto::{ActiveKeyExchange, SupportedKxGroup, ring};
 
     const CHILD: &str = "AI_ROUTER_TEST_INVALID_CLOUD_CRYPTO_PROVIDER";
-    const TEST: &str = "app_new_returns_cloud_client_error_after_lan_client_succeeds";
+    const TEST: &str =
+        "unit_router_safety::app_new_returns_cloud_client_error_after_lan_client_succeeds";
     if std::env::var_os(CHILD).is_none() {
         // The default provider is process-wide and cannot be reset.
         let output =
