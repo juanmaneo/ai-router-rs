@@ -9,13 +9,11 @@ use crate::sync::lock;
 use crate::warn;
 use router_shared::DecisionRecord;
 use std::collections::VecDeque;
-use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 const RECENT: usize = 50;
 const LOG_ASSOCIATED_DATA: &[u8] = b"ai-router decision log v1";
@@ -81,8 +79,10 @@ impl DecisionLog {
         path: Option<PathBuf>,
         storage_key: Option<Arc<StorageKey>>,
     ) -> Result<Self, DecisionLogError> {
-        if let (Some(file_path), Some(key)) = (&path, storage_key.as_deref()) {
-            encrypt_existing_log(file_path, key)?;
+        if let Some(key) = &storage_key
+            && let Some(file_path) = &path
+        {
+            validate_encrypted_log(file_path, key)?;
         }
         Ok(Self::start(path, storage_key))
     }
@@ -207,124 +207,44 @@ fn write_line(
     Ok(())
 }
 
-/// Rewrites existing plaintext records before authenticated logging starts.
-fn encrypt_existing_log(path: &Path, storage_key: &StorageKey) -> Result<(), DecisionLogError> {
-    let source = match File::open(path) {
+/// Refuses to mix plaintext or malformed records with encrypted decision-log entries.
+/// Refuses to append encrypted records after any record that does not authenticate under
+/// `storage_key`. Plaintext, truncated and forged envelopes all stop startup, so the log never
+/// mixes trusted and untrusted records.
+fn validate_encrypted_log(path: &Path, storage_key: &StorageKey) -> Result<(), DecisionLogError> {
+    let source = match std::fs::File::open(path) {
         Ok(source) => source,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    let (temp_path, opened_temp) = create_migration_file(path)?;
-    let mut cleanup = MigrationTempCleanup {
-        path: temp_path.clone(),
-        committed: false,
-    };
-    let mut temp_file = opened_temp;
     let mut reader = BufReader::new(source);
     let mut line = Vec::new();
-    let mut changed = false;
     loop {
         line.clear();
         if reader.read_until(b'\n', &mut line)? == 0 {
-            break;
+            return Ok(());
         }
-        if is_encrypted_line(&line) {
-            temp_file.write_all(&line)?;
-            continue;
+        if !is_authenticated_record(&line, storage_key) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "existing decision log contains plaintext or unauthenticated records; refusing to append encrypted records",
+            )
+            .into());
         }
-        changed = true;
-        let encrypted = crypto::seal(storage_key, LOG_ASSOCIATED_DATA, &line)?;
-        temp_file.write_all(ENCRYPTED_PREFIX)?;
-        temp_file.write_all(crypto::hex(&encrypted).as_bytes())?;
-        temp_file.write_all(b"\n")?;
     }
-    if !changed {
-        return Ok(());
-    }
-    temp_file.sync_all()?;
-    drop(temp_file);
-    std::fs::rename(&temp_path, path)?;
-    cleanup.committed = true;
-    Ok(())
 }
 
-fn is_encrypted_line(line: &[u8]) -> bool {
-    let record = match line.strip_suffix(b"\n") {
-        Some(record) => record,
-        None => line,
-    };
+fn is_authenticated_record(line: &[u8], storage_key: &StorageKey) -> bool {
+    let record = line.strip_suffix(b"\n").unwrap_or(line);
     let Some(encoded) = record.strip_prefix(ENCRYPTED_PREFIX) else {
         return false;
     };
-    encoded.len() >= MIN_ENVELOPE_HEX_LEN
-        && encoded.len() % 2 == 0
-        && encoded.iter().all(u8::is_ascii_hexdigit)
-}
-
-fn create_migration_file(path: &Path) -> Result<(PathBuf, File), DecisionLogError> {
-    let parent = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    let file_name = path.file_name().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "decision log path must name a file",
-        )
-    })?;
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("system clock is before the Unix epoch: {error}"),
-            )
-        })?
-        .as_nanos();
-    for attempt in 0..16 {
-        let temp_path = parent.join(format!(
-            ".{}.ai-router-{}-{stamp}-{attempt}.tmp",
-            file_name.to_string_lossy(),
-            std::process::id()
-        ));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&temp_path) {
-            Ok(file) => return Ok((temp_path, file)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.into()),
-        }
+    if encoded.len() < MIN_ENVELOPE_HEX_LEN {
+        return false;
     }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "could not allocate a temporary decision-log file",
-    )
-    .into())
-}
-
-struct MigrationTempCleanup {
-    path: PathBuf,
-    committed: bool,
-}
-
-impl Drop for MigrationTempCleanup {
-    fn drop(&mut self) {
-        if !self.committed
-            && let Err(error) = std::fs::remove_file(&self.path)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            // Cleanup must not replace the migration error already being returned.
-            warn!(
-                "cannot remove temporary decision-log file {}: {error}",
-                self.path.display()
-            );
-        }
-    }
+    crypto::unhex(encoded)
+        .and_then(|envelope| crypto::open(storage_key, LOG_ASSOCIATED_DATA, &envelope))
+        .is_ok()
 }
 
 /// Opens the log for appending, readable by its owner only. A file that already exists with

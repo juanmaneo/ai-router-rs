@@ -323,11 +323,6 @@ async fn opted_in_storage_is_encrypted_and_cache_rows_are_secret_bound() {
     mock.set(|behavior| behavior.reply = common::Reply::Text(response_text.clone()));
     let log_path = scratch.path("decisions.jsonl");
     let cache_path = scratch.path("private/cache");
-    std::fs::write(
-        &log_path,
-        format!("{{\"message\":\"{LEGACY_SENTINEL}\"}}\n"),
-    )
-    .expect("a prior plaintext decision log should be written");
 
     write_keys(&scratch, MASTER_SECRET);
     let first_port = free_port();
@@ -355,23 +350,42 @@ async fn opted_in_storage_is_encrypted_and_cache_rows_are_secret_bound() {
         !encrypted_log.contains(PROMPT),
         "encrypted decision logs must not contain the user prompt in plaintext"
     );
-    assert!(
-        !encrypted_log.contains(LEGACY_SENTINEL),
-        "opting into encryption must encrypt prior plaintext decision-log records too"
-    );
+
     assert!(
         !cache_contains_response(&cache_path, &response_text),
         "encrypted cache files must not contain model output in plaintext"
     );
 
     write_keys(&scratch, "a-different-master-secret");
+    // The first log only authenticates under the first secret, so a rotated secret must not
+    // append to it; the second run gets its own log and only shares the cache directory.
+    let rotated_config = write_config(
+        &scratch,
+        "rotated.toml",
+        free_port(),
+        &mock.url,
+        &log_path,
+        Some(&cache_path),
+        Protection::AuthAndEncryption,
+    );
+    let mut rotated = ai_router(&scratch);
+    rotated
+        .arg("--config")
+        .arg(rotated_config)
+        .env_remove(AUTH_ENV);
+    let (rotated_status, _, rotated_stderr) = run(&mut rotated, &scratch);
+    assert!(
+        !rotated_status.success() && rotated_stderr.contains("unauthenticated records"),
+        "a rotated secret must refuse the log sealed under the previous secret: {rotated_stderr}"
+    );
+
     let second_port = free_port();
     let second_config = write_config(
         &scratch,
         "second.toml",
         second_port,
         &mock.url,
-        &log_path,
+        &scratch.path("second-decisions.jsonl"),
         Some(&cache_path),
         Protection::AuthAndEncryption,
     );
@@ -390,144 +404,80 @@ async fn opted_in_storage_is_encrypted_and_cache_rows_are_secret_bound() {
 }
 
 #[test]
-fn encrypted_decision_log_migration_reports_invalid_paths() {
-    let scratch = Scratch::new("encrypted-log-migration-errors");
+fn encrypted_decision_log_rejects_existing_plaintext_without_rewriting_it() {
+    let scratch = Scratch::new("encrypted-log-existing-plaintext");
     write_keys(&scratch, MASTER_SECRET);
-    let mock_url = "http://127.0.0.1:1";
-    let directory = scratch.path("decision-log-directory");
-    std::fs::create_dir(&directory).expect("the decision-log directory should be created");
-
-    for (name, log_path, expected) in [
-        ("directory.toml", directory.as_path(), "Is a directory"),
-        ("no-filename.toml", Path::new("/"), "must name a file"),
-    ] {
-        let config = write_config(
-            &scratch,
-            name,
-            free_port(),
-            mock_url,
-            log_path,
-            None,
-            Protection::AuthAndEncryption,
-        );
-        let mut command = ai_router(&scratch);
-        command.arg("--config").arg(config).env_remove(AUTH_ENV);
-        let (status, _, stderr) = run(&mut command, &scratch);
-        assert!(
-            !status.success(),
-            "invalid encrypted log path {log_path:?} should prevent startup"
-        );
-        assert!(
-            stderr.contains(expected),
-            "startup should report the decision-log migration failure: {stderr}"
-        );
-    }
-
-    let leftovers = std::fs::read_dir(scratch.path("."))
-        .expect("the scratch directory should be readable")
-        .map(|entry| entry.expect("each scratch directory entry should be readable"))
-        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
-        .count();
-    assert_eq!(
-        leftovers, 0,
-        "a failed migration should remove its temporary log file"
-    );
-}
-
-#[test]
-fn encrypted_decision_log_rejects_a_file_as_its_parent() {
-    let scratch = Scratch::new("encrypted-log-file-parent");
-    write_keys(&scratch, MASTER_SECRET);
-    let parent_file = scratch.write("not-a-directory", LEGACY_SENTINEL);
-    let log_path = parent_file.join("decisions.jsonl");
+    let log_path = scratch.write("decisions.jsonl", LEGACY_SENTINEL);
+    let port = free_port();
     let config = write_config(
         &scratch,
-        "file-parent.toml",
-        free_port(),
+        "config.toml",
+        port,
         "http://127.0.0.1:1",
         &log_path,
         None,
         Protection::AuthAndEncryption,
     );
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port))
+        .expect("the test listener should reserve the configured port");
     let mut command = ai_router(&scratch);
     command.arg("--config").arg(config).env_remove(AUTH_ENV);
     let (status, _, stderr) = run(&mut command, &scratch);
-    assert!(
-        !status.success() && stderr.contains("Not a directory"),
-        "an unreadable migration source should prevent startup with its I/O error: {stderr}"
-    );
-    assert_eq!(
-        std::fs::read_to_string(parent_file).expect("the parent file should remain readable"),
-        LEGACY_SENTINEL,
-        "a failed migration must leave the obstructing file unchanged"
-    );
-}
+    drop(listener);
 
-#[cfg(unix)]
-#[test]
-fn encrypted_decision_log_preserves_source_when_temporary_creation_fails() {
-    let scratch = Scratch::new("encrypted-log-temp-creation");
-    write_keys(&scratch, MASTER_SECRET);
-    // The source fits the filesystem's filename limit, but the migration suffix does not.
-    let log_path = scratch.write(&"d".repeat(255), LEGACY_SENTINEL);
-    let config = write_config(
-        &scratch,
-        "long-log-name.toml",
-        free_port(),
-        "http://127.0.0.1:1",
-        &log_path,
-        None,
-        Protection::AuthAndEncryption,
-    );
-    let mut command = ai_router(&scratch);
-    command.arg("--config").arg(config).env_remove(AUTH_ENV);
-    let (status, _, stderr) = run(&mut command, &scratch);
     assert!(
-        !status.success() && stderr.to_ascii_lowercase().contains("file name too long"),
-        "temporary log creation should fail before serving requests: {stderr}"
+        !status.success(),
+        "plaintext logs must not be mixed with encrypted records"
+    );
+    assert!(
+        stderr.contains("existing decision log contains plaintext"),
+        "startup should explain that the existing plaintext log is incompatible with encryption: {stderr}"
     );
     assert_eq!(
         std::fs::read_to_string(log_path)
             .expect("the original decision log should remain readable"),
         LEGACY_SENTINEL,
-        "a temporary-file creation failure must preserve the original log"
+        "enabling encryption must preserve an existing plaintext log without rewriting it"
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn encrypted_decision_log_migrates_a_relative_path() {
-    let scratch = Scratch::new("encrypted-relative-log-migration");
-    let mock = spawn_ollama(&[QWEN], &[]).await;
-    let relative_log = PathBuf::from("relative-decisions.jsonl");
-    let log_path = scratch.path("relative-decisions.jsonl");
-    std::fs::write(&log_path, format!("{{\"message\":\"{LEGACY_SENTINEL}\"}}"))
-        .expect("a prior plaintext decision log should be written");
+#[test]
+fn encrypted_decision_log_rejects_forged_envelopes_without_rewriting_them() {
+    let scratch = Scratch::new("encrypted-log-forged-envelope");
     write_keys(&scratch, MASTER_SECRET);
-
+    // Well-formed hex with the right prefix and length, but not sealed under the storage key.
+    let forged = format!("ai-router-v1:{}\n", "ab".repeat(64));
+    let log_path = scratch.write("decisions.jsonl", &forged);
     let port = free_port();
     let config = write_config(
         &scratch,
-        "relative-log.toml",
+        "config.toml",
         port,
-        &mock.url,
-        &relative_log,
+        "http://127.0.0.1:1",
+        &log_path,
         None,
         Protection::AuthAndEncryption,
     );
-    let _token = print_token(&scratch, &config);
-    let server = start_server(&scratch, &config);
-    wait_healthy(port);
-    let (exit, stderr) = server.stop();
-    assert!(exit.success(), "{stderr}");
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port))
+        .expect("the test listener should reserve the configured port");
+    let mut command = ai_router(&scratch);
+    command.arg("--config").arg(config).env_remove(AUTH_ENV);
+    let (status, _, stderr) = run(&mut command, &scratch);
+    drop(listener);
 
-    let migrated = std::fs::read_to_string(&log_path).expect("the migrated log should exist");
     assert!(
-        migrated.starts_with("ai-router-v1:"),
-        "a relative log path should migrate to the encrypted format"
+        !status.success(),
+        "an unauthenticated encrypted-looking record must stop startup before records are appended"
     );
     assert!(
-        !migrated.contains(LEGACY_SENTINEL),
-        "migrating a relative log path must remove plaintext decision data"
+        stderr.contains("unauthenticated records"),
+        "startup should name the unauthenticated record: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(log_path)
+            .expect("the original decision log should remain readable"),
+        forged,
+        "a forged record must be left in place, not overwritten or extended"
     );
 }
 

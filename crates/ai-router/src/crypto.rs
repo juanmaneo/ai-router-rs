@@ -128,3 +128,23 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     }
     encoded
 }
+
+/// Decodes hex produced by [`hex`]. Odd length or a non-hex digit is a format error.
+pub(crate) fn unhex(encoded: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    fn digit(byte: u8) -> Result<u8, CryptoError> {
+        match byte {
+            b'0'..=b'9' => Ok(byte - b'0'),
+            b'a'..=b'f' => Ok(byte - b'a' + 10),
+            b'A'..=b'F' => Ok(byte - b'A' + 10),
+            _ => Err(CryptoError::Format),
+        }
+    }
+    let (pairs, remainder) = encoded.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(CryptoError::Format);
+    }
+    pairs
+        .iter()
+        .map(|[high, low]| Ok((digit(*high)? << 4) | digit(*low)?))
+        .collect()
+}

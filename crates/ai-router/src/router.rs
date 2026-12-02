@@ -690,7 +690,8 @@ pub enum AppError {
     /// The configured scorer could not be loaded.
     #[error(transparent)]
     Config(#[from] crate::config::ConfigError),
-    /// The decision log could not be prepared (encrypting existing records failed).
+    /// The decision log could not be prepared: it is unreadable, or encryption is on and an
+    /// existing record is plaintext or does not authenticate under the storage key.
     #[error(transparent)]
     DecisionLog(#[from] crate::decisions::DecisionLogError),
 }
@@ -761,7 +762,7 @@ impl App {
     ///
     /// # Errors
     ///
-    /// Returns an error if an HTTP client cannot be built, the scorer cannot be loaded, or existing decision-log records cannot be migrated.
+    /// Returns an error if an HTTP client cannot be built, the scorer cannot be loaded, or encrypted logging is enabled for a plaintext or malformed existing log.
     pub fn new(mut cfg: Config) -> Result<App, AppError> {
         let auth_keys = cfg.resolve_auth_keys()?;
         let auth_token = auth_keys
