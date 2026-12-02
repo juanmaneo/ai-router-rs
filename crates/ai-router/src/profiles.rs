@@ -682,18 +682,21 @@ pub fn run(
                     Ok(s) => {
                         *lock(&ft) = Some(s.target);
                         yield Ok(s.first);
-                        let mut rest = s.rest;
                         let mut finish = None;
-                        let failure = loop {
-                            match tokio::time::timeout_at(deadline, rest.next()).await {
-                                Ok(Some(Ok(Event::Done(reason)))) => finish = Some(reason),
-                                Ok(Some(Ok(event))) => yield Ok(event),
-                                Ok(Some(Err(error))) => break Some(error),
-                                Ok(None) => break None,
-                                Err(_) => break Some(BackendError::Timeout(
-                                    format!("{label} timed out after {}s", stage_timeout.as_secs())
-                                        .into(),
-                                )),
+                        // The stream is dropped before a failure is yielded, so its call is settled first.
+                        let failure = {
+                            let mut rest = s.rest;
+                            loop {
+                                match tokio::time::timeout_at(deadline, rest.next()).await {
+                                    Ok(Some(Ok(Event::Done(reason)))) => finish = Some(reason),
+                                    Ok(Some(Ok(event))) => yield Ok(event),
+                                    Ok(Some(Err(error))) => break Some(error),
+                                    Ok(None) => break None,
+                                    Err(_) => break Some(BackendError::Timeout(
+                                        format!("{label} timed out after {}s", stage_timeout.as_secs())
+                                            .into(),
+                                    )),
+                                }
                             }
                         };
                         match failure {

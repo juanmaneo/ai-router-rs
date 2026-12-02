@@ -5,14 +5,20 @@
 use crate::support as common;
 
 use ai_router::config::{BackendKind, Config, Dialect, PricingConfig};
+use ai_router::ir::{Conversation, Message, Role};
+use ai_router::openai::Event;
 use ai_router::pricing::{
-    Cost, PriceBook, PricingError, Rate, Source, TokenPrice, sources, strip_summary, summary_text,
+    Bill, Cost, PriceBook, PricingError, Rate, Source, TokenPrice, sources, strip_summary,
+    summary_text,
 };
+use ai_router::router::{CallOpts, Started, Step};
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::routing::get;
 use common::*;
+use futures_util::StreamExt;
+use router_shared::Tier;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
@@ -647,6 +653,70 @@ async fn a_call_failing_mid_stream_has_an_unknown_cost() {
     assert!(
         text.starts_with("partial") && text.ends_with("Cost: unknown (claude-haiku-5-5)\n"),
         "a call without a usage report must list its model as unknown: {text:?}"
+    );
+}
+
+async fn walk_cloud(h: &Harness, bill: &Bill) -> Started {
+    let conv = Conversation {
+        messages: vec![Message::text(Role::User, "hi")],
+        tools: vec![],
+    };
+    let steps = vec![Step::Tier {
+        tier: Tier::Cloud,
+        models: None,
+    }];
+    let opts = CallOpts {
+        bill: bill.clone(),
+        ..CallOpts::default()
+    };
+    h.app
+        .walk(steps, &conv, &opts)
+        .await
+        .expect("the cloud tier must start a response")
+}
+
+#[tokio::test]
+async fn a_stream_dropped_after_its_usage_report_is_still_priced() {
+    let (cloud, h) = priced_world().await;
+    cloud.reply(200, claude_text("Hello."));
+    let bill = Bill::default();
+    let mut started = walk_cloud(&h, &bill).await;
+    let mut reported = matches!(started.first, Event::Usage { .. });
+    while !reported {
+        let event = started
+            .rest
+            .next()
+            .await
+            .expect("the stream must reach its usage report")
+            .expect("the usage report must arrive");
+        reported = matches!(event, Event::Usage { .. });
+    }
+    drop(started.rest);
+    assert_eq!(
+        bill.total().to_string(),
+        "~$0.0004",
+        "a call abandoned after its usage report must still be charged"
+    );
+}
+
+#[tokio::test]
+async fn a_stream_dropped_before_its_usage_report_is_unknown() {
+    let (cloud, h) = priced_world().await;
+    cloud.reply(
+        200,
+        sse(&[
+            json!({"type": "message_start", "message": {"usage": {"input_tokens": 5}}}),
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "partial"}}),
+        ]),
+    );
+    let bill = Bill::default();
+    let started = walk_cloud(&h, &bill).await;
+    drop(started.rest);
+    assert_eq!(
+        bill.total().to_string(),
+        "unknown (claude-haiku-5-5)",
+        "a call abandoned before its usage report must list its model as unknown"
     );
 }
 

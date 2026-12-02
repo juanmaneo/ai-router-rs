@@ -276,24 +276,62 @@ pub(crate) fn meter(
         }
         Rate::PerToken(price) => price,
     };
-    let mut usage = usage_of(first);
-    let owner = bill.clone();
-    let name = model.to_owned();
+    let mut meter = Meter {
+        bill: bill.clone(),
+        price,
+        model: model.to_owned(),
+        usage: usage_of(first),
+        settled: false,
+    };
     Box::pin(async_stream::stream! {
         while let Some(item) = rest.next().await {
             match &item {
-                Ok(event) => usage = usage_of(event).or(usage),
+                Ok(event) => meter.observe(event),
                 // A consumer stops at the first error, so the call is settled before it.
                 Err(_) => {
-                    settle(&owner, price, usage, &name);
+                    meter.settle();
                     yield item;
                     return;
                 }
             }
             yield item;
         }
-        settle(&owner, price, usage, &name);
+        meter.settle();
     })
+}
+
+/// Settles one call exactly once. `Drop` charges a call whose stream is abandoned early,
+/// such as a stage timeout or a client that disconnects, before the answer is summarized.
+struct Meter {
+    bill: Bill,
+    price: TokenPrice,
+    model: String,
+    usage: Option<(u64, u64)>,
+    settled: bool,
+}
+
+impl Meter {
+    fn observe(&mut self, event: &Event) {
+        if let Some(usage) = usage_of(event) {
+            self.usage = Some(usage);
+        }
+    }
+
+    fn settle(&mut self) {
+        if std::mem::replace(&mut self.settled, true) {
+            return;
+        }
+        match self.usage {
+            Some((prompt, completion)) => self.bill.add_priced(self.price.cost(prompt, completion)),
+            None => self.bill.add_unknown(&self.model),
+        }
+    }
+}
+
+impl Drop for Meter {
+    fn drop(&mut self) {
+        self.settle();
+    }
 }
 
 fn usage_of(event: &Event) -> Option<(u64, u64)> {
@@ -303,13 +341,6 @@ fn usage_of(event: &Event) -> Option<(u64, u64)> {
             completion_tokens,
         } => Some((*prompt_tokens, *completion_tokens)),
         _ => None,
-    }
-}
-
-fn settle(bill: &Bill, price: TokenPrice, usage: Option<(u64, u64)>, model: &str) {
-    match usage {
-        Some((prompt, completion)) => bill.add_priced(price.cost(prompt, completion)),
-        None => bill.add_unknown(model),
     }
 }
 
