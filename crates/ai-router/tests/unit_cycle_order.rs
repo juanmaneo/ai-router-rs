@@ -1,10 +1,12 @@
 //! Cycle scheduling and inferred effort through the public HTTP API and mock backends.
 
 use crate::support::{
-    Harness, Mock, NativeMock, spawn_compat, spawn_native, spawn_ollama, sse, start,
+    Harness, Mock, NO_PRICING, NativeMock, spawn_compat, spawn_native, spawn_ollama, sse, start,
 };
+use ai_router::config::Config;
 use serde_json::{Value, json};
 use std::time::Duration;
+use tokio::sync::oneshot;
 
 const MODELS: &[(&str, &str)] = &[
     ("first", "one"),
@@ -1545,4 +1547,216 @@ async fn tool_follow_up_on_a_fresh_thread_claims_one_slot() {
     assert_eq!(response.status, 200, "{}", response.body);
     assert_eq!(response.json()["model"], "first");
     assert_turn(&harness, 0, "second").await;
+}
+
+/// `first` is denied only after a delay, so a client that leaves early misses the answer.
+fn deny_first_after_delay(mock: &Mock) {
+    mock.set(|behavior| {
+        behavior
+            .model_delays
+            .insert("first".into(), Duration::from_millis(400));
+        behavior.model_errors.insert(
+            "first".into(),
+            (401, r#"{"error":{"message":"model denied"}}"#.into()),
+        );
+    });
+}
+
+fn cycle_request(client: &reqwest::Client, base: &str, stream: bool) -> reqwest::RequestBuilder {
+    client
+        .post(format!("{base}/v1/chat/completions"))
+        .json(&json!({"model": "cycle", "messages": messages(0), "stream": stream}))
+}
+
+/// Drops the client once the mock has recorded `first`, so the request is abandoned mid-flight.
+async fn abandon_once_first_is_asked(request: reqwest::RequestBuilder, mock: &Mock) {
+    tokio::select! {
+        _ = request.send() => panic!("the request should still be waiting on its first model"),
+        () = wait_until_asked(mock, "first") => {}
+    }
+}
+
+#[tokio::test]
+async fn a_streamed_cycle_request_falls_back_after_the_client_disconnects() {
+    let mock = spawn_compat().await;
+    deny_first_after_delay(&mock);
+    let harness = gateway(&mock, &["gateway.one", "gateway.two"]).await;
+    let mut response = cycle_request(&harness.client, &harness.base, true)
+        .send()
+        .await
+        .expect("the stream should start");
+    assert!(
+        response
+            .chunk()
+            .await
+            .expect("the stream should send its selecting comment")
+            .is_some(),
+        "the stream should open before the first model answers"
+    );
+    drop(response);
+    wait_until_asked(&mock, "second").await;
+}
+
+#[tokio::test]
+async fn an_abandoned_cycle_request_still_falls_back_to_the_next_model() {
+    let mock = spawn_compat().await;
+    deny_first_after_delay(&mock);
+    let harness = gateway(&mock, &["gateway.one", "gateway.two"]).await;
+    abandon_once_first_is_asked(cycle_request(&harness.client, &harness.base, false), &mock).await;
+    wait_until_asked(&mock, "second").await;
+}
+
+/// Abandons one `cycle` request once `first` is asked, then stops the server. Stopping waits for
+/// every request task, so the models asked afterwards are the complete fallback chain.
+async fn abandon_then_stop(mock: &Mock, order: &[&str]) -> Vec<String> {
+    let listen = {
+        let listener =
+            std::net::TcpListener::bind("127.0.0.1:0").expect("loopback must be available");
+        listener
+            .local_addr()
+            .expect("the probe listener should have an address")
+    };
+    let definitions = provider("gateway", "openai_compat", &mock.url, MODELS);
+    let profiles = levels("gateway", &[("one", None), ("three", None)]);
+    let toml = format!(
+        "{}\n[server]\nlisten = {:?}\n{NO_PRICING}",
+        configuration(order, &definitions, &profiles, &[]),
+        listen.to_string()
+    );
+    let mut cfg = Config::from_toml_str(&toml).expect("the shutdown test config should parse");
+    cfg.router.ollama_catalog_path = std::env::temp_dir()
+        .join(format!(
+            "ai-router-test-{}-ollama-models.json",
+            uuid::Uuid::new_v4()
+        ))
+        .to_string_lossy()
+        .into_owned();
+    let (trigger, stopped) = oneshot::channel::<()>();
+    let server = tokio::spawn(ai_router::server::run(cfg, async move {
+        stopped
+            .await
+            .expect("the test keeps the shutdown trigger alive until it stops the server");
+    }));
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("the test client should build");
+    let health = format!("http://{listen}/health");
+    for _ in 0..500 {
+        match client.get(&health).send().await {
+            Ok(response) if response.status().is_success() => break,
+            // The server task may still be binding; refused connections are expected until it is up.
+            _ => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    }
+    abandon_once_first_is_asked(
+        cycle_request(&client, &format!("http://{listen}"), false),
+        mock,
+    )
+    .await;
+    trigger
+        .send(())
+        .expect("the server should still be running");
+    server
+        .await
+        .expect("the server task should not panic")
+        .expect("the server should stop cleanly");
+    asked_models(mock)
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_a_request_its_client_abandoned() {
+    let mock = spawn_compat().await;
+    deny_first_after_delay(&mock);
+    let asked = abandon_then_stop(&mock, &["gateway.one", "gateway.two"]).await;
+    assert_eq!(
+        asked.iter().filter(|model| *model == "second").count(),
+        1,
+        "shutdown should return only after the abandoned request fell back to second: {asked:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_abandoned_request_that_every_model_refuses_still_ends_cleanly() {
+    let mock = spawn_compat().await;
+    deny_first_after_delay(&mock);
+    mock.set(|behavior| {
+        behavior.model_errors.insert(
+            "second".into(),
+            (401, r#"{"error":{"message":"model denied"}}"#.into()),
+        );
+    });
+    let asked = abandon_then_stop(&mock, &["gateway.one", "gateway.two"]).await;
+    assert_eq!(
+        asked.iter().filter(|model| *model == "second").count(),
+        1,
+        "the failed chain should reach second before shutdown returns: {asked:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_streamed_cycle_that_every_model_refuses_ends_with_an_error_chunk() {
+    let mock = spawn_compat().await;
+    mock.set(|behavior| {
+        for model in ["first", "second"] {
+            behavior.model_errors.insert(
+                model.into(),
+                (401, r#"{"error":{"message":"model denied"}}"#.into()),
+            );
+        }
+    });
+    let harness = gateway(&mock, &["gateway.one", "gateway.two"]).await;
+    let response = harness.chat("cycle", messages(0), true).await;
+    assert_eq!(
+        response.status, 200,
+        "the stream should open before the models fail: {}",
+        response.body
+    );
+    assert!(
+        response.body.contains("[ai-router error:"),
+        "the stream should report that every model refused: {}",
+        response.body
+    );
+    assert!(
+        response.body.trim_end().ends_with("data: [DONE]"),
+        "the stream should end with [DONE] after the error: {}",
+        response.body
+    );
+}
+
+#[tokio::test]
+async fn reasoning_none_hides_failover_progress_from_a_streamed_cycle() {
+    let mock = spawn_compat().await;
+    mock.set(|behavior| {
+        behavior.model_errors.insert(
+            "first".into(),
+            (401, r#"{"error":{"message":"model denied"}}"#.into()),
+        );
+    });
+    let config = format!(
+        "{}\n[server]\nreasoning_field = \"none\"\n",
+        configuration(
+            &["gateway.one", "gateway.two"],
+            &provider("gateway", "openai_compat", &mock.url, MODELS),
+            &levels("gateway", &[("one", None), ("three", None)]),
+            &[],
+        )
+    );
+    let harness = start(&config).await;
+    let response = harness.chat("cycle", messages(0), true).await;
+    assert_eq!(
+        response.status, 200,
+        "second should answer: {}",
+        response.body
+    );
+    assert!(
+        !response.body.contains("trying the next model"),
+        "reasoning_field = none must hide the failover progress: {}",
+        response.body
+    );
+    assert!(
+        response.body.trim_end().ends_with("data: [DONE]"),
+        "the stream should still end with [DONE]: {}",
+        response.body
+    );
 }

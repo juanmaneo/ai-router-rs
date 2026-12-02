@@ -38,6 +38,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio_util::task::TaskTracker;
 
 /// A concrete backend + model the router can call.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -637,6 +638,8 @@ pub struct App {
     cycle_cursor: std::sync::atomic::AtomicUsize,
     // Tool follow-ups of a prompt must reuse its slot, or one prompt would move the ring many times.
     cycle_slots: Sticky<usize>,
+    // Requests run as detached tasks so a client disconnect cannot cancel their fallback chain.
+    pub(crate) requests: TaskTracker,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -874,6 +877,7 @@ impl App {
             auth_token,
             cycle_cursor: std::sync::atomic::AtomicUsize::new(0),
             cycle_slots: Sticky::new(Duration::from_secs(r.sticky_ttl_seconds)),
+            requests: TaskTracker::new(),
             lan,
             cloud,
             cfg,

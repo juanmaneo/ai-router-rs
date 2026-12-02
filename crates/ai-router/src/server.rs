@@ -30,6 +30,8 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, oneshot};
+use tokio_util::task::TaskTracker;
 
 /// Builds the HTTP router for the application API.
 pub fn build_router(app: Arc<App>) -> Router {
@@ -111,10 +113,14 @@ pub async fn run(
     );
     // Every future is owned and polled here; stopping the server cancels refresh.
     // A disabled or one-shot refresh may finish first without stopping HTTP service.
-    tokio::select! {
+    let result = tokio::select! {
         result = &mut serving => result,
         _ = refreshing => serving.await,
-    }
+    };
+    // Detached requests outlive their connections, so shutdown waits for them to finish.
+    app.requests.close();
+    app.requests.wait().await;
+    result
 }
 
 /// An HTTP error response with a status, error kind, message, and routing attempts.
@@ -954,6 +960,59 @@ fn progress_text(events: &[String]) -> String {
     events.concat()
 }
 
+// Unbounded on purpose: a slow or stalled client must never pause the request task, so the
+// fallback chain always runs to completion. Frames are bounded by the model's own output.
+fn detached_sse<F, Fut>(tasks: &TaskTracker, work: F) -> Response
+where
+    F: FnOnce(mpsc::UnboundedSender<SseEvent>) -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let (frames, mut received) = mpsc::unbounded_channel();
+    tasks.spawn(work(frames));
+    let body = async_stream::stream! {
+        while let Some(frame) = received.recv().await {
+            yield Ok::<_, Infallible>(frame);
+        }
+    };
+    Sse::new(body)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
+        .into_response()
+}
+
+fn send_frame(frames: &mpsc::UnboundedSender<SseEvent>, frame: SseEvent) {
+    if frames.send(frame).is_err() {
+        debug!("client disconnected; finishing the request without streaming");
+    }
+}
+
+// The writer hides some events (reasoning or progress) when `reasoning_field` is "none".
+fn send_chunk(writer: &mut ChunkWriter, frames: &mpsc::UnboundedSender<SseEvent>, event: &Event) {
+    if let Some(value) = writer.chunk(event) {
+        send_frame(frames, SseEvent::default().data(value.to_string()));
+    }
+}
+
+// Runs the request on its own task, so the work survives the client dropping the connection.
+async fn detached(
+    tasks: &TaskTracker,
+    work: impl Future<Output = Result<Response, ApiError>> + Send + 'static,
+) -> Result<Response, ApiError> {
+    let (done, response) = oneshot::channel();
+    tasks.spawn(async move {
+        if let Err(Err(error)) = done.send(work.await) {
+            debug!(
+                "client disconnected before the response was ready: {}",
+                error.message
+            );
+        }
+    });
+    response.await.unwrap_or(Err(ApiError::new(
+        500,
+        "internal_error",
+        "request task ended without a response",
+    )))
+}
+
 fn profile_fallback_sse(
     app: Arc<App>,
     profile: crate::config::ProfileConfig,
@@ -967,9 +1026,14 @@ fn profile_fallback_sse(
     let stream_profile_name = profile_name.clone();
     let route_reason = format!("{reason}; profile failure falls back to auto, then cycle");
     let reasoning_field = app.cfg.server.reasoning_field;
-    let sse = async_stream::stream! {
-        yield Ok::<_, Infallible>(SseEvent::default().comment("ai-router is selecting a model"));
-        match run_profile_fallback(app.clone(), profile, language, reason, conv, params, &finalizers).await {
+    let requests = app.requests.clone();
+    let mut response = detached_sse(&requests, move |frames| async move {
+        send_frame(
+            &frames,
+            SseEvent::default().comment("ai-router is selecting a model"),
+        );
+        match run_profile_fallback(app, profile, language, reason, conv, params, &finalizers).await
+        {
             Ok(mut outcome) => {
                 let mut writer = ChunkWriter::new(&outcome.model_name, reasoning_field);
                 if outcome.profile_name.is_none() {
@@ -977,9 +1041,7 @@ fn profile_fallback_sse(
                 }
                 finalizers.add_summary(&mut outcome.events);
                 for event in &outcome.events {
-                    if let Some(value) = writer.chunk(event) {
-                        yield Ok(SseEvent::default().data(value.to_string()));
-                    }
+                    send_chunk(&mut writer, &frames, event);
                 }
             }
             Err(error) => {
@@ -990,17 +1052,12 @@ fn profile_fallback_sse(
                     finalizers.summary(),
                     Event::Done(openai::FinishReason::Stop),
                 ] {
-                    if let Some(value) = writer.chunk(&event) {
-                        yield Ok(SseEvent::default().data(value.to_string()));
-                    }
+                    send_chunk(&mut writer, &frames, &event);
                 }
             }
         }
-        yield Ok(SseEvent::default().data("[DONE]"));
-    };
-    let mut response = Sse::new(sse)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
-        .into_response();
+        send_frame(&frames, SseEvent::default().data("[DONE]"));
+    });
     add_route_headers(
         response.headers_mut(),
         &format!("pipeline:{profile_name}"),
@@ -1160,30 +1217,34 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
                 finalizers,
             ));
         }
-        let mut outcome = run_profile_fallback(
-            Arc::clone(&app),
-            profile,
-            language,
-            reason,
-            conv,
-            params,
-            &finalizers,
-        )
-        .await?;
-        finalizers.add_summary(&mut outcome.events);
-        let mut writer = ChunkWriter::new(&outcome.model_name, app.cfg.server.reasoning_field);
-        if outcome.profile_name.is_none() {
-            writer.set_provider(&outcome.attribution_backend);
-        }
-        let mut response = Json(writer.complete(&outcome.events)).into_response();
-        add_route_headers(
-            response.headers_mut(),
-            &outcome.backend,
-            &outcome.tier,
-            &outcome.reason,
-            outcome.profile_name.as_deref(),
-        );
-        return Ok(response);
+        let requests = app.requests.clone();
+        return detached(&requests, async move {
+            let mut outcome = run_profile_fallback(
+                Arc::clone(&app),
+                profile,
+                language,
+                reason,
+                conv,
+                params,
+                &finalizers,
+            )
+            .await?;
+            finalizers.add_summary(&mut outcome.events);
+            let mut writer = ChunkWriter::new(&outcome.model_name, app.cfg.server.reasoning_field);
+            if outcome.profile_name.is_none() {
+                writer.set_provider(&outcome.attribution_backend);
+            }
+            let mut response = Json(writer.complete(&outcome.events)).into_response();
+            add_route_headers(
+                response.headers_mut(),
+                &outcome.backend,
+                &outcome.tier,
+                &outcome.reason,
+                outcome.profile_name.as_deref(),
+            );
+            Ok(response)
+        })
+        .await;
     }
 
     let fallback_model = if requested.starts_with("profile/") {
@@ -1263,62 +1324,55 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     if let Some(note) = profile_note {
         reason = format!("{note}; {reason}");
     }
+    let mode = fallback_model.to_owned();
     if req.stream {
         // Return the SSE response before waiting for the backend's first event. In
         // particular, a cold Ollama model may need time to load into memory; without
         // an early response Zed sees an idle HTTP request and reports a disconnect.
-        let stream_app = app;
-        let stream_conv = conv;
-        let stream_opts = opts;
-        let stream_reason = reason.clone();
-        let stream_min_tier = min_tier;
-        let stream_mode = fallback_model.to_owned();
-        let stream_sticky = sticky;
-        let stream_target_cell = Arc::clone(&target_cell);
-        let stream_finalizers = finalizers;
-        let mut response = Sse::new(async_stream::stream! {
-            yield Ok::<_, Infallible>(SseEvent::default().comment("ai-router is selecting a model"));
+        let pending_reason = reason.clone();
+        let requests = app.requests.clone();
+        let mut response = detached_sse(&requests, move |frames| async move {
+            send_frame(
+                &frames,
+                SseEvent::default().comment("ai-router is selecting a model"),
+            );
             let started = match walk
-                .run(&stream_app, &stream_mode, stream_sticky.as_ref(), steps, &stream_conv, &stream_opts)
+                .run(&app, &mode, sticky.as_ref(), steps, &conv, &opts)
                 .await
             {
                 Ok(started) => started,
                 Err(error) => {
-                    let mut writer = ChunkWriter::new("ai-router", stream_app.cfg.server.reasoning_field);
+                    let mut writer = ChunkWriter::new("ai-router", app.cfg.server.reasoning_field);
                     let text = Event::Text(format!("\n\n[ai-router error: {}]", error.message()));
-                    for event in [text, stream_finalizers.summary(), Event::Done(openai::FinishReason::Stop)] {
-                        if let Some(value) = writer.chunk(&event) {
-                            yield Ok(SseEvent::default().data(value.to_string()));
-                        }
+                    for event in [
+                        text,
+                        finalizers.summary(),
+                        Event::Done(openai::FinishReason::Stop),
+                    ] {
+                        send_chunk(&mut writer, &frames, &event);
                     }
-                    yield Ok(SseEvent::default().data("[DONE]"));
+                    send_frame(&frames, SseEvent::default().data("[DONE]"));
                     return;
                 }
             };
-            let mut writer = ChunkWriter::new(started.target.model(), stream_app.cfg.server.reasoning_field);
-            let attribution_backend = stream_app.display_backend_label(&started.target);
+            let mut writer =
+                ChunkWriter::new(started.target.model(), app.cfg.server.reasoning_field);
+            let attribution_backend = app.display_backend_label(&started.target);
             writer.set_provider(&attribution_backend);
-            *stream_target_cell
+            *target_cell
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(started.target);
             let events: EventStream = Box::pin(
                 futures_util::stream::once(async move { Ok(started.first) }).chain(started.rest),
             );
-            let mut tapped = tap(
-                events,
-                stream_finalizers.make(None, stream_reason, stream_min_tier, stream_target_cell),
-            );
+            let mut tapped = tap(events, finalizers.make(None, reason, min_tier, target_cell));
             // `Done` is held back so the summary, settled once the stream ends, precedes it.
             let mut finish = openai::FinishReason::Stop;
             let mut closing = Vec::new();
             while let Some(item) = tapped.next().await {
                 match item {
                     Ok(Event::Done(stop)) => finish = stop,
-                    Ok(event) => {
-                        if let Some(value) = writer.chunk(&event) {
-                            yield Ok(SseEvent::default().data(value.to_string()));
-                        }
-                    }
+                    Ok(event) => send_chunk(&mut writer, &frames, &event),
                     Err(error) => {
                         closing.push(Event::Text(format!("\n\n[ai-router error: {error}]")));
                         finish = openai::FinishReason::Stop;
@@ -1327,62 +1381,69 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
                 }
             }
             drop(tapped);
-            closing.push(stream_finalizers.summary());
+            closing.push(finalizers.summary());
             closing.push(Event::Done(finish));
             for event in &closing {
-                if let Some(value) = writer.chunk(event) {
-                    yield Ok(SseEvent::default().data(value.to_string()));
-                }
+                send_chunk(&mut writer, &frames, event);
             }
-            yield Ok(SseEvent::default().data("[DONE]"));
-        })
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
-        .into_response();
-        add_route_headers(response.headers_mut(), "routing", "pending", &reason, None);
+            send_frame(&frames, SseEvent::default().data("[DONE]"));
+        });
+        add_route_headers(
+            response.headers_mut(),
+            "routing",
+            "pending",
+            &pending_reason,
+            None,
+        );
         return Ok(response);
     }
 
-    let started = walk
-        .run(&app, fallback_model, sticky.as_ref(), steps, &conv, &opts)
-        .await
-        .map_err(ApiError::from_failure)?;
-    if !started.skipped.is_empty() {
-        reason = format!("{reason}; skipped: {}", started.skipped.join(" | "));
-    }
-    if started.cached {
-        reason = format!("{reason}; cache hit");
-    }
-    let (backend, attribution_backend, tier, model_name) = (
-        started.target.backend_label(),
-        app.display_backend_label(&started.target),
-        started.target.tier_label().to_owned(),
-        started.target.model().to_owned(),
-    );
-    *target_cell
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(started.target);
-    let events: EventStream =
-        Box::pin(futures_util::stream::once(async move { Ok(started.first) }).chain(started.rest));
-    let stream = tap(
-        events,
-        finalizers.make(None, reason.clone(), min_tier, target_cell),
-    );
-
-    let mut writer = ChunkWriter::new(&model_name, app.cfg.server.reasoning_field);
-    writer.set_provider(&attribution_backend);
-    let mut collected = Vec::new();
-    let mut s = stream;
-    while let Some(ev) = s.next().await {
-        match ev {
-            Ok(e) => collected.push(e),
-            Err(e) => return Err(ApiError::from_backend(&e)),
+    let requests = app.requests.clone();
+    detached(&requests, async move {
+        let started = walk
+            .run(&app, &mode, sticky.as_ref(), steps, &conv, &opts)
+            .await
+            .map_err(ApiError::from_failure)?;
+        if !started.skipped.is_empty() {
+            reason = format!("{reason}; skipped: {}", started.skipped.join(" | "));
         }
-    }
-    drop(s);
-    finalizers.add_summary(&mut collected);
-    let mut response = Json(writer.complete(&collected)).into_response();
-    add_route_headers(response.headers_mut(), &backend, &tier, &reason, None);
-    Ok(response)
+        if started.cached {
+            reason = format!("{reason}; cache hit");
+        }
+        let (backend, attribution_backend, tier, model_name) = (
+            started.target.backend_label(),
+            app.display_backend_label(&started.target),
+            started.target.tier_label().to_owned(),
+            started.target.model().to_owned(),
+        );
+        *target_cell
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(started.target);
+        let events: EventStream = Box::pin(
+            futures_util::stream::once(async move { Ok(started.first) }).chain(started.rest),
+        );
+        let stream = tap(
+            events,
+            finalizers.make(None, reason.clone(), min_tier, target_cell),
+        );
+
+        let mut writer = ChunkWriter::new(&model_name, app.cfg.server.reasoning_field);
+        writer.set_provider(&attribution_backend);
+        let mut collected = Vec::new();
+        let mut s = stream;
+        while let Some(ev) = s.next().await {
+            match ev {
+                Ok(e) => collected.push(e),
+                Err(e) => return Err(ApiError::from_backend(&e)),
+            }
+        }
+        drop(s);
+        finalizers.add_summary(&mut collected);
+        let mut response = Json(writer.complete(&collected)).into_response();
+        add_route_headers(response.headers_mut(), &backend, &tier, &reason, None);
+        Ok(response)
+    })
+    .await
 }
 
 async fn completions(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiError> {
