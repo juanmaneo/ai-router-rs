@@ -229,6 +229,9 @@ pub enum TimeoutEstimatorModel {
     #[serde(rename = "openrouter.haiku")]
     /// Use Claude Haiku through OpenRouter.
     OpenRouterHaiku,
+    #[serde(rename = "gemini-4-hydrogen")]
+    /// Use Gemini 4 Hydrogen through the Gemini provider.
+    GeminiHydrogen,
 }
 
 impl TimeoutEstimatorModel {
@@ -241,6 +244,7 @@ impl TimeoutEstimatorModel {
             Self::Nemotron35Lightning => "nemotron-3.5-lightning:latest",
             Self::OpenRouterLuna => "openai/gpt-6-luna",
             Self::OpenRouterHaiku => "anthropic/claude-haiku-5.5",
+            Self::GeminiHydrogen => "gemini-4-hydrogen",
         }
     }
 
@@ -263,8 +267,8 @@ pub struct TimeoutEstimatorConfig {
     pub enabled: bool,
     /// Provider model used to produce each estimate.
     pub model: TimeoutEstimatorModel,
-    /// Model tried when `model` fails or its provider is disabled.
-    pub alternate_model: Option<TimeoutEstimatorModel>,
+    /// Models tried in order when `model` fails or its provider is disabled.
+    pub alternate_models: Vec<TimeoutEstimatorModel>,
     /// Hard deadline for the estimator call itself; it never estimates this value.
     pub timeout_seconds: u64,
     /// Minimum budget accepted from the estimator, unless a stage/global cap is lower.
@@ -278,7 +282,7 @@ impl Default for TimeoutEstimatorConfig {
         Self {
             enabled: false,
             model: TimeoutEstimatorModel::default(),
-            alternate_model: None,
+            alternate_models: Vec::new(),
             timeout_seconds: d_estimator_timeout(),
             min_stage_timeout_seconds: d_min_stage_timeout(),
             max_stage_timeout_seconds: d_max_stage_timeout(),
@@ -1466,22 +1470,35 @@ impl Config {
                 }
             }
             TimeoutEstimatorModel::OpenRouterLuna | TimeoutEstimatorModel::OpenRouterHaiku => {
-                if self
-                    .provider("openrouter")
-                    .filter(|provider| provider.enabled)
-                    .is_some_and(|provider| {
-                        provider
-                            .resolve_model(model.model_id())
-                            .is_none_or(|resolved| !self.model_allowed("openrouter", &resolved))
-                    })
-                {
-                    invalid(format!(
-                        "{key} = `{name}` requires an allowed OpenRouter model"
-                    ))
-                } else {
-                    Ok(())
-                }
+                self.validate_provider_estimator_model(model, "openrouter", key)
             }
+            TimeoutEstimatorModel::GeminiHydrogen => {
+                self.validate_provider_estimator_model(model, "gemini", key)
+            }
+        }
+    }
+
+    fn validate_provider_estimator_model(
+        &self,
+        model: TimeoutEstimatorModel,
+        provider: &str,
+        key: &str,
+    ) -> Result<(), ConfigError> {
+        let name = model.config_name();
+        if self
+            .provider(provider)
+            .filter(|definition| definition.enabled)
+            .is_some_and(|definition| {
+                definition
+                    .resolve_model(model.model_id())
+                    .is_none_or(|resolved| !self.model_allowed(provider, &resolved))
+            })
+        {
+            invalid(format!(
+                "{key} = `{name}` requires an allowed {provider} model"
+            ))
+        } else {
+            Ok(())
         }
     }
 
@@ -1601,18 +1618,17 @@ impl Config {
                 "router.timeout_estimator.min_stage_timeout_seconds must not exceed max_stage_timeout_seconds",
             );
         }
-        // Like a stage's alternate provider, one usable estimator model is enough.
-        if let Err(primary) =
-            self.validate_estimator_model(estimator.model, "router.timeout_estimator.model")
-        {
-            match estimator.alternate_model {
-                Some(alternate) => self.validate_estimator_model(
-                    alternate,
-                    "router.timeout_estimator.alternate_model",
-                )?,
-                None => return Err(primary),
+        // Like a stage's alternate providers, one usable estimator model is enough.
+        let mut usable =
+            self.validate_estimator_model(estimator.model, "router.timeout_estimator.model");
+        for alternate in &estimator.alternate_models {
+            if usable.is_ok() {
+                break;
             }
+            usable = self
+                .validate_estimator_model(*alternate, "router.timeout_estimator.alternate_models");
         }
+        usable?;
         if let Some(of) = self.cloud.as_ref().and_then(|c| c.openai_fallback.as_ref()) {
             if !is_http_url(&of.base_url) {
                 return invalid(

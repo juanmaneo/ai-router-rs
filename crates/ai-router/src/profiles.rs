@@ -434,14 +434,13 @@ enum EstimatorError {
     Deadline(u64),
 }
 
-/// The primary model's steps, then the alternate's, so one walk falls back.
+/// The primary model's steps, then each alternate's in order, so one walk falls back.
 fn estimator_steps(cfg: &Config) -> Vec<Step> {
     let config = &cfg.router.timeout_estimator;
-    let mut steps = estimator_steps_for(cfg, config.model);
-    if let Some(alternate) = config.alternate_model {
-        steps.extend(estimator_steps_for(cfg, alternate));
-    }
-    steps
+    std::iter::once(config.model)
+        .chain(config.alternate_models.iter().copied())
+        .flat_map(|model| estimator_steps_for(cfg, model))
+        .collect()
 }
 
 /// Resolve one estimator model to a configured provider or legacy tier.
@@ -450,6 +449,13 @@ fn estimator_steps_for(cfg: &Config, model: TimeoutEstimatorModel) -> Vec<Step> 
         TimeoutEstimatorModel::OpenRouterLuna | TimeoutEstimatorModel::OpenRouterHaiku => {
             return vec![Step::Provider {
                 name: "openrouter".into(),
+                model: model.model_id().into(),
+                effort: None,
+            }];
+        }
+        TimeoutEstimatorModel::GeminiHydrogen => {
+            return vec![Step::Provider {
+                name: "gemini".into(),
                 model: model.model_id().into(),
                 effort: None,
             }];

@@ -28,9 +28,9 @@ ollama_startup_keep_alive = "30m"
 # and picks the starting auto-effort level for `auto` and `cycle`.
 [router.timeout_estimator]
 enabled = true
-model = "gpt-6-luna"
-# Asked when the primary model fails or its provider is disabled.
-alternate_model = "claude-haiku-5-5"
+model = "gemini-4-hydrogen"
+# Asked in order when the primary model fails or its provider is disabled.
+alternate_models = ["gpt-6-luna", "claude-haiku-5-5"]
 # This is a fixed hard deadline for the estimator itself, not a value it predicts.
 timeout_seconds = 10
 min_stage_timeout_seconds = 15

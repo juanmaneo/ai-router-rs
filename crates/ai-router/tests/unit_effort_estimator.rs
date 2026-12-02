@@ -69,7 +69,7 @@ async fn world(estimator: &str, openai_enabled: bool, extra: &str) -> World {
 }
 
 const LUNA_THEN_HAIKU: &str =
-    "model = \"gpt-6-luna\"\nalternate_model = \"claude-haiku-5-5\"\ntimeout_seconds = 5";
+    "model = \"gpt-6-luna\"\nalternate_models = [\"claude-haiku-5-5\"]\ntimeout_seconds = 5";
 
 fn user(text: &str) -> Value {
     json!([{"role": "user", "content": text}])

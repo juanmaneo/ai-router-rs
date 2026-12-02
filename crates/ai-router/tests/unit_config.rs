@@ -102,12 +102,15 @@ fn example_enables_configured_providers_and_model_aliases() {
 
     assert_eq!(
         config.router.timeout_estimator.model,
-        TimeoutEstimatorModel::Gpt6Luna
+        TimeoutEstimatorModel::GeminiHydrogen
     );
     assert_eq!(
-        config.router.timeout_estimator.alternate_model,
-        Some(TimeoutEstimatorModel::Haiku55),
-        "the example should fall back to Haiku when GPT-6 Luna is unavailable"
+        config.router.timeout_estimator.alternate_models,
+        vec![
+            TimeoutEstimatorModel::Gpt6Luna,
+            TimeoutEstimatorModel::Haiku55
+        ],
+        "the example should fall back to GPT-6 Luna, then Haiku, when Hydrogen is unavailable"
     );
     let with_local_tier = format!("{EXAMPLE}\n[[tiers]]\nname = \"local\"\nbackend = \"ollama\"\n");
     Config::from_toml_str(&with_local_tier)
@@ -262,7 +265,7 @@ fn example_config_parses_and_matches_the_decisions() {
     assert!(c.router.timeout_estimator.enabled);
     assert_eq!(
         c.router.timeout_estimator.model,
-        TimeoutEstimatorModel::Gpt6Luna
+        TimeoutEstimatorModel::GeminiHydrogen
     );
     assert_eq!(c.router.timeout_estimator.timeout_seconds, 10);
     assert_eq!(c.router.timeout_estimator.min_stage_timeout_seconds, 15);
@@ -408,7 +411,7 @@ fn timeout_estimator_defaults_are_disabled_and_bounded() {
         "each estimate is a paid call, so it is opt-in"
     );
     assert_eq!(estimator.model, TimeoutEstimatorModel::Gpt6Luna);
-    assert_eq!(estimator.alternate_model, None);
+    assert!(estimator.alternate_models.is_empty());
     assert_eq!(estimator.timeout_seconds, 10);
     assert_eq!(estimator.min_stage_timeout_seconds, 15);
     assert_eq!(estimator.max_stage_timeout_seconds, 600);
@@ -1406,6 +1409,10 @@ fn timeout_estimator_models_map_to_their_model_ids() {
         TimeoutEstimatorModel::OpenRouterHaiku.model_id(),
         "anthropic/claude-haiku-5.5"
     );
+    assert_eq!(
+        TimeoutEstimatorModel::GeminiHydrogen.model_id(),
+        "gemini-4-hydrogen"
+    );
 }
 
 #[test]
@@ -1678,7 +1685,7 @@ fn provider_and_tier_requirements_are_validated_without_a_provider() {
 /// The example config with its estimator fallback removed, so only the primary is validated.
 fn example_primary_only() -> Config {
     let mut config = Config::from_toml_str(EXAMPLE).expect("example parses");
-    config.router.timeout_estimator.alternate_model = None;
+    config.router.timeout_estimator.alternate_models.clear();
     config
 }
 
@@ -1789,11 +1796,10 @@ fn a_haiku_estimator_is_valid_with_an_anthropic_quota_fallback() {
 fn a_usable_alternate_estimator_model_covers_an_unusable_primary() {
     let mut config = Config::from_toml_str(MIN).expect("minimal config parses");
     config.router.timeout_estimator.model = TimeoutEstimatorModel::Haiku55;
-    config.router.timeout_estimator.alternate_model =
-        Some(TimeoutEstimatorModel::Nemotron35Lightning);
+    config.router.timeout_estimator.alternate_models = vec![TimeoutEstimatorModel::Gpt6Luna];
     assert!(
         config.validate().is_ok(),
-        "the Ollama alternate should make an Anthropic-less estimator valid"
+        "the GPT-6 Luna alternate should make an Anthropic-less estimator valid"
     );
 }
 
@@ -1801,27 +1807,77 @@ fn a_usable_alternate_estimator_model_covers_an_unusable_primary() {
 fn an_unusable_alternate_estimator_model_reports_its_own_key() {
     let mut config = Config::from_toml_str(MIN).expect("minimal config parses");
     config.router.timeout_estimator.model = TimeoutEstimatorModel::Haiku55;
-    config.router.timeout_estimator.alternate_model = Some(TimeoutEstimatorModel::Haiku55);
+    config.router.timeout_estimator.alternate_models = vec![TimeoutEstimatorModel::Haiku55];
     let error = config
         .validate()
-        .expect_err("two unusable estimator models should be rejected")
+        .expect_err("unusable estimator models should be rejected")
         .to_string();
     assert!(
-        error.contains("router.timeout_estimator.alternate_model = `claude-haiku-5-5`"),
+        error.contains("router.timeout_estimator.alternate_models = `claude-haiku-5-5`"),
         "the error should name the alternate model that was tried last: {error}"
     );
 }
 
 #[test]
-fn the_alternate_estimator_model_is_read_from_the_config_file() {
+fn the_alternate_estimator_models_are_read_from_the_config_file() {
     let config = Config::from_toml_str(&format!(
-        "{MIN}\n[router.timeout_estimator]\nalternate_model = \"nemotron-3.5-lightning:latest\"\n"
+        "{MIN}\n[router.timeout_estimator]\nalternate_models = [\"nemotron-3.5-lightning:latest\", \"gpt-6-luna\"]\n"
     ))
-    .expect("an alternate estimator model should parse");
+    .expect("alternate estimator models should parse");
     assert_eq!(
-        config.router.timeout_estimator.alternate_model,
-        Some(TimeoutEstimatorModel::Nemotron35Lightning),
-        "alternate_model should name the fallback estimator"
+        config.router.timeout_estimator.alternate_models,
+        vec![
+            TimeoutEstimatorModel::Nemotron35Lightning,
+            TimeoutEstimatorModel::Gpt6Luna,
+        ],
+        "alternate_models should list the fallback estimators in order"
+    );
+}
+
+#[test]
+fn a_later_usable_alternate_estimator_model_covers_earlier_unusable_ones() {
+    let mut config = Config::from_toml_str(MIN).expect("minimal config parses");
+    config.router.timeout_estimator.model = TimeoutEstimatorModel::Haiku55;
+    config.router.timeout_estimator.alternate_models = vec![
+        TimeoutEstimatorModel::Haiku55,
+        TimeoutEstimatorModel::Gpt6Luna,
+    ];
+    assert!(
+        config.validate().is_ok(),
+        "a usable alternate further down the list should make the estimator valid"
+    );
+}
+
+#[test]
+fn a_gemini_hydrogen_estimator_requires_an_allowed_gemini_model() {
+    let mut config = example_primary_only();
+    config.router.timeout_estimator.model = TimeoutEstimatorModel::GeminiHydrogen;
+    assert!(
+        config.validate().is_ok(),
+        "the example's enabled Gemini provider should serve a Hydrogen estimator"
+    );
+
+    let mut without_models = example_primary_only();
+    without_models.router.timeout_estimator.model = TimeoutEstimatorModel::GeminiHydrogen;
+    without_models
+        .provider
+        .definition
+        .iter_mut()
+        .find(|definition| definition.name == "gemini")
+        .expect("example defines Gemini")
+        .models
+        .retain(|model| model.id != "gemini-4-hydrogen");
+    assert!(
+        without_models.validate().is_err(),
+        "a Hydrogen estimator needs the model in the Gemini provider's list"
+    );
+
+    let mut denied = example_primary_only();
+    denied.router.timeout_estimator.model = TimeoutEstimatorModel::GeminiHydrogen;
+    denied.global.deny_models.push("gemini-4-hydrogen".into());
+    assert!(
+        denied.validate().is_err(),
+        "a denied Hydrogen model cannot serve the estimator"
     );
 }
 
