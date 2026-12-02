@@ -41,9 +41,6 @@ pub enum ConfigError {
     /// The parsed configuration violates a router constraint.
     #[error("config: {0}")]
     Invalid(String),
-    /// Authentication keys could not be derived from the configured master secret.
-    #[error(transparent)]
-    AuthDerivation(#[from] CryptoError),
 }
 
 fn invalid<T>(msg: impl Into<String>) -> Result<T, ConfigError> {
@@ -1090,8 +1087,7 @@ impl Config {
     /// Resolves the configured master secret and derives its client and storage keys.
     ///
     /// # Errors
-    /// Returns an error if the API-key file is invalid, the configured secret is unavailable,
-    /// or cryptographic key derivation fails.
+    /// Returns an error if the API-key file is invalid or the configured secret is unavailable.
     pub fn resolve_auth_keys(&self) -> Result<Option<ResolvedAuth>, ConfigError> {
         let Some(env_name) = self.server.auth_secret_env.as_deref() else {
             return Ok(None);
@@ -1102,8 +1098,7 @@ impl Config {
                 "server.auth_secret_env `{env_name}` is set but no non-empty key was found in apikeys.toml or the environment"
             ))
         })?;
-        let (bearer_token, storage_key) =
-            crate::crypto::derive_auth_keys(master_secret.as_bytes())?;
+        let (bearer_token, storage_key) = crate::crypto::derive_auth_keys(master_secret.as_bytes());
         Ok(Some(ResolvedAuth {
             bearer_token,
             storage_key: Arc::new(storage_key),

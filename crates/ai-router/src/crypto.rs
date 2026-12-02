@@ -1,7 +1,7 @@
 //! Key derivation and authenticated encryption for local router storage.
 
 use ring::rand::SecureRandom;
-use ring::{aead, hkdf, hmac, rand};
+use ring::{aead, hmac, rand};
 
 const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
@@ -14,9 +14,6 @@ const STORAGE_CONTEXT: &[u8] = b"storage-encryption";
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum CryptoError {
-    /// HKDF could not derive a key.
-    #[error("authentication key derivation failed")]
-    KeyDerivation(ring::error::Unspecified),
     /// The operating system's secure random source failed.
     #[error("secure random source failed")]
     Random(ring::error::Unspecified),
@@ -29,37 +26,31 @@ pub enum CryptoError {
     /// The encrypted envelope uses an unknown version or has a truncated length.
     #[error("encrypted storage record has an unsupported format")]
     Format,
-    /// The encrypted envelope's nonce field is not the expected width.
-    #[error("encrypted storage record nonce is malformed")]
-    Nonce(#[source] std::array::TryFromSliceError),
 }
 
 /// Derived symmetric key used only for encrypted local storage.
 pub(crate) struct StorageKey([u8; KEY_LEN]);
 
 /// Derives a client bearer token and an independent storage-encryption key.
-///
-/// # Errors
-///
-/// Returns [`CryptoError::KeyDerivation`] if HKDF cannot produce a key.
-pub(crate) fn derive_auth_keys(master_secret: &[u8]) -> Result<(String, StorageKey), CryptoError> {
-    let token_key = derive_key(master_secret, TOKEN_CONTEXT)?;
-    let storage_key = derive_key(master_secret, STORAGE_CONTEXT)?;
-    Ok((hex(&token_key), StorageKey(storage_key)))
+pub(crate) fn derive_auth_keys(master_secret: &[u8]) -> (String, StorageKey) {
+    let token_key = derive_key(master_secret, TOKEN_CONTEXT);
+    let storage_key = derive_key(master_secret, STORAGE_CONTEXT);
+    (hex(&token_key), StorageKey(storage_key))
 }
 
-fn derive_key(master_secret: &[u8], context: &[u8]) -> Result<[u8; KEY_LEN], CryptoError> {
-    let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, HKDF_SALT);
-    let pseudorandom_key = salt.extract(master_secret);
-    let info = [context];
-    let output = pseudorandom_key
-        .expand(&info, hmac::HMAC_SHA256)
-        .map_err(CryptoError::KeyDerivation)?;
+/// HKDF-SHA256 (RFC 5869) for a single output block: `PRK = HMAC(salt, secret)`, then
+/// `OKM = HMAC(PRK, info || 0x01)`. One SHA-256 block is exactly `KEY_LEN` bytes, so the
+/// length checks of a general HKDF expand, which can only fail above 255 blocks, are not needed.
+fn derive_key(master_secret: &[u8], context: &[u8]) -> [u8; KEY_LEN] {
+    let salt = hmac::Key::new(hmac::HMAC_SHA256, HKDF_SALT);
+    let pseudorandom_key = hmac::sign(&salt, master_secret);
+    let expand_key = hmac::Key::new(hmac::HMAC_SHA256, pseudorandom_key.as_ref());
+    let mut expand = hmac::Context::with_key(&expand_key);
+    expand.update(context);
+    expand.update(&[1]);
     let mut derived = [0_u8; KEY_LEN];
-    output
-        .fill(&mut derived)
-        .map_err(CryptoError::KeyDerivation)?;
-    Ok(derived)
+    derived.copy_from_slice(expand.sign().as_ref());
+    derived
 }
 
 /// Seals one record with a fresh nonce and caller-provided associated data.
@@ -99,20 +90,22 @@ pub(crate) fn seal(
 ///
 /// # Errors
 ///
-/// Returns [`CryptoError::Format`] or [`CryptoError::Nonce`] for a malformed envelope, and
-/// [`CryptoError::Open`] when the key or associated data does not match or the record was altered.
+/// Returns [`CryptoError::Format`] for a malformed envelope, and [`CryptoError::Open`] when
+/// the key or associated data does not match or the record was altered.
 pub(crate) fn open(
     key: &StorageKey,
     associated_data: &[u8],
     envelope: &[u8],
 ) -> Result<Vec<u8>, CryptoError> {
-    let minimum_len = 1 + NONCE_LEN + aead::MAX_TAG_LEN;
-    if envelope.len() < minimum_len || envelope.first() != Some(&VERSION) {
+    let Some((&VERSION, payload)) = envelope.split_first() else {
+        return Err(CryptoError::Format);
+    };
+    let Some((&nonce_bytes, ciphertext)) = payload.split_first_chunk::<NONCE_LEN>() else {
+        return Err(CryptoError::Format);
+    };
+    if ciphertext.len() < aead::MAX_TAG_LEN {
         return Err(CryptoError::Format);
     }
-    let payload = &envelope[1..];
-    let (raw_nonce, ciphertext) = payload.split_at(NONCE_LEN);
-    let nonce_bytes = <[u8; NONCE_LEN]>::try_from(raw_nonce).map_err(CryptoError::Nonce)?;
     let unbound = aead::UnboundKey::new(&aead::AES_256_GCM, &key.0).map_err(CryptoError::Open)?;
     let opening_key = aead::LessSafeKey::new(unbound);
     let mut plaintext = ciphertext.to_vec();
