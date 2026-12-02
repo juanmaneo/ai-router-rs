@@ -257,6 +257,26 @@ async fn auth_uses_the_key_file_and_the_printed_derived_token() {
 }
 
 #[test]
+fn derived_token_is_stable_for_a_known_secret() {
+    let scratch = Scratch::new("known-answer-token");
+    write_keys(&scratch, MASTER_SECRET);
+    let config = write_config(
+        &scratch,
+        "config.toml",
+        free_port(),
+        "http://127.0.0.1:9",
+        &scratch.path("decisions.jsonl"),
+        None,
+        Protection::Auth,
+    );
+    assert_eq!(
+        print_token(&scratch, &config),
+        "63e23ae4717a20ed09d1a2a56f560ff53cd5172358532fa296d9ee726396c783",
+        "the HKDF-SHA256 bearer token must not change between releases"
+    );
+}
+
+#[test]
 fn print_token_requires_auth_configuration() {
     let scratch = Scratch::new("print-token-without-auth");
     let config = write_config(
@@ -572,45 +592,58 @@ async fn encrypted_cache_round_trips_and_purges_invalid_envelopes() {
         "the same storage key should decrypt and serve the cache row"
     );
 
-    let db = Db::open(&cache_path, DbOptions::default()).expect("the disk cache should open");
-    let rows = db
-        .scan(&[], None)
-        .expect("the encrypted cache rows should be readable");
-    assert_eq!(rows.len(), 1, "one cached response should be present");
-    for (key, _) in rows {
-        db.put(&key, &[0x02])
-            .expect("the corrupt envelope should be written");
-    }
-    drop(db);
+    // Envelope layout: version byte, 12-byte nonce, ciphertext ending in a 16-byte tag.
+    let unknown_version = vec![0x02];
+    let truncated_nonce = vec![0x01; 6];
+    let mut truncated_tag = vec![0x01; 13];
+    truncated_tag.extend_from_slice(&[0; 8]);
+    let corruptions = [
+        ("unknown version", unknown_version),
+        ("truncated nonce", truncated_nonce),
+        ("truncated tag", truncated_tag),
+    ];
+    for (round, (label, envelope)) in corruptions.iter().enumerate() {
+        let db = Db::open(&cache_path, DbOptions::default()).expect("the disk cache should open");
+        let rows = db
+            .scan(&[], None)
+            .expect("the encrypted cache rows should be readable");
+        assert_eq!(
+            rows.len(),
+            1,
+            "one cached response should be present before the {label} round"
+        );
+        for (key, _) in rows {
+            db.put(&key, envelope)
+                .expect("the corrupt envelope should be written");
+        }
+        drop(db);
 
-    let third_port = free_port();
-    let third_config = write_config(
-        &scratch,
-        "third.toml",
-        third_port,
-        &mock.url,
-        &log_path,
-        Some(&cache_path),
-        Protection::AuthAndEncryption,
-    );
-    let third_token = print_token(&scratch, &third_config);
-    let third_server = start_server(&scratch, &third_config);
-    wait_healthy(third_port);
-    let (third_status, third_body) = post_chat(third_port, Some(&third_token), PROMPT).await;
-    assert_eq!(
-        third_status, 200,
-        "a corrupt cache row should become a miss: {third_body}"
-    );
-    let (third_exit, third_stderr) = third_server.stop();
-    assert!(
-        third_exit.success(),
-        "the third server should stop: {third_stderr}"
-    );
-    assert_eq!(
-        mock.count("/api/chat"),
-        2,
-        "an invalid encrypted envelope should be purged and recomputed"
-    );
+        let port = free_port();
+        let config = write_config(
+            &scratch,
+            &format!("corrupt-{round}.toml"),
+            port,
+            &mock.url,
+            &log_path,
+            Some(&cache_path),
+            Protection::AuthAndEncryption,
+        );
+        let token = print_token(&scratch, &config);
+        let server = start_server(&scratch, &config);
+        wait_healthy(port);
+        let (status, body) = post_chat(port, Some(&token), PROMPT).await;
+        assert_eq!(
+            status, 200,
+            "a cache row with an {label} should become a miss: {body}"
+        );
+        let (exit, stderr) = server.stop();
+        assert!(exit.success(), "the {label} server should stop: {stderr}");
+        assert_eq!(
+            mock.count("/api/chat"),
+            round + 2,
+            "an envelope with an {label} should be purged and recomputed"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
