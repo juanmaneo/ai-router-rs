@@ -658,3 +658,93 @@ async fn no_price_source_means_no_refresh() {
     .await
     .expect("without sources the refresh must return at once");
 }
+
+fn gateway_config(url: &str) -> String {
+    let levels: String = ["standard", "medium", "extra", "max"]
+        .iter()
+        .map(|level| {
+            format!(
+                "\n[[profiles]]\nname = {level:?}\n\n  [[profiles.stages]]\n  name = \"{level}-stage\"\n  provider = \"gateway\"\n  model = \"one\"\n  prompt = \"draft\"\n"
+            )
+        })
+        .collect();
+    format!(
+        r#"
+[router]
+log_decisions = ""
+breaker_failures = 1
+first_event_timeout_seconds = 20
+
+[router.timeout_estimator]
+enabled = false
+
+[server]
+reasoning_field = "citation"
+
+{NO_PRICING}
+[global]
+cycling_models_order = ["gateway.one", "gateway.two"]
+
+[[provider.definition]]
+name = "gateway"
+enabled = true
+backend = "openai_compat"
+base_url = {url:?}
+api_key = "mock-only"
+models = [{{ id = "first", alias = "one" }}, {{ id = "second", alias = "two" }}]
+{levels}"#
+    )
+}
+
+fn assert_closing_summary(content: &str, mode: &str) {
+    let (_, summary) = content
+        .rsplit_once("\n\nTime: ")
+        .unwrap_or_else(|| panic!("{mode} must end with a Time line: {content:?}"));
+    let lines: Vec<&str> = summary.split('\n').collect();
+    assert!(
+        matches!(lines.as_slice(), [time, cost, ""] if time.ends_with("s  ") && cost.starts_with("Cost: ")),
+        "{mode} must close with the Time line directly above the Cost line: {summary:?}"
+    );
+}
+
+#[tokio::test]
+async fn every_mode_closes_with_time_above_cost_after_the_citation() {
+    let mock = spawn_compat().await;
+    let h = start(&gateway_config(&mock.url)).await;
+    for mode in ["auto", "cycle", "gateway.two", "profile/standard"] {
+        let blocking = h.chat(mode, user("hi"), false).await;
+        assert_eq!(blocking.status, 200, "{mode}: {}", blocking.body);
+        let message = &blocking.json()["choices"][0]["message"];
+        let content = message["content"]
+            .as_str()
+            .expect("message content is a string");
+        assert_closing_summary(content, mode);
+        assert!(
+            message["reasoning_content"]
+                .as_str()
+                .is_some_and(|citation| !citation.is_empty()),
+            "{mode} must carry a citation next to the summary: {message}"
+        );
+
+        let streamed = h.chat(mode, user("hi"), true).await;
+        assert_eq!(streamed.status, 200, "{mode}: {}", streamed.body);
+        assert_closing_summary(&streamed.sse_text("content"), mode);
+        let chunks = streamed.sse();
+        let citation_at = chunks
+            .iter()
+            .position(|chunk| chunk["choices"][0]["delta"]["reasoning_content"].is_string())
+            .unwrap_or_else(|| panic!("{mode} must stream a citation: {}", streamed.body));
+        let time_at = chunks
+            .iter()
+            .position(|chunk| {
+                chunk["choices"][0]["delta"]["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Time: "))
+            })
+            .unwrap_or_else(|| panic!("{mode} must stream a Time line: {}", streamed.body));
+        assert!(
+            citation_at < time_at,
+            "{mode} must stream the citation before the Time line"
+        );
+    }
+}
