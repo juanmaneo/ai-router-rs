@@ -1732,9 +1732,13 @@ impl Config {
                 .and_then(|provider| provider.resolve_model(&s.model))
                 .map_or_else(|| s.model.clone(), |model| model.into_owned());
             if !self.model_allowed(provider_name, &resolved_model) {
+                let shown = if resolved_model == s.model {
+                    s.model.clone()
+                } else {
+                    format!("{} (`{resolved_model}`)", s.model)
+                };
                 return invalid(format!(
-                    "{at}: model `{}` is not allowed by provider whitelist `{provider_name}`",
-                    s.model
+                    "{at}: model `{shown}` is not allowed by provider whitelist `{provider_name}`"
                 ));
             }
         }
