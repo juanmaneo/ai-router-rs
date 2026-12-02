@@ -1576,15 +1576,10 @@ async fn abandon_once_first_is_asked(request: reqwest::RequestBuilder, mock: &Mo
     }
 }
 
-#[tokio::test]
-async fn a_streamed_cycle_request_falls_back_after_the_client_disconnects() {
-    let mock = spawn_compat().await;
-    deny_first_after_delay(&mock);
-    let harness = gateway(&mock, &["gateway.one", "gateway.two"]).await;
-    let mut response = cycle_request(&harness.client, &harness.base, true)
-        .send()
-        .await
-        .expect("the stream should start");
+/// A streamed response's headers arrive before any model answers, so the stream is read once
+/// to prove it opened, then dropped after `first` is asked.
+async fn abandon_streamed_once_first_is_asked(request: reqwest::RequestBuilder, mock: &Mock) {
+    let mut response = request.send().await.expect("the stream should start");
     assert!(
         response
             .chunk()
@@ -1593,8 +1588,26 @@ async fn a_streamed_cycle_request_falls_back_after_the_client_disconnects() {
             .is_some(),
         "the stream should open before the first model answers"
     );
+    wait_until_asked(mock, "first").await;
     drop(response);
-    wait_until_asked(&mock, "second").await;
+}
+
+/// How the abandoned client holds its connection.
+enum Delivery {
+    Buffered,
+    Streamed,
+}
+
+#[tokio::test]
+async fn a_streamed_cycle_request_falls_back_after_the_client_disconnects() {
+    let mock = spawn_compat().await;
+    deny_first_after_delay(&mock);
+    let asked = abandon_then_stop(&mock, &["gateway.one", "gateway.two"], Delivery::Streamed).await;
+    assert_eq!(
+        asked.iter().filter(|model| *model == "second").count(),
+        1,
+        "the fallback should still reach second after the stream was dropped: {asked:?}"
+    );
 }
 
 #[tokio::test]
@@ -1608,7 +1621,7 @@ async fn an_abandoned_cycle_request_still_falls_back_to_the_next_model() {
 
 /// Abandons one `cycle` request once `first` is asked, then stops the server. Stopping waits for
 /// every request task, so the models asked afterwards are the complete fallback chain.
-async fn abandon_then_stop(mock: &Mock, order: &[&str]) -> Vec<String> {
+async fn abandon_then_stop(mock: &Mock, order: &[&str], delivery: Delivery) -> Vec<String> {
     let listen = {
         let listener =
             std::net::TcpListener::bind("127.0.0.1:0").expect("loopback must be available");
@@ -1649,11 +1662,15 @@ async fn abandon_then_stop(mock: &Mock, order: &[&str]) -> Vec<String> {
             _ => tokio::time::sleep(Duration::from_millis(10)).await,
         }
     }
-    abandon_once_first_is_asked(
-        cycle_request(&client, &format!("http://{listen}"), false),
-        mock,
-    )
-    .await;
+    let base = format!("http://{listen}");
+    match delivery {
+        Delivery::Buffered => {
+            abandon_once_first_is_asked(cycle_request(&client, &base, false), mock).await;
+        }
+        Delivery::Streamed => {
+            abandon_streamed_once_first_is_asked(cycle_request(&client, &base, true), mock).await;
+        }
+    }
     trigger
         .send(())
         .expect("the server should still be running");
@@ -1668,7 +1685,7 @@ async fn abandon_then_stop(mock: &Mock, order: &[&str]) -> Vec<String> {
 async fn shutdown_waits_for_a_request_its_client_abandoned() {
     let mock = spawn_compat().await;
     deny_first_after_delay(&mock);
-    let asked = abandon_then_stop(&mock, &["gateway.one", "gateway.two"]).await;
+    let asked = abandon_then_stop(&mock, &["gateway.one", "gateway.two"], Delivery::Buffered).await;
     assert_eq!(
         asked.iter().filter(|model| *model == "second").count(),
         1,
@@ -1686,7 +1703,7 @@ async fn an_abandoned_request_that_every_model_refuses_still_ends_cleanly() {
             (401, r#"{"error":{"message":"model denied"}}"#.into()),
         );
     });
-    let asked = abandon_then_stop(&mock, &["gateway.one", "gateway.two"]).await;
+    let asked = abandon_then_stop(&mock, &["gateway.one", "gateway.two"], Delivery::Buffered).await;
     assert_eq!(
         asked.iter().filter(|model| *model == "second").count(),
         1,
