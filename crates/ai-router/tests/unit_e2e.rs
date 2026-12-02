@@ -104,15 +104,15 @@ async fn world(extra: &str) -> World {
 }
 
 #[tokio::test]
-async fn cycle_advances_each_prompt_and_retries_previously_failed_models() {
+async fn cycle_retries_a_failed_model_on_each_ring_turn_until_it_recovers() {
     let (luna, haiku) = (spawn_compat().await, spawn_compat().await);
     luna.set(|behavior| {
         behavior
             .model_errors
             .insert("gpt-6-luna".into(), (503, "temporarily unavailable".into()));
     });
-    // Cycle starts each request at the next model of the standard pool, so request 1
-    // starts at Luna, request 2 at Haiku, and request 3 back at Luna.
+    // Each request resumes after the model that served last: Haiku answers while Luna
+    // fails, so every request wraps back to Luna first.
     let providers = format!(
         "{}{}",
         compat_provider("luna", &luna.url, "gpt-6-luna"),
@@ -144,17 +144,14 @@ async fn cycle_advances_each_prompt_and_retries_previously_failed_models() {
     let second = h.chat("cycle", user("second"), false).await;
     assert_eq!(second.status, 200, "{}", second.body);
     assert_eq!(
-        haiku
-            .seen("/v1/chat/completions")
-            .last()
-            .expect("Haiku should answer the second prompt")["model"],
+        second.json()["model"],
         "claude-haiku-5-5",
-        "cycle should start the second prompt at Haiku"
+        "Haiku should answer the second prompt while Luna still fails"
     );
     assert_eq!(
         luna.count("/v1/chat/completions"),
-        luna_calls_after_first,
-        "cycle should not try Luna after Haiku answers the second prompt"
+        luna_calls_after_first * 2,
+        "the ring should wrap after Haiku and try Luna again on the second prompt"
     );
 
     luna.set(|behavior| behavior.model_errors.clear());
@@ -167,7 +164,7 @@ async fn cycle_advances_each_prompt_and_retries_previously_failed_models() {
     );
     assert_eq!(
         luna.count("/v1/chat/completions"),
-        luna_calls_after_first + 1,
+        luna_calls_after_first * 2 + 1,
         "cycle must retry Luna before its circuit cooldown expires"
     );
     assert_eq!(
@@ -558,7 +555,7 @@ async fn openai_cloud_primary_falls_back_to_the_configured_anthropic_model() {
 }
 
 #[tokio::test]
-async fn cycle_starts_the_next_request_past_a_rate_limited_provider() {
+async fn cycle_retries_a_rate_limited_provider_when_the_ring_wraps_to_it() {
     let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
     cloud.set(|b| {
         b.status = Some(429);
@@ -582,8 +579,8 @@ async fn cycle_starts_the_next_request_past_a_rate_limited_provider() {
     )
     .await;
 
-    // Request 1 starts at cloud_a, which is rate limited, so gem answers. Request 2 starts
-    // at gem because the cycle cursor has moved on, so cloud_a is not called again.
+    // Request 1 starts at cloud_a, which is rate limited, so gem answers. Request 2
+    // resumes after gem, wraps to cloud_a, and falls through to gem again.
     let first = h.chat("cycle", user("hi"), false).await;
     assert_eq!(first.status, 200, "{}", first.body);
     assert_eq!(first.header("x-ai-router-backend"), compat_backend(&gem));
@@ -592,8 +589,8 @@ async fn cycle_starts_the_next_request_past_a_rate_limited_provider() {
     assert_eq!(second.header("x-ai-router-backend"), compat_backend(&gem));
     assert_eq!(
         cloud.count("/v1/chat/completions"),
-        1,
-        "cycle should not start the second request at the rate-limited provider"
+        2,
+        "an enabled provider must be tried on its ring turn even after a rate limit"
     );
     assert_eq!(gem.count("/v1/chat/completions"), 2);
 }

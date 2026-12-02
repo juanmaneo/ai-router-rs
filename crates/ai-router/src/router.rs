@@ -169,6 +169,24 @@ pub struct Decision {
     pub effort: Option<EffortLevel>,
 }
 
+/// Where each step of a cycle chain sits in the `cycling_models_order` ring, so the next
+/// request can start right after the model that served.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CycleRing {
+    /// `positions[i]` is the ring position of step `i`.
+    positions: Vec<usize>,
+    len: usize,
+    /// Start already claimed for the next request when no step served.
+    claimed: usize,
+}
+
+impl CycleRing {
+    fn after(&self, step: Option<usize>) -> usize {
+        step.and_then(|index| self.positions.get(index))
+            .map_or(self.claimed, |position| (position + 1) % self.len)
+    }
+}
+
 /// One entry of a routing chain, resolved lazily during the walk.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
@@ -508,6 +526,8 @@ pub struct Started {
     pub skipped: Vec<String>,
     /// Replayed from the response cache: `target` did not run.
     pub cached: bool,
+    /// Index of the chain step that served; `None` when the sticky target served.
+    served_step: Option<usize>,
 }
 
 impl Started {
@@ -1160,15 +1180,47 @@ impl App {
     }
 
     /// Cycle routing tries each model candidate once, in order, and records every failure.
-    /// The walk does not carry skips into the next request, which starts a fresh circle.
+    /// The walk does not carry skips into the next request, which starts a fresh circle
+    /// right after the model that served. Failed candidates are reported to the user as
+    /// progress lines ahead of the response.
     pub(crate) async fn walk_cycle(
         &self,
         steps: Vec<Step>,
+        ring: CycleRing,
         conv: &Conversation,
         opts: &CallOpts,
     ) -> Result<Started, RouteFailure> {
-        self.walk_with_policy(None, steps, conv, opts, WalkPolicy::Cycle)
-            .await
+        let Started {
+            target,
+            first,
+            rest,
+            skipped,
+            cached,
+            served_step,
+        } = self
+            .walk_with_policy(None, steps, conv, opts, WalkPolicy::Cycle)
+            .await?;
+        self.cycle_cursor.store(
+            ring.after(served_step),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        let mut events: Vec<Event> = skipped
+            .iter()
+            .map(|attempt| Event::Progress(format!("  cycle: {attempt}; trying the next model\n")))
+            .collect();
+        events.push(first);
+        let head = events.remove(0);
+        Ok(Started {
+            target,
+            first: head,
+            rest: Box::pin(
+                futures_util::stream::iter(events.into_iter().map(Ok::<_, BackendError>))
+                    .chain(rest),
+            ),
+            skipped,
+            cached,
+            served_step,
+        })
     }
 
     pub(crate) async fn walk_auto_with_cycle(
@@ -1185,8 +1237,8 @@ impl App {
             Err(auto_failure) => {
                 let auto_summary = auto_failure.message();
                 let auto_last_error = auto_failure.last_error;
-                let cycle_decision = match self.chain_for("cycle", conv) {
-                    Ok(decision) => decision,
+                let (cycle_decision, ring) = match self.cycle_chain(conv) {
+                    Ok(chain) => chain,
                     Err(error) => {
                         return Err(RouteFailure {
                             attempts: vec![
@@ -1198,7 +1250,10 @@ impl App {
                         });
                     }
                 };
-                let mut cycle = match self.walk_cycle(cycle_decision.steps, conv, opts).await {
+                let mut cycle = match self
+                    .walk_cycle(cycle_decision.steps, ring, conv, opts)
+                    .await
+                {
                     Ok(started) => started,
                     Err(mut failure) => {
                         failure
@@ -1281,6 +1336,7 @@ impl App {
             c.textualize_pending_tool_loop();
             c
         });
+        let sticky_attempts = usize::from(sticky.is_some());
         let attempts_in_order = sticky
             .map(|target| Attempt::Sticky(target.clone()))
             .into_iter()
@@ -1504,6 +1560,7 @@ impl App {
                             rest: response.rest,
                             skipped: response.skipped,
                             cached: response.cached,
+                            served_step: i.checked_sub(sticky_attempts),
                         };
                         if policy != WalkPolicy::Standard {
                             let mut events = vec![started.first];
@@ -2807,7 +2864,7 @@ impl App {
         }
         let level = EffortLevel::for_stuck(conv.trailing_tool_repeats());
         if model == "cycle" {
-            return self.cycle_decision(level);
+            return self.cycle_decision(level).map(|(decision, _)| decision);
         }
         let lan_only = match model {
             "auto" | "auto:cloud" => false,
@@ -3053,9 +3110,19 @@ impl App {
         stage.3
     }
 
+    /// The cycle chain at the conversation's effort level, with its ring positions.
+    pub(crate) fn cycle_chain(
+        &self,
+        conv: &Conversation,
+    ) -> Result<(Decision, CycleRing), ChainError> {
+        self.cycle_decision(EffortLevel::for_stuck(conv.trailing_tool_repeats()))
+    }
+
     /// A configured order is global: levels change effort, never membership or turn count.
     /// Repeated selectors weight starts, but failure visits each distinct candidate once.
-    fn cycle_decision(&self, level: EffortLevel) -> Result<Decision, ChainError> {
+    /// Each call claims the next start so concurrent requests begin on different models;
+    /// [`App::walk_cycle`] then moves the cursor right after the model that served.
+    fn cycle_decision(&self, level: EffortLevel) -> Result<(Decision, CycleRing), ChainError> {
         let mut ordered: Vec<LevelCandidate> = Vec::new();
         let mut starts: Vec<usize> = Vec::new();
         for selector in &self.cfg.global.cycling_models_order {
@@ -3078,18 +3145,21 @@ impl App {
         if starts.is_empty() {
             return Err(ChainError::NoLevelModels { level });
         }
+        let len = starts.len();
         let start_position = self
             .cycle_cursor
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            % starts.len();
+            % len;
         starts.rotate_left(start_position);
         let mut remaining: Vec<Option<LevelCandidate>> = ordered.into_iter().map(Some).collect();
         let mut scheduled = Vec::new();
-        for index in starts {
+        let mut positions = Vec::new();
+        for (offset, index) in starts.into_iter().enumerate() {
             if let Some(candidate) = remaining[index].take() {
                 for attempt in candidate.attempts {
                     if !scheduled.contains(&attempt) {
                         scheduled.push(attempt);
+                        positions.push((start_position + offset) % len);
                     }
                 }
             }
@@ -3098,12 +3168,19 @@ impl App {
             .into_iter()
             .map(CycleCandidate::into_step)
             .collect();
-        Ok(Decision {
-            steps,
-            reason: format!("cycle: auto effort {}, round-robin", level.profile_name()),
-            min_tier: None,
-            effort: Some(level),
-        })
+        Ok((
+            Decision {
+                steps,
+                reason: format!("cycle: auto effort {}, round-robin", level.profile_name()),
+                min_tier: None,
+                effort: Some(level),
+            },
+            CycleRing {
+                positions,
+                len,
+                claimed: (start_position + 1) % len,
+            },
+        ))
     }
 
     fn coverage_decision(&self, conv: &Conversation) -> Decision {

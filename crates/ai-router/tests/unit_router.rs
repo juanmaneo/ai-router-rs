@@ -2461,7 +2461,7 @@ async fn explicit_profile_sends_its_stage_configured_effort_upstream() {
 }
 
 #[tokio::test]
-async fn cycle_moves_past_a_failing_model_and_retests_it_on_the_next_circle() {
+async fn cycle_retests_a_failing_model_on_every_turn_of_the_ring() {
     let native = unit_support::spawn_native().await;
     for _ in 0..3 {
         native.reply(200, anthropic_text_stream("ok"));
@@ -2478,25 +2478,16 @@ async fn cycle_moves_past_a_failing_model_and_retests_it_on_the_next_circle() {
     anthropic.api_key_env = None;
     let app = Arc::new(App::new(config).expect("test setup failed"));
 
-    let first = chat(&app, "cycle", user_message()).await;
-    let second = chat(&app, "cycle", user_message()).await;
-    let third = chat(&app, "cycle", user_message()).await;
-
-    for response in [&first, &second, &third] {
+    for _ in 0..3 {
+        let response = chat(&app, "cycle", user_message()).await;
         assert_eq!(response.status, 200, "{}", response.body);
+        assert!(
+            response
+                .header("x-ai-router-reason")
+                .contains("gpt-6-luna:"),
+            "every request should resume after claude-haiku-5-5, wrap and retest gpt-6-luna"
+        );
     }
-    assert!(
-        first.header("x-ai-router-reason").contains("gpt-6-luna:"),
-        "the first circle should record the failing gpt-6-luna attempt"
-    );
-    assert!(
-        !second.header("x-ai-router-reason").contains("gpt-6-luna"),
-        "the second circle should start at claude-haiku-5-5 and not touch gpt-6-luna"
-    );
-    assert!(
-        third.header("x-ai-router-reason").contains("gpt-6-luna:"),
-        "the third circle should retest the previously failing gpt-6-luna"
-    );
     assert_eq!(native.calls("/v1/messages").len(), 3);
 }
 

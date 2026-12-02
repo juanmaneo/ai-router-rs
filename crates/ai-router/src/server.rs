@@ -8,7 +8,7 @@ use crate::config::{BackendKind, Config};
 use crate::effort::EffortLevel;
 use crate::openai::{self, ChatRequest, ChunkWriter, Event};
 use crate::profiles;
-use crate::router::{App, AppError, CallOpts, RouteFailure, Target};
+use crate::router::{App, AppError, CallOpts, CycleRing, RouteFailure, Target};
 use crate::sync::lock;
 use crate::{debug, info, warn};
 
@@ -604,17 +604,16 @@ async fn run_mode_attempt(
     base_opts: &CallOpts,
     finalizers: &FinalizerContext,
 ) -> Result<ModeAttempt, ApiError> {
-    let decision = app
-        .chain_for(mode, conv)
-        .map_err(|error| ApiError::new(404, "model_not_found", error.to_string()))?;
-    let min_tier = decision.min_tier;
-    let mut reason = decision.reason;
-    let started = if mode == "cycle" {
-        app.walk_cycle(decision.steps, conv, base_opts).await
+    let (min_tier, mut reason, walked) = if mode == "cycle" {
+        let (decision, ring) = app.cycle_chain(conv).map_err(model_not_found)?;
+        let walked = app.walk_cycle(decision.steps, ring, conv, base_opts).await;
+        (decision.min_tier, decision.reason, walked)
     } else {
-        app.walk_auto(None, decision.steps, conv, base_opts).await
-    }
-    .map_err(ApiError::from_failure)?;
+        let decision = app.chain_for(mode, conv).map_err(model_not_found)?;
+        let walked = app.walk_auto(None, decision.steps, conv, base_opts).await;
+        (decision.min_tier, decision.reason, walked)
+    };
+    let started = walked.map_err(ApiError::from_failure)?;
     if !started.skipped.is_empty() {
         reason = format!("{reason}; skipped: {}", started.skipped.join(" | "));
     }
@@ -950,6 +949,39 @@ fn profile_fallback_sse(
     response
 }
 
+fn model_not_found(error: impl std::fmt::Display) -> ApiError {
+    ApiError::new(404, "model_not_found", error.to_string())
+}
+
+/// How the chat handler walks its chain.
+enum Walk {
+    Cycle(CycleRing),
+    /// `auto:local` is excluded: its cycle fallback would reach cloud models.
+    AutoWithCycle,
+    Sticky,
+}
+
+impl Walk {
+    async fn run(
+        self,
+        app: &App,
+        mode: &str,
+        sticky: Option<&Target>,
+        steps: Vec<crate::router::Step>,
+        conv: &crate::ir::Conversation,
+        opts: &CallOpts,
+    ) -> Result<crate::router::Started, RouteFailure> {
+        match self {
+            Self::Cycle(ring) => app.walk_cycle(steps, ring, conv, opts).await,
+            Self::AutoWithCycle => {
+                app.walk_auto_with_cycle(mode, sticky, steps, conv, opts)
+                    .await
+            }
+            Self::Sticky => app.walk_sticky(sticky, steps, conv, opts).await,
+        }
+    }
+}
+
 fn is_auto_or_profile(model: &str) -> bool {
     matches!(model, "auto" | "auto:local" | "auto:cloud" | "cycle") || model.starts_with("profile/")
 }
@@ -1023,7 +1055,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     if pinned.is_none() && !stuck {
         match profiles::select(&app.cfg, &requested, &conv) {
             Err(error) => {
-                return Err(ApiError::new(404, "model_not_found", error.to_string()));
+                return Err(model_not_found(error));
             }
             Ok(Some(sel)) => {
                 if profiles::tools_ok(&app, sel.profile, &conv).await {
@@ -1094,12 +1126,18 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     } else {
         &requested
     };
-    let cycle_mode = fallback_model == "cycle";
-    // `auto:local` stays on the LAN: its cycle fallback would reach cloud models.
-    let retry_on_output_limit = matches!(fallback_model, "auto" | "auto:cloud");
-    let decision = app
-        .chain_for(fallback_model, &conv)
-        .map_err(|error| ApiError::new(404, "model_not_found", error.to_string()))?;
+    let (decision, walk) = match fallback_model {
+        "cycle" => app
+            .cycle_chain(&conv)
+            .map(|(decision, ring)| (decision, Walk::Cycle(ring))),
+        "auto" | "auto:cloud" => app
+            .chain_for(fallback_model, &conv)
+            .map(|decision| (decision, Walk::AutoWithCycle)),
+        other => app
+            .chain_for(other, &conv)
+            .map(|decision| (decision, Walk::Sticky)),
+    }
+    .map_err(model_not_found)?;
     let min_tier = decision.min_tier;
     let base_opts = CallOpts {
         params,
@@ -1112,7 +1150,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     let (mut steps, mut reason) = (decision.steps, decision.reason);
     let stuck_batches = conv.trailing_tool_repeats();
     let mut sticky: Option<Target> = None;
-    if cycle_mode {
+    if matches!(walk, Walk::Cycle(_)) {
         // Each cycle request takes its scheduled turn, even during tool exchanges.
         // Textualizing the pending exchange keeps it portable to the next model.
         conv.textualize_pending_tool_loop();
@@ -1161,31 +1199,16 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         let stream_opts = opts;
         let stream_reason = reason.clone();
         let stream_min_tier = min_tier;
-        let stream_cycle_mode = cycle_mode;
-        let stream_retry_on_output_limit = retry_on_output_limit;
-        let stream_auto_mode = fallback_model.to_owned();
+        let stream_mode = fallback_model.to_owned();
         let stream_sticky = sticky;
         let stream_target_cell = Arc::clone(&target_cell);
         let stream_finalizers = finalizers;
         let mut response = Sse::new(async_stream::stream! {
             yield Ok::<_, Infallible>(SseEvent::default().comment("ai-router is selecting a model"));
-            let started = match if stream_cycle_mode {
-                stream_app.walk_cycle(steps, &stream_conv, &stream_opts).await
-            } else if stream_retry_on_output_limit {
-                stream_app
-                    .walk_auto_with_cycle(
-                        &stream_auto_mode,
-                        stream_sticky.as_ref(),
-                        steps,
-                        &stream_conv,
-                        &stream_opts,
-                    )
-                    .await
-            } else {
-                stream_app
-                    .walk_sticky(stream_sticky.as_ref(), steps, &stream_conv, &stream_opts)
-                    .await
-            } {
+            let started = match walk
+                .run(&stream_app, &stream_mode, stream_sticky.as_ref(), steps, &stream_conv, &stream_opts)
+                .await
+            {
                 Ok(started) => started,
                 Err(error) => {
                     let mut writer = ChunkWriter::new("ai-router", stream_app.cfg.server.reasoning_field);
@@ -1238,15 +1261,10 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         return Ok(response);
     }
 
-    let started = if cycle_mode {
-        app.walk_cycle(steps, &conv, &opts).await
-    } else if retry_on_output_limit {
-        app.walk_auto_with_cycle(fallback_model, sticky.as_ref(), steps, &conv, &opts)
-            .await
-    } else {
-        app.walk_sticky(sticky.as_ref(), steps, &conv, &opts).await
-    }
-    .map_err(ApiError::from_failure)?;
+    let started = walk
+        .run(&app, fallback_model, sticky.as_ref(), steps, &conv, &opts)
+        .await
+        .map_err(ApiError::from_failure)?;
     if !started.skipped.is_empty() {
         reason = format!("{reason}; skipped: {}", started.skipped.join(" | "));
     }

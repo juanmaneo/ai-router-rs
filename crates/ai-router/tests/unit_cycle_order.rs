@@ -395,7 +395,7 @@ async fn empty_order_preserves_profile_fallback_and_wraps() {
 }
 
 #[tokio::test]
-async fn failover_and_explicit_requests_do_not_consume_scheduled_turns() {
+async fn failover_resumes_after_the_serving_model_and_explicit_requests_keep_the_ring() {
     let mock = spawn_compat().await;
     mock.set(|behavior| {
         for model in ["first", "second"] {
@@ -413,15 +413,15 @@ async fn failover_and_explicit_requests_do_not_consume_scheduled_turns() {
         "the intervening explicit request should succeed: {}",
         explicit.body
     );
-    for model in ["second", "third", "first"] {
+    for model in ["first", "second", "third"] {
         assert_turn(&harness, 0, model).await;
     }
     assert_eq!(
         asked_models(&mock),
         [
-            "first", "second", "third", "third", "second", "third", "first"
+            "first", "second", "third", "third", "first", "second", "third"
         ],
-        "failover should try the remaining order without consuming the next request's turn, even after opening breakers"
+        "the ring should resume after the model that served, wrap at the end and ignore explicit requests, even after opening breakers"
     );
 }
 
@@ -459,7 +459,7 @@ async fn exhausted_cycle_consumes_only_one_scheduled_turn() {
 }
 
 #[tokio::test]
-async fn repeated_selectors_weight_turns_but_failover_follows_the_scheduled_position() {
+async fn repeated_selectors_weight_turns_and_failover_resumes_after_the_serving_position() {
     let mock = spawn_compat().await;
     let harness = gateway(
         &mock,
@@ -476,13 +476,14 @@ async fn repeated_selectors_weight_turns_but_failover_follows_the_scheduled_posi
         );
     });
     assert_turn(&harness, 0, "third").await;
-    assert_turn(&harness, 0, "third").await;
+    assert_turn(&harness, 0, "second").await;
     assert_eq!(
         asked_models(&mock),
         [
-            "first", "second", "first", "third", "first", "second", "first", "third", "third"
+            "first", "second", "first", "third", "first", "second", "first", "third", "first",
+            "second"
         ],
-        "failure at the second occurrence of first should continue at third, not restart at second"
+        "failure at the second occurrence of first should continue at third, then the ring should wrap after third"
     );
     mock.set(|behavior| {
         for model in ["second", "third"] {
@@ -499,8 +500,8 @@ async fn repeated_selectors_weight_turns_but_failover_follows_the_scheduled_posi
         exhausted.body
     );
     assert_eq!(
-        &asked_models(&mock)[9..],
-        ["first", "second", "third"],
+        &asked_models(&mock)[10..],
+        ["first", "third", "second"],
         "duplicate selectors must not duplicate failure attempts within one walk"
     );
 }
@@ -1213,6 +1214,62 @@ async fn cycle_wraps_back_to_the_start_after_the_last_enabled_model() {
             response.body.contains(model),
             "cycle should serve {model} next, not the previous model: {}",
             response.body
+        );
+    }
+}
+
+#[tokio::test]
+async fn cycle_resumes_after_the_model_that_served_last() {
+    let mock = spawn_compat().await;
+    mock.set(|behavior| {
+        behavior.model_error_sequences.insert(
+            "second".into(),
+            vec![(401, r#"{"error":{"message":"model denied"}}"#.into())],
+        );
+    });
+    let harness = gateway(&mock, &["gateway.one", "gateway.two", "gateway.three"]).await;
+    assert_turn(&harness, 0, "first").await;
+    assert_turn(&harness, 0, "third").await;
+    assert_turn(&harness, 0, "first").await;
+    assert_eq!(
+        asked_models(&mock),
+        ["first", "second", "third", "first"],
+        "the next request must start after the model that served last, wrapping at the end of the order"
+    );
+}
+
+#[tokio::test]
+async fn cycle_shows_each_failed_model_before_the_answer() {
+    for stream in [false, true] {
+        let mock = spawn_compat().await;
+        mock.set(|behavior| {
+            behavior.model_errors.insert(
+                "first".into(),
+                (401, r#"{"error":{"message":"model denied"}}"#.into()),
+            );
+        });
+        let harness = gateway(&mock, &["gateway.one", "gateway.two"]).await;
+        let response = harness.chat("cycle", messages(0), stream).await;
+        assert_eq!(
+            response.status, 200,
+            "second should answer: {}",
+            response.body
+        );
+        let progress = if stream {
+            response.sse_text("reasoning_content")
+        } else {
+            response.json()["choices"][0]["message"]["reasoning_content"]
+                .as_str()
+                .expect("a cycle failover should report progress")
+                .to_owned()
+        };
+        let failure = progress
+            .lines()
+            .find(|line| line.contains("trying the next model"))
+            .unwrap_or_else(|| panic!("the failed model should be reported: {progress}"));
+        assert!(
+            failure.contains("cycle:") && failure.contains("first"),
+            "the progress line should name the failed model (stream={stream}): {failure}"
         );
     }
 }

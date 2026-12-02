@@ -330,7 +330,7 @@ async fn cycle_reachable_host_keeps_later_models_after_http_or_stream_failure() 
                 effort_levels("local", &models)
             ))
             .await;
-            for (request, expected) in ["good:latest", "good:latest", "bad:latest"]
+            for (request, expected) in ["good:latest", "bad:latest", "good:latest"]
                 .into_iter()
                 .enumerate()
             {
@@ -364,7 +364,8 @@ async fn cycle_reachable_host_keeps_later_models_after_http_or_stream_failure() 
             }
             assert_eq!(
                 asked_models(&local, "/api/chat"),
-                ["bad:latest", "good:latest", "good:latest", "bad:latest"]
+                ["bad:latest", "good:latest", "bad:latest", "good:latest"],
+                "the ring should resume after the serving model and retry the recovered one"
             );
         }
     }
