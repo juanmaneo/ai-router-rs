@@ -2270,7 +2270,10 @@ impl App {
                 } else {
                     self.cloud.clone()
                 };
-                if let Some(host) = endpoint_host
+                // The cycle walk relies on the real request to decide; a probe would veto an
+                // enabled model that is reachable but slow to answer a TCP connect.
+                if check_breaker
+                    && let Some(host) = endpoint_host
                     && !on_lan
                     && !self.net_up(&host).await
                 {

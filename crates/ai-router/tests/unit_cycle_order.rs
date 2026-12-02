@@ -1424,3 +1424,45 @@ async fn an_abandoned_request_still_uses_up_its_ring_slot() {
     assert_turn(&harness, 0, "third").await;
     assert_turn(&harness, 0, "first").await;
 }
+
+#[tokio::test]
+async fn cycle_sends_an_enabled_cloud_model_and_reports_its_real_failure() {
+    let local = spawn_ollama(&[], &[]).await;
+    let openai = spawn_compat().await;
+    let native = spawn_native().await;
+    let mut config: toml::Value =
+        toml::from_str(&mocked_example(&local, &openai, &native)).expect("valid TOML");
+    config["global"]["cycling_models_order"] = toml::Value::Array(
+        ["openai.luna", "anthropic.haiku"]
+            .map(toml::Value::from)
+            .to_vec(),
+    );
+    let openai_definition = config["provider"]["definition"]
+        .as_array_mut()
+        .expect("the example should define providers")
+        .iter_mut()
+        .find(|definition| definition["name"].as_str() == Some("openai"))
+        .expect("the example should define openai");
+    openai_definition["base_url"] = "https://api.invalid/v1".into();
+    let harness = start(&toml::to_string(&config).expect("the config should serialize")).await;
+    native.reply(200, anthropic_reply());
+    let response = harness.chat("cycle", messages(0), false).await;
+    assert_eq!(
+        response.status, 200,
+        "haiku should answer after openai fails: {}",
+        response.body
+    );
+    assert_eq!(response.json()["model"], "claude-haiku-5-5");
+    let progress = response.json()["choices"][0]["message"]["reasoning_content"]
+        .as_str()
+        .expect("a cycle failover should report progress")
+        .to_owned();
+    let failure = progress
+        .lines()
+        .find(|line| line.contains("trying the next model"))
+        .unwrap_or_else(|| panic!("the failed openai model should be reported: {progress}"));
+    assert!(
+        failure.contains("gpt-6-luna") && !failure.contains("offline"),
+        "openai must be attempted and fail on its own error, not be vetoed as offline: {failure}"
+    );
+}
