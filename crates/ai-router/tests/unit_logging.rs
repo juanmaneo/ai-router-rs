@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Debug log lines with a subscriber isolated from the tests that run without one.
 
 use crate::support as common;

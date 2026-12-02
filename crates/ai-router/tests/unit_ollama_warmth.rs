@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Ollama warmth failures through the public status and background-startup APIs.
 
 use super::support;

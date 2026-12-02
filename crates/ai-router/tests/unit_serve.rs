@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! `server::run`: the startup checks and the bind, in process. Serving and shutdown run in the
 //! binary, in `unit_binary.rs`, because only a child process reveals the port it bound.
 

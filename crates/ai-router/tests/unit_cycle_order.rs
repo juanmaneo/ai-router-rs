@@ -1,7 +1,5 @@
 //! Cycle scheduling and inferred effort through the public HTTP API and mock backends.
 
-#![allow(clippy::expect_used)]
-
 use crate::support::{
     Harness, Mock, NativeMock, spawn_compat, spawn_native, spawn_ollama, sse, start,
 };

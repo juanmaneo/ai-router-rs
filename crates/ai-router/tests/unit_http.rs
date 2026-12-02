@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! HTTP details that the chat flows do not reach: the model list, the status page, and the
 //! error answers a client sees when nothing can serve a request.
 

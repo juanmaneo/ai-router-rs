@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Auto effort and tool-loop routing through the HTTP server: advancing past a stuck LAN
 //! model, keeping a sticky target while it is not stuck, level stages on providers without
 //! an endpoint, and the endpoint labels of coverage-goal requests.

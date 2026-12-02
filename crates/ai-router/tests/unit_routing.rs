@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! How a request is routed when backends fail, are missing, or are configured unusually.
 //! These use the mock servers only, and never a network address that could be reached.
 

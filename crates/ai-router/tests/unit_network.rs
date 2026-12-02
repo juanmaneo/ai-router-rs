@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! The reachability probe for cloud hosts. It depends on the proxy environment, so these run
 //! the binary with that environment set explicitly, instead of inheriting the developer's.
 //! The hostname is under `.invalid`, which never resolves, so the probe fails everywhere.

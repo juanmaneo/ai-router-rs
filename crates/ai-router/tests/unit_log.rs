@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::log`, exercising the public API.
 
 use std::sync::Mutex;

@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::render`, exercising the public API.
 
 use ai_router::config::Dialect;

@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Server behaviour for auto effort: the quota status shown on `/v1/router/status`, and a
 //! sticky tool loop that is no longer stuck.
 

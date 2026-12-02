@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Public configuration parsing, validation, defaults, and file behavior.
 use ai_router::config::*;
 use ai_router::effort::EffortLevel;

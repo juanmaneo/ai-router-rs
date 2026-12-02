@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::completion`, exercising the public API.
 
 use crate::support;

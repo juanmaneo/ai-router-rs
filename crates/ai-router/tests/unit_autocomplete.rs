@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! `POST /v1/completions`: the fill-in-the-middle endpoint, and how it moves between hosts.
 
 use crate::support as common;

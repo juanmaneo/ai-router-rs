@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Tests for `ai_router::profiles` through its public API: profile selection, the
 //! cleanup guard, and pipeline execution (`profiles::run`) observed from mock backends.
 

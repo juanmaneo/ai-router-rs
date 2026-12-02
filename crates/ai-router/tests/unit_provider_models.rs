@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Provider model schema contracts through public configuration and HTTP APIs.
 
 use crate::support;

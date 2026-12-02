@@ -1,7 +1,5 @@
 //! Fitting the tier weights and exporting them as a safetensors linear layer.
 
-#![allow(clippy::expect_used)]
-
 use router_model::data::Example;
 use router_model::eval::Metrics;
 use router_model::fit::*;

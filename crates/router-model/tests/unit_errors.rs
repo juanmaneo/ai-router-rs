@@ -1,8 +1,6 @@
 //! The typed `router_model::Error`: the I/O kinds and OS codes it reports, and the
 //! public calls that produce each failure.
 
-#![allow(clippy::expect_used)]
-
 use router_model::Error;
 use router_model::command::{init_cmd, write_new, write_safetensors};
 use router_model::data::{load, read_records};

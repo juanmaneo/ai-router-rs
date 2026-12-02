@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Router walking tests through public routing and HTTP entry points.
 
 use crate::support;

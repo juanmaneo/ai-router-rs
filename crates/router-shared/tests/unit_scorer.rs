@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Tests for `router_shared::scorer` through its public API.
 
 use regex::Regex;

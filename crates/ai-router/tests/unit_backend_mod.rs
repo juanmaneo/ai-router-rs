@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Shared backend helpers: error classification, retry hints and line splitting.
 use ai_router::backends::*;
 

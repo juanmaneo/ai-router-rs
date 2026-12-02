@@ -1,7 +1,5 @@
 //! Test helpers compiled once and shared by the integration test suites.
 
-#![allow(clippy::expect_used)]
-
 use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::io::{self, Write};

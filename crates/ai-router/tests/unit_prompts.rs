@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::prompts`, exercising the public API.
 
 use ai_router::prompts::*;

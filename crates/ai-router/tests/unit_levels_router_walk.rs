@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Auto effort failing over to the coverage ladder, and quota skips on the primary cloud
 //! tier: the cooldown a 429 starts with and without a configured quota fallback.
 

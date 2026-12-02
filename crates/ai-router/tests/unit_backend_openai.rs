@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! The OpenAI backend: request bodies and streamed responses.
 use ai_router::backends::BackendError;
 use ai_router::backends::openai::*;

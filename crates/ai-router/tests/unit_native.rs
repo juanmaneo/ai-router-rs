@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! The native Anthropic and Gemini backends: thinking streamed as reasoning, provider
 //! prompt caching, and each provider's own blocks sent back to it, and only to it.
 

@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Tests for `ai_router::server` through its HTTP surface (`build_router`): bearer-token
 //! checks, response-header sanitizing, the system instructions injected before routing,
 //! and the cycle error and model listing on the example configuration.

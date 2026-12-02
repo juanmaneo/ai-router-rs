@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::router`, exercising the public API.
 
 use ai_router::backends::BackendError;

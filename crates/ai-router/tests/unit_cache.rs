@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::cache`, exercising the public API. The disk copy is a real
 //! lumen-flashkv store in a temporary directory; tests that need rows the cache would never
 //! write open that store directly, as a corrupted or foreign store would look.

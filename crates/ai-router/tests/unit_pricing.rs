@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Price pages parsed into per-token prices, the cost estimate, and the closing
 //! Time / Cost summary of every answer.
 

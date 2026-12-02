@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! The Ollama backend: request bodies, the streamed response and the model catalogue.
 use ai_router::backends::ollama::*;
 

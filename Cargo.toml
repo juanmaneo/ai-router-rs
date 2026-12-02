@@ -16,7 +16,6 @@ missing_docs = "deny"
 
 [workspace.lints.clippy]
 unwrap_used = "deny"
-expect_used = "deny"
 todo = "deny"
 unimplemented = "deny"
 shadow_unrelated = "deny"

@@ -1,8 +1,6 @@
 //! Labelled examples: reading them from hand-labelled files and decision logs,
 //! the labels a log record carries, and the hold-out split.
 
-#![allow(clippy::expect_used)]
-
 use router_model::data::*;
 use router_shared::{DecisionRecord, Tier};
 

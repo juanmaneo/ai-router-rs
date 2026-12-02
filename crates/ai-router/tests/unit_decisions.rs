@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::decisions`, exercising the public API.
 
 use ai_router::config::{Config, CryptoError};

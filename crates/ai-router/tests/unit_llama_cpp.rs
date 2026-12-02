@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Autocomplete through llama.cpp's `llama-server` (`[completion] llama_cpp_url`), and how it
 //! hands over to the Ollama tiers when it cannot answer.
 

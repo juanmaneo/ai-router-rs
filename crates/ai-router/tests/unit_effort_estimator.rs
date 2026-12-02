@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Tests for the auto-effort estimator through the HTTP surface: the estimator's answer
 //! picks the starting level, its alternate model covers a failed or disabled primary,
 //! and every failure falls back to the standard level.

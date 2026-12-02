@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! The prompt/response cache in front of every model call: a call identical to an
 //! earlier one is answered without reaching the model.
 

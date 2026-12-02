@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! The `ai-router` binary as a process: config discovery, `--check`, startup errors and
 //! Ctrl-C shutdown. The serving logic itself is tested in process in `serve.rs`.
 

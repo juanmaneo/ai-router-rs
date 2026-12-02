@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::code_rules`, exercising the public API.
 
 use ai_router::code_rules::{CodeRequest, detect, for_language, is_code_rule};

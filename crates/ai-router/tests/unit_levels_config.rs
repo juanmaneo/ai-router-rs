@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Config accessors for the `openrouter` definition and the priority of OpenAI-compatible
 //! hosts, as seen through `Config::from_toml_str`.
 use ai_router::config::Config;

@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::lang`, exercising the public API.
 
 use ai_router::lang::*;

@@ -1,5 +1,4 @@
 //! Regression tests for fallible client construction and absent backend endpoints.
-#![allow(clippy::expect_used)]
 
 use crate::support as common;
 

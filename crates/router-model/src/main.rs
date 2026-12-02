@@ -1,6 +1,8 @@
 //! `router-model`: the command line that fits, evaluates and explains the
 //! ai-router scoring weights. Errors become text here, and only here.
 
+#![deny(clippy::unwrap_used, clippy::expect_used)]
+
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use router_model::command::{init_cmd, write_fitted, write_new, write_safetensors};

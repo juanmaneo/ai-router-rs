@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Running the `ai-router` binary as a child process, for tests that need its real startup,
 //! its environment handling or its signal handling.
 

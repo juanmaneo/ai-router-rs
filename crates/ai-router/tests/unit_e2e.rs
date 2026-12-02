@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! End-to-end tests: the whole router against mock Ollama and OpenAI-compatible servers.
 
 use crate::support as common;

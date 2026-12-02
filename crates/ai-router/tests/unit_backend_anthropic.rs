@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! The native Anthropic backend: request bodies, the streamed response, and the turns it keeps.
 use ai_router::backends::anthropic::*;
 

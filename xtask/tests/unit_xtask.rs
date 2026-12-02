@@ -1,8 +1,6 @@
 //! Task dispatch, argument parsing, commands, the system runner and the step helper, through
 //! the library API with a fake runner.
 
-#![allow(clippy::expect_used)]
-
 use std::io::{self, Write};
 use std::path::Path;
 use xtask::cli::{CoverageOptions, HELP, Task, parse};

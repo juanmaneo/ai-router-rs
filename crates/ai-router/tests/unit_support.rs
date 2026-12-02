@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Test harness: mock Ollama and mock OpenAI-compatible servers on loopback,
 //! plus the real router served on an ephemeral port.
 

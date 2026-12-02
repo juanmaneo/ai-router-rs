@@ -1,8 +1,6 @@
 //! Error values as callers see them: equality, the cause chain, the I/O kind and OS code,
 //! the text shown for each, and what a task does when its output cannot be written.
 
-#![allow(clippy::expect_used)]
-
 use std::io::{self, ErrorKind};
 use std::path::Path;
 

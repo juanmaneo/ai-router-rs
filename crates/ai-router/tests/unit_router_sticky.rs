@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Sticky-target matching of chain steps, through the public API.
 
 use ai_router::config::Config;

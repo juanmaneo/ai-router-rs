@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! The routing scorer end to end: a weights file changes where `auto` goes,
 //! and the decision log records what the fit needs.
 

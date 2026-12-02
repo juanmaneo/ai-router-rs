@@ -1,7 +1,5 @@
 //! The `router-model` commands, run as the real binary.
 
-#![allow(clippy::expect_used)]
-
 use router_model::data::{Example, is_holdout};
 use router_shared::scorer::Weights;
 use router_shared::{DecisionRecord, Tier};

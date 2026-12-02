@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Backend failures keep their HTTP category and cause when an error body cannot be read.
 
 use crate::support as common;

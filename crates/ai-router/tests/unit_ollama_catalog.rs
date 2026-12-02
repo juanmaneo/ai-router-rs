@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Unit tests for `ai_router::ollama_catalog`, exercising the public API.
 //!
 //! The catalog is opened the way production opens it: `App::new` reads the

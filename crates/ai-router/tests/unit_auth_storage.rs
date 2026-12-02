@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! Authentication and persistent storage through the CLI and public HTTP server APIs.
 
 use crate::support as common;

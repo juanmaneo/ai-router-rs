@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! The Mistral backend: fill-in-the-middle requests and their streamed answers.
 
 use ai_router::backends::mistral::*;

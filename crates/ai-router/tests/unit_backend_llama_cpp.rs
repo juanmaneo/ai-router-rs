@@ -1,4 +1,3 @@
-#![allow(clippy::expect_used)]
 //! The llama.cpp backend: infill requests and their streamed answers.
 use ai_router::backends::BackendError;
 use ai_router::backends::llama_cpp::*;

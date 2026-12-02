@@ -1,8 +1,6 @@
 //! The coverage task through its public API: the command plan, the tool preflight, export
 //! parsing and merging, per-file metrics, source discovery and the gate itself.
 
-#![allow(clippy::expect_used)]
-
 use std::fs;
 use std::io;
 use std::path::Path;
