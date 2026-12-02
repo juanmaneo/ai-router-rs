@@ -146,11 +146,12 @@ impl PartialEq for Error {
 impl Eq for Error {}
 
 impl Error {
-    /// Returns the I/O error kind when output failed.
+    /// Returns the I/O error kind when an I/O operation failed.
     #[must_use]
     pub fn kind(&self) -> Option<io::ErrorKind> {
         match self {
             Error::Output(error) => Some(error.kind()),
+            Error::Io { source, .. } => Some(source.kind()),
             Error::Usage(_)
             | Error::CommandFailed { .. }
             | Error::MissingSecurityTool { .. }
@@ -158,16 +159,16 @@ impl Error {
             | Error::MissingCoverageTool
             | Error::MissingLlvmTools
             | Error::EmptyCoverageExport
-            | Error::Io { .. }
             | Error::Parse { .. } => None,
         }
     }
 
-    /// Returns the raw operating-system error when output failed and one is available.
+    /// Returns the raw operating-system error when an I/O operation failed and one is available.
     #[must_use]
     pub fn raw_os_error(&self) -> Option<i32> {
         match self {
             Error::Output(error) => error.raw_os_error(),
+            Error::Io { source, .. } => source.raw_os_error(),
             Error::Usage(_)
             | Error::CommandFailed { .. }
             | Error::MissingSecurityTool { .. }
@@ -175,7 +176,6 @@ impl Error {
             | Error::MissingCoverageTool
             | Error::MissingLlvmTools
             | Error::EmptyCoverageExport
-            | Error::Io { .. }
             | Error::Parse { .. } => None,
         }
     }

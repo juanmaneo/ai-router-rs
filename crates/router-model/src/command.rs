@@ -3,6 +3,7 @@
 use crate::Error;
 use crate::fit::save_safetensors;
 use router_shared::scorer::Weights;
+use std::io::{self, Write};
 use std::path::Path;
 
 type Result<T> = std::result::Result<T, Error>;
@@ -52,11 +53,13 @@ pub fn weights_toml(weights: &Weights) -> String {
 ///
 /// # Errors
 ///
-/// Returns an error if file output fails.
+/// Returns an error if stdout or file output fails.
 pub fn init_cmd(out: Option<&Path>, force: bool) -> Result<()> {
     let text = weights_toml(&Weights::default());
     match out {
-        None => print!("{text}"),
+        None => {
+            io::stdout().lock().write_all(text.as_bytes())?;
+        }
         Some(path) => {
             write_new(path, &text, force)?;
             eprintln!("wrote {}", path.display());

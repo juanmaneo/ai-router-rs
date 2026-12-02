@@ -22,25 +22,73 @@ use std::sync::{Arc, OnceLock};
 pub enum ConfigError {
     /// The configuration file could not be read.
     #[error("cannot read config file {0}: {1}")]
-    Read(PathBuf, std::io::Error),
+    Read(PathBuf, #[source] std::io::Error),
     /// The API-key file could not be read.
     #[error("cannot read API keys file {0}: {1}")]
-    ApiKeysRead(PathBuf, std::io::Error),
+    ApiKeysRead(PathBuf, #[source] std::io::Error),
     /// The API-key file contains invalid TOML.
     #[error("invalid API keys file {0}: {1}")]
-    ApiKeysParse(PathBuf, toml::de::Error),
+    ApiKeysParse(PathBuf, #[source] toml::de::Error),
+    /// A cached API-key file failure, shared without losing its original cause.
+    #[error("config: {0}")]
+    CachedApiKeys(#[source] Arc<ConfigError>),
     /// The configuration text contains invalid TOML.
     #[error("invalid TOML: {0}")]
     Parse(#[from] toml::de::Error),
     /// The `router.weights` file could not be read.
     #[error("config: router.weights: cannot read {0}: {1}")]
-    WeightsRead(PathBuf, std::io::Error),
+    WeightsRead(PathBuf, #[source] std::io::Error),
     /// The `router.weights` file is not a valid scorer weights file.
     #[error("config: {0}: {1}")]
-    WeightsParse(PathBuf, router_shared::scorer::ScorerError),
+    WeightsParse(PathBuf, #[source] router_shared::scorer::ScorerError),
+    /// The configured listener is not a socket address.
+    #[error(
+        "config: server.listen `{listen}` is not a socket address like 127.0.0.1:8787: {source}"
+    )]
+    ListenAddr {
+        /// The configured listener text that failed to parse.
+        listen: String,
+        /// The socket-address parser's original error.
+        #[source]
+        source: std::net::AddrParseError,
+    },
     /// The parsed configuration violates a router constraint.
     #[error("config: {0}")]
     Invalid(String),
+}
+
+impl ConfigError {
+    /// Returns the underlying I/O error kind, including for cached API-key failures.
+    #[must_use]
+    pub fn kind(&self) -> Option<std::io::ErrorKind> {
+        match self {
+            Self::Read(_, source) | Self::ApiKeysRead(_, source) | Self::WeightsRead(_, source) => {
+                Some(source.kind())
+            }
+            Self::CachedApiKeys(source) => source.kind(),
+            Self::ApiKeysParse(..)
+            | Self::Parse(_)
+            | Self::WeightsParse(..)
+            | Self::ListenAddr { .. }
+            | Self::Invalid(_) => None,
+        }
+    }
+
+    /// Returns the original operating-system error code, when available.
+    #[must_use]
+    pub fn raw_os_error(&self) -> Option<i32> {
+        match self {
+            Self::Read(_, source) | Self::ApiKeysRead(_, source) | Self::WeightsRead(_, source) => {
+                source.raw_os_error()
+            }
+            Self::CachedApiKeys(source) => source.raw_os_error(),
+            Self::ApiKeysParse(..)
+            | Self::Parse(_)
+            | Self::WeightsParse(..)
+            | Self::ListenAddr { .. }
+            | Self::Invalid(_) => None,
+        }
+    }
 }
 
 fn invalid<T>(msg: impl Into<String>) -> Result<T, ConfigError> {
@@ -1326,12 +1374,13 @@ impl Config {
     /// # Errors
     /// Returns an error if `server.listen` is not a socket address.
     pub fn listen_addr(&self) -> Result<SocketAddr, ConfigError> {
-        self.server.listen.parse().map_err(|source| {
-            ConfigError::Invalid(format!(
-                "server.listen `{}` is not a socket address like 127.0.0.1:8787: {source}",
-                self.server.listen
-            ))
-        })
+        self.server
+            .listen
+            .parse()
+            .map_err(|source| ConfigError::ListenAddr {
+                listen: self.server.listen.clone(),
+                source,
+            })
     }
 
     /// Checks configuration constraints that do not require network access.
@@ -1832,7 +1881,7 @@ pub fn validate_api_keys_file() -> Result<(), ConfigError> {
         .get_or_init(load_api_keys_file)
         .as_ref()
         .map(|_| ())
-        .map_err(|error| ConfigError::Invalid(error.to_string()))
+        .map_err(|error| ConfigError::CachedApiKeys(Arc::clone(error)))
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1842,13 +1891,13 @@ struct ApiKeysFile {
     keys: HashMap<String, String>,
 }
 
-static API_KEYS: OnceLock<Result<HashMap<String, String>, ConfigError>> = OnceLock::new();
+static API_KEYS: OnceLock<Result<HashMap<String, String>, Arc<ConfigError>>> = OnceLock::new();
 
-fn load_api_keys_file() -> Result<HashMap<String, String>, ConfigError> {
+fn load_api_keys_file() -> Result<HashMap<String, String>, Arc<ConfigError>> {
     let Some(home) = std::env::var_os("HOME") else {
         return Ok(HashMap::new());
     };
-    read_api_keys(&PathBuf::from(home).join(".ai-router-rs/apikeys.toml"))
+    read_api_keys(&PathBuf::from(home).join(".ai-router-rs/apikeys.toml")).map_err(Arc::new)
 }
 
 fn read_api_keys(path: &Path) -> Result<HashMap<String, String>, ConfigError> {

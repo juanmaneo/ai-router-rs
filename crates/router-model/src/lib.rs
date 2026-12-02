@@ -12,6 +12,9 @@ use std::path::PathBuf;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    /// Writing command output to stdout failed.
+    #[error("cannot write stdout: {0}")]
+    Output(#[from] io::Error),
     /// A filesystem operation failed at the given path.
     #[error("{context} {path}: {source}")]
     Io {

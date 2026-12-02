@@ -331,7 +331,36 @@ fn output_errors_without_an_os_code_have_no_raw_os_error() {
 }
 
 #[test]
-fn errors_other_than_output_have_no_io_kind_or_os_code() {
+fn io_errors_report_the_kind_and_os_error_of_their_source() {
+    let error = Error::Io {
+        context: "reading".into(),
+        source: io::Error::from_raw_os_error(2),
+    };
+    assert_eq!(
+        error.kind(),
+        Some(ErrorKind::NotFound),
+        "an io error should report the kind of its source"
+    );
+    assert_eq!(
+        error.raw_os_error(),
+        Some(2),
+        "an io error should report the OS error code of its source"
+    );
+}
+
+#[test]
+fn io_errors_without_an_os_code_have_no_raw_os_error() {
+    let error = io_error("reading", ErrorKind::PermissionDenied, "denied");
+    assert_eq!(error.kind(), Some(ErrorKind::PermissionDenied));
+    assert_eq!(
+        error.raw_os_error(),
+        None,
+        "an io error made from a kind alone should have no OS code"
+    );
+}
+
+#[test]
+fn errors_other_than_io_and_output_have_no_io_kind_or_os_code() {
     for error in [
         Error::Usage("bad".into()),
         Error::CommandFailed {
@@ -348,7 +377,6 @@ fn errors_other_than_output_have_no_io_kind_or_os_code() {
         Error::MissingCoverageTool,
         Error::MissingLlvmTools,
         Error::EmptyCoverageExport,
-        io_error("reading", ErrorKind::NotFound, "missing"),
         parse_failure("reading", "{"),
     ] {
         assert_eq!(error.kind(), None, "{error} should have no io kind");

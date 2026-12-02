@@ -9,8 +9,22 @@ use router_model::eval::Metrics;
 use router_model::fit::{self, FitOptions};
 use router_shared::Tier;
 use router_shared::scorer::{FEATURES, Measures, Scorer};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+
+macro_rules! stdoutln {
+    ($($argument:tt)*) => {
+        writeln!(std::io::stdout().lock(), $($argument)*)
+            .context("cannot write to stdout")?;
+    };
+}
+
+macro_rules! stderrln {
+    ($($argument:tt)*) => {
+        writeln!(std::io::stderr().lock(), $($argument)*)
+            .context("cannot write to stderr")?;
+    };
+}
 
 #[derive(Parser)]
 #[command(
@@ -112,22 +126,32 @@ fn load_scorer(path: Option<&Path>) -> Result<Scorer> {
     }
 }
 
-fn explain(scorer: &Scorer, text: &str, context_tokens: Option<usize>) {
+fn explain(scorer: &Scorer, text: &str, context_tokens: Option<usize>) -> Result<()> {
     let stats = Measures::of(text);
     let ctx = context_tokens.unwrap_or_else(|| text.chars().count().div_ceil(4));
     let f = scorer.features(text, &stats, ctx);
-    println!(
+    stdoutln!(
         "chars {}  files {}  code_lines {}  context_tokens {ctx}",
-        stats.chars, stats.files, stats.code_lines
+        stats.chars,
+        stats.files,
+        stats.code_lines
     );
-    println!(
+    stdoutln!(
         "{:<34} {:>5} {:>8} {:>8} {:>8}",
-        "feature", "value", "local", "remote", "cloud"
+        "feature",
+        "value",
+        "local",
+        "remote",
+        "cloud"
     );
     let w = scorer.weights();
-    println!(
+    stdoutln!(
         "{:<34} {:>5} {:>8.2} {:>8.2} {:>8.2}",
-        "bias", 1, w.local.bias, w.remote.bias, w.cloud.bias
+        "bias",
+        1,
+        w.local.bias,
+        w.remote.bias,
+        w.cloud.bias
     );
     let cols = Tier::ALL.map(|t| w.tier(t).values());
     for (i, name) in FEATURES.iter().enumerate() {
@@ -140,24 +164,35 @@ fn explain(scorer: &Scorer, text: &str, context_tokens: Option<usize>) {
             Some(m) => format!("{name} `{m}`"),
             None => (*name).to_owned(),
         };
-        println!(
+        stdoutln!(
             "{label:<34} {:>5} {:>8.2} {:>8.2} {:>8.2}",
-            f.values[i], cols[0][i], cols[1][i], cols[2][i]
+            f.values[i],
+            cols[0][i],
+            cols[1][i],
+            cols[2][i]
         );
     }
     let s = scorer.scores(&f);
-    println!(
+    stdoutln!(
         "{:<34} {:>5} {:>8.2} {:>8.2} {:>8.2}",
-        "score", "", s[0], s[1], s[2]
+        "score",
+        "",
+        s[0],
+        s[1],
+        s[2]
     );
-    println!("{}", scorer.decide_with(text, &stats, ctx).reason);
+    stdoutln!("{}", scorer.decide_with(text, &stats, ctx).reason);
+    Ok(())
 }
 
 fn load_examples(paths: &[PathBuf]) -> Result<Vec<Example>> {
     let (examples, stats) = data::load(paths)?;
-    eprintln!(
+    stderrln!(
         "{} lines: {} labelled examples, {} without a label, {} repeated (later wins)",
-        stats.lines, stats.labelled, stats.unlabelled, stats.replaced
+        stats.lines,
+        stats.labelled,
+        stats.unlabelled,
+        stats.replaced
     );
     Ok(examples)
 }
@@ -178,7 +213,7 @@ fn review_jsonl(lines: &[Example]) -> String {
 fn review_output(lines: &[Example], record_count: usize, out: &Path, force: bool) -> Result<()> {
     let text = review_jsonl(lines);
     write_new(out, &text, force)?;
-    eprintln!(
+    stderrln!(
         "wrote {} of {} records to {}; correct the labels, then: router-model fit --data {}",
         lines.len(),
         record_count,
@@ -207,7 +242,7 @@ fn main() -> Result<()> {
                     s
                 }
             };
-            explain(&scorer, &text, context_tokens);
+            explain(&scorer, &text, context_tokens)?;
         }
         Cmd::Review { log, out, force } => {
             let records = data::read_records(&expand_home(&log))?;
@@ -220,13 +255,13 @@ fn main() -> Result<()> {
         } => {
             let examples = load_examples(&data_files)?;
             let refs: Vec<&Example> = examples.iter().collect();
-            println!(
+            stdoutln!(
                 "built-in weights:\n{}",
                 Metrics::of(&Scorer::default(), &refs)
             );
             if let Some(p) = weights {
                 let scorer = load_scorer(Some(&p))?;
-                println!("{}:\n{}", p.display(), Metrics::of(&scorer, &refs));
+                stdoutln!("{}:\n{}", p.display(), Metrics::of(&scorer, &refs));
             }
         }
         Cmd::Fit {
@@ -256,7 +291,7 @@ fn main() -> Result<()> {
             } else {
                 examples.iter().partition(|e| !data::is_holdout(e))
             };
-            eprintln!(
+            stderrln!(
                 "fitting on {} examples, {} held out",
                 train.len(),
                 holdout.len()
@@ -270,17 +305,17 @@ fn main() -> Result<()> {
             let fitted_scorer =
                 Scorer::new(fitted_weights).context("the fitted weights are unusable")?;
             let fitted = fitted_scorer.weights();
-            println!("loss {:.4} -> {:.4}", report.loss_before, report.loss_after);
-            println!("training set, before:\n{}", Metrics::of(&start, &train));
-            println!(
+            stdoutln!("loss {:.4} -> {:.4}", report.loss_before, report.loss_after);
+            stdoutln!("training set, before:\n{}", Metrics::of(&start, &train));
+            stdoutln!(
                 "training set, after:\n{}",
                 Metrics::of(&fitted_scorer, &train)
             );
             if !holdout.is_empty() {
                 let before = Metrics::of(&start, &holdout);
                 let after = Metrics::of(&fitted_scorer, &holdout);
-                println!("held out, before:\n{before}");
-                println!("held out, after:\n{after}");
+                stdoutln!("held out, before:\n{before}");
+                stdoutln!("held out, after:\n{after}");
                 if after.accuracy() < before.accuracy() && !force {
                     bail!(
                         "the fit does worse on the held-out examples; nothing written (--force to write anyway)"
@@ -288,12 +323,12 @@ fn main() -> Result<()> {
                 }
             }
             write_fitted(&out, fitted, force)?;
-            eprintln!("wrote {}", out.display());
+            stderrln!("wrote {}", out.display());
             if let Some(p) = safetensors {
                 write_safetensors(&p, fitted, force)?;
-                eprintln!("wrote {}", p.display());
+                stderrln!("wrote {}", p.display());
             }
-            eprintln!(
+            stderrln!(
                 "use it: set `weights = \"{}\"` in [router] and restart ai-router",
                 out.display()
             );

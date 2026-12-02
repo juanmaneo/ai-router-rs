@@ -3,8 +3,10 @@
 use ai_router::config::*;
 use ai_router::effort::EffortLevel;
 use router_shared::Tier;
+use std::error::Error;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
 
 const EXAMPLE: &str = include_str!("../../../config.example.toml");
 
@@ -426,13 +428,32 @@ fn the_weights_file_is_loaded_and_checked_at_startup() {
     );
 
     // a missing or invalid file is a config error that names the file
-    assert!(err(&with(&dir.join("nope.toml"))).contains("nope.toml"));
-    std::fs::write(&path, "[local]\nbias = 1.0\n").expect("test setup failed");
-    let e = err(&with(&path));
+    let missing = dir.join("nope.toml");
+    assert!(err(&with(&missing)).contains("nope.toml"));
+    let e = Config::from_toml_str(&with(&missing)).expect_err("test setup failed");
     assert!(
-        e.contains("weights.toml") && e.contains("missing field"),
+        matches!(&e, ConfigError::WeightsRead(p, _) if p == &missing),
         "{e}"
     );
+    assert_eq!(e.kind(), Some(std::io::ErrorKind::NotFound));
+    assert!(e.source().is_some(), "{e}");
+
+    std::fs::write(&path, "[local]\nbias = 1.0\n").expect("test setup failed");
+    let parse_error = Config::from_toml_str(&with(&path)).expect_err("test setup failed");
+    assert!(
+        matches!(&parse_error, ConfigError::WeightsParse(..))
+            && parse_error.to_string().contains("weights.toml")
+            && parse_error.to_string().contains("missing field"),
+        "{parse_error}"
+    );
+    assert!(
+        parse_error
+            .source()
+            .and_then(|s| s.downcast_ref::<router_shared::scorer::ScorerError>())
+            .is_some(),
+        "the weights parse failure should keep its scorer cause: {parse_error}"
+    );
+    assert_eq!(parse_error.kind(), None);
     std::fs::remove_dir_all(&dir).expect("removing the test dir");
 }
 
@@ -967,6 +988,8 @@ fn an_unreadable_config_file_is_reported_with_its_path() {
     let e = Config::load(&missing).expect_err("test setup failed");
     assert!(matches!(e, ConfigError::Read(..)), "{e}");
     assert!(e.to_string().contains("ai-router-no-"), "{e}");
+    assert_eq!(e.kind(), Some(std::io::ErrorKind::NotFound));
+    assert!(e.source().is_some(), "{e}");
 }
 
 #[test]
@@ -1767,5 +1790,143 @@ fn model_entries_must_be_inline_tables_with_known_keys() {
             .expect_err("a model string or an unknown model key must not deserialize");
         assert!(matches!(error, ConfigError::Parse(_)), "{models}: {error}");
         assert!(error.to_string().contains(expected), "{models}: {error}");
+    }
+}
+
+#[test]
+fn an_invalid_listener_keeps_its_text_and_parse_cause() {
+    let text = EXAMPLE.replace("listen = \"127.0.0.1:8787\"", "listen = \"nope\"");
+    let e = Config::from_toml_str(&text).expect_err("an invalid listener must not load");
+    assert!(
+        matches!(&e, ConfigError::ListenAddr { listen, .. } if listen == "nope"),
+        "{e}"
+    );
+    assert!(
+        e.source()
+            .and_then(|s| s.downcast_ref::<std::net::AddrParseError>())
+            .is_some(),
+        "{e}"
+    );
+    assert_eq!(e.kind(), None);
+    assert_eq!(e.raw_os_error(), None);
+}
+
+#[test]
+fn config_errors_expose_io_details_only_for_io_causes() {
+    let os_error = std::io::Error::from_raw_os_error(2);
+    let kind = os_error.kind();
+    let read = ConfigError::Read(PathBuf::from("config.toml"), os_error);
+    assert_eq!(read.kind(), Some(kind));
+    assert_eq!(read.raw_os_error(), Some(2));
+
+    let cached = ConfigError::CachedApiKeys(Arc::new(ConfigError::ApiKeysRead(
+        PathBuf::from("apikeys.toml"),
+        std::io::Error::from_raw_os_error(2),
+    )));
+    assert_eq!(cached.kind(), Some(kind));
+    assert_eq!(cached.raw_os_error(), Some(2));
+
+    let no_os_code = ConfigError::WeightsRead(
+        PathBuf::from("weights.toml"),
+        std::io::Error::other("no OS code"),
+    );
+    assert_eq!(no_os_code.kind(), Some(std::io::ErrorKind::Other));
+    assert_eq!(no_os_code.raw_os_error(), None);
+
+    let parse = Config::from_toml_str("[server\n").expect_err("malformed TOML must not load");
+    assert!(matches!(parse, ConfigError::Parse(_)));
+    assert!(parse.source().is_some());
+    assert_eq!(parse.kind(), None);
+    assert_eq!(parse.raw_os_error(), None);
+
+    let invalid = ConfigError::Invalid("bad".into());
+    assert!(invalid.source().is_none());
+    assert_eq!(invalid.kind(), None);
+    assert_eq!(invalid.raw_os_error(), None);
+}
+
+#[test]
+fn cached_api_key_file_failures_keep_their_typed_causes() {
+    const CHILD: &str = "AI_ROUTER_CACHED_API_KEYS_CHILD";
+    const TEST: &str = "cached_api_key_file_failures_keep_their_typed_causes";
+    if let Some(mode) = std::env::var_os(CHILD) {
+        let key_file = PathBuf::from(std::env::var_os("HOME").expect("HOME should be set"))
+            .join(".ai-router-rs/apikeys.toml");
+        let first = validate_api_keys_file().expect_err("a broken API-key file must be reported");
+        let second = validate_api_keys_file().expect_err("the cached API-key failure must repeat");
+        let (ConfigError::CachedApiKeys(first_cause), ConfigError::CachedApiKeys(second_cause)) =
+            (&first, &second)
+        else {
+            panic!("cached API-key failures should keep the cached cause: {first}");
+        };
+        assert!(
+            Arc::ptr_eq(first_cause, second_cause),
+            "repeated validation should share the original failure"
+        );
+        let cause: &ConfigError = first_cause;
+        match mode.to_string_lossy().as_ref() {
+            "read" => {
+                let direct = std::fs::read_to_string(&key_file)
+                    .expect_err("the API-key path should be unreadable");
+                assert!(
+                    matches!(cause, ConfigError::ApiKeysRead(path, _) if path == &key_file),
+                    "{cause}"
+                );
+                let io = cause
+                    .source()
+                    .and_then(|s| s.downcast_ref::<std::io::Error>())
+                    .expect("the read failure should keep its I/O cause");
+                assert_eq!(io.kind(), direct.kind());
+                assert_eq!(io.raw_os_error(), direct.raw_os_error());
+                assert_eq!(first.kind(), Some(direct.kind()));
+                assert_eq!(first.raw_os_error(), direct.raw_os_error());
+            }
+            "parse" => {
+                assert!(
+                    matches!(cause, ConfigError::ApiKeysParse(path, _) if path == &key_file),
+                    "{cause}"
+                );
+                assert!(
+                    cause
+                        .source()
+                        .and_then(|s| s.downcast_ref::<toml::de::Error>())
+                        .is_some(),
+                    "the parse failure should keep its TOML cause: {cause}"
+                );
+                assert_eq!(first.kind(), None);
+                assert_eq!(first.raw_os_error(), None);
+            }
+            other => panic!("unknown isolated cached-key test mode: {other}"),
+        }
+        return;
+    }
+
+    for (mode, key_file) in [("read", None), ("parse", Some("[keys\ninvalid"))] {
+        let home = tempfile::tempdir().expect("temporary home should be created");
+        let key_dir = home.path().join(".ai-router-rs");
+        std::fs::create_dir_all(&key_dir).expect("API-key directory should be created");
+        let key_path = key_dir.join("apikeys.toml");
+        match key_file {
+            Some(text) => std::fs::write(&key_path, text).expect("API-key file should be written"),
+            None => std::fs::create_dir(&key_path).expect("API-key path should be a directory"),
+        }
+        let output = Command::new(
+            std::env::current_exe().expect("integration test executable should be known"),
+        )
+        .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+        .env("HOME", home.path())
+        .env(CHILD, mode)
+        .output()
+        .expect("isolated cached-key test should run");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "isolated {mode} cached-key test failed: {stdout}\n{stderr}"
+        );
+        assert!(
+            stdout.contains(&format!("test {TEST} ... ok")),
+            "child must run the cached-key test: {stdout}"
+        );
     }
 }

@@ -489,6 +489,38 @@ fn the_safetensors_export_is_protected_like_the_toml() {
     assert!(!broken.status.success());
 }
 
+/// Runs the command with stdout on a device that rejects every write.
+#[cfg(target_os = "linux")]
+fn stdout_is_full(args: &[&str]) -> Output {
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .expect("test setup failed");
+    cmd()
+        .args(args)
+        .stdout(full)
+        .output()
+        .expect("test setup failed")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stdout_that_cannot_be_written_is_reported_without_a_panic() {
+    for args in [&["init"][..], &["explain", "rename this variable"][..]] {
+        let o = stdout_is_full(args);
+        assert!(
+            !o.status.success(),
+            "{args:?} should fail when stdout is full"
+        );
+        let e = err(&o);
+        assert!(
+            e.contains("cannot write") && e.contains("stdout"),
+            "{args:?}: {e}"
+        );
+        assert!(!e.contains("panicked"), "{args:?} panicked: {e}");
+    }
+}
+
 #[test]
 fn a_bare_file_name_is_written_to_the_working_directory() {
     let d = Dir::new("bare-name");
