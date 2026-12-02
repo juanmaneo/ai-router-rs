@@ -2,6 +2,11 @@
 
 [server]
 listen = "127.0.0.1:8787"
+# Required for non-loopback listeners. The secret comes from apikeys.toml or the environment.
+# Print the client bearer token with `ai-router --print-token`.
+# auth_secret_env = "AI_ROUTER_AUTH_SECRET"
+# Opt-in encryption of decision logs and disk-cache values; requires auth_secret_env.
+# encrypt_storage = false
 # "citation" (default) | "reasoning" | "none" (hide it)
 reasoning_field = "citation"
 
@@ -24,8 +29,8 @@ ollama_catalog_refresh_seconds = 86400
 # Preload the fastest-starting installed model; "-1" keeps it loaded indefinitely.
 ollama_startup_keep_alive = "30m"
 
-# Off by default: each estimate is a paid model call. It sets profile stage timeouts
-# and picks the starting auto-effort level for `auto` and `cycle`.
+# Each estimate is a paid model call. It sets profile stage timeouts and picks the
+# starting auto-effort level for `auto` and `cycle`. Set `enabled = false` to skip it.
 [router.timeout_estimator]
 enabled = true
 model = "gemini-4-hydrogen"
@@ -37,12 +42,12 @@ min_stage_timeout_seconds = 15
 max_stage_timeout_seconds = 120
 
 # Price sources for the Cost line; unset URLs use the vendor defaults, "" disables one.
-# [pricing]
-# refresh_seconds = 86400 # 0 = startup only
-# openai_url = "https://developers.openai.com/api/docs/pricing.md"
-# anthropic_url = "https://platform.claude.com/docs/en/about-claude/pricing.md"
-# gemini_url = "https://ai.google.dev/gemini-api/docs/pricing.md.txt"
-# openrouter_url = "https://openrouter.ai/api/v1/models"
+[pricing]
+refresh_seconds = 86400 # 0 = startup only
+openai_url = "https://developers.openai.com/api/docs/pricing.md"
+anthropic_url = "https://platform.claude.com/docs/en/about-claude/pricing.md"
+gemini_url = "https://ai.google.dev/gemini-api/docs/pricing.md.txt"
+openrouter_url = "https://openrouter.ai/api/v1/models"
 
 # Opus, Fable and Astra are banned under every provider's id. Fable 5.2 was unreliable with older models.
 [global]
