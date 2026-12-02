@@ -746,7 +746,7 @@ async fn run_profile_fallback(
     )));
     let mut auto_conv = conv.clone();
     apply_request_style(&mut auto_conv, "auto");
-    let base = profiles::estimated_effort(&app, &auto_conv).await;
+    let base = profiles::estimated_effort(&app, &auto_conv, &finalizers.bill).await;
     let opts = CallOpts {
         params: params.clone(),
         num_ctx: None,
@@ -1194,7 +1194,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     let base = if matches!(fallback_model, "auto" | "auto:cloud" | "cycle")
         && !classify::coverage_goal(fallback_model, &conv)
     {
-        profiles::estimated_effort(&app, &conv).await
+        profiles::estimated_effort(&app, &conv, &finalizers.bill).await
     } else {
         EffortLevel::Standard
     };

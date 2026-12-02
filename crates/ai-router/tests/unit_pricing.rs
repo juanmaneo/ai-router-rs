@@ -549,13 +549,50 @@ fn claude_text(text: &str) -> String {
 async fn priced_world() -> (NativeMock, Harness) {
     let cloud = spawn_native().await;
     let h = start(&priced_config(&cloud.url, NO_PRICING)).await;
+    load_haiku_prices(&h).await;
+    (cloud, h)
+}
+
+async fn load_haiku_prices(h: &Harness) {
     let (base, _) = serve_pages(&[("anthropic", HAIKU_PAGE)]).await;
     h.app
         .prices
         .refresh_source(&h.client, Source::Anthropic, &format!("{base}/anthropic"))
         .await
         .expect("the price page must parse");
-    (cloud, h)
+}
+
+fn anthropic_provider_config(base_url: &str) -> String {
+    let levels: String = ["standard", "medium", "extra", "max"]
+        .iter()
+        .map(|level| {
+            format!(
+                "\n[[profiles]]\nname = {level:?}\n\n  [[profiles.stages]]\n  name = \"{level}-stage\"\n  provider = \"anthropic\"\n  model = \"haiku\"\n  prompt = \"draft\"\n"
+            )
+        })
+        .collect();
+    format!(
+        r#"
+[router]
+log_decisions = ""
+breaker_failures = 1
+first_event_timeout_seconds = 20
+
+[router.timeout_estimator]
+enabled = true
+model = "claude-haiku-5-5"
+timeout_seconds = 5
+
+{NO_PRICING}
+[[provider.definition]]
+name = "anthropic"
+enabled = true
+backend = "anthropic"
+base_url = {base_url:?}
+api_key = "anthropic-key"
+models = [{{ id = "claude-haiku-5-5", alias = "haiku" }}]
+{levels}"#
+    )
 }
 
 #[tokio::test]
@@ -571,6 +608,25 @@ async fn a_priced_call_ends_with_its_estimated_cost() {
     assert!(
         content.starts_with("Hello.") && content.ends_with("Cost: ~$0.0004\n"),
         "325 prompt and 9 output tokens at $1/$5 per MTok must cost ~$0.0004: {content:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_effort_estimator_call_is_part_of_the_cost() {
+    let cloud = spawn_native().await;
+    let h = start(&anthropic_provider_config(&format!("{}/v1", cloud.url))).await;
+    load_haiku_prices(&h).await;
+    cloud.reply(200, claude_text("standard"));
+    cloud.reply(200, claude_text("Hello."));
+    let r = h.chat("auto", user("hi"), false).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let content = r.json()["choices"][0]["message"]["content"]
+        .as_str()
+        .expect("message content is a string")
+        .to_owned();
+    assert!(
+        content.starts_with("Hello.") && content.ends_with("Cost: ~$0.0007\n"),
+        "the effort estimate and the answer are two priced calls (~$0.0004 each): {content:?}"
     );
 }
 

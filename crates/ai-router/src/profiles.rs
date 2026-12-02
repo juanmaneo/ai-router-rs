@@ -522,7 +522,7 @@ fn estimator_prompt(stage: &StageConfig, conv: &Conversation, cap: Duration) -> 
 }
 
 /// Asks the estimator model, then its alternate, within the hard deadline.
-async fn ask_estimator(app: &App, prompt: String) -> Result<String, EstimatorError> {
+async fn ask_estimator(app: &App, prompt: String, bill: &Bill) -> Result<String, EstimatorError> {
     let deadline = app.cfg.router.timeout_estimator.timeout_seconds;
     let estimator_conv = Conversation {
         messages: vec![Message::text(Role::User, prompt)],
@@ -534,6 +534,7 @@ async fn ask_estimator(app: &App, prompt: String) -> Result<String, EstimatorErr
             temperature: Some(0.0),
             ..Params::default()
         },
+        bill: bill.clone(),
         ..CallOpts::default()
     };
     let answer = async {
@@ -548,13 +549,18 @@ async fn ask_estimator(app: &App, prompt: String) -> Result<String, EstimatorErr
         .map_err(|_elapsed| EstimatorError::Deadline(deadline))?
 }
 
-async fn estimated_stage_timeout(app: &App, stage: &StageConfig, conv: &Conversation) -> Duration {
+async fn estimated_stage_timeout(
+    app: &App,
+    stage: &StageConfig,
+    conv: &Conversation,
+    bill: &Bill,
+) -> Duration {
     let config = &app.cfg.router.timeout_estimator;
     let cap = stage_timeout_cap(stage, &app.cfg);
     if !config.enabled {
         return cap;
     }
-    match ask_estimator(app, estimator_prompt(stage, conv, cap)).await {
+    match ask_estimator(app, estimator_prompt(stage, conv, cap), bill).await {
         Ok(text) => parse_timeout_estimate(&text, config.min_stage_timeout_seconds, cap.as_secs())
             .unwrap_or(cap),
         Err(error) => {
@@ -592,11 +598,11 @@ fn parse_effort(text: &str) -> Option<EffortLevel> {
 
 /// The auto-effort level the estimator picks for `conv`; [`EffortLevel::Standard`]
 /// when the estimator is disabled, fails or gives no level.
-pub(crate) async fn estimated_effort(app: &App, conv: &Conversation) -> EffortLevel {
+pub(crate) async fn estimated_effort(app: &App, conv: &Conversation, bill: &Bill) -> EffortLevel {
     if !app.cfg.router.timeout_estimator.enabled {
         return EffortLevel::Standard;
     }
-    match ask_estimator(app, effort_prompt(conv)).await {
+    match ask_estimator(app, effort_prompt(conv), bill).await {
         Ok(text) => parse_effort(&text).unwrap_or_else(|| {
             warn!("effort estimator gave no level ({text:?}); using standard");
             EffortLevel::Standard
@@ -656,7 +662,7 @@ pub fn run(
                 with_tools: last && stage.tools,
                 bill: bill.clone(),
             };
-            let stage_timeout = estimated_stage_timeout(&app, stage, &sconv).await;
+            let stage_timeout = estimated_stage_timeout(&app, stage, &sconv, &bill).await;
             let begun = Instant::now();
             if last {
                 let deadline = tokio::time::Instant::now() + stage_timeout;

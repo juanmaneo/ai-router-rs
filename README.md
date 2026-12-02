@@ -104,7 +104,7 @@ In any mode, code-producing requests receive the generic and detected-language r
 - `auto` tries candidates by provider priority; failures and truncations advance to the next.
 - `cycle` advances the ring on every request, including tool follow-ups.
 - `/v1/router/status` reports model health and routing decisions.
-- Every answer ends with a `Time:` line, then a `Cost:` estimate of its model calls (estimator calls excluded). Prices come from the OpenAI, Anthropic and Gemini pricing pages and the OpenRouter model list, fetched at startup and every `[pricing].refresh_seconds` (daily; `0` = startup only). An empty `[pricing].*_url` disables that source; its models then show as `unknown`. Local models cost `$0`.
+- Every answer ends with a `Time:` line, then a `Cost:` estimate of every model call, estimators included. Prices come from the OpenAI, Anthropic and Gemini pricing pages and the OpenRouter model list, fetched at startup and every `[pricing].refresh_seconds` (daily; `0` = startup only). An empty `[pricing].*_url` disables that source; its models then show as `unknown`. Local models cost `$0`.
 
 ## Configuration and privacy
 
