@@ -1321,6 +1321,19 @@ impl Config {
             .or_else(|| prompts::default_template(key).map(str::to_owned))
     }
 
+    /// Parses `server.listen` into the socket address the HTTP listener binds.
+    ///
+    /// # Errors
+    /// Returns an error if `server.listen` is not a socket address.
+    pub fn listen_addr(&self) -> Result<SocketAddr, ConfigError> {
+        self.server.listen.parse().map_err(|source| {
+            ConfigError::Invalid(format!(
+                "server.listen `{}` is not a socket address like 127.0.0.1:8787: {source}",
+                self.server.listen
+            ))
+        })
+    }
+
     /// Checks configuration constraints that do not require network access.
     ///
     /// # Errors
@@ -1329,15 +1342,7 @@ impl Config {
         if self.router.ollama_startup_keep_alive.trim().is_empty() {
             return invalid("router.ollama_startup_keep_alive must not be empty");
         }
-        let listen_addr = match self.server.listen.parse::<SocketAddr>() {
-            Ok(addr) => addr,
-            Err(_) => {
-                return invalid(format!(
-                    "server.listen `{}` is not a socket address like 127.0.0.1:8787",
-                    self.server.listen
-                ));
-            }
-        };
+        let listen_addr = self.listen_addr()?;
         if self
             .server
             .auth_secret_env

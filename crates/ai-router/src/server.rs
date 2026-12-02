@@ -47,15 +47,6 @@ pub fn build_router(app: Arc<App>) -> Router {
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ServerError {
-    /// `[server].listen` is not a socket address.
-    #[error("server.listen `{listen}`")]
-    Listen {
-        /// The configured listen value.
-        listen: String,
-        /// Why it does not parse.
-        #[source]
-        source: std::net::AddrParseError,
-    },
     /// The application state could not be initialized.
     #[error(transparent)]
     App(#[from] AppError),
@@ -84,16 +75,8 @@ pub async fn run(
     cfg: Config,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), ServerError> {
+    let addr = cfg.listen_addr().map_err(AppError::from)?;
     cfg.validate().map_err(AppError::from)?;
-    let addr: SocketAddr = match cfg.server.listen.parse() {
-        Ok(addr) => addr,
-        Err(source) => {
-            return Err(ServerError::Listen {
-                listen: cfg.server.listen,
-                source,
-            });
-        }
-    };
 
     let app = Arc::new(App::new(cfg)?);
     let listener = match tokio::net::TcpListener::bind(addr).await {
