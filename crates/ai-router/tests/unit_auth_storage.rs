@@ -405,12 +405,72 @@ fn encrypted_decision_log_migration_reports_invalid_paths() {
 
     let leftovers = std::fs::read_dir(scratch.path("."))
         .expect("the scratch directory should be readable")
-        .filter_map(Result::ok)
+        .map(|entry| entry.expect("each scratch directory entry should be readable"))
         .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
         .count();
     assert_eq!(
         leftovers, 0,
         "a failed migration should remove its temporary log file"
+    );
+}
+
+#[test]
+fn encrypted_decision_log_rejects_a_file_as_its_parent() {
+    let scratch = Scratch::new("encrypted-log-file-parent");
+    write_keys(&scratch, MASTER_SECRET);
+    let parent_file = scratch.write("not-a-directory", LEGACY_SENTINEL);
+    let log_path = parent_file.join("decisions.jsonl");
+    let config = write_config(
+        &scratch,
+        "file-parent.toml",
+        free_port(),
+        "http://127.0.0.1:1",
+        &log_path,
+        None,
+        Protection::AuthAndEncryption,
+    );
+    let mut command = ai_router(&scratch);
+    command.arg("--config").arg(config).env_remove(AUTH_ENV);
+    let (status, _, stderr) = run(&mut command, &scratch);
+    assert!(
+        !status.success() && stderr.contains("Not a directory"),
+        "an unreadable migration source should prevent startup with its I/O error: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(parent_file).expect("the parent file should remain readable"),
+        LEGACY_SENTINEL,
+        "a failed migration must leave the obstructing file unchanged"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn encrypted_decision_log_preserves_source_when_temporary_creation_fails() {
+    let scratch = Scratch::new("encrypted-log-temp-creation");
+    write_keys(&scratch, MASTER_SECRET);
+    // The source fits the filesystem's filename limit, but the migration suffix does not.
+    let log_path = scratch.write(&"d".repeat(255), LEGACY_SENTINEL);
+    let config = write_config(
+        &scratch,
+        "long-log-name.toml",
+        free_port(),
+        "http://127.0.0.1:1",
+        &log_path,
+        None,
+        Protection::AuthAndEncryption,
+    );
+    let mut command = ai_router(&scratch);
+    command.arg("--config").arg(config).env_remove(AUTH_ENV);
+    let (status, _, stderr) = run(&mut command, &scratch);
+    assert!(
+        !status.success() && stderr.to_ascii_lowercase().contains("file name too long"),
+        "temporary log creation should fail before serving requests: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(log_path)
+            .expect("the original decision log should remain readable"),
+        LEGACY_SENTINEL,
+        "a temporary-file creation failure must preserve the original log"
     );
 }
 

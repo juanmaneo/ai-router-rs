@@ -144,7 +144,12 @@ fn example_config_parses_and_matches_the_decisions() {
             .iter()
             .map(|model| model.id.as_str())
             .collect::<Vec<_>>(),
-        ["gpt-6-luna", "gpt-6-sol", "gpt-6-terra", "gpt-6-astra"]
+        [
+            "gpt-6-luna",
+            "gpt-6.2-sol",
+            "gpt-6.1-terra",
+            "gpt-6.2-astra"
+        ]
     );
     assert!(c.model_allowed("anthropic", "claude-haiku-5-5"));
     assert!(c.model_allowed("anthropic", "claude-opus-5-5"));
@@ -229,7 +234,7 @@ fn example_config_parses_and_matches_the_decisions() {
         .iter()
         .map(|stage| stage.model.as_str())
         .collect();
-    assert_eq!(models, ["gpt-6-luna", "claude-haiku-5-5"]);
+    assert_eq!(models, ["luna", "haiku"]);
     assert_eq!(code.tasks, [Task::Codegen]);
     assert_eq!(code.languages, Vec::<String>::new());
     let names: Vec<_> = c.profiles.iter().map(|p| p.name.as_str()).collect();
@@ -252,9 +257,25 @@ fn example_config_parses_and_matches_the_decisions() {
         .collect();
     assert_eq!(
         extra_models,
-        ["gpt-6-sol", "claude-opus-5-5"],
+        ["sol", "opus"],
         "extra effort should use GPT-6 Sol and Claude Opus"
     );
+    for profile in &c.profiles {
+        for stage in &profile.stages {
+            let provider = stage
+                .provider
+                .as_deref()
+                .and_then(|name| c.provider(name))
+                .expect("every example stage should name a configured provider");
+            assert!(
+                provider.alias_target(&stage.model).is_some(),
+                "stage `{}` of profile `{}` should name its model by the provider alias, got `{}`",
+                stage.name,
+                profile.name,
+                stage.model
+            );
+        }
+    }
     assert!(c.completion.is_none());
     let cache = c.cache.expect("test setup failed");
     assert_eq!(

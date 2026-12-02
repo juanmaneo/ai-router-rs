@@ -1437,7 +1437,7 @@ fn extra_level_pool_holds_only_the_extra_profile_models() {
     let app = App::new(example_cfg()).expect("test setup failed");
     assert_eq!(
         auto_pool(&app, &conversation_with_batches(&["{}", "{}"])),
-        ["anthropic/claude-opus-5-5", "openai/gpt-6-sol"],
+        ["anthropic/claude-opus-5-5", "openai/gpt-6.2-sol"],
         "the extra level should draw only from the extra profile"
     );
 }
@@ -1447,7 +1447,7 @@ fn max_level_pool_holds_only_the_max_profile_models() {
     let app = App::new(example_cfg()).expect("test setup failed");
     assert_eq!(
         auto_pool(&app, &conversation_with_batches(&["{}", "{}", "{}"])),
-        ["anthropic/claude-fable-5-1", "openai/gpt-6-astra"],
+        ["anthropic/claude-fable-5-1", "openai/gpt-6.2-astra"],
         "the max level should draw only from the max profile"
     );
 }
@@ -1479,7 +1479,7 @@ fn denied_models_leave_the_level_pool() {
 #[test]
 fn auto_at_the_max_level_is_refused_when_no_max_model_is_enabled() {
     let mut config = example_cfg();
-    config.global.deny_models = vec!["claude-fable-5-1".into(), "gpt-6-astra".into()];
+    config.global.deny_models = vec!["claude-fable-5-1".into(), "gpt-6.2-astra".into()];
     let app = App::new(config).expect("test setup failed");
     let error = app
         .chain_for("auto", &conversation_with_batches(&["{}", "{}", "{}"]))
@@ -1625,13 +1625,13 @@ fn cycle_pool_lists_every_enabled_model_in_configured_order() {
             "openai/gpt-6-luna",
             "anthropic/claude-haiku-5-5",
             "gemini/gemini-4-neon",
-            "openai/gpt-6-terra",
+            "openai/gpt-6.1-terra",
             "anthropic/claude-sonnet-5-5",
             "gemini/gemini-4-argon",
-            "openai/gpt-6-sol",
+            "openai/gpt-6.2-sol",
             "anthropic/claude-opus-5-5",
             "gemini/gemini-4-carbon",
-            "openai/gpt-6-astra",
+            "openai/gpt-6.2-astra",
             "anthropic/claude-fable-5-1",
         ],
         "cycle should try every enabled model in the configured order"
@@ -1735,7 +1735,7 @@ fn cycle_effort_follows_the_active_level_for_each_provider() {
             ("ollama/lfm3:latest", None),
             ("gemini/gemini-4-hydrogen", None),
             ("openai/gpt-6-luna", Some("xhigh")),
-            ("openai/gpt-6-terra", Some("xhigh")),
+            ("openai/gpt-6.1-terra", Some("xhigh")),
             ("anthropic/claude-haiku-5-5", Some("xhigh")),
             ("anthropic/claude-fable-5-1", Some("xhigh")),
         ],
@@ -1768,7 +1768,7 @@ fn extra_level_cycle_efforts_are_high_for_every_model() {
             ("openai/gpt-6-luna", Some("high")),
             ("anthropic/claude-haiku-5-5", Some("high")),
             ("anthropic/claude-sonnet-5-5", Some("high")),
-            ("openai/gpt-6-sol", Some("high")),
+            ("openai/gpt-6.2-sol", Some("high")),
             ("anthropic/claude-opus-5-5", Some("high")),
         ],
         "the extra level should give every cycled model the extra profile's effort"
