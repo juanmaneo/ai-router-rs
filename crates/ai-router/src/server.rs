@@ -1168,15 +1168,19 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         None
     };
 
-    // 1. profile (never inside a tool loop that is already pinned to a model)
+    // 1. Profiles normally respect the sticky tool-loop model; code workflows resume their own stage.
     let mut profile_note = None;
     let mut selection = None;
-    if pinned.is_none() && !stuck {
-        match profiles::select(&app.cfg, &requested, &conv) {
-            Err(error) => {
-                return Err(model_not_found(error));
-            }
-            Ok(Some(sel)) => {
+    match profiles::select(&app.cfg, &requested, &conv) {
+        Err(error) => {
+            return Err(model_not_found(error));
+        }
+        Ok(Some(sel)) => {
+            // Code workflows own their tool-loop continuation and stage-local effort
+            // escalation. A sticky backend or the general repeated-tool guard must
+            // not bypass their workflow state on the next client request.
+            let code_workflow = sel.profile.workflow == Some(crate::config::ProfileWorkflow::Code);
+            if code_workflow || (pinned.is_none() && !stuck) {
                 if profiles::tools_ok(&app, sel.profile, &conv).await {
                     selection = Some(sel);
                 } else {
@@ -1186,8 +1190,8 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
                     ));
                 }
             }
-            Ok(None) => {}
         }
+        Ok(None) => {}
     }
 
     let finalizers = FinalizerContext {

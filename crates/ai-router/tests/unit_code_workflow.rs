@@ -1,0 +1,780 @@
+//! Dedicated non-regression tests for the code workflow through the client HTTP API.
+
+use crate::support::*;
+use ai_router::config::{Config, ProfileWorkflow};
+use ai_router::effort::EffortLevel;
+use serde_json::{Value, json};
+use std::time::Duration;
+
+const CHAT: &str = "/v1/chat/completions";
+const ASK: &str = "Write a Rust function that adds two numbers";
+const LEVELS: [&str; 4] = ["standard", "medium", "extra", "max"];
+const MODELS: [&str; 4] = [
+    "gpt-code-standard",
+    "gpt-code-medium",
+    "gpt-code-extra",
+    "gpt-code-max",
+];
+const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+const ARTIFACTS: [&str; 4] = [
+    "DOCUMENTATION_ARTIFACT",
+    "IMPLEMENTATION_ARTIFACT",
+    "TEST_ARTIFACT",
+    "PLAN_ARTIFACT",
+];
+// Stage name, routing-pool index, and a distinctive part of its built-in instruction.
+const STAGES: [(&str, usize, &str); 5] = [
+    ("plan", 3, "Code workflow: plan before making changes."),
+    ("tests", 2, "Code workflow: write or update tests first"),
+    (
+        "implement",
+        1,
+        "Code workflow: implement the requested behavior",
+    ),
+    (
+        "docs",
+        0,
+        "Code workflow: document the implemented solution",
+    ),
+    ("review", 2, "Code workflow: review and deliver"),
+];
+
+const CODE_PROFILE: &str = r#"
+[[profiles]]
+name = "code"
+workflow = "code"
+tasks = ["codegen"]
+
+[[profiles.stages]]
+name = "plan"
+auto_effort = "max"
+prompt = "code-plan"
+input = "request"
+tools = true
+
+[[profiles.stages]]
+name = "tests"
+auto_effort = "extra"
+prompt = "code-tests"
+input = "request+previous"
+tools = true
+
+[[profiles.stages]]
+name = "implement"
+auto_effort = "medium"
+prompt = "code-implement"
+input = "request+previous"
+tools = true
+
+[[profiles.stages]]
+name = "docs"
+auto_effort = "standard"
+prompt = "code-docs"
+input = "request+previous"
+tools = true
+
+[[profiles.stages]]
+name = "review"
+auto_effort = "extra"
+prompt = "code-review"
+input = "request+previous"
+tools = true
+"#;
+
+struct World {
+    // Usually clones of one gateway, giving one ordered request log. Separate
+    // endpoints let a single phase return tools while preceding phases return text.
+    pools: [Mock; 4],
+    alternate: Mock,
+    local: Mock,
+    remote: Mock,
+    cloud: Mock,
+    gemini: Mock,
+    h: Harness,
+}
+
+fn provider(name: &str, mock: &Mock, enabled: bool) -> String {
+    let models = MODELS.map(|id| format!("{{ id = \"{id}\" }}")).join(", ");
+    format!(
+        r#"
+[[provider.definition]]
+name = "{name}"
+enabled = {enabled}
+backend = "openai_compat"
+base_url = "{}"
+api_key = "test-key"
+models = [{models}]
+"#,
+        mock.url
+    )
+}
+
+async fn world() -> World {
+    world_with(false, |config| config).await
+}
+
+async fn world_with(split_pools: bool, configure: impl FnOnce(String) -> String) -> World {
+    let gateway = spawn_compat().await;
+    let pools = if split_pools {
+        [
+            gateway,
+            spawn_compat().await,
+            spawn_compat().await,
+            spawn_compat().await,
+        ]
+    } else {
+        std::array::from_fn(|_| gateway.clone())
+    };
+    let alternate = spawn_compat().await;
+    let local = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let cloud = spawn_compat().await;
+    let gemini = spawn_compat().await;
+    let mut levels = provider("alternate", &alternate, false);
+    if !split_pools {
+        levels.push_str(&provider("gateway", &pools[0], true));
+    }
+    for (index, level) in LEVELS.iter().enumerate() {
+        text_reply(&pools[index]);
+        let name = if split_pools {
+            format!("gateway-{level}")
+        } else {
+            "gateway".to_owned()
+        };
+        if split_pools {
+            levels.push_str(&provider(&name, &pools[index], true));
+        }
+        levels.push_str(&format!(
+            r#"
+[[profiles]]
+name = "{level}"
+[[profiles.stages]]
+name = "{level}-candidate"
+provider = "{name}"
+alternate_providers = ["alternate"]
+model = "{}"
+effort = "{}"
+"#,
+            MODELS[index], EFFORTS[index]
+        ));
+    }
+    text_reply(&alternate);
+    let config = config_with_levels(
+        &local.url,
+        &remote.url,
+        &cloud.url,
+        &gemini.url,
+        &levels,
+        CODE_PROFILE,
+    );
+    let h = start(&configure(config)).await;
+    World {
+        pools,
+        alternate,
+        local,
+        remote,
+        cloud,
+        gemini,
+        h,
+    }
+}
+
+fn text_reply(mock: &Mock) {
+    mock.set(|behavior| {
+        behavior.raw = None;
+        behavior.reply = Reply::PerModel(
+            MODELS
+                .iter()
+                .zip(ARTIFACTS)
+                .map(|(model, artifact)| ((*model).to_owned(), artifact.to_owned()))
+                .collect(),
+        );
+    });
+}
+
+fn tool_reply(mock: &Mock, path: &str) {
+    mock.set(|behavior| {
+        behavior.raw = None;
+        behavior.reply = Reply::ToolCall {
+            name: "read_file".into(),
+            args: json!({"path": path}),
+        };
+    });
+}
+
+fn conversation() -> Value {
+    json!([
+        {"role": "system", "content": "CLIENT_SYSTEM: preserve the public API."},
+        {"role": "user", "content": "CLIENT_CONTEXT: the target is src/math.rs."},
+        {"role": "assistant", "content": "CLIENT_ASSISTANT: I will inspect the existing file."},
+        {"role": "assistant", "content": null, "tool_calls": [{
+            "id": "rt_history", "type": "function",
+            "function": {"name": "read_file", "arguments": "{\"path\":\"src/math.rs\"}"}
+        }]},
+        {"role": "tool", "tool_call_id": "rt_history", "content": "CLIENT_TOOL_RESULT: the file is empty."},
+        {"role": "user", "content": ASK}
+    ])
+}
+
+fn client_tools() -> Value {
+    json!([
+        {"type": "function", "function": {"name": "read_file", "parameters": {
+            "type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]
+        }}},
+        {"type": "function", "function": {"name": "edit_file", "parameters": {"type": "object"}}},
+        {"type": "function", "function": {"name": "run_tests", "parameters": {"type": "object"}}}
+    ])
+}
+
+async fn request(w: &World, model: &str, messages: &Value, stream: bool) -> Resp {
+    w.h.post(
+        CHAT,
+        json!({"model": model, "messages": messages, "tools": client_tools(), "stream": stream}),
+    )
+    .await
+}
+
+fn answer(response: &Resp, stream: bool) -> String {
+    assert_eq!(response.status, 200, "{}", response.body);
+    if stream {
+        assert!(response.body.contains("data: [DONE]"), "{}", response.body);
+        response.streamed_answer()
+    } else {
+        response.answer()
+    }
+}
+
+fn assert_no_legacy_calls(w: &World) {
+    assert_eq!(w.local.count("/api/chat"), 0, "no local answer/estimator");
+    assert_eq!(w.remote.count("/api/chat"), 0, "no remote answer/estimator");
+    assert_eq!(w.cloud.count(CHAT), 0, "no cloud answer/estimator");
+    assert_eq!(w.gemini.count(CHAT), 0, "no Gemini answer/estimator");
+}
+
+fn pool_counts(w: &World) -> [usize; 4] {
+    std::array::from_fn(|index| {
+        w.pools[index]
+            .seen(CHAT)
+            .iter()
+            .filter(|body| body["model"] == MODELS[index])
+            .count()
+    })
+}
+
+fn last_request(w: &World, pool: usize) -> Value {
+    w.pools[pool]
+        .seen(CHAT)
+        .pop()
+        .expect("the phase should have called its gateway")
+}
+
+fn assert_history(body: &Value, original: &Value) {
+    let sent = body["messages"].as_array().expect("backend messages");
+    let mut remaining = sent.as_slice();
+    for message in original.as_array().expect("client messages") {
+        let position = remaining.iter().position(|candidate| {
+            candidate["role"] == message["role"]
+                && if message["tool_calls"].is_array() {
+                    candidate["tool_calls"][0]["function"] == message["tool_calls"][0]["function"]
+                } else {
+                    candidate["content"] == message["content"]
+                }
+        });
+        let index = position.unwrap_or_else(|| {
+            panic!("client message must survive in order: {message}\nbackend: {body}")
+        });
+        remaining = &remaining[index + 1..];
+    }
+}
+
+fn assert_stage(body: &Value, stage: usize, prior_stages: usize) {
+    let instruction = body["messages"]
+        .as_array()
+        .expect("backend messages")
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .find(|text| text.contains(STAGES[stage].2))
+        .unwrap_or_else(|| panic!("missing {} instruction: {body}", STAGES[stage].0));
+    assert_eq!(instruction.matches(STAGES[stage].2).count(), 1);
+    let mut previous_position = 0;
+    for (name, pool, _) in STAGES.iter().take(prior_stages) {
+        let position = instruction
+            .find(ARTIFACTS[*pool])
+            .unwrap_or_else(|| panic!("missing {name} artifact: {instruction}"));
+        assert!(position >= previous_position, "artifacts must stay ordered");
+        // Accept Markdown or plain-text headings, but require a label next to
+        // the artifact rather than a stray phase name elsewhere in the prompt.
+        let label = instruction[..position]
+            .lines()
+            .rev()
+            .take(2)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            label.contains(name),
+            "unlabeled {name} artifact: {instruction}"
+        );
+        previous_position = position;
+    }
+    assert_eq!(
+        body["tools"],
+        client_tools(),
+        "stage tools must reach the client backend"
+    );
+}
+
+fn assert_pipeline(mock: &Mock, original: &Value) {
+    let calls = mock.seen(CHAT);
+    assert_eq!(calls.len(), 5, "exactly five stage calls: {calls:#?}");
+    for (stage, (_, pool, _)) in STAGES.iter().enumerate() {
+        assert_eq!(calls[stage]["model"], MODELS[*pool], "stage {stage}");
+        assert_eq!(calls[stage]["reasoning_effort"], EFFORTS[*pool]);
+        assert_history(&calls[stage], original);
+        assert_stage(&calls[stage], stage, stage);
+    }
+}
+
+fn tool_message(response: &Resp, stream: bool) -> Value {
+    assert_eq!(response.status, 200, "{}", response.body);
+    let calls = if stream {
+        let events = response.sse();
+        assert!(
+            events
+                .iter()
+                .any(|event| event["choices"][0]["finish_reason"] == "tool_calls")
+        );
+        assert!(response.body.contains("data: [DONE]"));
+        events
+            .iter()
+            .filter_map(|event| event["choices"][0]["delta"]["tool_calls"].as_array())
+            .flatten()
+            .cloned()
+            .map(|mut call| {
+                call.as_object_mut()
+                    .expect("tool call object")
+                    .remove("index");
+                call
+            })
+            .collect::<Vec<_>>()
+    } else {
+        let body = response.json();
+        assert_eq!(body["choices"][0]["finish_reason"], "tool_calls", "{body}");
+        body["choices"][0]["message"]["tool_calls"]
+            .as_array()
+            .expect("intermediate tools must be returned to the client")
+            .clone()
+    };
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0]["function"]["name"], "read_file");
+    assert!(calls[0]["id"].as_str().is_some_and(|id| !id.is_empty()));
+    json!({"role": "assistant", "content": null, "tool_calls": calls})
+}
+
+fn complete_tool(messages: &mut Value, assistant: Value, result: &str) {
+    let id = assistant["tool_calls"][0]["id"].clone();
+    let client_messages = messages.as_array_mut().expect("client messages");
+    client_messages.push(assistant);
+    client_messages.push(json!({"role": "tool", "tool_call_id": id, "content": result}));
+}
+
+#[test]
+fn example_code_workflow_defaults_use_auto_effort_not_fixed_providers() {
+    let config = Config::from_toml_str(include_str!("../../../config.example.toml"))
+        .expect("the example config must be valid");
+    let code = config
+        .profiles
+        .iter()
+        .find(|profile| profile.name == "code")
+        .expect("code profile");
+    assert_eq!(code.workflow, Some(ProfileWorkflow::Code));
+    assert_eq!(code.stages.len(), STAGES.len());
+    for (stage, (name, pool, _)) in code.stages.iter().zip(STAGES) {
+        assert_eq!(stage.name, name);
+        assert_eq!(stage.prompt, format!("code-{name}"));
+        assert_eq!(stage.auto_effort, Some(EffortLevel::ALL[pool]));
+        assert!(stage.model.is_empty());
+        assert!(stage.provider.is_none());
+        assert!(stage.tier.is_none());
+        assert!(stage.effort.is_none());
+        assert!(stage.tools, "{name} must be able to request client tools");
+    }
+}
+
+async fn hello_uses_standard(stream: bool) {
+    let w = world_with(false, |config| {
+        config.replace(
+            "[router.timeout_estimator]\nenabled = false",
+            "[router.timeout_estimator]\nenabled = true\nmodel = \"claude-haiku-5-5\"",
+        )
+    })
+    .await;
+    let response =
+        w.h.chat(
+            "profile/code",
+            json!([{"role": "user", "content": "hello"}]),
+            stream,
+        )
+        .await;
+    assert_eq!(answer(&response, stream), ARTIFACTS[0]);
+    let calls = w.pools[0].seen(CHAT);
+    assert_eq!(
+        calls.len(),
+        1,
+        "chitchat must bypass the five-stage workflow"
+    );
+    assert_eq!(calls[0]["model"], MODELS[0]);
+    assert_eq!(calls[0]["reasoning_effort"], EFFORTS[0]);
+    assert!(!calls[0].to_string().contains("Code workflow:"));
+    assert_no_legacy_calls(&w);
+    assert_eq!(w.alternate.count(CHAT), 0);
+}
+
+#[tokio::test]
+async fn explicit_code_hello_uses_one_standard_call_without_an_estimator() {
+    hello_uses_standard(false).await;
+}
+
+#[tokio::test]
+async fn streamed_explicit_code_hello_uses_one_standard_call_without_an_estimator() {
+    hello_uses_standard(true).await;
+}
+
+async fn coding_pipeline(model: &str, stream: bool) {
+    let w = world().await;
+    let original = conversation();
+    let response = request(&w, model, &original, stream).await;
+    assert_eq!(
+        answer(&response, stream),
+        ARTIFACTS[2],
+        "only review text is client-visible"
+    );
+    assert_eq!(response.header("x-ai-router-profile"), "code");
+    assert_pipeline(&w.pools[0], &original);
+    assert_eq!(
+        w.alternate.count(CHAT),
+        0,
+        "disabled alternate must never be called"
+    );
+    assert_no_legacy_calls(&w);
+}
+
+#[tokio::test]
+async fn buffered_coding_runs_five_ordered_pools_and_retains_labeled_artifacts_and_history() {
+    coding_pipeline("profile/code", false).await;
+}
+
+#[tokio::test]
+async fn streamed_coding_runs_five_ordered_pools_and_retains_labeled_artifacts_and_history() {
+    coding_pipeline("profile/code", true).await;
+}
+
+#[tokio::test]
+async fn auto_selects_the_code_workflow_for_coding() {
+    coding_pipeline("auto", false).await;
+}
+
+#[tokio::test]
+async fn streamed_auto_selects_the_code_workflow_for_coding() {
+    coding_pipeline("auto", true).await;
+}
+
+async fn tool_continuation(stream: bool) {
+    let w = world_with(true, |config| config).await;
+    let mut messages = conversation();
+    tool_reply(&w.pools[3], "src/math.rs");
+    let first_response = request(&w, "profile/code", &messages, stream).await;
+    let first_assistant = tool_message(&first_response, stream);
+    assert_eq!(
+        pool_counts(&w),
+        [0, 0, 0, 1],
+        "planning tools must pause the workflow"
+    );
+    assert_eq!(
+        answer(&first_response, stream),
+        "",
+        "tool responses must not invent a text deliverable"
+    );
+    assert_stage(&last_request(&w, 3), 0, 0);
+    complete_tool(
+        &mut messages,
+        first_assistant,
+        "PLAN_READ_RESULT: existing implementation",
+    );
+
+    text_reply(&w.pools[3]);
+    tool_reply(&w.pools[2], "tests/math.rs");
+    let second_response = request(&w, "profile/code", &messages, stream).await;
+    let second_assistant = tool_message(&second_response, stream);
+    assert_eq!(
+        pool_counts(&w),
+        [0, 0, 1, 2],
+        "resume plan, then pause tests"
+    );
+    assert_history(&last_request(&w, 3), &messages);
+    assert_stage(&last_request(&w, 3), 0, 0);
+    assert_stage(&last_request(&w, 2), 1, 1);
+    complete_tool(
+        &mut messages,
+        second_assistant,
+        "TEST_READ_RESULT: existing tests",
+    );
+
+    text_reply(&w.pools[2]);
+    let final_response = request(&w, "profile/code", &messages, stream).await;
+    assert_eq!(answer(&final_response, stream), ARTIFACTS[2]);
+    assert_eq!(final_response.header("x-ai-router-profile"), "code");
+    assert_eq!(
+        pool_counts(&w),
+        [1, 1, 3, 2],
+        "tests must resume without replanning"
+    );
+    let test_calls = w.pools[2].seen(CHAT);
+    assert_history(&test_calls[1], &messages);
+    assert_stage(&test_calls[1], 1, 1);
+    assert_history(&test_calls[2], &messages);
+    assert_stage(&test_calls[2], 4, 4);
+    assert_no_legacy_calls(&w);
+    assert_eq!(w.alternate.count(CHAT), 0);
+}
+
+#[tokio::test]
+async fn buffered_intermediate_tools_return_to_the_client_and_resume_the_same_stage() {
+    tool_continuation(false).await;
+}
+
+#[tokio::test]
+async fn streamed_intermediate_tools_return_to_the_client_and_resume_the_same_stage() {
+    tool_continuation(true).await;
+}
+
+async fn stage_escalation(stage: usize, escalated_pools: &[usize]) {
+    let w = world_with(true, |config| config).await;
+    let base = STAGES[stage].1;
+    let mut messages = conversation();
+    tool_reply(&w.pools[base], "src/math.rs");
+    let initial_response = request(&w, "profile/code", &messages, false).await;
+    let mut assistant = tool_message(&initial_response, false);
+    assert_stage(&last_request(&w, base), stage, stage);
+    for mock in &w.pools {
+        tool_reply(mock, "src/math.rs");
+    }
+
+    for (index, pool) in escalated_pools.iter().copied().enumerate() {
+        complete_tool(
+            &mut messages,
+            assistant,
+            "CLIENT_EXECUTED: still needs work",
+        );
+        let before = pool_counts(&w);
+        // Return a different argument batch on the last capped attempt. The
+        // following request must reset to the phase base, not global Standard.
+        if index + 1 == escalated_pools.len() {
+            tool_reply(&w.pools[pool], "src/other.rs");
+        }
+        let continuation_response = request(&w, "profile/code", &messages, false).await;
+        assistant = tool_message(&continuation_response, false);
+        let mut expected = before;
+        expected[pool] += 1;
+        assert_eq!(
+            pool_counts(&w),
+            expected,
+            "continuation {index}: no stage may restart or advance"
+        );
+        let sent = last_request(&w, pool);
+        assert_eq!(sent["model"], MODELS[pool]);
+        assert_eq!(sent["reasoning_effort"], EFFORTS[pool]);
+        assert_stage(&sent, stage, stage);
+        assert_history(&sent, &messages);
+    }
+
+    complete_tool(&mut messages, assistant, "CLIENT_EXECUTED: changed batch");
+    let before = pool_counts(&w);
+    let changed_batch_response = request(&w, "profile/code", &messages, false).await;
+    let changed_batch_assistant = tool_message(&changed_batch_response, false);
+    let mut expected = before;
+    expected[base] += 1;
+    assert_eq!(
+        pool_counts(&w),
+        expected,
+        "changed arguments reset to this phase's base pool"
+    );
+    assert_stage(&last_request(&w, base), stage, stage);
+
+    complete_tool(
+        &mut messages,
+        changed_batch_assistant,
+        "CLIENT_EXECUTED: done",
+    );
+    for mock in &w.pools {
+        text_reply(mock);
+    }
+    let final_response = request(&w, "profile/code", &messages, false).await;
+    assert_eq!(answer(&final_response, false), ARTIFACTS[2]);
+    assert_stage(&last_request(&w, 2), 4, 4);
+    assert_no_legacy_calls(&w);
+}
+
+#[tokio::test]
+async fn tests_escalate_extra_to_max_and_changed_arguments_reset_to_extra() {
+    stage_escalation(1, &[2, 3, 3]).await;
+}
+
+#[tokio::test]
+async fn implementation_escalates_medium_extra_max_and_resets_to_medium() {
+    stage_escalation(2, &[1, 2, 3, 3]).await;
+}
+
+#[tokio::test]
+async fn docs_escalate_standard_medium_extra_max_and_reset_before_review() {
+    stage_escalation(3, &[0, 1, 2, 3, 3]).await;
+}
+
+#[tokio::test]
+async fn tool_ids_keep_same_thread_workflows_at_their_own_stages() {
+    let w = world_with(true, |config| config).await;
+    let mut first = conversation();
+    first
+        .as_array_mut()
+        .expect("messages")
+        .last_mut()
+        .expect("request")["content"] = json!(format!("{ASK}. First task."));
+    let mut second = conversation();
+    second
+        .as_array_mut()
+        .expect("messages")
+        .last_mut()
+        .expect("request")["content"] = json!(format!("{ASK}. Second task."));
+
+    tool_reply(&w.pools[0], "first-task.rs");
+    let first_response = request(&w, "profile/code", &first, false).await;
+    let first_call = tool_message(&first_response, false);
+    tool_reply(&w.pools[3], "second-task.rs");
+    let second_response = request(&w, "profile/code", &second, false).await;
+    let second_call = tool_message(&second_response, false);
+    assert_ne!(
+        first_call["tool_calls"][0]["id"],
+        second_call["tool_calls"][0]["id"]
+    );
+
+    complete_tool(&mut first, first_call, "FIRST_TASK_RESULT");
+    text_reply(&w.pools[0]);
+    let before = pool_counts(&w);
+    let resumed_first_response = request(&w, "profile/code", &first, false).await;
+    assert_eq!(answer(&resumed_first_response, false), ARTIFACTS[2]);
+    assert_eq!(
+        pool_counts(&w),
+        [before[0] + 1, before[1], before[2] + 1, before[3]]
+    );
+    assert_stage(&last_request(&w, 0), 3, 3);
+    assert_history(&last_request(&w, 0), &first);
+
+    complete_tool(&mut second, second_call, "SECOND_TASK_RESULT");
+    text_reply(&w.pools[3]);
+    let resumed_second_response = request(&w, "profile/code", &second, false).await;
+    assert_eq!(answer(&resumed_second_response, false), ARTIFACTS[2]);
+    assert_stage(&last_request(&w, 3), 0, 0);
+    assert_history(&last_request(&w, 3), &second);
+    assert!(
+        !last_request(&w, 3)
+            .to_string()
+            .contains("FIRST_TASK_RESULT")
+    );
+}
+
+#[tokio::test]
+async fn expired_tool_continuation_does_not_resume_stale_stage_state() {
+    let w = world_with(true, |config| {
+        config.replace(
+            "log_decisions = \"\"",
+            "log_decisions = \"\"\nsticky_ttl_seconds = 1",
+        )
+    })
+    .await;
+    let mut messages = conversation();
+    tool_reply(&w.pools[0], "src/math.rs");
+    let initial_response = request(&w, "profile/code", &messages, false).await;
+    complete_tool(
+        &mut messages,
+        tool_message(&initial_response, false),
+        "EXPIRED_TOOL_RESULT",
+    );
+    text_reply(&w.pools[0]);
+    let before = pool_counts(&w);
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let resumed_response = request(&w, "profile/code", &messages, false).await;
+    assert_eq!(answer(&resumed_response, false), ARTIFACTS[2]);
+    assert_eq!(
+        pool_counts(&w),
+        [before[0] + 1, before[1] + 1, before[2] + 2, before[3] + 1]
+    );
+    assert_stage(&last_request(&w, 3), 0, 0);
+    assert_history(&last_request(&w, 3), &messages);
+}
+
+fn enable_alternate(config: &str) -> String {
+    config.replace(
+        "name = \"alternate\"\nenabled = false",
+        "name = \"alternate\"\nenabled = true",
+    )
+}
+
+#[tokio::test]
+async fn disabled_primary_is_filtered_and_the_enabled_alternate_runs_each_pool() {
+    let w = world_with(false, |config| {
+        enable_alternate(&config).replace(
+            "name = \"gateway\"\nenabled = true",
+            "name = \"gateway\"\nenabled = false",
+        )
+    })
+    .await;
+    let messages = conversation();
+    let response = request(&w, "profile/code", &messages, false).await;
+    assert_eq!(answer(&response, false), ARTIFACTS[2]);
+    assert_eq!(
+        w.pools[0].count(CHAT),
+        0,
+        "disabled primary must be filtered before calls"
+    );
+    assert_pipeline(&w.alternate, &messages);
+    assert_no_legacy_calls(&w);
+}
+
+#[tokio::test]
+async fn failing_primary_uses_its_pool_alternate_without_restarting_the_workflow() {
+    let w = world_with(false, |config| {
+        format!(
+            "{}\n[global]\nmodel_retries = {{ \"gateway.gpt-code-max\" = 0 }}\n",
+            enable_alternate(&config)
+        )
+    })
+    .await;
+    w.pools[0].set(|behavior| {
+        behavior.model_errors.insert(
+            MODELS[3].into(),
+            (
+                404,
+                "{\"error\":{\"message\":\"plan model unavailable\"}}".into(),
+            ),
+        );
+    });
+    let messages = conversation();
+    let response = request(&w, "profile/code", &messages, false).await;
+    assert_eq!(answer(&response, false), ARTIFACTS[2]);
+    assert_eq!(response.header("x-ai-router-profile"), "code");
+    let primary = w.pools[0].seen(CHAT);
+    let alternate = w.alternate.seen(CHAT);
+    assert_eq!(primary.len(), 5, "one primary attempt per stage");
+    assert_eq!(
+        alternate.len(),
+        1,
+        "only the failed plan needs the alternate"
+    );
+    assert_eq!(alternate[0]["model"], MODELS[3]);
+    assert_eq!(alternate[0]["reasoning_effort"], EFFORTS[3]);
+    assert_stage(&alternate[0], 0, 0);
+    for (stage, body) in primary.iter().enumerate().skip(1) {
+        assert_stage(body, stage, stage);
+        assert_history(body, &messages);
+    }
+    assert_no_legacy_calls(&w);
+}

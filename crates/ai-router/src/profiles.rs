@@ -5,7 +5,8 @@
 use crate::backends::{BackendError, EventStream};
 use crate::classify;
 use crate::config::{
-    BackendKind, Config, Guard, InputMode, ProfileConfig, StageConfig, Task, TimeoutEstimatorModel,
+    BackendKind, Config, Guard, InputMode, ProfileConfig, ProfileWorkflow, StageConfig, Task,
+    TimeoutEstimatorModel,
 };
 use crate::effort::EffortLevel;
 
@@ -14,7 +15,7 @@ use crate::lang;
 use crate::openai::{Event, FinishReason, Params};
 use crate::pricing::Bill;
 use crate::prompts;
-use crate::router::{App, CallOpts, Step, Target};
+use crate::router::{App, CallOpts, Started, Step, Target};
 use crate::sync::lock;
 use crate::warn;
 use futures_util::StreamExt;
@@ -142,6 +143,13 @@ pub fn select<'a>(
 pub async fn tools_ok(app: &App, p: &ProfileConfig, conv: &Conversation) -> bool {
     if conv.tools.is_empty() {
         return true;
+    }
+    if p.workflow == Some(ProfileWorkflow::Code) {
+        return p
+            .stages
+            .iter()
+            .filter_map(|stage| stage.auto_effort)
+            .any(|level| app.auto_effort_steps(level).is_ok());
     }
     let Some(last) = p.stages.last() else {
         return false;
@@ -313,6 +321,12 @@ pub struct Piped {
     pub final_target: Arc<Mutex<Option<Target>>>,
 }
 
+#[derive(Clone)]
+pub(crate) struct CodeWorkflowState {
+    stage: usize,
+    artifacts: Vec<(String, String)>,
+}
+
 fn stage_conversation(
     cfg: &Config,
     stage: &StageConfig,
@@ -401,6 +415,270 @@ pub(crate) fn stage_steps(stage: &StageConfig) -> Vec<Step> {
         tier,
         models: Some(vec![stage.model.clone()]),
     }]
+}
+
+fn code_workflow_key(tool_call_id: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    tool_call_id.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn resumed_code_workflow(app: &App, conv: &Conversation) -> Option<CodeWorkflowState> {
+    if !conv.in_tool_loop() {
+        return None;
+    }
+    let latest_tool_batch = conv
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == Role::Assistant && !message.tool_calls.is_empty())?;
+    latest_tool_batch
+        .tool_calls
+        .iter()
+        .find_map(|call| app.code_workflows.get(code_workflow_key(&call.id)))
+}
+
+fn code_previous(artifacts: &[(String, String)]) -> String {
+    artifacts
+        .iter()
+        .map(|(name, text)| format!("{name}:\n{text}"))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn code_stage_conversation(
+    cfg: &Config,
+    stage: &StageConfig,
+    conv: &Conversation,
+    previous: &str,
+    language: &str,
+) -> Conversation {
+    let template = cfg.prompt_template(&stage.prompt).unwrap_or_default();
+    let request = if matches!(stage.input, InputMode::Previous) {
+        ""
+    } else {
+        conv.last_user_text()
+    };
+    let prior = if stage.input.uses_previous() {
+        previous
+    } else {
+        ""
+    };
+    let prompt = prompts::render(&template, request, prior, language);
+    let mut messages = conv.messages.clone();
+    messages.push(Message::text(Role::User, prompt));
+    Conversation {
+        messages,
+        tools: if stage.tools {
+            conv.tools.clone()
+        } else {
+            Vec::new()
+        },
+    }
+}
+
+fn provider_effort(level: EffortLevel) -> &'static str {
+    match level {
+        EffortLevel::Standard => "low",
+        EffortLevel::Medium => "medium",
+        EffortLevel::Extra => "high",
+        EffortLevel::Max => "xhigh",
+    }
+}
+
+fn force_step_effort(steps: &mut [Step], effort: &str) {
+    for step in steps {
+        match step {
+            Step::Provider {
+                effort: configured, ..
+            }
+            | Step::ProfileProvider {
+                effort: configured, ..
+            } => *configured = Some(effort.to_owned()),
+            Step::Tier { .. } | Step::QuotaFallback { .. } => {}
+        }
+    }
+}
+
+async fn code_stage_events(
+    started: Started,
+    deadline: tokio::time::Instant,
+) -> Result<(Target, Vec<Event>), BackendError> {
+    let Started {
+        target,
+        first,
+        mut rest,
+        ..
+    } = started;
+    let mut events = vec![first];
+    loop {
+        match tokio::time::timeout_at(deadline, rest.next()).await {
+            Ok(Some(Ok(event))) => events.push(event),
+            Ok(Some(Err(error))) => return Err(error),
+            Ok(None) => return Ok((target, events)),
+            Err(_) => {
+                return Err(BackendError::Timeout(
+                    "code workflow stage exceeded its deadline".into(),
+                ));
+            }
+        }
+    }
+}
+
+async fn run_code_chat(
+    app: &App,
+    conv: &Conversation,
+    params: Params,
+    bill: &Bill,
+    final_target: &Arc<Mutex<Option<Target>>>,
+) -> Result<Vec<Event>, BackendError> {
+    let mut steps = app
+        .auto_effort_steps(EffortLevel::Standard)
+        .map_err(|error| BackendError::Stream(error.to_string().into()))?;
+    force_step_effort(&mut steps, "low");
+    let opts = CallOpts {
+        params,
+        effort: Some("low".to_owned()),
+        with_tools: true,
+        bill: bill.clone(),
+        ..CallOpts::default()
+    };
+    let timeout = Duration::from_secs(app.cfg.router.timeout_estimator.max_stage_timeout_seconds);
+    let deadline = tokio::time::Instant::now() + timeout;
+    let started = tokio::time::timeout_at(deadline, app.walk_auto(None, steps, conv, &opts))
+        .await
+        .map_err(|_elapsed| BackendError::Timeout("chitchat request exceeded its deadline".into()))?
+        .map_err(|failure| BackendError::Stream(failure.message().into()))?;
+    let (target, events) = code_stage_events(started, deadline).await?;
+    *lock(final_target) = Some(target);
+    Ok(events)
+}
+
+async fn run_code_workflow(
+    app: &App,
+    profile: &ProfileConfig,
+    language: Option<&'static str>,
+    conv: &Conversation,
+    params: Params,
+    bill: &Bill,
+    final_target: &Arc<Mutex<Option<Target>>>,
+) -> Result<Vec<Event>, BackendError> {
+    if classify::task(conv) == Task::Chat {
+        return run_code_chat(app, conv, params, bill, final_target).await;
+    }
+    if profile.stages.is_empty() {
+        return Err(BackendError::Stream("code workflow has no stages".into()));
+    }
+
+    let resume = resumed_code_workflow(app, conv);
+    let resume_stage = resume.as_ref().map(|state| state.stage);
+    let (mut stage_index, mut artifacts) =
+        resume.map_or_else(|| (0, Vec::new()), |state| (state.stage, state.artifacts));
+    stage_index = stage_index.min(profile.stages.len() - 1);
+    let lang_name = language.unwrap_or("the language of the request");
+    let mut output = Vec::new();
+
+    while stage_index < profile.stages.len() {
+        let stage = &profile.stages[stage_index];
+        let base = stage.auto_effort.unwrap_or(EffortLevel::Standard);
+        let repeats = if resume_stage == Some(stage_index) {
+            conv.trailing_tool_repeats()
+        } else {
+            0
+        };
+        let level = base.escalated(repeats);
+        let previous = code_previous(&artifacts);
+        let stage_conv = code_stage_conversation(&app.cfg, stage, conv, &previous, lang_name);
+        let prompt = format!(
+            "▸ stage {}/{} {} (auto effort {})\n",
+            stage_index + 1,
+            profile.stages.len(),
+            stage.name,
+            level.profile_name()
+        );
+        output.push(Event::Progress(prompt));
+
+        let steps = app
+            .auto_effort_steps(level)
+            .map_err(|error| BackendError::Stream(error.to_string().into()))?;
+        let effort = provider_effort(level);
+        let opts = CallOpts {
+            params: Params {
+                temperature: stage.temperature.or(params.temperature),
+                ..params.clone()
+            },
+            num_ctx: stage.num_ctx,
+            keep_alive: stage.keep_alive.clone(),
+            effort: Some(effort.to_owned()),
+            with_tools: stage.tools,
+            bill: bill.clone(),
+        };
+        let timeout = stage_timeout_cap(stage, &app.cfg);
+        let begun = Instant::now();
+        let deadline = tokio::time::Instant::now() + timeout;
+        let started =
+            tokio::time::timeout_at(deadline, app.walk_auto(None, steps, &stage_conv, &opts))
+                .await
+                .map_err(|_elapsed| {
+                    BackendError::Timeout(
+                        format!("stage {} exceeded its deadline", stage.name).into(),
+                    )
+                })?
+                .map_err(|failure| BackendError::Stream(failure.message().into()))?;
+        let (target, events) = code_stage_events(started, deadline).await?;
+        let has_tool_calls = events
+            .iter()
+            .any(|event| matches!(event, Event::ToolCall(_)));
+        if has_tool_calls {
+            *lock(final_target) = Some(target);
+            let state = CodeWorkflowState {
+                stage: stage_index,
+                artifacts: artifacts.clone(),
+            };
+            for event in &events {
+                if let Event::ToolCall(call) = event {
+                    app.code_workflows
+                        .set(code_workflow_key(&call.id), state.clone());
+                }
+            }
+            output.push(Event::Progress(done_line(begun)));
+            output.extend(events.into_iter().filter(|event| {
+                matches!(
+                    event,
+                    Event::ToolCall(_) | Event::Usage { .. } | Event::Progress(_)
+                )
+            }));
+            output.push(Event::Done(FinishReason::ToolCalls));
+            return Ok(output);
+        }
+
+        if stage_index + 1 == profile.stages.len() {
+            *lock(final_target) = Some(target);
+            output.extend(events);
+            if !output.iter().any(|event| matches!(event, Event::Done(_))) {
+                output.push(Event::Done(FinishReason::Stop));
+            }
+            return Ok(output);
+        }
+
+        let text = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        if text.trim().is_empty() {
+            return Err(BackendError::Stream(
+                format!("code workflow stage {} returned no text", stage.name).into(),
+            ));
+        }
+        artifacts.push((stage.name.clone(), text));
+        output.push(Event::Progress(done_line(begun)));
+        stage_index += 1;
+    }
+    Ok(output)
 }
 
 async fn collect_text(mut stream: EventStream, first: Event) -> Result<String, BackendError> {
@@ -639,6 +917,25 @@ pub fn run(
     mut params: Params,
     bill: Bill,
 ) -> Piped {
+    if profile.workflow == Some(ProfileWorkflow::Code) {
+        let final_target = Arc::new(Mutex::new(None));
+        let target = Arc::clone(&final_target);
+        let stream = async_stream::stream! {
+            match run_code_workflow(&app, &profile, language, &conv, params, &bill, &target).await {
+                Ok(events) => {
+                    for event in events {
+                        yield Ok(event);
+                    }
+                }
+                Err(error) => yield Err(error),
+            }
+            app.rewarm_completion_model(&profile).await;
+        };
+        return Piped {
+            stream: Box::pin(stream),
+            final_target,
+        };
+    }
     let final_target = Arc::new(Mutex::new(None));
     let ft = Arc::clone(&final_target);
     let stream = async_stream::stream! {

@@ -21,6 +21,7 @@ mod unit_cache;
 mod unit_cache_integration;
 mod unit_classify;
 mod unit_code_rules;
+mod unit_code_workflow;
 mod unit_completion;
 mod unit_config;
 mod unit_cycle_order;

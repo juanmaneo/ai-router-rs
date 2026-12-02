@@ -682,6 +682,8 @@ pub struct App {
     /// Next ring slot for each agent thread. Subagents have their own threads, so each one
     /// walks the ring from its own start without advancing the main agent's position.
     cycle_cursors: CycleCursors,
+    /// Paused code workflows, indexed by the client-visible tool-call id.
+    pub(crate) code_workflows: Sticky<profiles::CodeWorkflowState>,
     // Requests run as detached tasks so a client disconnect cannot cancel their fallback chain.
     pub(crate) requests: TaskTracker,
 }
@@ -920,6 +922,7 @@ impl App {
             prices: PriceBook::default(),
             auth_token,
             cycle_cursors: CycleCursors::default(),
+            code_workflows: Sticky::new(Duration::from_secs(r.sticky_ttl_seconds)),
             requests: TaskTracker::new(),
             lan,
             cloud,
@@ -2993,28 +2996,8 @@ impl App {
             return Ok(self.coverage_decision(conv));
         }
         if !lan_only {
-            let level_candidates = self.level_candidates(level);
-            if level_candidates.is_empty() {
-                return Err(ChainError::NoLevelModels { level });
-            }
-            let weighted_candidates: Vec<Candidate> = level_candidates
-                .into_iter()
-                .map(|candidate| {
-                    let provider = candidate.provider;
-                    let priority = self.cfg.provider_priority(&provider);
-                    Candidate {
-                        priority,
-                        provider,
-                        steps: candidate
-                            .attempts
-                            .into_iter()
-                            .map(CycleCandidate::into_step)
-                            .collect(),
-                    }
-                })
-                .collect();
             return Ok(Decision {
-                steps: weighted_shuffle_steps(weighted_candidates),
+                steps: self.auto_effort_steps(level)?,
                 reason: format!("{model}: auto effort {}", level.profile_name()),
                 min_tier: None,
                 effort: Some(level),
@@ -3033,6 +3016,31 @@ impl App {
             min_tier: Some(d.tier),
             effort: None,
         })
+    }
+
+    /// Candidate steps for one auto-effort pool, with disabled providers and models filtered.
+    pub(crate) fn auto_effort_steps(&self, level: EffortLevel) -> Result<Vec<Step>, ChainError> {
+        let candidates = self.level_candidates(level);
+        if candidates.is_empty() {
+            return Err(ChainError::NoLevelModels { level });
+        }
+        let weighted_candidates = candidates
+            .into_iter()
+            .map(|candidate| {
+                let provider = candidate.provider;
+                let priority = self.cfg.provider_priority(&provider);
+                Candidate {
+                    priority,
+                    provider,
+                    steps: candidate
+                        .attempts
+                        .into_iter()
+                        .map(CycleCandidate::into_step)
+                        .collect(),
+                }
+            })
+            .collect();
+        Ok(weighted_shuffle_steps(weighted_candidates))
     }
 }
 
