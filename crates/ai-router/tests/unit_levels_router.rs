@@ -98,7 +98,9 @@ fn level(name: &str, stages: &[(&str, &str)]) -> String {
 #[tokio::test]
 async fn advance_past_a_discovered_ollama_model_serves_the_next_installed_model() {
     // The remote tier may come before the LAN Ollama step, so both orders are tried.
-    for attempt in 0..10 {
+    // The order is a weighted random shuffle; 20 attempts make a run that never takes
+    // the remote-first order, which the coverage gate needs, vanishingly unlikely.
+    for attempt in 0..20 {
         let local = spawn_ollama(&["alpha", "beta", "gamma"], &["alpha", "beta", "gamma"]).await;
         let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
         let provider = format!(

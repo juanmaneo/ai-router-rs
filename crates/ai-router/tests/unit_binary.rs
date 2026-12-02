@@ -529,7 +529,6 @@ fn config_is_found_under_xdg_config_home_then_under_home() {
     assert!(status.success(), "{err}");
     assert!(out.contains("xdg/ai-router/config.toml"), "{out}");
 
-    // Without XDG_CONFIG_HOME the default is ~/.config
     scratch.write(
         ".config/ai-router/config.toml",
         &serve_toml("127.0.0.1:8787", ""),
