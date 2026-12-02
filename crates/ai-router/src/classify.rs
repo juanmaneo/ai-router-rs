@@ -91,6 +91,7 @@ pub fn coverage_report_is_short(text: &str) -> Option<bool> {
     let values: Vec<f64> = PERCENT_RE
         .captures_iter(text)
         .filter_map(|c| c.get(2))
+        // The capture is digits-only by regex, so a parse miss is skipped, not a failure.
         .filter_map(|m| m.as_str().parse().ok())
         .collect();
     if values.is_empty() {

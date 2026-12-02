@@ -343,6 +343,7 @@ impl ResponseCache {
                     sync: false,
                     ..DbOptions::default()
                 };
+                // The disk tier is optional: an unopenable store degrades to memory, and the warning records why.
                 Db::open(&dir, opts)
                     .map_err(|e| {
                         warn!(
