@@ -838,6 +838,10 @@ pub struct GlobalConfig {
     /// Repeated selectors weight which candidate starts successive requests. A non-empty
     /// order excludes unlisted models; an empty order uses the active effort profile.
     pub cycling_models_order: Vec<String>,
+    #[serde(default)]
+    /// Extra in-place retries after a server error or timeout, keyed by
+    /// `<provider>.<model-or-alias>`. Unlisted cloud models retry once.
+    pub model_retries: BTreeMap<String, u32>,
 }
 
 /// The `[[provider.definition]]` list: every provider, built-in or not, is
@@ -1407,6 +1411,25 @@ impl Config {
         self.model_allowed(kind.as_str(), model)
     }
 
+    /// The in-place retry count set for `model` on `provider`. Both sides resolve
+    /// through the provider's aliases, so `gemini.hydrogen` matches `gemini-4-hydrogen`.
+    #[must_use]
+    pub fn model_retries(&self, provider: &str, model: &str) -> Option<u32> {
+        let definition = self.provider(provider)?;
+        let target = definition.resolve_model(model)?.into_owned();
+        self.global
+            .model_retries
+            .iter()
+            .find_map(|(selector, retries)| {
+                let (name, requested) = selector.split_once('.')?;
+                (name == provider
+                    && definition
+                        .resolve_model(requested)
+                        .is_some_and(|resolved| *resolved == target))
+                .then_some(*retries)
+            })
+    }
+
     /// The template for a prompt key: user override first, then the default.
     #[must_use]
     pub fn prompt_template(&self, key: &str) -> Option<String> {
@@ -1629,6 +1652,7 @@ impl Config {
                 .validate_estimator_model(*alternate, "router.timeout_estimator.alternate_models");
         }
         usable?;
+        self.validate_model_retries()?;
         if let Some(of) = self.cloud.as_ref().and_then(|c| c.openai_fallback.as_ref()) {
             if !is_http_url(&of.base_url) {
                 return invalid(
@@ -1715,6 +1739,32 @@ impl Config {
             }
             if c.max_value_bytes == 0 {
                 return invalid("cache.max_value_bytes must be at least 1");
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_model_retries(&self) -> Result<(), ConfigError> {
+        for selector in self.global.model_retries.keys() {
+            let Some((name, requested)) = selector.split_once('.') else {
+                return invalid(format!(
+                    "global.model_retries key `{selector}` must be `<provider>.<model-or-alias>`"
+                ));
+            };
+            let Some(definition) = self.provider(name) else {
+                return invalid(format!(
+                    "global.model_retries key `{selector}`: provider `{name}` is not defined"
+                ));
+            };
+            if definition.backend == BackendKind::Ollama {
+                return invalid(format!(
+                    "global.model_retries key `{selector}`: Ollama models are not retried"
+                ));
+            }
+            if definition.resolve_model(requested).is_none() {
+                return invalid(format!(
+                    "global.model_retries key `{selector}`: model `{requested}` is not configured for provider `{name}`"
+                ));
             }
         }
         Ok(())

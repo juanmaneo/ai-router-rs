@@ -47,6 +47,9 @@ max_stage_timeout_seconds = 120
 # Fable 5.2 was unreliable when mixed with older models.
 [global]
 deny_models = ["claude-fable-5-2"]
+# Extra in-place retries after a server error or timeout, per <provider>.<model-or-alias>.
+# Unlisted cloud models retry once.
+model_retries = { "gemini.hydrogen" = 5 }
 
 cycling_models_order = [
     "ollama.lfm",

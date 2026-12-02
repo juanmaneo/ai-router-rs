@@ -1994,6 +1994,70 @@ fn cycling_models_order_is_loaded_from_global_config() {
 }
 
 #[test]
+fn model_retries_resolve_aliases_and_ids_and_default_to_none() {
+    let config = example_primary_only();
+    assert_eq!(
+        config.model_retries("gemini", "gemini-4-hydrogen"),
+        Some(5),
+        "the configured selector should match the model id"
+    );
+    assert_eq!(
+        config.model_retries("gemini", "hydrogen"),
+        Some(5),
+        "the configured selector should match the alias"
+    );
+    assert_eq!(
+        config.model_retries("gemini", "gemini-4-neon"),
+        None,
+        "an unlisted model should have no configured retry count"
+    );
+    assert_eq!(
+        config.model_retries("openai", "gpt-6-luna"),
+        None,
+        "a selector must match its provider"
+    );
+    assert_eq!(
+        config.model_retries("unknown", "hydrogen"),
+        None,
+        "an undefined provider should have no configured retry count"
+    );
+    assert_eq!(
+        config.model_retries("gemini", "unknown"),
+        None,
+        "an unconfigured model should have no configured retry count"
+    );
+}
+
+#[test]
+fn model_retries_selectors_must_name_a_configured_cloud_model() {
+    let with_selector = |selector: &str| {
+        let mut config = example_primary_only();
+        config.global.model_retries = [(selector.to_owned(), 2)].into();
+        config.validate()
+    };
+    assert!(
+        with_selector("gemini.gemini-4-hydrogen").is_ok(),
+        "a model id is a valid selector"
+    );
+    assert!(
+        with_selector("gemini").is_err(),
+        "a selector without a model must be rejected"
+    );
+    assert!(
+        with_selector("nowhere.hydrogen").is_err(),
+        "an undefined provider must be rejected"
+    );
+    assert!(
+        with_selector("ollama.lfm").is_err(),
+        "Ollama models are not retried, so their selector must be rejected"
+    );
+    assert!(
+        with_selector("gemini.missing").is_err(),
+        "an unconfigured model must be rejected"
+    );
+}
+
+#[test]
 fn model_definitions_are_inline_tables_with_id_alias_and_support_image() {
     let text = format!(
         "{MIN}\n[[provider.definition]]\nname = \"openai\"\nbackend = \"openai\"\nmodels = [{{ id = \"gpt-6-luna\", alias = \"luna\", support_image = true }}, {{ id = \"gpt-6-sol\" }}]\n"

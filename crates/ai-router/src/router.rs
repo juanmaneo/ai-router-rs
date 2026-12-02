@@ -699,6 +699,8 @@ struct Endpoint<'a> {
     thinking_level: Option<&'a str>,
     prompt_cache: PromptCache,
     max_tokens: Option<u32>,
+    /// The `[[provider.definition]]` this endpoint came from; it keys `model_retries`.
+    provider: Option<&'a str>,
 }
 
 /// A cloud call ready to be sent (and sent again for the one retry).
@@ -791,6 +793,7 @@ fn quota_fallback_endpoint(fallback: &QuotaFallback) -> Endpoint<'_> {
         thinking_level: fallback.thinking_level.as_deref(),
         prompt_cache: fallback.prompt_cache,
         max_tokens: fallback.max_tokens,
+        provider: None,
     }
 }
 
@@ -1789,6 +1792,7 @@ impl App {
             thinking_level: None,
             prompt_cache: PromptCache::Off,
             max_tokens: definition.max_tokens,
+            provider: Some(definition.name.as_str()),
         };
         (target, endpoint)
     }
@@ -2310,10 +2314,16 @@ impl App {
                     }
                 };
                 let first_timeout = self.first_event_timeout();
+                // Retries happen in place, so the breaker still counts one failure per walk attempt.
+                let mut retries_left = ep
+                    .provider
+                    .and_then(|name| self.cfg.model_retries(name, model))
+                    .unwrap_or(u32::from(t.tier() == Tier::Cloud));
                 let mut r = start(first_timeout, |_| true, cloud.open(model, &opts.params)).await;
-                if t.tier() == Tier::Cloud && matches!(&r, Err(e) if e.retry_once()) {
+                while retries_left > 0 && matches!(&r, Err(e) if e.retry_once()) {
+                    retries_left -= 1;
                     info!(
-                        "retrying {key} once after {}",
+                        "retrying {key} {model} after {}",
                         r.as_ref().err().map(|e| e.to_string()).unwrap_or_default()
                     );
                     r = start(first_timeout, |_| true, cloud.open(model, &opts.params)).await;
@@ -2427,6 +2437,7 @@ impl App {
                         thinking_level: None,
                         prompt_cache: PromptCache::Off,
                         max_tokens: None,
+                        provider: None,
                     },
                     label,
                 ))
@@ -2446,6 +2457,7 @@ impl App {
                         thinking_level: None,
                         prompt_cache: PromptCache::Off,
                         max_tokens: None,
+                        provider: None,
                     },
                     label,
                 ))
@@ -2553,6 +2565,7 @@ impl App {
                 thinking_level: tc.thinking_level.as_deref(),
                 prompt_cache: tc.prompt_cache,
                 max_tokens: tc.max_tokens,
+                provider: None,
             })
         }
     }

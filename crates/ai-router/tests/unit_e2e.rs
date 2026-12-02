@@ -200,6 +200,47 @@ async fn cycle_retries_a_failed_model_on_each_ring_turn_until_it_recovers() {
 }
 
 #[tokio::test]
+async fn model_retries_set_the_in_place_retry_count_for_a_busy_model() {
+    let (luna, haiku) = (spawn_compat().await, spawn_compat().await);
+    luna.set(|behavior| {
+        behavior
+            .model_errors
+            .insert("gpt-6-luna".into(), (503, "temporarily unavailable".into()));
+    });
+    let providers = format!(
+        "{}{}\n[global]\nmodel_retries = {{ \"luna.gpt-6-luna\" = 3 }}\n",
+        compat_provider("luna", &luna.url, "gpt-6-luna"),
+        compat_provider("haiku", &haiku.url, "claude-haiku-5-5")
+    );
+    let levels = pool(&[("luna", "gpt-6-luna"), ("haiku", "claude-haiku-5-5")]);
+    let local = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let gem = spawn_compat().await;
+    let h = start(&config_with_levels(
+        &local.url,
+        &remote.url,
+        &luna.url,
+        &gem.url,
+        &levels,
+        &providers,
+    ))
+    .await;
+
+    let first = h.chat("cycle", user("first"), false).await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert_eq!(
+        first.json()["model"],
+        "claude-haiku-5-5",
+        "Luna's slot fails after its retries, so Haiku answers"
+    );
+    assert_eq!(
+        luna.count("/v1/chat/completions"),
+        4,
+        "Luna should get one call plus the three configured retries"
+    );
+}
+
+#[tokio::test]
 async fn cycle_advances_during_tool_followups_and_repeated_tool_loops() {
     let models = ["first:latest", "second:latest", "third:latest"];
     let local = spawn_ollama(&models, &models).await;
