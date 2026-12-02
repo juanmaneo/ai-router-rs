@@ -2,7 +2,10 @@
 //! Default stage prompt templates (overridable through `[prompts]` in the
 //! config). Placeholders: `{request}`, `{previous}`, `{language}`.
 //!
-//! The wording is adapted for a draft -> refine -> cleanup -> optimize chain.
+//! Includes legacy pipeline prompts and dedicated plan -> tests -> implement ->
+//! docs -> review prompts for `workflow = "code"`. Code workflow stages receive
+//! the full original conversation plus a rendered instruction; `{previous}` holds
+//! all labeled stage artifacts, not just the immediately preceding output.
 
 /// Reserved key: no template, the conversation is forwarded as it is.
 pub const PASSTHROUGH: &str = "passthrough";
@@ -111,6 +114,55 @@ pub fn default_template(key: &str) -> Option<&'static str> {
              - Short usage examples where they help.\n\
              - Do not change behavior.\n\n\
              {request}"
+        }
+        "code-plan" => {
+            "Code workflow: plan before making changes.\n\
+             - Use the full original conversation for requirements and context, including tool results and constraints. Review any labeled prior stage artifacts below.\n\
+             - Language: {language}. Follow the project's existing conventions; do not assume a language if unspecified.\n\
+             - Use available read-only tools to inspect relevant code, tests and documentation. Do not edit files, implement code, or run commands that change state.\n\
+             - Produce a concise actionable plan: scope, tests to write first, implementation steps, documentation updates, validation commands, and important risks or assumptions.\n\
+             - Return the plan only, not private reasoning or chain-of-thought. Leave implementation to later stages.\n\n\
+             Request:\n{request}\n\nLabeled prior stage artifacts:\n{previous}"
+        }
+        "code-tests" => {
+            "Code workflow: write or update tests first, following the plan.\n\
+             - Use the full original conversation and all labeled prior stage artifacts below. Language: {language}; follow existing test conventions.\n\
+             - Inspect relevant code and tests with available tools, then add focused tests for the requested behavior, regressions and edge cases. Do not edit production code yet.\n\
+             - Preserve correct existing tests. Do not weaken assertions, skip tests, or change expectations merely to accommodate broken code.\n\
+             - When tools are provided, use them to add tests and run focused checks where feasible. Distinguish expected failures for unimplemented behavior from unrelated baseline failures. Never claim tests passed without actual results.\n\
+             - For text-only requests, provide complete test code, not just a test plan. For tool tasks, report changed tests and observed results or validation limits.\n\
+             - Return test artifacts and a brief factual handoff, not private reasoning or chain-of-thought. Leave production implementation to the next stage.\n\n\
+             Request:\n{request}\n\nLabeled prior stage artifacts:\n{previous}"
+        }
+        "code-implement" => {
+            "Code workflow: implement the requested behavior against the tests.\n\
+             - Use the full original conversation and all labeled prior stage artifacts below, especially the plan and tests. Language: {language}; follow the project's conventions.\n\
+             - Make focused production changes that satisfy the requirements and tests. Preserve unrelated work and avoid unnecessary dependencies or refactoring.\n\
+             - Keep correct tests intact. Change tests only if they are genuinely wrong or the requirements change, and briefly explain why. Never weaken assertions or skip tests to make broken code appear correct.\n\
+             - When tools are provided, inspect and edit the relevant files, run focused tests, and iterate on the implementation using actual results. Never claim tests passed without actual results; state any blocked or unrun checks.\n\
+             - For text-only requests, provide complete implementation code compatible with the test artifacts. For tool tasks, give a concise implementation and validation handoff.\n\
+             - Return code or factual results, not private reasoning or chain-of-thought.\n\n\
+             Request:\n{request}\n\nLabeled prior stage artifacts:\n{previous}"
+        }
+        "code-docs" => {
+            "Code workflow: document the implemented solution without changing behavior.\n\
+             - Use the full original conversation and all labeled prior stage artifacts below, including the plan, tests and implementation. Language: {language}.\n\
+             - Inspect relevant files with available tools. Add or update documentation, public API comments and usage examples where needed by the requested changes, following existing conventions.\n\
+             - Describe actual behavior, configuration and limitations accurately. Do not change production behavior, signatures, logic, or test expectations.\n\
+             - When tools are provided, edit documentation and run relevant documentation checks where feasible. Never claim tests or examples passed without actual results; state validation limits.\n\
+             - For text-only requests, provide the documentation and any documented code needed for integration. For tool tasks, summarize documentation edits and observed checks.\n\
+             - Return documentation artifacts and a brief factual handoff, not private reasoning or chain-of-thought.\n\n\
+             Request:\n{request}\n\nLabeled prior stage artifacts:\n{previous}"
+        }
+        "code-review" => {
+            "Code workflow: review and deliver the integrated solution.\n\
+             - Review the full original conversation and ALL labeled stage artifacts below: plan, tests, implementation and documentation. Language: {language}. Check requirements, correctness, edge cases, consistency and scope.\n\
+             - When tools are provided, inspect the actual changes and use tools to validate the integrated result with relevant tests and checks. Fix remaining issues within scope without weakening correct tests; change tests only if genuinely wrong or requirements change, and explain why.\n\
+             - Never claim tests passed without actual results. Distinguish observed pass/fail results from proposed commands, unrun checks and environmental blockers.\n\
+             - For text-only requests, the final answer must contain the complete integrated solution, including implementation code, tests and documentation, using fenced code blocks as appropriate. Do not return only a review or refer the user to earlier stage artifacts.\n\
+             - For tool tasks, the final answer must give a concise summary of changes plus validation commands and actual outcomes or limitations; do not dump edited files unless requested.\n\
+             - Return only the useful final deliverable, not internal stage deliberations, private reasoning or chain-of-thought.\n\n\
+             Request:\n{request}\n\nLabeled prior stage artifacts:\n{previous}"
         }
         _ => return None,
     })

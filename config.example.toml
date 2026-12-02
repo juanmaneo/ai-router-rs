@@ -179,8 +179,9 @@ models = [
 
 # Profiles can be selected explicitly with `profile/<name>`.
 # Selection: explicit id > task "docs" > language + task > normal routing.
-# Earlier stages are internal text steps; if the final stage is skipped, the last
-# successful stage's output is returned instead.
+# Stages run in order; the code workflow uses tools throughout, including planning.
+# In static pipelines, earlier stages are internal text steps; if the final stage
+# is skipped, the last successful stage's output is returned instead.
 # With tools in the request, the last stage must be tool-capable.
 #
 # input:    "request" | "previous" | "request+previous"
@@ -189,42 +190,57 @@ models = [
 # prompt:   "passthrough" (forward conversation as is; first stage only), a
 #           key under [prompts], or one of draft/refine/cleanup/optimize/plan/docs.
 
-# Auto-effort profiles are required; their models define each level's candidates.
+# The code workflow routes each stage through an auto-effort pool, not a fixed model.
+# auto_effort selects a routing pool; effort below configures provider reasoning.
+# Code workflows may customize stage count/order, but every stage needs auto_effort.
 [[profiles]]
 name = "code"
+workflow = "code"
 # Only one profile may claim codegen.
 tasks = ["codegen"]
 
   [[profiles.stages]]
-  name = "cloud-draft"
-  provider = "gemini"
-  alternate_providers = ["openrouter"]
-  model = "hydrogen"
-  effort = "low"
-  prompt = "passthrough"
+  name = "plan"
+  auto_effort = "max"
+  prompt = "code-plan"
   input = "request"
+  tools = true # Planning needs read tools to inspect the codebase.
   timeout_seconds = 120
 
   [[profiles.stages]]
-  name = "cloud-code"
-  provider = "openai"
-  alternate_providers = ["openrouter"]
-  model = "luna"
-  effort = "high"
-  prompt = "refine"
+  name = "tests"
+  auto_effort = "extra"
+  prompt = "code-tests"
   input = "request+previous"
+  tools = true
   timeout_seconds = 120
 
   [[profiles.stages]]
-  name = "cloud-review"
-  provider = "anthropic"
-  alternate_providers = ["openrouter"]
-  model = "haiku"
-  effort = "xhigh"
-  prompt = "refine"
+  name = "implement"
+  auto_effort = "medium"
+  prompt = "code-implement"
   input = "request+previous"
+  tools = true
   timeout_seconds = 120
 
+  [[profiles.stages]]
+  name = "docs"
+  auto_effort = "standard"
+  prompt = "code-docs"
+  input = "request+previous"
+  tools = true
+  timeout_seconds = 120
+
+  [[profiles.stages]]
+  name = "review"
+  auto_effort = "extra"
+  prompt = "code-review"
+  input = "request+previous"
+  tools = true
+  timeout_seconds = 120
+
+# Auto-effort profiles are required; their static models define each level's candidates.
+# These level profiles must not reference auto_effort themselves.
 [[profiles]]
 name = "standard"
 

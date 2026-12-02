@@ -1,7 +1,10 @@
 //! Auto-effort level selection. Provider thinking settings belong to each profile stage's config.
 
+use serde::Deserialize;
+
 /// One auto-effort level, cheapest first. Each level is a profile of the same name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EffortLevel {
     /// Cheap, fast models for simple requests.
     Standard,

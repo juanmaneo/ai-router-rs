@@ -4,8 +4,10 @@
 use crate::support;
 
 use ai_router::config::{
-    Config, Guard, InputMode, ProfileConfig, StageConfig, Task, TimeoutEstimatorModel,
+    Config, Guard, InputMode, ProfileConfig, ProfileWorkflow, StageConfig, Task,
+    TimeoutEstimatorModel,
 };
+use ai_router::effort::EffortLevel;
 use ai_router::ir::{Conversation, Message, Role, ToolDef};
 use ai_router::openai::{Event, Params};
 use ai_router::pricing::Bill;
@@ -92,19 +94,22 @@ fn codegen_goes_to_the_code_pipeline() {
         .into_iter()
         .find(|p| p.name == "code")
         .expect("test setup failed");
+    assert_eq!(code.workflow, Some(ProfileWorkflow::Code));
     assert_eq!(
         code.stages
             .iter()
-            .map(|stage| stage.model.as_str())
+            .map(|stage| stage.auto_effort)
             .collect::<Vec<_>>(),
-        ["hydrogen", "luna", "haiku"]
+        [
+            Some(EffortLevel::Max),
+            Some(EffortLevel::Extra),
+            Some(EffortLevel::Medium),
+            Some(EffortLevel::Standard),
+            Some(EffortLevel::Extra),
+        ]
     );
-
-    assert_eq!(code.stages[0].provider.as_deref(), Some("gemini"));
-    assert_eq!(code.stages[1].tier, None);
-    assert_eq!(code.stages[1].provider.as_deref(), Some("openai"));
-    assert_eq!(code.stages[2].provider.as_deref(), Some("anthropic"));
-    assert_eq!(code.stages[2].input, InputMode::RequestAndPrevious);
+    assert!(code.stages.iter().all(|stage| stage.provider.is_none()));
+    assert_eq!(code.stages[1].input, InputMode::RequestAndPrevious);
 }
 
 #[test]
@@ -313,6 +318,7 @@ async fn tools_and_completion_rewarm_handle_missing_stage_configuration() {
         input: InputMode::default(),
         tools: true,
         effort: None,
+        auto_effort: None,
         temperature: None,
         num_ctx: None,
         keep_alive: None,
@@ -894,6 +900,7 @@ async fn a_stage_without_provider_or_tier_fails_without_calling_any_backend() {
             input: InputMode::Request,
             tools: false,
             effort: None,
+            auto_effort: None,
             temperature: None,
             num_ctx: None,
             keep_alive: None,

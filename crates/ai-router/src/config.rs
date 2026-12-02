@@ -884,15 +884,19 @@ pub struct StageConfig {
     pub name: String,
     /// Legacy routing tier. New configurations should select a provider directly.
     pub tier: Option<Tier>,
-    /// Model identifier or provider-local alias requested for this stage.
+    /// Model identifier or provider-local alias requested for a static stage.
+    #[serde(default)]
     pub model: String,
+    /// Routing pool selected from the named effort-level profile, not provider reasoning effort.
+    /// Mutually exclusive with static model/provider/tier routing and provider `effort`.
+    pub auto_effort: Option<EffortLevel>,
     #[serde(default = "d_prompt")]
     /// Named prompt template applied before the stage call.
     pub prompt: String,
     #[serde(default)]
     /// Selects whether the stage receives the request, prior output, or both.
     pub input: InputMode,
-    /// Forward request tools to this stage; disable for text-only profiles such as planning.
+    /// Forward request tools to this stage; disable only for text-only stages.
     #[serde(default = "d_stage_tools")]
     pub tools: bool,
     /// Provider-specific reasoning effort for this stage (`low`, `medium`, `high`, `xhigh`, `max`).
@@ -915,12 +919,22 @@ pub struct StageConfig {
     pub guard: Option<Guard>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+/// Workflow behavior applied to a profile's ordered stages.
+pub enum ProfileWorkflow {
+    /// Coding workflow whose stages all route through auto-effort pools.
+    Code,
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 /// Request-matching profile and its ordered stages.
 pub struct ProfileConfig {
     /// Profile name used for explicit selection and diagnostics.
     pub name: String,
+    /// Optional workflow behavior; `code` requires auto-effort routing for every stage.
+    pub workflow: Option<ProfileWorkflow>,
     /// Empty = any language.
     #[serde(default)]
     pub languages: Vec<String>,
@@ -934,6 +948,8 @@ pub struct ProfileConfig {
     pub tier: Option<Tier>,
     /// Model identifier for a single inline stage.
     pub model: Option<String>,
+    /// Routing pool for a single inline stage, separate from provider reasoning `effort`.
+    pub auto_effort: Option<EffortLevel>,
     /// Prompt template for a single inline stage.
     pub prompt: Option<String>,
     /// Input source for a single inline stage.
@@ -963,6 +979,7 @@ impl ProfileConfig {
     fn has_inline_stage(&self) -> bool {
         self.tier.is_some()
             || self.model.is_some()
+            || self.auto_effort.is_some()
             || self.prompt.is_some()
             || self.input.is_some()
             || self.tools.is_some()
@@ -972,6 +989,7 @@ impl ProfileConfig {
             || self.keep_alive.is_some()
             || self.timeout_seconds.is_some()
             || self.provider.is_some()
+            || !self.alternate_providers.is_empty()
             || self.guard.is_some()
     }
 }
@@ -1265,22 +1283,21 @@ impl Config {
                     profile.name
                 ));
             }
-            let Some(model) = profile.model.take() else {
+            if profile.auto_effort.is_none()
+                && (profile.model.is_none()
+                    || (profile.tier.is_none() && profile.provider.is_none()))
+            {
                 return invalid(format!(
-                    "profile `{}` inline stage settings require `model` and either `provider` or legacy `tier`",
-                    profile.name
-                ));
-            };
-            if profile.tier.is_none() && profile.provider.is_none() {
-                return invalid(format!(
-                    "profile `{}` inline stage settings require `model` and either `provider` or legacy `tier`",
+                    "profile `{}` inline stage settings require `model` and either `provider` or legacy `tier`, or `auto_effort`",
                     profile.name
                 ));
             }
+            let model = profile.model.take().unwrap_or_default();
             profile.stages.push(StageConfig {
                 name: profile.name.clone(),
                 tier: profile.tier,
                 model,
+                auto_effort: profile.auto_effort.take(),
                 prompt: profile.prompt.take().unwrap_or_else(d_prompt),
                 input: profile.input.take().unwrap_or_default(),
                 tools: profile.tools.take().unwrap_or_else(d_stage_tools),
@@ -1857,6 +1874,20 @@ impl Config {
                     }
                 }
             }
+            if EffortLevel::from_profile_name(pn).is_some()
+                && p.stages.iter().any(|stage| stage.auto_effort.is_some())
+            {
+                return invalid(format!(
+                    "profile `{pn}` is an auto effort level and must not reference `auto_effort` (recursive routing pools are not allowed)"
+                ));
+            }
+            if p.workflow == Some(ProfileWorkflow::Code)
+                && p.stages.iter().any(|stage| stage.auto_effort.is_none())
+            {
+                return invalid(format!(
+                    "profile `{pn}`: workflow = \"code\" requires `auto_effort` on every stage; static stages are not allowed"
+                ));
+            }
             let mut stage_names: HashSet<&str> = HashSet::new();
             for (i, s) in p.stages.iter().enumerate() {
                 self.validate_stage(pn, i, s, &mut stage_names)?;
@@ -1912,16 +1943,29 @@ impl Config {
         if s.name.trim().is_empty() || !names.insert(s.name.as_str()) {
             return invalid(format!("{at}: stage name must be unique and non-empty"));
         }
-        if let Some(tier) = s.tier
-            && self.tier(tier).is_none()
-        {
-            return invalid(format!("{at}: tier `{tier}` is not a configured tier"));
-        }
-        if s.tier.is_none() && s.provider.is_none() {
-            return invalid(format!("{at}: define a provider (or a legacy tier)"));
-        }
-        if s.model.trim().is_empty() {
-            return invalid(format!("{at}: model must not be empty"));
+        if s.auto_effort.is_some() {
+            if !s.model.trim().is_empty()
+                || s.provider.is_some()
+                || s.tier.is_some()
+                || !s.alternate_providers.is_empty()
+                || s.effort.is_some()
+            {
+                return invalid(format!(
+                    "{at}: auto_effort is mutually exclusive with model, provider, tier, alternate_providers and effort"
+                ));
+            }
+        } else {
+            if let Some(tier) = s.tier
+                && self.tier(tier).is_none()
+            {
+                return invalid(format!("{at}: tier `{tier}` is not a configured tier"));
+            }
+            if s.tier.is_none() && s.provider.is_none() {
+                return invalid(format!("{at}: define a provider (or a legacy tier)"));
+            }
+            if s.model.trim().is_empty() {
+                return invalid(format!("{at}: model must not be empty"));
+            }
         }
         if let Some(effort) = &s.effort
             && !matches!(effort.as_str(), "low" | "medium" | "high" | "xhigh" | "max")

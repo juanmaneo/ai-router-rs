@@ -51,7 +51,7 @@ Start the router, then merge this into your existing `~/.config/zed/settings.jso
 }
 ```
 
-Choose **AI Router (auto)** from the model picker for implementation, **AI Router (cycle)** to rotate through `[global].cycling_models_order` one model per request, or **Code pipeline** to run the three-stage `code` profile.
+Choose **AI Router (auto)** for automatic routing: chitchat goes directly to the `standard` pool, bypassing the coding workflow, while coding requests use the five-stage `code` workflow. Choose **AI Router (cycle)** to rotate through `[global].cycling_models_order`, or **AI Router (code pipeline)** to select `profile/code` explicitly.
 
 To keep Zed's Thinking blocks expanded (if you want to see citation without click interraction), add this under `agent` in `settings.json`:
 
@@ -91,11 +91,29 @@ Each entry requires `id`; `alias` is optional and `support_image` defaults to `f
 Profiles in `config.example.toml`:
 
 - **Auto effort:** `standard` runs Gemini Hydrogen, Luna, Haiku; `medium` runs Neon, Terra, Sonnet; `extra` runs Argon, Sol, Terra; `max` runs Carbon, Sol. Each stage sets its provider thinking effort explicitly.
-- **Code:** a three-stage `codegen` pipeline runs Gemini Hydrogen, then Luna, then Haiku.
+- **Code:** the `code` profile explicitly sets `workflow = "code"` and `tasks = ["codegen"]`. Its five stages route through auto-effort pools rather than fixed models:
 
-Pipeline stages run in order. Failed intermediate stages are skipped; only a failed final stage triggers fallback to `auto`, then `cycle`. Only the final stage streams. A stage's `alternate_providers` list runs the same model on those providers, in order, when the primary is disabled or fails.
+  | Stage | Prompt key | `auto_effort` pool | Purpose |
+  |---|---|---|---|
+  | Plan | `code-plan` | `max` | Inspect with read-only tools and plan before making changes. |
+  | Tests | `code-tests` | `extra` | Write tests first, without production changes or weakening correct tests. |
+  | Implement | `code-implement` | `medium` | Implement against the tests; change tests only if genuinely wrong or requirements change. |
+  | Docs | `code-docs` | `standard` | Document the solution without behavior changes. |
+  | Review | `code-review` | `extra` | Review all artifacts and validate the integrated result. |
 
-Auto effort is separate from model thinking effort. When `[router.timeout_estimator]` is enabled (off by default), its models (`model`, then each of `alternate_models` in order) pick the starting level for `auto` and `cycle`; otherwise they start at `standard`. Each repeat of an identical tool-call batch raises the level by one, up to `max`.
+`workflow = "code"` is an explicit opt-in, not behavior inferred from a profile's name or task. Existing custom static profiles without the marker keep their existing pipeline behavior. A code workflow can customize stage count and order, but every stage must specify `auto_effort`.
+
+Each code workflow stage preserves the full original conversation, including tool history, and appends its rendered stage instruction. Templates support `{request}`, `{previous}` and `{language}`; `{previous}` contains all completed, labeled stage artifacts, not only the last stage's output. Override the dedicated prompt keys under `[prompts]` without changing the existing `draft`, `refine`, `cleanup`, `optimize`, `plan` or `docs` templates.
+
+Request tools are available at every default code stage. **The client executes tools**, not the router: a tool call is returned to the client, and its tool-result follow-up resumes the same stage. The workflow advances only after that stage completes with text. Resumption state is held in memory across calls with a TTL; it is not durable across restarts and can expire. Planning tools are for read-only inspection, not editing.
+
+The final review uses available tools to validate changes and must not claim tests passed without actual results. Text-only requests receive a complete integrated solution, including code, tests and documentation. Tool-based tasks receive a concise change summary and actual validation results or explicit limitations, not internal deliberations or chain-of-thought.
+
+Static pipeline stages run in order. Failed intermediate stages are skipped; only a failed final stage triggers fallback to `auto`, then `cycle`. Only the final stage streams. A static stage's `alternate_providers` list runs the same model on those providers, in order, when the primary is disabled or fails.
+
+Auto effort selects a routing pool (`standard`, `medium`, `extra`, `max`); provider `effort` controls a model's thinking/reasoning setting. A stage's `auto_effort` is mutually exclusive with static `model`, `provider`, `tier`, `alternate_providers` and `effort`; provider effort comes from the selected pool's candidates. Effort-level profiles themselves contain static candidates and cannot recursively reference `auto_effort`.
+
+For ordinary `auto` and `cycle` routing, `[router.timeout_estimator]`, when enabled, uses its models (`model`, then each of `alternate_models` in order) to pick the starting level; otherwise it starts at `standard`. The estimator is off by default but enabled in the example config. Chitchat bypasses the coding stages and starts at `standard`; coding stages start at their configured pools. Repeated identical tool-call batches still escalate auto effort one level per repeat beyond the first, up to `max`, including within coding stages. A different batch resets escalation to the base level.
 
 In any mode, code-producing requests receive the generic and detected-language rules from `crates/ai-router/rules/` as system messages.
 

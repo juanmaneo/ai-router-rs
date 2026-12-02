@@ -263,24 +263,50 @@ fn example_config_parses_and_matches_the_decisions() {
         .iter()
         .find(|p| p.name == "code")
         .expect("test setup failed");
-    assert!(code.stages.iter().all(|stage| stage.tier.is_none()));
-    let models: Vec<_> = code
+    assert_eq!(code.workflow, Some(ProfileWorkflow::Code));
+    assert_eq!(code.stages.len(), 5);
+    for (index, (stage, (name, level, prompt))) in code
         .stages
         .iter()
-        .map(|stage| stage.model.as_str())
-        .collect();
-    assert_eq!(models, ["hydrogen", "luna", "haiku"]);
+        .zip([
+            ("plan", EffortLevel::Max, "code-plan"),
+            ("tests", EffortLevel::Extra, "code-tests"),
+            ("implement", EffortLevel::Medium, "code-implement"),
+            ("docs", EffortLevel::Standard, "code-docs"),
+            ("review", EffortLevel::Extra, "code-review"),
+        ])
+        .enumerate()
+    {
+        assert_eq!(stage.name, name);
+        assert_eq!(stage.auto_effort, Some(level));
+        assert_eq!(stage.prompt, prompt);
+        assert_eq!(
+            stage.input,
+            if index == 0 {
+                InputMode::Request
+            } else {
+                InputMode::RequestAndPrevious
+            }
+        );
+        assert!(
+            stage.tools,
+            "{name} needs tools, including planning read tools"
+        );
+        assert_eq!(stage.timeout_seconds, 120);
+        assert!(stage.model.is_empty());
+        assert!(stage.provider.is_none());
+        assert!(stage.tier.is_none());
+        assert!(stage.alternate_providers.is_empty());
+        assert!(stage.effort.is_none());
+    }
     assert_eq!(code.tasks, [Task::Codegen]);
     assert_eq!(code.languages, Vec::<String>::new());
     let names: Vec<_> = c.profiles.iter().map(|p| p.name.as_str()).collect();
     assert_eq!(
         names,
         ["code", "standard", "medium", "extra", "max"],
-        "the example should define the code pipeline, the auto effort profiles and the medium profile"
+        "the example should define the code workflow and all four auto effort pools"
     );
-    assert_eq!(code.stages[0].provider.as_deref(), Some("gemini"));
-    assert_eq!(code.stages[1].provider.as_deref(), Some("openai"));
-    assert_eq!(code.stages[2].provider.as_deref(), Some("anthropic"));
     let extra = c
         .profiles
         .iter()
@@ -298,6 +324,10 @@ fn example_config_parses_and_matches_the_decisions() {
     );
     for profile in &c.profiles {
         for stage in &profile.stages {
+            if stage.auto_effort.is_some() {
+                continue;
+            }
+            assert!(profile.workflow.is_none());
             let provider = stage
                 .provider
                 .as_deref()
@@ -1952,6 +1982,244 @@ fn a_gemini_hydrogen_estimator_requires_an_allowed_gemini_model() {
 }
 
 #[test]
+fn auto_effort_stages_deserialize_every_level_without_a_model() {
+    for level in EffortLevel::ALL {
+        let text = profile(&format!(
+            "[[profiles.stages]]\nname = \"dynamic\"\nauto_effort = \"{}\"\n",
+            level.profile_name()
+        ));
+        let config = Config::from_toml_str(&text).expect("auto-effort stage should parse");
+        let profile = profile_named(&config, "p");
+        assert!(profile.workflow.is_none());
+        let stage = &profile.stages[0];
+        assert_eq!(stage.auto_effort, Some(level));
+        assert!(stage.model.is_empty());
+        assert!(stage.provider.is_none());
+        assert!(stage.tier.is_none());
+    }
+}
+
+#[test]
+fn auto_effort_and_workflow_values_are_snake_case_and_known() {
+    for value in ["Standard", "MAX", "low", "high", "unknown"] {
+        for settings in [
+            format!("auto_effort = \"{value}\"\n"),
+            format!("[[profiles.stages]]\nname = \"s\"\nauto_effort = \"{value}\"\n"),
+        ] {
+            let message = err(&profile(&settings));
+            assert!(message.contains("unknown variant"), "{value}: {message}");
+            assert!(message.contains("standard"), "{value}: {message}");
+        }
+    }
+    for value in ["Code", "CODE", "unknown"] {
+        let message = err(&profile(&format!(
+            "workflow = \"{value}\"\nauto_effort = \"standard\"\n"
+        )));
+        assert!(message.contains("unknown variant"), "{value}: {message}");
+        assert!(message.contains("code"), "{value}: {message}");
+    }
+}
+
+#[test]
+fn auto_effort_rejects_static_routing_and_provider_effort_inline_and_explicitly() {
+    for conflict in [
+        "model = \"m\"",
+        "provider = \"openai\"",
+        "tier = \"local\"",
+        "alternate_providers = [\"openai\"]",
+        "effort = \"high\"",
+    ] {
+        for inline in [false, true] {
+            let stage_header = if inline {
+                ""
+            } else {
+                "[[profiles.stages]]\nname = \"s\"\n"
+            };
+            let message = err(&profile(&format!(
+                "{stage_header}auto_effort = \"medium\"\n{conflict}\n"
+            )));
+            assert!(
+                message.contains("auto_effort is mutually exclusive"),
+                "{conflict}, inline={inline}: {message}"
+            );
+        }
+    }
+}
+
+#[test]
+fn auto_effort_preserves_other_stage_settings_inline_and_explicitly() {
+    for inline in [false, true] {
+        let stage_header = if inline {
+            ""
+        } else {
+            "[[profiles.stages]]\nname = \"s\"\n"
+        };
+        let text = profile(&format!(
+            "{stage_header}auto_effort = \"extra\"\nmodel = \"\"\n\
+             alternate_providers = []\nprompt = \"plan\"\ninput = \"request\"\n\
+             tools = false\ntemperature = 0.25\nnum_ctx = 4096\nkeep_alive = \"5m\"\n\
+             timeout_seconds = 120\nguard = \"code_preserving\"\n"
+        ));
+        let config = Config::from_toml_str(&text).expect("non-routing overrides are allowed");
+        let profile = profile_named(&config, "p");
+        assert_eq!(profile.stages.len(), 1);
+        assert!(profile.auto_effort.is_none(), "inline routing is consumed");
+        let stage = &profile.stages[0];
+        assert_eq!(stage.auto_effort, Some(EffortLevel::Extra));
+        assert_eq!(stage.name, if inline { "p" } else { "s" });
+        assert!(stage.model.is_empty());
+        assert_eq!(stage.prompt, "plan");
+        assert_eq!(stage.input, InputMode::Request);
+        assert!(!stage.tools);
+        assert_eq!(stage.temperature, Some(0.25));
+        assert_eq!(stage.num_ctx, Some(4096));
+        assert_eq!(stage.keep_alive.as_deref(), Some("5m"));
+        assert_eq!(stage.timeout_seconds, 120);
+        assert_eq!(stage.guard, Some(Guard::CodePreserving));
+    }
+}
+
+#[test]
+fn auto_effort_keeps_shared_stage_validation() {
+    for (settings, expected) in [
+        ("name = \"\"", "stage name must be unique and non-empty"),
+        ("timeout_seconds = 0", "timeout_seconds must be positive"),
+        ("input = \"previous\"", "first stage has no previous output"),
+        ("prompt = \"missing\"", "unknown prompt"),
+    ] {
+        let name = if settings.starts_with("name") {
+            ""
+        } else {
+            "name = \"s\"\n"
+        };
+        let message = err(&profile(&format!(
+            "[[profiles.stages]]\n{name}auto_effort = \"standard\"\n{settings}\n"
+        )));
+        assert!(message.contains(expected), "{settings}: {message}");
+    }
+}
+
+#[test]
+fn static_stages_still_require_a_model() {
+    for route in ["provider = \"openai\"", "tier = \"local\""] {
+        let message = err(&profile(&format!(
+            "[[profiles.stages]]\nname = \"s\"\n{route}\n"
+        )));
+        assert!(message.contains("model must not be empty"), "{message}");
+    }
+}
+
+#[test]
+fn code_workflow_allows_custom_stage_counts_and_order() {
+    for count in [1, 3, 7] {
+        let mut text = profile("workflow = \"code\"\n");
+        for index in 0..count {
+            let level = EffortLevel::ALL[index % EffortLevel::ALL.len()];
+            let input = if index == 0 {
+                "request"
+            } else {
+                "request+previous"
+            };
+            text.push_str(&format!(
+                "[[profiles.stages]]\nname = \"custom-{index}\"\nauto_effort = \"{}\"\n\
+                 prompt = \"refine\"\ninput = \"{input}\"\n",
+                level.profile_name()
+            ));
+        }
+        let config = Config::from_toml_str(&text).expect("custom code workflow should parse");
+        let profile = profile_named(&config, "p");
+        assert_eq!(profile.workflow, Some(ProfileWorkflow::Code));
+        assert_eq!(profile.stages.len(), count);
+        for (index, stage) in profile.stages.iter().enumerate() {
+            assert_eq!(stage.name, format!("custom-{index}"));
+            assert_eq!(
+                stage.auto_effort,
+                Some(EffortLevel::ALL[index % EffortLevel::ALL.len()])
+            );
+        }
+    }
+    let config = Config::from_toml_str(&profile("workflow = \"code\"\nauto_effort = \"max\"\n"))
+        .expect("an unambiguous inline auto-effort stage is a valid code workflow");
+    let profile = profile_named(&config, "p");
+    assert_eq!(profile.workflow, Some(ProfileWorkflow::Code));
+    assert_eq!(profile.stages.len(), 1);
+    assert_eq!(profile.stages[0].auto_effort, Some(EffortLevel::Max));
+}
+
+#[test]
+fn code_workflow_rejects_static_stages_and_requires_at_least_one_stage() {
+    let static_stage =
+        "[[profiles.stages]]\nname = \"static\"\nprovider = \"openai\"\nmodel = \"m\"\n";
+    let dynamic_stage = "[[profiles.stages]]\nname = \"dynamic\"\nauto_effort = \"max\"\n";
+    for stages in [
+        static_stage.to_owned(),
+        format!("{dynamic_stage}{static_stage}"),
+        format!("{static_stage}{dynamic_stage}"),
+        "provider = \"openai\"\nmodel = \"m\"\n".to_owned(),
+    ] {
+        let message = err(&profile(&format!("workflow = \"code\"\n{stages}")));
+        assert!(
+            message.contains("workflow = \"code\" requires `auto_effort` on every stage"),
+            "{message}"
+        );
+    }
+    assert!(err(&profile("workflow = \"code\"\n")).contains("needs at least one"));
+}
+
+#[test]
+fn workflow_metadata_does_not_hide_inline_stage_ambiguity() {
+    for settings in [
+        "auto_effort = \"standard\"",
+        "alternate_providers = [\"openai\"]",
+        "tools = true",
+    ] {
+        let text = profile(&format!(
+            "workflow = \"code\"\n{settings}\n\
+             [[profiles.stages]]\nname = \"s\"\nauto_effort = \"max\"\n"
+        ));
+        let message = err(&text);
+        assert!(
+            message.contains("cannot combine inline stage settings"),
+            "{settings}: {message}"
+        );
+    }
+}
+
+#[test]
+fn auto_effort_level_profiles_cannot_reference_any_routing_pool() {
+    for level in EffortLevel::ALL {
+        let name = level.profile_name();
+        let static_stage = format!(
+            "  [[profiles.stages]]\n  name = \"{name}-luna\"\n  provider = \"openai\"\n  model = \"gpt-6-luna\""
+        );
+        for target in EffortLevel::ALL {
+            for inline in [false, true] {
+                let header = if inline {
+                    String::new()
+                } else {
+                    format!("[[profiles.stages]]\nname = \"{name}-dynamic\"\n")
+                };
+                let text = MIN.replace(
+                    &static_stage,
+                    &format!("{header}auto_effort = \"{}\"", target.profile_name()),
+                );
+                assert_ne!(text, MIN, "test setup must replace the pool's stage");
+                let message = err(&text);
+                assert!(
+                    message.contains(&format!(
+                        "profile `{name}` is an auto effort level and must not reference `auto_effort`"
+                    )),
+                    "{} -> {}, inline={inline}: {message}",
+                    name,
+                    target.profile_name()
+                );
+                assert!(message.contains("recursive routing pools"), "{message}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_profile_stage_must_select_a_provider_or_legacy_tier() {
     let invalid = format!(
         "{MIN}\n[[profiles]]\nname=\"p\"\nlanguages=[\"rust\"]\n[[profiles.stages]]\nname=\"s\"\nmodel=\"m\"\n"
@@ -2022,7 +2290,7 @@ fn a_profile_cannot_take_an_auto_effort_level_name() {
 }
 
 #[test]
-fn a_config_with_all_three_auto_effort_levels_loads() {
+fn a_config_with_all_four_auto_effort_levels_loads() {
     let config = Config::from_toml_str(MIN)
         .expect("one provider stage per auto effort level should be a valid config");
     for level in EffortLevel::ALL {
