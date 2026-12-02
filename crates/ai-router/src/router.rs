@@ -574,6 +574,14 @@ enum Try {
     Failed(BackendError),
 }
 
+/// The ring slot a prompt claimed and, per scheduled step, how far past that slot the step's
+/// model sits in the ring, so the next prompt can resume right after the model that served.
+#[derive(Clone)]
+struct CycleSlot {
+    claimed: usize,
+    offsets: Vec<usize>,
+}
+
 /// Keeps a value per thread key for a bounded lifetime: the backend that served a tool loop,
 /// or the cycle ring slot its prompt claimed.
 pub struct Sticky<V = Target> {
@@ -637,7 +645,7 @@ pub struct App {
     pub(crate) auth_token: Option<String>,
     cycle_cursor: std::sync::atomic::AtomicUsize,
     // Tool follow-ups of a prompt must reuse its slot, or one prompt would move the ring many times.
-    cycle_slots: Sticky<usize>,
+    cycle_slots: Sticky<CycleSlot>,
     // Requests run as detached tasks so a client disconnect cannot cancel their fallback chain.
     pub(crate) requests: TaskTracker,
 }
@@ -1191,6 +1199,7 @@ impl App {
     ) -> Result<Started, RouteFailure> {
         self.walk_with_policy(sticky, steps, conv, opts, WalkPolicy::Standard)
             .await
+            .map(|(started, _)| started)
     }
 
     /// Automatic routing also advances when a response is cut off by its output limit.
@@ -1203,26 +1212,31 @@ impl App {
     ) -> Result<Started, RouteFailure> {
         self.walk_with_policy(sticky, steps, conv, opts, WalkPolicy::Auto)
             .await
+            .map(|(started, _)| started)
     }
 
     /// Cycle routing walks the steps of one prompt's slot in order and falls through every
     /// failure. Failed candidates are reported to the user as progress lines ahead of the
-    /// response.
+    /// response, and the ring resumes after the model that served.
     pub(crate) async fn walk_cycle(
         &self,
         steps: Vec<Step>,
         conv: &Conversation,
         opts: &CallOpts,
     ) -> Result<Started, RouteFailure> {
-        let Started {
-            target,
-            first,
-            rest,
-            skipped,
-            cached,
-        } = self
+        let (
+            Started {
+                target,
+                first,
+                rest,
+                skipped,
+                cached,
+            },
+            served,
+        ) = self
             .walk_with_policy(None, steps, conv, opts, WalkPolicy::Cycle)
             .await?;
+        self.resume_cycle_after(conv.thread_key(), served);
         let mut events: Vec<Event> = skipped
             .iter()
             .map(|attempt| Event::Progress(format!("  cycle: {attempt}; trying the next model\n")))
@@ -1301,6 +1315,7 @@ impl App {
         }
     }
 
+    /// On success also returns the index of the attempt that served, in walk order.
     async fn walk_with_policy(
         &self,
         sticky: Option<&Target>,
@@ -1308,7 +1323,7 @@ impl App {
         conv: &Conversation,
         opts: &CallOpts,
         policy: WalkPolicy,
-    ) -> Result<Started, RouteFailure> {
+    ) -> Result<(Started, usize), RouteFailure> {
         let mut attempts: Vec<String> = Vec::new();
         let mut last_error = None;
         let has_cloud_step = steps.iter().any(|step| match step {
@@ -1614,7 +1629,7 @@ impl App {
                             ));
                         }
                         started.skipped = attempts;
-                        return Ok(started);
+                        return Ok((started, i));
                     }
                     Try::Skip { why, unavailable } => {
                         debug!("candidate skipped (unavailable={unavailable}): {why}");
@@ -3179,34 +3194,50 @@ impl App {
     }
 
     /// The cycle chain at `base` raised for repeated tool-call batches.
+    ///
+    /// A new prompt (a request not answering a tool call) claims the next ring slot and records
+    /// it for its thread. A tool follow-up reuses the slot of its prompt, so a whole tool loop
+    /// advances the ring once.
     pub(crate) fn cycle_chain(
         &self,
         conv: &Conversation,
         base: EffortLevel,
     ) -> Result<Decision, ChainError> {
-        let slot = self.claim_cycle_slot(conv);
-        self.cycle_decision(base.escalated(conv.trailing_tool_repeats()), slot)
-    }
-
-    /// A new prompt (a request not answering a tool call) claims the next ring slot and records
-    /// it for its thread. A tool follow-up reuses the slot of its prompt, so a whole tool loop
-    /// advances the ring once.
-    fn claim_cycle_slot(&self, conv: &Conversation) -> usize {
         let thread = conv.thread_key();
-        let slot = match self.cycle_slots.get(thread) {
-            Some(slot) if conv.in_tool_loop() => slot,
+        let claimed = match self.cycle_slots.get(thread) {
+            Some(slot) if conv.in_tool_loop() => slot.claimed,
             _ => self
                 .cycle_cursor
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         };
-        self.cycle_slots.set(thread, slot);
-        slot
+        let (decision, offsets) =
+            self.cycle_decision(base.escalated(conv.trailing_tool_repeats()), claimed)?;
+        self.cycle_slots.set(thread, CycleSlot { claimed, offsets });
+        Ok(decision)
+    }
+
+    /// Moves the ring past the model that served step `served` of this thread's prompt, so a
+    /// failed model's slot is not handed to its successor twice in a row.
+    fn resume_cycle_after(&self, thread: u64, served: usize) {
+        let Some(slot) = self.cycle_slots.get(thread) else {
+            return;
+        };
+        let offset = slot.offsets.get(served).copied().unwrap_or(0);
+        // A slow prompt finishing after later ones must not step the ring back.
+        self.cycle_cursor.fetch_max(
+            slot.claimed + offset + 1,
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// A configured order is global: levels change effort, never membership or turn count.
     /// Repeated selectors weight the slots; failure visits each distinct candidate once,
-    /// starting at the claimed slot.
-    fn cycle_decision(&self, level: EffortLevel, claimed: usize) -> Result<Decision, ChainError> {
+    /// starting at the claimed slot. Also returns each step's ring offset from that slot.
+    fn cycle_decision(
+        &self,
+        level: EffortLevel,
+        claimed: usize,
+    ) -> Result<(Decision, Vec<usize>), ChainError> {
         let mut ordered: Vec<LevelCandidate> = Vec::new();
         let mut starts: Vec<usize> = Vec::new();
         for selector in &self.cfg.global.cycling_models_order {
@@ -3232,26 +3263,29 @@ impl App {
         let ring_len = starts.len();
         starts.rotate_left(claimed % ring_len);
         let mut remaining: Vec<Option<LevelCandidate>> = ordered.into_iter().map(Some).collect();
-        let mut scheduled = Vec::new();
-        for index in starts {
+        let mut scheduled: Vec<(CycleCandidate, usize)> = Vec::new();
+        for (offset, index) in starts.into_iter().enumerate() {
             if let Some(candidate) = remaining[index].take() {
                 for attempt in candidate.attempts {
-                    if !scheduled.contains(&attempt) {
-                        scheduled.push(attempt);
+                    if !scheduled.iter().any(|(known, _)| *known == attempt) {
+                        scheduled.push((attempt, offset));
                     }
                 }
             }
         }
-        let steps = scheduled
+        let (steps, offsets) = scheduled
             .into_iter()
-            .map(CycleCandidate::into_step)
-            .collect();
-        Ok(Decision {
-            steps,
-            reason: format!("cycle: auto effort {}, round-robin", level.profile_name()),
-            min_tier: None,
-            effort: Some(level),
-        })
+            .map(|(candidate, offset)| (candidate.into_step(), offset))
+            .unzip();
+        Ok((
+            Decision {
+                steps,
+                reason: format!("cycle: auto effort {}, round-robin", level.profile_name()),
+                min_tier: None,
+                effort: Some(level),
+            },
+            offsets,
+        ))
     }
 
     fn coverage_decision(&self, conv: &Conversation) -> Decision {

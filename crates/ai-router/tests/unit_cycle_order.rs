@@ -483,7 +483,7 @@ async fn empty_order_preserves_profile_fallback_and_wraps() {
 }
 
 #[tokio::test]
-async fn failover_advances_one_slot_per_prompt_and_explicit_requests_keep_the_ring() {
+async fn failover_resumes_after_the_model_that_served_and_explicit_requests_keep_the_ring() {
     let mock = spawn_compat().await;
     mock.set(|behavior| {
         for model in ["first", "second"] {
@@ -501,15 +501,15 @@ async fn failover_advances_one_slot_per_prompt_and_explicit_requests_keep_the_ri
         "the intervening explicit request should succeed: {}",
         explicit.body
     );
-    for model in ["second", "third", "first"] {
+    for model in ["first", "second", "third"] {
         assert_turn(&harness, 0, model).await;
     }
     assert_eq!(
         asked_models(&mock),
         [
-            "first", "second", "third", "third", "second", "third", "first"
+            "first", "second", "third", "third", "first", "second", "third"
         ],
-        "each prompt should take the next ring slot, explicit requests should claim none, and open breakers should not skip a model in cycle"
+        "the ring should resume after the model that served, explicit requests should claim no slot, and open breakers should not skip a model in cycle"
     );
 }
 
@@ -564,15 +564,15 @@ async fn repeated_selectors_weight_turns_and_each_prompt_takes_the_next_slot() {
         );
     });
     assert_turn(&harness, 0, "third").await;
-    assert_turn(&harness, 0, "third").await;
     assert_turn(&harness, 0, "second").await;
+    assert_turn(&harness, 0, "third").await;
     assert_eq!(
         asked_models(&mock),
         [
-            "first", "second", "first", "third", "first", "second", "first", "third", "third",
-            "first", "second"
+            "first", "second", "first", "third", "first", "second", "first", "third", "first",
+            "second", "first", "third"
         ],
-        "a failing slot falls through to the next model within its own prompt; the next prompt takes the following slot"
+        "a failing slot falls through to the next model within its own prompt; the next prompt resumes after the model that served"
     );
     mock.set(|behavior| {
         for model in ["second", "third"] {
@@ -589,8 +589,8 @@ async fn repeated_selectors_weight_turns_and_each_prompt_takes_the_next_slot() {
         exhausted.body
     );
     assert_eq!(
-        &asked_models(&mock)[11..],
-        ["second", "first", "third"],
+        &asked_models(&mock)[12..],
+        ["first", "second", "third"],
         "duplicate selectors must not duplicate failure attempts within one walk"
     );
 }
@@ -1290,21 +1290,18 @@ async fn cycle_moves_past_a_failing_gemini_model_to_the_next_enabled_model() {
     let openai = spawn_compat().await;
     let native = spawn_native().await;
     let harness = start(&user_order_config(&local, &openai, &native)).await;
-    // Gemini is never scripted: each Gemini prompt fails and the next enabled model in the ring serves it.
+    // Gemini is never scripted: each Gemini slot fails, the next enabled model serves it and
+    // the ring resumes after that model, so one full round serves nine models.
     let served = [
         "lfm3:latest",
         "nemotron-3.5-lightning:latest",
         "granite4.2:latest",
         "gemma4:26b",
         "gpt-6-luna",
-        "gpt-6-luna",
         "claude-haiku-5-5",
-        "gpt-6.1-terra",
         "gpt-6.1-terra",
         "claude-sonnet-5-5",
         "gpt-6.2-sol",
-        "gpt-6.2-sol",
-        "lfm3:latest",
     ];
     for model in served.iter().chain(served.iter()) {
         if model.starts_with("claude") {
@@ -1315,7 +1312,7 @@ async fn cycle_moves_past_a_failing_gemini_model_to_the_next_enabled_model() {
 }
 
 #[tokio::test]
-async fn each_prompt_takes_the_next_slot_even_after_a_failover() {
+async fn the_ring_resumes_after_the_model_that_served_a_failover() {
     let mock = spawn_compat().await;
     mock.set(|behavior| {
         behavior.model_errors.insert(
@@ -1324,13 +1321,94 @@ async fn each_prompt_takes_the_next_slot_even_after_a_failover() {
         );
     });
     let harness = gateway(&mock, &["gateway.one", "gateway.two", "gateway.three"]).await;
+    for model in ["second", "third", "second", "third"] {
+        assert_turn(&harness, 0, model).await;
+    }
+    assert_eq!(
+        asked_models(&mock),
+        ["first", "second", "third", "first", "second", "third"],
+        "a failed slot falls through within its own prompt; the next prompt resumes after the model that served"
+    );
+}
+
+#[tokio::test]
+async fn streamed_and_system_prefixed_prompts_resume_after_the_model_that_served() {
+    let mock = spawn_compat().await;
+    mock.set(|behavior| {
+        behavior.model_errors.insert(
+            "first".into(),
+            (401, r#"{"error":{"message":"model denied"}}"#.into()),
+        );
+    });
+    let harness = gateway(&mock, &["gateway.one", "gateway.two", "gateway.three"]).await;
+    let streamed = harness.chat("cycle", messages(0), true).await;
+    assert_eq!(
+        streamed.status, 200,
+        "the streamed prompt should be served: {}",
+        streamed.body
+    );
+    assert_eq!(
+        streamed.sse()[0]["model"],
+        "second",
+        "the streamed prompt should fall through to second"
+    );
+    let with_system = json!([
+        {"role": "system", "content": "be brief"},
+        {"role": "user", "content": "fix the build"},
+    ]);
+    assert_history(&harness, with_system, "third").await;
+    assert_turn(&harness, 0, "second").await;
+    assert_eq!(
+        asked_models(&mock),
+        ["first", "second", "third", "first", "second"],
+        "streamed and system-prefixed prompts should resume the ring after the model that served"
+    );
+}
+
+#[tokio::test]
+async fn the_ring_wraps_after_a_failover_that_served_its_last_model() {
+    let mock = spawn_compat().await;
+    mock.set(|behavior| {
+        behavior.model_errors.insert(
+            "second".into(),
+            (401, r#"{"error":{"message":"model denied"}}"#.into()),
+        );
+    });
+    let harness = gateway(&mock, &["gateway.one", "gateway.two", "gateway.three"]).await;
+    for model in ["first", "third", "first", "third"] {
+        assert_turn(&harness, 0, model).await;
+    }
+    assert_eq!(
+        asked_models(&mock),
+        ["first", "second", "third", "first", "second", "third"],
+        "serving the last ring model after a failover should wrap the next prompt to the start"
+    );
+}
+
+#[tokio::test]
+async fn an_expired_slot_advances_the_ring_once_per_prompt() {
+    let mock = spawn_compat().await;
+    mock.set(|behavior| {
+        behavior.model_errors.insert(
+            "first".into(),
+            (401, r#"{"error":{"message":"model denied"}}"#.into()),
+        );
+    });
+    let config = configuration(
+        &["gateway.one", "gateway.two", "gateway.three"],
+        &provider("gateway", "openai_compat", &mock.url, MODELS),
+        &levels("gateway", &[("one", None), ("three", None)]),
+        &[],
+    )
+    .replacen("[router]\n", "[router]\nsticky_ttl_seconds = 0\n", 1);
+    let harness = start(&config).await;
     for model in ["second", "second", "third", "second"] {
         assert_turn(&harness, 0, model).await;
     }
     assert_eq!(
         asked_models(&mock),
         ["first", "second", "second", "third", "first", "second"],
-        "a failed slot falls through only within its own prompt; the next prompt takes the following slot"
+        "without a remembered slot the ring cannot resume after the server, so it advances one slot per prompt"
     );
 }
 
@@ -1382,21 +1460,18 @@ async fn cycle_with_effort_estimator_visits_every_enabled_model_in_ring_order() 
     let openai = spawn_compat().await;
     let native = spawn_native().await;
     let harness = start(&estimated_order_config(&local, &openai, &native)).await;
-    // Gemini is never scripted: each Gemini prompt fails and the next enabled model in the ring serves it.
+    // Gemini is never scripted: each Gemini slot fails, the next enabled model serves it and
+    // the ring resumes after that model, so one full round serves nine models.
     let served = [
         "lfm3:latest",
         "nemotron-3.5-lightning:latest",
         "granite4.2:latest",
         "gemma4:26b",
         "gpt-6-luna",
-        "gpt-6-luna",
         "claude-haiku-5-5",
-        "gpt-6.1-terra",
         "gpt-6.1-terra",
         "claude-sonnet-5-5",
         "gpt-6.2-sol",
-        "gpt-6.2-sol",
-        "lfm3:latest",
     ];
     for model in served.iter().chain(served.iter()) {
         native.reply_to("/v1/messages", 200, anthropic_text("standard"));
@@ -1508,11 +1583,11 @@ async fn tool_follow_ups_keep_their_prompts_slot() {
     let harness = gateway(&mock, &["gateway.one", "gateway.two", "gateway.three"]).await;
     assert_turn(&harness, 0, "second").await;
     assert_turn(&harness, 1, "second").await;
-    assert_turn(&harness, 0, "second").await;
+    assert_turn(&harness, 0, "third").await;
     assert_eq!(
         asked_models(&mock),
-        ["first", "second", "first", "second", "second"],
-        "a tool follow-up should reuse its prompt's slot; the next prompt should take the following slot"
+        ["first", "second", "first", "second", "third"],
+        "a tool follow-up should reuse its prompt's slot; the next prompt should resume after the model that served"
     );
 }
 

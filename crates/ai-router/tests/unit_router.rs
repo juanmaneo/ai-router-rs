@@ -2554,16 +2554,16 @@ async fn cycle_retests_a_failing_model_on_every_turn_of_the_ring() {
     anthropic.api_key_env = None;
     let app = Arc::new(App::new(config).expect("test setup failed"));
 
-    // Luna is dead, so it is only attempted on the prompts whose slot is Luna's.
-    for luna_turn in [true, false, true] {
+    // Luna is dead and Haiku serves every prompt, so the ring wraps back to Luna each
+    // time and retries it before Haiku answers again.
+    for _ in 0..3 {
         let response = chat(&app, "cycle", user_message()).await;
         assert_eq!(response.status, 200, "{}", response.body);
-        assert_eq!(
+        assert!(
             response
                 .header("x-ai-router-reason")
                 .contains("gpt-6-luna:"),
-            luna_turn,
-            "Luna should be retried exactly on its ring turns"
+            "Luna should be retried on every prompt while Haiku keeps serving"
         );
     }
     assert_eq!(native.calls("/v1/messages").len(), 3);
