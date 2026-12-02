@@ -88,11 +88,15 @@ pub async fn run(
     .map_err(ServerError::Initialize)
     .and_then(|initialized| initialized.map_err(ServerError::App))?;
     let app = Arc::new(initialized);
-    let listener = match tokio::net::TcpListener::bind(addr).await {
-        Ok(listener) => listener,
+    // Port 0 asks the OS for a free port, so the bound address is what gets logged.
+    let (listener, bound) = match tokio::net::TcpListener::bind(addr)
+        .await
+        .and_then(|listener| listener.local_addr().map(|bound| (listener, bound)))
+    {
+        Ok(bound) => bound,
         Err(source) => return Err(ServerError::Bind { addr, source }),
     };
-    info!("ai-router listening on http://{addr}  (OpenAI base URL: http://{addr}/v1)");
+    info!("ai-router listening on http://{bound}  (OpenAI base URL: http://{bound}/v1)");
     let serving = async {
         // axum documents that this future never fails; the error type is only kept for its API.
         axum::serve(listener, build_router(Arc::clone(&app)))

@@ -726,7 +726,7 @@ fn cache_store_worker_panic_preserves_the_answer() {
 #[test]
 fn encrypted_cache_open_failures_are_logged_and_purged() {
     use super::unit_cache::store;
-    use common::process::{Scratch, Server, ai_router, free_port, wait_healthy};
+    use common::process::{Scratch, Server, ai_router};
 
     let scratch = Scratch::new("cache-decryption-warning");
     let cache_path = scratch.path("cache");
@@ -739,9 +739,8 @@ fn encrypted_cache_open_failures_are_logged_and_purged() {
         .expect("the forged authentication tag should be written");
     drop(db);
 
-    let port = free_port();
     let config_path = scratch.write("router.toml", &format!(
-        "[server]\nlisten = \"127.0.0.1:{port}\"\nauth_secret_env = \"CACHE_TEST_SECRET\"\nencrypt_storage = true\n\
+        "[server]\nlisten = \"127.0.0.1:0\"\nauth_secret_env = \"CACHE_TEST_SECRET\"\nencrypt_storage = true\n\
          [router]\nlog_decisions = \"\"\n\
          [[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"http://127.0.0.1:1\"]\nmodels = [\"{QWEN}\"]\n\
          {}\n[cache]\npath = \"{}\"\n",
@@ -752,8 +751,8 @@ fn encrypted_cache_open_failures_are_logged_and_purged() {
         .arg("--config")
         .arg(config_path)
         .env("CACHE_TEST_SECRET", "cache-test-secret-not-for-logs");
-    let server = Server::start(&mut command, &scratch);
-    wait_healthy(port);
+    let mut server = Server::start(&mut command, &scratch);
+    server.wait_healthy();
     let (exit, stderr) = server.stop();
     assert!(
         exit.success(),

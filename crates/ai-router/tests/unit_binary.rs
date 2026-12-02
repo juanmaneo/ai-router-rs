@@ -5,6 +5,7 @@
 use crate::support as common;
 
 use common::process::*;
+use std::future::pending;
 use std::net::TcpListener;
 
 fn keyed_tier(api_key_line: &str) -> String {
@@ -38,12 +39,11 @@ async fn assert_runtime_api_key(
     if let Some(contents) = key_file {
         scratch.write(".ai-router-rs/apikeys.toml", contents);
     }
-    let port = free_port();
     let literal_line = literal_key.map_or_else(String::new, |key| format!("api_key = {key:?}\n"));
     let config = scratch.write(
         "config.toml",
         &format!(
-            "[server]\nlisten = \"127.0.0.1:{port}\"\n\n\
+            "[server]\nlisten = \"127.0.0.1:0\"\n\n\
              [router]\nlog_decisions = \"\"\n\n\
              [[tiers]]\nname = \"local\"\nbackend = \"ollama\"\n\
              hosts = [\"http://127.0.0.1:9\"]\nmodels = [\"m\"]\n\n\
@@ -61,8 +61,8 @@ async fn assert_runtime_api_key(
         .arg(&config)
         .env("AI_ROUTER_TEST_KEY", env_key)
         .env("XDG_DATA_HOME", scratch.path("data"));
-    let server = Server::start(&mut command, &scratch);
-    wait_healthy(port);
+    let mut server = Server::start(&mut command, &scratch);
+    let port = server.wait_healthy();
 
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -86,6 +86,18 @@ async fn assert_runtime_api_key(
 }
 
 /// One local Ollama tier and the given `[server]` settings. The server never calls it.
+fn catalog_config(host: &str, catalog: &std::path::Path, refresh_seconds: u64) -> String {
+    format!(
+        "[server]\nlisten = \"127.0.0.1:0\"\n\n\
+         [router]\nlog_decisions = \"\"\nollama_catalog_path = \"{}\"\n\
+         ollama_catalog_refresh_seconds = {refresh_seconds}\n\n\
+         [[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"{host}\"]\nmodels = [\"startup-model\"]\n{}\n{}",
+        catalog.display(),
+        common::DISABLED_LEVEL_PROFILES,
+        common::NO_PRICING
+    )
+}
+
 fn serve_toml(listen: &str, server_extra: &str) -> String {
     format!(
         "[server]\nlisten = \"{listen}\"\n{server_extra}\n\
@@ -610,10 +622,9 @@ fn the_listen_flag_must_be_a_socket_address() {
 #[test]
 fn serves_health_and_stops_cleanly_on_ctrl_c() {
     let scratch = Scratch::new("serve");
-    let port = free_port();
-    let config = scratch.write("config.toml", &serve_toml(&format!("127.0.0.1:{port}"), ""));
-    let server = Server::start(ai_router(&scratch).arg("--config").arg(&config), &scratch);
-    wait_healthy(port);
+    let config = scratch.write("config.toml", &serve_toml("127.0.0.1:0", ""));
+    let mut server = Server::start(ai_router(&scratch).arg("--config").arg(&config), &scratch);
+    let port = server.wait_healthy();
     let (status, err) = server.stop();
     assert!(status.success(), "{err}");
     assert!(
@@ -626,22 +637,24 @@ fn serves_health_and_stops_cleanly_on_ctrl_c() {
 #[test]
 fn the_listen_flag_overrides_the_config_file() {
     let scratch = Scratch::new("listen-override");
-    let (port, configured) = (free_port(), free_port());
+    // Held for the whole run, so the configured address is occupied: the server can only
+    // start if the `--listen` flag replaces it.
+    let held = TcpListener::bind("127.0.0.1:0").expect("test setup failed");
+    let configured = held.local_addr().expect("test setup failed").port();
     let config = scratch.write(
         "config.toml",
         &serve_toml(&format!("127.0.0.1:{configured}"), ""),
     );
-    let server = Server::start(
+    let mut server = Server::start(
         ai_router(&scratch)
             .arg("--config")
             .arg(&config)
-            .arg("--listen")
-            .arg(format!("127.0.0.1:{port}")),
+            .args(["--listen", "127.0.0.1:0"]),
         &scratch,
     );
-    wait_healthy(port);
-    assert!(get(configured, "/health").is_none());
+    server.wait_healthy();
     let (status, err) = server.stop();
+    drop(held);
     assert!(status.success(), "{err}");
 }
 
@@ -843,20 +856,16 @@ fn invalid_and_unreadable_api_key_files_stop_startup() {
 #[test]
 fn default_catalog_path_honors_xdg_data_home_and_falls_back_to_home() {
     let xdg_scratch = Scratch::new("catalog-xdg");
-    let xdg_port = free_port();
-    let xdg_config = xdg_scratch.write(
-        "config.toml",
-        &serve_toml(&format!("127.0.0.1:{xdg_port}"), ""),
-    );
+    let xdg_config = xdg_scratch.write("config.toml", &serve_toml("127.0.0.1:0", ""));
     xdg_scratch.write("data/ai-router/ollama-models.json", "not json");
-    let xdg_server = Server::start(
+    let mut xdg_server = Server::start(
         ai_router(&xdg_scratch)
             .arg("--config")
             .arg(&xdg_config)
             .env("XDG_DATA_HOME", xdg_scratch.path("data")),
         &xdg_scratch,
     );
-    wait_healthy(xdg_port);
+    xdg_server.wait_healthy();
     let (xdg_status, xdg_err) = xdg_server.stop();
     assert!(xdg_status.success(), "{xdg_err}");
     assert!(
@@ -865,26 +874,87 @@ fn default_catalog_path_honors_xdg_data_home_and_falls_back_to_home() {
     );
 
     let home_scratch = Scratch::new("catalog-home");
-    let home_port = free_port();
-    let home_config = home_scratch.write(
-        "config.toml",
-        &serve_toml(&format!("127.0.0.1:{home_port}"), ""),
-    );
+    let home_config = home_scratch.write("config.toml", &serve_toml("127.0.0.1:0", ""));
     home_scratch.write(".local/share/ai-router/ollama-models.json", "not json");
-    let home_server = Server::start(
+    let mut home_server = Server::start(
         ai_router(&home_scratch)
             .arg("--config")
             .arg(&home_config)
             .env_remove("XDG_DATA_HOME"),
         &home_scratch,
     );
-    wait_healthy(home_port);
+    home_server.wait_healthy();
     let (home_status, home_err) = home_server.stop();
     assert!(home_status.success(), "{home_err}");
     assert!(
         home_err.contains("ignoring malformed Ollama model catalog"),
         "{home_err}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_shot_catalog_refresh_finishes_without_stopping_the_server() {
+    let backend = common::spawn_ollama(&["startup-model"], &[]).await;
+    let scratch = Scratch::new("one-shot-catalog");
+    let config = scratch.write(
+        "config.toml",
+        &catalog_config(&backend.url, &scratch.path("catalog.json"), 0),
+    );
+    let mut server = Server::start(ai_router(&scratch).arg("--config").arg(&config), &scratch);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while backend.count("/api/generate") == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("one-shot catalog refresh should warm the model");
+    server.wait_healthy();
+    let (status, err) = server.stop();
+    assert!(status.success(), "{err}");
+    assert_eq!(
+        backend.count("/api/generate"),
+        1,
+        "one-shot refresh should warm once"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_cancels_an_in_flight_catalog_refresh() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("mock listener should bind");
+    let address = listener
+        .local_addr()
+        .expect("mock address should be available");
+    let requested = std::sync::Arc::new(tokio::sync::Notify::new());
+    let request_signal = std::sync::Arc::clone(&requested);
+    let mock = axum::Router::new().route(
+        "/api/tags",
+        axum::routing::get(move || async move {
+            request_signal.notify_one();
+            pending::<String>().await
+        }),
+    );
+    let mock_serving = async { axum::serve(listener, mock).await };
+    tokio::pin!(mock_serving);
+    let scratch = Scratch::new("shutdown-catalog");
+    let config = scratch.write(
+        "config.toml",
+        &catalog_config(
+            &format!("http://{address}"),
+            &scratch.path("catalog.json"),
+            86_400,
+        ),
+    );
+    let server = Server::start(ai_router(&scratch).arg("--config").arg(&config), &scratch);
+    let controller = async {
+        requested.notified().await;
+        server.stop()
+    };
+    tokio::select! {
+        result = &mut mock_serving => panic!("mock server stopped early: {result:?}"),
+        (status, err) = controller => assert!(status.success(), "{err}"),
+    }
 }
 
 #[test]

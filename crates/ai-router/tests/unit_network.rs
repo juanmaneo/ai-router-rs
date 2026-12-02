@@ -16,11 +16,10 @@ const UNRESOLVABLE_CLOUD: &str = "https://api.anthropic.invalid/v1";
 /// cloud model, so `auto:cloud` can reach nothing but that endpoint.
 async fn start_child(scratch: &Scratch, env: &[(&str, &str)], unset: &[&str]) -> (Server, u16) {
     let local = spawn_ollama(&[QWEN], &[QWEN]).await;
-    let port = free_port();
     let config = scratch.write(
         "config.toml",
         &format!(
-            "[server]\nlisten = \"127.0.0.1:{port}\"\n\n\
+            "[server]\nlisten = \"127.0.0.1:0\"\n\n\
              [router]\nlog_decisions = \"\"\n\n\
              [[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"{local}\"]\nmodels = [\"not-pulled\"]\n\n\
              [[provider.definition]]\nname = \"cloud\"\nbackend = \"openai_compat\"\n\
@@ -46,8 +45,8 @@ async fn start_child(scratch: &Scratch, env: &[(&str, &str)], unset: &[&str]) ->
     for (name, value) in env {
         cmd.env(name, value);
     }
-    let server = Server::start(&mut cmd, scratch);
-    wait_healthy(port);
+    let mut server = Server::start(&mut cmd, scratch);
+    let port = server.wait_healthy();
     (server, port)
 }
 

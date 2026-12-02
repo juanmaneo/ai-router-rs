@@ -3,7 +3,7 @@
 //! its environment handling or its signal handling.
 
 use std::fs::File;
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
@@ -110,6 +110,45 @@ impl Server {
         Server { child, stderr }
     }
 
+    /// Waits until the server logs the port it bound, so the port is never guessed in advance.
+    pub fn bound_port(&mut self) -> u16 {
+        const MARKER: &str = "listening on http://127.0.0.1:";
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let log = std::fs::read_to_string(&self.stderr).expect("test setup failed");
+            if let Some((_, rest)) = log.split_once(MARKER) {
+                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                // A digit run that reaches the end of the log may still be growing.
+                if !digits.is_empty() && digits.len() < rest.len() {
+                    return digits.parse().expect("the logged port should be a number");
+                }
+            }
+            assert!(
+                self.child.try_wait().expect("test setup failed").is_none(),
+                "the server exited before logging its port: {log}"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "the server did not log its port: {log}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Waits until the server answers `/health` with 200; returns the port it bound.
+    pub fn wait_healthy(&mut self) -> u16 {
+        let port = self.bound_port();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !get(port, "/health").is_some_and(|r| r.starts_with("HTTP/1.1 200")) {
+            assert!(
+                Instant::now() < deadline,
+                "nothing answered /health on port {port}"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        port
+    }
+
     /// Sends Ctrl-C (SIGINT) and returns how the server exited, with its stderr.
     pub fn stop(mut self) -> (ExitStatus, String) {
         let sent = Command::new("kill")
@@ -150,14 +189,6 @@ fn report_cleanup_failure<T>(what: &str, result: std::io::Result<T>) {
     }
 }
 
-pub fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("test setup failed")
-        .local_addr()
-        .expect("test setup failed")
-        .port()
-}
-
 /// A raw HTTP/1.1 GET. `None` while nothing is listening.
 pub fn get(port: u16, path: &str) -> Option<String> {
     let mut stream = match TcpStream::connect(("127.0.0.1", port)) {
@@ -180,16 +211,4 @@ pub fn get(port: u16, path: &str) -> Option<String> {
     std::io::Read::read_to_string(&mut stream, &mut response)
         .expect("the HTTP fixture should send a complete response");
     Some(response)
-}
-
-/// Waits until `/health` answers 200.
-pub fn wait_healthy(port: u16) {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !get(port, "/health").is_some_and(|r| r.starts_with("HTTP/1.1 200")) {
-        assert!(
-            Instant::now() < deadline,
-            "nothing answered /health on port {port}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
 }
