@@ -1136,3 +1136,83 @@ async fn an_alternate_shared_by_two_stages_is_tried_once() {
         );
     }
 }
+
+#[tokio::test]
+async fn cycle_wraps_back_to_the_start_after_the_last_enabled_model() {
+    let locals = [
+        "lfm3:latest",
+        "nemotron-3.5-lightning:latest",
+        "granite4.2:latest",
+        "gemma4:26b",
+    ];
+    let local = spawn_ollama(&locals, &locals).await;
+    let openai = spawn_compat().await;
+    let native = spawn_native().await;
+    let mut example: toml::Value =
+        toml::from_str(&mocked_example(&local, &openai, &native)).expect("valid TOML");
+    example["global"]["cycling_models_order"] = toml::Value::Array(
+        [
+            "ollama.lfm",
+            "ollama.nemotron",
+            "ollama.granite",
+            "ollama.gemma",
+            "openrouter.nemo",
+            "gemini.hydrogen",
+            "openai.luna",
+            "anthropic.haiku",
+            "gemini.neon",
+            "openai.terra",
+            "anthropic.sonnet",
+            "gemini.argon",
+            "openai.sol",
+            "anthropic.opus",
+            "gemini.carbon",
+            "openai.astra",
+            "anthropic.fable",
+            "openrouter.auto",
+        ]
+        .map(toml::Value::from)
+        .to_vec(),
+    );
+    let harness = start(&toml::to_string(&example).expect("serializable")).await;
+    let expected = [
+        "lfm3:latest",
+        "nemotron-3.5-lightning:latest",
+        "granite4.2:latest",
+        "gemma4:26b",
+        "gemini-4-hydrogen",
+        "gpt-6-luna",
+        "claude-haiku-5-5",
+        "gemini-4-neon",
+        "gpt-6.1-terra",
+        "claude-sonnet-5-5",
+        "gemini-4-argon",
+        "gpt-6.2-sol",
+        "claude-opus-5-5",
+        "gemini-4-carbon",
+        "gpt-6.2-astra",
+        "claude-fable-5-1",
+    ];
+    for model in expected.iter().chain(expected.iter()) {
+        match *model {
+            "gemini-4-hydrogen" | "gemini-4-neon" | "gemini-4-argon" | "gemini-4-carbon" => {
+                native.reply(200, gemini_reply());
+            }
+            "claude-haiku-5-5" | "claude-sonnet-5-5" | "claude-opus-5-5" | "claude-fable-5-1" => {
+                native.reply(200, anthropic_reply());
+            }
+            _ => {}
+        }
+        let response = harness.chat("cycle", messages(0), false).await;
+        assert_eq!(
+            response.status, 200,
+            "cycle should serve {model}: {}",
+            response.body
+        );
+        assert!(
+            response.body.contains(model),
+            "cycle should serve {model} next, not the previous model: {}",
+            response.body
+        );
+    }
+}

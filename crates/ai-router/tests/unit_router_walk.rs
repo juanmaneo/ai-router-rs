@@ -1279,18 +1279,17 @@ async fn empty_cached_answer_is_treated_as_a_miss_by_the_public_walk() {
         levels("openrouter", &["r"])
     );
     let mut settings = config(&text);
-    settings.cache = Some(CacheConfig::default());
+    settings.cache = Some(CacheConfig {
+        path: String::new(),
+        ..CacheConfig::default()
+    });
     let router = App::new(settings).expect("the router with response caching should initialize");
     let conversation = user("hello");
     let opts = CallOpts::default();
-    let target = compat_target(&mock.url, "r");
     let material = json!([
-        "chat",
-        match &target {
-            Target::Compat { provider, .. } => provider,
-            Target::Ollama { .. } => unreachable!(),
-        },
-        target.model(),
+        "chat-provider-model-v2",
+        ["openrouter", "openai_compat", mock.url, "Generic"],
+        "r",
         conversation.messages,
         [],
         Option::<u64>::None,
@@ -1313,6 +1312,11 @@ async fn empty_cached_answer_is_treated_as_a_miss_by_the_public_walk() {
         .await
         .expect("an empty cached record should fall through to the backend");
     assert_eq!(started.target.model(), "r");
+    assert_eq!(
+        router.cache.as_ref().expect("cache is configured").stats()["hits"],
+        1,
+        "the empty cache entry must be found before replay rejects it"
+    );
     assert_eq!(mock.count("/v1/chat/completions"), 1);
     assert!(
         events(started)

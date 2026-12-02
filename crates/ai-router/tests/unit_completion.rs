@@ -195,12 +195,11 @@ fn completion_cache_lookups_wait_for_the_blocking_pool() {
         .expect("the single-worker runtime should build");
     for valid in [true, false] {
         let dir = tempfile::tempdir().expect("the cache directory should be created");
-        let mut cfg = cached_config("http://127.0.0.1:1", dir.path());
-        // A miss must fail locally, without DNS or network work using the blocking pool.
-        cfg.tiers.clear();
+        let cfg = cached_config("http://127.0.0.1:1", dir.path());
         let c = cfg.completion.as_ref().expect("completion is configured");
         let key = ai_router::cache::Key::of(&json!([
-            "fim",
+            "fim-provider-model-v2",
+            "ollama@127.0.0.1:1",
             c.model,
             "prefix",
             "",
@@ -212,7 +211,7 @@ fn completion_cache_lookups_wait_for_the_blocking_pool() {
         let app = App::new(cfg).expect("the app should initialize");
         let cache = app.cache.as_ref().expect("the cache is configured");
         let body = if valid {
-            json!({"text": "cached", "finish": "stop", "backend": "offline", "tier": "local"})
+            json!({"text": "cached", "finish": "stop", "backend": "ollama@127.0.0.1:1", "tier": "local"})
         } else {
             json!("incompatible completion shape")
         };
@@ -249,7 +248,7 @@ fn completion_cache_lookups_wait_for_the_blocking_pool() {
                 assert_eq!(done.text, "cached");
             } else {
                 assert!(
-                    matches!(result, Err(CompletionError::TierNotConfigured(_))),
+                    matches!(result, Err(CompletionError::NoBackend(_))),
                     "an incompatible answer should be a miss, not a request-level cache error"
                 );
             }

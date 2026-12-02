@@ -111,6 +111,7 @@ In any mode, code-producing requests receive the generic and detected-language r
 - Put the master secret under `keys.AI_ROUTER_AUTH_SECRET` in `~/.ai-router-rs/apikeys.toml` and set `[server].auth_secret_env = "AI_ROUTER_AUTH_SECRET"`. Generate it with `openssl rand -hex 32`.
 - Run `ai-router --config ~/.ai-router-rs/config.toml --print-token` for the client bearer token. It is a secret credential, not an asymmetric public key.
 - Storage encryption is disabled by default; set `[server].encrypt_storage = true` (with `auth_secret_env`) to encrypt decision logs and disk-cache values. An existing log with plaintext records, or records sealed under another secret, is left untouched and startup refuses to append to it. Set `log_decisions = ""` to disable logging and `[cache].path = ""` for memory-only caching.
+- Response-cache entries are isolated by provider, endpoint, model, and request settings; fallback answers stay with the backend that produced them.
 - `[server].reasoning_field` selects `citation`, `reasoning`, or `none`.
 
 ## Development

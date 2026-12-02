@@ -120,6 +120,172 @@ async fn a_repeated_completion_is_answered_from_the_cache() {
 }
 
 #[tokio::test]
+async fn chat_cache_is_isolated_by_configured_provider_and_model() {
+    for backend in ["ollama", "openai_compat"] {
+        let models = ["first:latest", "second:latest"];
+        let mock = if backend == "ollama" {
+            spawn_ollama(&models, &models).await
+        } else {
+            spawn_compat().await
+        };
+        let mut definitions = String::from(CACHE);
+        for name in ["left", "right"] {
+            definitions.push_str(&format!(
+                "\n[[provider.definition]]\nname = {name:?}\nbackend = {backend:?}\nhosts = [{url:?}]\nbase_url = {url:?}\napi_key = \"mock-only\"\nmodels = [{{ id = {first:?} }}, {{ id = {second:?} }}]\n",
+                url = mock.url,
+                first = models[0],
+                second = models[1],
+            ));
+            for (index, model) in models.iter().enumerate() {
+                definitions.push_str(&format!(
+                    "\n[[profiles]]\nname = \"{name}-{index}\"\nprovider = {name:?}\nmodel = {model:?}\nprompt = \"passthrough\"\ninput = \"request\"\n"
+                ));
+            }
+        }
+        let harness = start(&config(
+            &mock.url,
+            &mock.url,
+            &mock.url,
+            &mock.url,
+            &definitions,
+        ))
+        .await;
+        let path = if backend == "ollama" {
+            "/api/chat"
+        } else {
+            "/v1/chat/completions"
+        };
+        for stream in [false, true] {
+            for name in ["left", "right"] {
+                for (index, model) in models.iter().enumerate() {
+                    let response = harness
+                        .chat(&format!("profile/{name}-{index}"), user("hello"), stream)
+                        .await;
+                    assert_eq!(
+                        response.status, 200,
+                        "{backend}/{name}/{model}: {}",
+                        response.body
+                    );
+                }
+            }
+            assert_eq!(
+                mock.count(path),
+                4,
+                "{backend}: each provider/model pair must have its own entry; only its own repeat may hit"
+            );
+        }
+        let requested: Vec<String> = mock
+            .seen(path)
+            .iter()
+            .map(|request| {
+                request["model"]
+                    .as_str()
+                    .expect("backend request must identify its model")
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            requested,
+            models.repeat(2),
+            "{backend}: neither provider nor model may reuse another pair's response"
+        );
+    }
+}
+
+#[tokio::test]
+async fn chat_cache_is_isolated_between_ollama_hosts() {
+    let w = world(CACHE).await;
+    for _ in 0..2 {
+        for tier in ["local", "remote"] {
+            let response = w.h.chat(&format!("{tier}/{QWEN}"), user("hi"), false).await;
+            assert_eq!(
+                response.status, 200,
+                "{tier} must answer: {}",
+                response.body
+            );
+            assert_eq!(
+                response.header("x-ai-router-tier"),
+                tier,
+                "cache hits must retain the selected target"
+            );
+        }
+    }
+    assert_eq!(
+        w.local.count("/api/chat"),
+        1,
+        "local must populate only its own cache entry"
+    );
+    assert_eq!(
+        w.remote.count("/api/chat"),
+        1,
+        "remote must not reuse the local answer even for the same model"
+    );
+}
+
+#[tokio::test]
+async fn completion_fallback_cache_does_not_replace_the_primary_backend() {
+    let llama = spawn_llama_cpp().await;
+    llama.set(|behavior| {
+        behavior.status = Some(500);
+        behavior.generate = "llama answer".into();
+    });
+    let ollama = spawn_ollama(&[QWEN, "mellum:latest"], &[QWEN]).await;
+    ollama.set(|behavior| behavior.generate = "ollama answer".into());
+    let settings = config(
+        &ollama.url,
+        &ollama.url,
+        &ollama.url,
+        &ollama.url,
+        &format!("{COMPLETION}llama_cpp_url = {:?}\n{CACHE}", llama.url),
+    )
+    .replace("breaker_failures = 1", "breaker_failures = 100");
+    let harness = start(&settings).await;
+    for _ in 0..2 {
+        let response = harness.post("/v1/completions", fim("}")).await;
+        assert_eq!(
+            response.status, 200,
+            "fallback must answer: {}",
+            response.body
+        );
+        assert_eq!(
+            response.json()["choices"][0]["text"],
+            "ollama answer",
+            "fallback must serve its own answer"
+        );
+    }
+    llama.set(|behavior| behavior.status = None);
+    for _ in 0..2 {
+        let response = harness.post("/v1/completions", fim("}")).await;
+        assert_eq!(
+            response.status, 200,
+            "primary must answer: {}",
+            response.body
+        );
+        assert_eq!(
+            response.json()["choices"][0]["text"],
+            "llama answer",
+            "a recovered primary must not reuse the fallback cache entry"
+        );
+        assert!(
+            response
+                .header("x-ai-router-backend")
+                .starts_with("llama_cpp@"),
+            "the cache must preserve the actual backend identity"
+        );
+    }
+    assert_eq!(
+        llama.count("/completion"),
+        3,
+        "primary must be attempted before consulting the fallback cache and then hit its own cache"
+    );
+    assert_eq!(
+        generated(&ollama),
+        1,
+        "fallback repeats must hit only the fallback cache entry"
+    );
+}
+
+#[tokio::test]
 async fn an_empty_completion_is_asked_again() {
     let w = world(CACHE).await;
     w.local.set(|b| b.generate = String::new());

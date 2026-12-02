@@ -1761,7 +1761,7 @@ impl App {
                 host: host.into(),
                 model: ollama::normalize_model(m),
             };
-            if let Some(hit) = self.cached_try(&t, conv, opts, provider).await {
+            if let Some(hit) = self.cached_try(&t, conv, opts, provider, None).await {
                 return vec![(t, hit)];
             }
         }
@@ -1863,18 +1863,20 @@ impl App {
         outcomes
     }
 
-    /// The cache and key of a call to `t`: the model and everything sent to it, but not
-    /// where it runs (host, keep_alive), so every host of a model shares its answers.
+    /// Cache identity includes the configured provider, endpoint and resolved model.
     fn chat_key(
         &self,
         t: &Target,
         conv: &Conversation,
         opts: &CallOpts,
         ollama_provider: Option<&str>,
+        endpoint_override: Option<&Endpoint<'_>>,
     ) -> Option<(&Arc<ResponseCache>, Key)> {
         let cache = self.cache.as_ref()?;
         let needs_tools = opts.with_tools && !conv.tools.is_empty();
         let tools: &[ToolDef] = if needs_tools { &conv.tools } else { &[] };
+        let inferred_endpoint = self.endpoint_for_target(t);
+        let endpoint = endpoint_override.or(inferred_endpoint.as_ref());
         let (backend, num_ctx, think) = match t {
             Target::Ollama { tier, host, .. } => {
                 let tc = self.cfg.tier(*tier);
@@ -1890,13 +1892,35 @@ impl App {
                     .num_ctx
                     .or(tc.and_then(|config| config.num_ctx))
                     .or_else(|| provider.and_then(|definition| definition.num_ctx));
-                ("ollama", num_ctx, tc.and_then(|config| config.think))
+                (
+                    json!(["ollama", provider.map(|definition| &definition.name), host]),
+                    num_ctx,
+                    tc.and_then(|config| config.think),
+                )
             }
-            Target::Compat { provider, .. } => (provider.as_str(), None, None),
+            Target::Compat { provider, .. } => (
+                endpoint.map_or_else(
+                    || json!([provider]),
+                    |configured| {
+                        let name = match configured.image_models {
+                            ImageSupport::Provider(definition) => definition.name.as_str(),
+                            ImageSupport::Listed(_) => provider.as_str(),
+                        };
+                        json!([
+                            name,
+                            configured.kind.as_str(),
+                            configured.base_url,
+                            format!("{:?}", configured.dialect)
+                        ])
+                    },
+                ),
+                None,
+                None,
+            ),
         };
         let p = &opts.params;
         let material = json!([
-            "chat",
+            "chat-provider-model-v2",
             backend,
             t.model(),
             conv.messages,
@@ -1922,8 +1946,9 @@ impl App {
         conv: &Conversation,
         opts: &CallOpts,
         ollama_provider: Option<&str>,
+        endpoint: Option<&Endpoint<'_>>,
     ) -> Option<Try> {
-        let (cache, key) = self.chat_key(t, conv, opts, ollama_provider)?;
+        let (cache, key) = self.chat_key(t, conv, opts, ollama_provider, endpoint)?;
         replay(cache.get_async(key).await?)
     }
 
@@ -1935,7 +1960,7 @@ impl App {
         opts: &CallOpts,
         policy: WalkPolicy,
     ) -> Try {
-        match self.cached_try(t, conv, opts, None).await {
+        match self.cached_try(t, conv, opts, None, None).await {
             Some(hit) => hit,
             None => self.call_target(t, conv, opts, policy).await,
         }
@@ -1949,7 +1974,7 @@ impl App {
         endpoint: &Endpoint<'_>,
         policy: WalkPolicy,
     ) -> Try {
-        match self.cached_try(t, conv, opts, None).await {
+        match self.cached_try(t, conv, opts, None, Some(endpoint)).await {
             Some(hit) => hit,
             None => {
                 self.call_target_impl(t, conv, opts, policy.check_breaker(), Some(endpoint), None)
@@ -1980,7 +2005,7 @@ impl App {
         endpoint_override: Option<&Endpoint<'_>>,
         ollama_provider: Option<&str>,
     ) -> Try {
-        let record = self.chat_key(t, conv, opts, ollama_provider);
+        let record = self.chat_key(t, conv, opts, ollama_provider, endpoint_override);
         let key = t.breaker_key();
         if check_breaker && let Some(left) = self.health.open_for(&key) {
             return Try::Skip {

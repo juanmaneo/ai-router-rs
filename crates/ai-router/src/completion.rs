@@ -299,36 +299,12 @@ pub async fn complete(app: &App, req: &CompletionRequest) -> Result<Completed, C
         top_p: req.top_p,
         stops: req.stops(),
     };
-    let cache = app.cache.as_ref().map(|k| {
-        let s = &sampling;
-        let material = json!([
-            "fim",
-            c.model,
-            fim.prefix,
-            fim.suffix,
-            s.num_predict,
-            s.temperature,
-            s.top_p,
-            s.stops
-        ]);
-        (k, Key::of(&material))
-    });
-    if let Some((k, key)) = cache
-        && let Some(r) = k.get_async::<Remembered>(key).await
-    {
-        return Ok(Completed {
-            text: r.text,
-            finish: r.finish,
-            backend: r.backend,
-            tier: r.tier,
-            fim,
-            cached: true,
-        });
-    }
     let done = call(app, c, fim, &sampling).await?;
-    if let Some((k, key)) = cache
+    if let Some(cache) = &app.cache
+        && !done.cached
         && !done.text.is_empty()
     {
+        let key = completion_key(c, &done.fim, &sampling, &done.backend);
         // The blocking task needs owned data; keep the answer available even if it fails.
         let r = Remembered {
             text: done.text.clone(),
@@ -336,9 +312,36 @@ pub async fn complete(app: &App, req: &CompletionRequest) -> Result<Completed, C
             backend: done.backend.clone(),
             tier: done.tier.clone(),
         };
-        k.put_async(key, r).await;
+        cache.put_async(key, r).await;
     }
     Ok(done)
+}
+
+fn completion_key(c: &CompletionConfig, fim: &Fim, sampling: &Sampling<'_>, backend: &str) -> Key {
+    Key::of(&json!([
+        "fim-provider-model-v2",
+        backend,
+        c.model,
+        fim.prefix,
+        fim.suffix,
+        sampling.num_predict,
+        sampling.temperature,
+        sampling.top_p,
+        sampling.stops
+    ]))
+}
+
+async fn cached_completion(app: &App, key: Key, fim: &Fim) -> Option<Completed> {
+    let cache = app.cache.as_ref()?;
+    let remembered = cache.get_async::<Remembered>(key).await?;
+    Some(Completed {
+        text: remembered.text,
+        finish: remembered.finish,
+        backend: remembered.backend,
+        tier: remembered.tier,
+        fim: fim.clone(),
+        cached: true,
+    })
 }
 
 async fn call(
@@ -362,6 +365,10 @@ async fn call(
     let mut errors = Vec::new();
     if let Some(url) = &c.llama_cpp_url {
         let backend = format!("llama_cpp@{}", strip_scheme(url));
+        if let Some(hit) = cached_completion(app, completion_key(c, &fim, s, &backend), &fim).await
+        {
+            return Ok(hit);
+        }
         if let Some(left) = app.health.open_for(&backend) {
             errors.push(CompletionAttemptError::CircuitOpen {
                 backend,
@@ -408,6 +415,10 @@ async fn call(
         };
         for host in &tc.hosts {
             let key = format!("ollama@{}", strip_scheme(host));
+            if let Some(hit) = cached_completion(app, completion_key(c, &fim, s, &key), &fim).await
+            {
+                return Ok(hit);
+            }
             if let Some(left) = app.health.open_for(&key) {
                 errors.push(CompletionAttemptError::CircuitOpen {
                     backend: key,
