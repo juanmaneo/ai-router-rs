@@ -2961,12 +2961,20 @@ impl App {
     }
 }
 
+/// Whether a stage uses `provider` as its primary or as one of its alternates.
+fn names_provider_in_stage(name: &str, alternates: &[String], provider: &str) -> bool {
+    name == provider
+        || alternates
+            .iter()
+            .any(|alternate| alternate.as_str() == provider)
+}
+
 impl App {
-    /// The primary, alternate, model, and effort of each named stage in a level profile.
+    /// The primary, alternates, model, and effort of each named stage in a level profile.
     fn level_stages(
         &self,
         level: EffortLevel,
-    ) -> impl Iterator<Item = (&str, Option<&str>, &str, Option<&str>)> + '_ {
+    ) -> impl Iterator<Item = (&str, &[String], &str, Option<&str>)> + '_ {
         self.cfg
             .profiles
             .iter()
@@ -2976,7 +2984,7 @@ impl App {
                 stage.provider.as_deref().map(|name| {
                     (
                         name,
-                        stage.alternate_provider.as_deref(),
+                        stage.alternate_providers.as_slice(),
                         stage.model.as_str(),
                         stage.effort.as_deref(),
                     )
@@ -2988,9 +2996,9 @@ impl App {
     /// alternate follows its primary and shares the stage's auto-routing weight.
     fn level_candidates(&self, level: EffortLevel) -> Vec<LevelCandidate> {
         let mut candidates: Vec<LevelCandidate> = Vec::new();
-        for (primary, alternate, model, stage_effort) in self.level_stages(level) {
+        for (primary, alternates, model, stage_effort) in self.level_stages(level) {
             let mut attempts = Vec::new();
-            for name in [Some(primary), alternate].into_iter().flatten() {
+            for name in std::iter::once(primary).chain(alternates.iter().map(String::as_str)) {
                 if let Some(candidate) = self.level_candidate(name, model, stage_effort)
                     && !attempts.contains(&candidate)
                 {
@@ -3135,14 +3143,14 @@ impl App {
     /// the effort comes from the same provider's stage in the level: the stage that names the
     /// model, otherwise the provider's first stage. A provider without a stage keeps none.
     fn cycle_effort(&self, level: EffortLevel, provider: &str, model: &str) -> Option<&str> {
-        let stages: Vec<(&str, Option<&str>, &str, Option<&str>)> = self
+        let stages: Vec<(&str, &[String], &str, Option<&str>)> = self
             .level_stages(level)
-            .filter(|(name, alternate, _, _)| *name == provider || *alternate == Some(provider))
+            .filter(|(name, alternates, _, _)| names_provider_in_stage(name, alternates, provider))
             .collect();
         let stage = stages
             .iter()
-            .find(|(name, alternate, requested, _)| {
-                (*name == provider || *alternate == Some(provider))
+            .find(|(name, alternates, requested, _)| {
+                names_provider_in_stage(name, alternates, provider)
                     && self.resolve_provider_model(provider, requested) == model
             })
             .or_else(|| stages.first())?;

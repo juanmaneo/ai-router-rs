@@ -352,7 +352,7 @@ base_url = "https://backup.example/v1"
 [[profiles]]
 name = "writer"
 provider = "openai"
-alternate_provider = "backup"
+alternate_providers = ["backup"]
 model = "shared"
 prompt = "passthrough"
 tools = false
@@ -435,8 +435,8 @@ fn alternate_ollama_model_validation_preserves_implicit_latest_matching() {
             "hosts = [\"http://127.0.0.1:11434\"]",
         )
         .replace(
-            "alternate_provider = \"backup\"",
-            "alternate_provider = \"ollama\"",
+            "alternate_providers = [\"backup\"]",
+            "alternate_providers = [\"ollama\"]",
         );
     let config = Config::from_toml_str(&text)
         .expect("an untagged Ollama alternate model should match an allowlisted latest tag");

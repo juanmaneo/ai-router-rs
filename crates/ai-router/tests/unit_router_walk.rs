@@ -110,7 +110,7 @@ fn levels_with<const N: usize>(
     pools: [(&str, &[&str]); N],
 ) -> String {
     let fallback = alternate.map_or_else(String::new, |name| {
-        format!("alternate_provider = \"{name}\"\n")
+        format!("alternate_providers = [\"{name}\"]\n")
     });
     pools
         .iter()

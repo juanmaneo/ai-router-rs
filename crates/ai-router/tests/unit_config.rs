@@ -818,14 +818,19 @@ fn stage_effort_is_provider_configured_and_must_be_supported() {
 }
 
 #[test]
-fn alternate_provider_must_be_a_different_defined_provider() {
+fn alternate_providers_must_be_distinct_defined_providers() {
     let same = example_with_stage(
-        "provider = \"openai\"\nmodel = \"luna\"\nalternate_provider = \"openai\"",
+        "provider = \"openai\"\nmodel = \"luna\"\nalternate_providers = [\"openai\"]",
     );
-    assert!(err(&same).contains("alternate_provider must differ from provider"));
+    assert!(err(&same).contains("alternate_providers must name distinct providers"));
+
+    let repeated = example_with_stage(
+        "provider = \"openai\"\nmodel = \"luna\"\nalternate_providers = [\"openrouter\", \"openrouter\"]",
+    );
+    assert!(err(&repeated).contains("alternate_providers must name distinct providers"));
 
     let undefined = example_with_stage(
-        "provider = \"openai\"\nmodel = \"luna\"\nalternate_provider = \"nowhere\"",
+        "provider = \"openai\"\nmodel = \"luna\"\nalternate_providers = [\"nowhere\"]",
     );
     assert!(err(&undefined).contains("provider `nowhere` is not defined"));
 }
@@ -837,7 +842,7 @@ fn profile_needs_at_least_one_enabled_provider() {
     assert!(err(&only_disabled).contains("has no enabled provider"));
 
     let disabled_primary = example_with_stage(
-        "provider = \"openrouter\"\nmodel = \"luna\"\nalternate_provider = \"openai\"",
+        "provider = \"openrouter\"\nmodel = \"luna\"\nalternate_providers = [\"openai\"]",
     );
     let mut config = Config::from_toml_str(&disabled_primary)
         .expect("a disabled primary with an enabled alternate is a valid fail-over setup");
@@ -862,16 +867,14 @@ fn profile_needs_at_least_one_enabled_provider() {
 }
 
 #[test]
-fn inline_profile_maps_alternate_provider_onto_its_stage() {
+fn inline_profile_maps_alternate_providers_onto_its_stage() {
     let text = format!(
-        "{EXAMPLE}\n[[profiles]]\nname = \"inline\"\nprovider = \"openai\"\nmodel = \"luna\"\nalternate_provider = \"openrouter\"\n"
+        "{EXAMPLE}\n[[profiles]]\nname = \"inline\"\nprovider = \"openai\"\nmodel = \"luna\"\nalternate_providers = [\"openrouter\"]\n"
     );
     let config = Config::from_toml_str(&text).expect("test setup failed");
     assert_eq!(
-        profile_named(&config, "inline").stages[0]
-            .alternate_provider
-            .as_deref(),
-        Some("openrouter")
+        profile_named(&config, "inline").stages[0].alternate_providers,
+        ["openrouter"]
     );
 }
 

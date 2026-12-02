@@ -65,7 +65,7 @@ fn alternate_levels(primary: &str, alternate: &str, model: &str, effort: Option<
         .map(|level| {
             let effort_line = effort.map_or_else(String::new, |value| format!("effort = {value:?}\n"));
             format!(
-                "\n[[profiles]]\nname = {level:?}\n[[profiles.stages]]\nname = \"alternate-stage\"\nprovider = {primary:?}\nalternate_provider = {alternate:?}\nmodel = {model:?}\nprompt = \"draft\"\n{effort_line}"
+                "\n[[profiles]]\nname = {level:?}\n[[profiles.stages]]\nname = \"alternate-stage\"\nprovider = {primary:?}\nalternate_providers = [{alternate:?}]\nmodel = {model:?}\nprompt = \"draft\"\n{effort_line}"
             )
         })
         .collect()
@@ -1074,7 +1074,7 @@ fn stage_pairs_levels(stages: &[(&str, &str)]) -> String {
                 .enumerate()
                 .map(|(index, (primary, alternate))| {
                     format!(
-                        "[[profiles.stages]]\nname = \"stage-{index}\"\nprovider = {primary:?}\nalternate_provider = {alternate:?}\nmodel = \"shared\"\nprompt = \"draft\"\n"
+                        "[[profiles.stages]]\nname = \"stage-{index}\"\nprovider = {primary:?}\nalternate_providers = [{alternate:?}]\nmodel = \"shared\"\nprompt = \"draft\"\n"
                     )
                 })
                 .collect();

@@ -28,11 +28,11 @@ async fn start_child(scratch: &Scratch, env: &[(&str, &str)], unset: &[&str]) ->
              [[profiles]]\nname = \"standard\"\n\n\
              [[profiles.stages]]\nname = \"cloud\"\nprovider = \"cloud\"\nmodel = \"claude-haiku-5-5\"\n\n\
              [[profiles]]\nname = \"medium\"\n\n\
-             [[profiles.stages]]\nname = \"medium-disabled\"\nprovider = \"unused\"\nalternate_provider = \"anthropic\"\nmodel = \"gpt-6-luna\"\n\n\
+             [[profiles.stages]]\nname = \"medium-disabled\"\nprovider = \"unused\"\nalternate_providers = [\"anthropic\"]\nmodel = \"gpt-6-luna\"\n\n\
              [[profiles]]\nname = \"extra\"\n\n\
-             [[profiles.stages]]\nname = \"extra-disabled\"\nprovider = \"unused\"\nalternate_provider = \"anthropic\"\nmodel = \"gpt-6-luna\"\n\n\
+             [[profiles.stages]]\nname = \"extra-disabled\"\nprovider = \"unused\"\nalternate_providers = [\"anthropic\"]\nmodel = \"gpt-6-luna\"\n\n\
              [[profiles]]\nname = \"max\"\n\n\
-             [[profiles.stages]]\nname = \"max-disabled\"\nprovider = \"unused\"\nalternate_provider = \"anthropic\"\nmodel = \"gpt-6-luna\"\n",
+             [[profiles.stages]]\nname = \"max-disabled\"\nprovider = \"unused\"\nalternate_providers = [\"anthropic\"]\nmodel = \"gpt-6-luna\"\n",
             local = local.url,
         ),
     );

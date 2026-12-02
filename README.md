@@ -93,7 +93,7 @@ Profiles in `config.example.toml`:
 - **Auto effort:** `standard` runs Gemini Hydrogen, Luna, Haiku; `medium` runs Neon, Terra, Sonnet; `extra` runs Argon, Sol, Opus; `max` runs Carbon, Astra, Fable. Each stage sets its provider thinking effort explicitly.
 - **Code:** a three-stage `codegen` pipeline runs Gemini Hydrogen, then Luna, then Haiku.
 
-Pipeline stages run in order. Failed intermediate stages are skipped; only a failed final stage triggers fallback to `auto`, then `cycle`. Only the final stage streams. A stage's `alternate_provider` runs the same model on another provider when its primary is disabled or fails; each profile needs at least one enabled provider.
+Pipeline stages run in order. Failed intermediate stages are skipped; only a failed final stage triggers fallback to `auto`, then `cycle`. Only the final stage streams. A stage's `alternate_providers` list runs the same model on those providers, in order, when the primary is disabled or fails.
 
 Auto effort is separate from model thinking effort. When `[router.timeout_estimator]` is enabled (off by default), its model (`alternate_model` as fallback) picks the starting level for `auto` and `cycle`; otherwise they start at `standard`. Each repeat of an identical tool-call batch raises the level by one, up to `max`.
 

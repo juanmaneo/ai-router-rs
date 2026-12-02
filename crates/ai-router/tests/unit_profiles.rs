@@ -318,7 +318,7 @@ async fn tools_and_completion_rewarm_handle_missing_stage_configuration() {
         keep_alive: None,
         timeout_seconds: 1,
         provider: None,
-        alternate_provider: None,
+        alternate_providers: Vec::new(),
         guard: None,
     });
     assert!(!tools_ok(&app, &profile, &conversation).await);
@@ -860,7 +860,7 @@ name = "fallback"
   [[profiles.stages]]
   name = "only"
   provider = "mistral"
-  alternate_provider = "anthropic"
+  alternate_providers = ["anthropic"]
   model = "claude-haiku-5-5"
   prompt = "passthrough"
   input = "request"
@@ -899,7 +899,7 @@ async fn a_stage_without_provider_or_tier_fails_without_calling_any_backend() {
             keep_alive: None,
             timeout_seconds: 5,
             provider: None,
-            alternate_provider: None,
+            alternate_providers: Vec::new(),
             guard: None,
         }],
         ..ProfileConfig::default()

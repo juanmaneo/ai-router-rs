@@ -390,7 +390,7 @@ fn provider_step(provider_name: &str, model: &str) -> Step {
 pub(crate) fn stage_steps(stage: &StageConfig) -> Vec<Step> {
     if let Some(provider_name) = &stage.provider {
         return std::iter::once(provider_name.as_str())
-            .chain(stage.alternate_provider.as_deref())
+            .chain(stage.alternate_providers.iter().map(String::as_str))
             .map(|name| provider_step(name, &stage.model))
             .collect();
     }

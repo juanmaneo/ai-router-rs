@@ -646,7 +646,7 @@ name = "standard"
   [[profiles.stages]]
   name = "standard-disabled"
   provider = "unused"
-  alternate_provider = "anthropic"
+  alternate_providers = ["anthropic"]
   model = "gpt-6-luna"
 
 [[profiles]]
@@ -655,7 +655,7 @@ name = "medium"
   [[profiles.stages]]
   name = "medium-disabled"
   provider = "unused"
-  alternate_provider = "anthropic"
+  alternate_providers = ["anthropic"]
   model = "gpt-6-luna"
 
 [[profiles]]
@@ -664,7 +664,7 @@ name = "extra"
   [[profiles.stages]]
   name = "extra-disabled"
   provider = "unused"
-  alternate_provider = "anthropic"
+  alternate_providers = ["anthropic"]
   model = "gpt-6-luna"
 
 [[profiles]]
@@ -673,7 +673,7 @@ name = "max"
   [[profiles.stages]]
   name = "max-disabled"
   provider = "unused"
-  alternate_provider = "anthropic"
+  alternate_providers = ["anthropic"]
   model = "gpt-6-luna"
 "#;
 

@@ -171,7 +171,7 @@ fn level_effort_is_allowed_with_an_ollama_or_gemini_alternate() {
             .replace(
                 "provider = \"openai\"",
                 &format!(
-                    "provider = \"openai\"\nalternate_provider = \"{backend}\"\neffort = \"high\""
+                    "provider = \"openai\"\nalternate_providers = [\"{backend}\"]\neffort = \"high\""
                 ),
             );
         let text = format!(
@@ -196,7 +196,7 @@ models = [{{ id = "alternate-model", alias = "shared" }}]
         for profile in &config.profiles {
             let stage = &profile.stages[0];
             assert_eq!(stage.effort.as_deref(), Some("high"));
-            assert_eq!(stage.alternate_provider.as_deref(), Some(backend));
+            assert_eq!(stage.alternate_providers, [backend]);
             assert_eq!(
                 config
                     .provider(backend)

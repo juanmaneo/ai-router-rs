@@ -900,8 +900,9 @@ pub struct StageConfig {
     pub timeout_seconds: u64,
     /// Name of the provider definition used by this stage.
     pub provider: Option<String>,
-    /// Provider tried with the same model when `provider` fails or cannot serve it.
-    pub alternate_provider: Option<String>,
+    /// Providers tried in order with the same model when `provider` is disabled or fails.
+    #[serde(default)]
+    pub alternate_providers: Vec<String>,
     /// Optional output validation applied before accepting this stage result.
     pub guard: Option<Guard>,
 }
@@ -943,8 +944,9 @@ pub struct ProfileConfig {
     pub timeout_seconds: Option<u64>,
     /// Provider definition name for a single inline stage.
     pub provider: Option<String>,
-    /// Alternate provider for a single inline stage.
-    pub alternate_provider: Option<String>,
+    /// Alternate providers for a single inline stage, tried in order.
+    #[serde(default)]
+    pub alternate_providers: Vec<String>,
     /// Output validation for a single inline stage.
     pub guard: Option<Guard>,
 }
@@ -1283,7 +1285,7 @@ impl Config {
                     .take()
                     .unwrap_or_else(d_stage_timeout),
                 provider: profile.provider.take(),
-                alternate_provider: profile.alternate_provider.take(),
+                alternate_providers: std::mem::take(&mut profile.alternate_providers),
                 guard: profile.guard.take(),
             });
             profile.tier = None;
@@ -1761,7 +1763,7 @@ impl Config {
             let providers: Vec<&str> = p
                 .stages
                 .iter()
-                .flat_map(|s| s.provider.iter().chain(s.alternate_provider.iter()))
+                .flat_map(|s| s.provider.iter().chain(s.alternate_providers.iter()))
                 .map(String::as_str)
                 .collect();
             if !providers.is_empty() && !providers.iter().any(|name| self.provider_enabled(name)) {
@@ -1863,10 +1865,11 @@ impl Config {
             self.validate_stage_model(&at, provider_name, definition, &s.model)?;
         }
 
-        if let Some(alternate) = &s.alternate_provider {
-            if s.provider.as_deref() == Some(alternate.as_str()) {
+        let mut distinct: HashSet<&str> = s.provider.iter().map(String::as_str).collect();
+        for alternate in &s.alternate_providers {
+            if !distinct.insert(alternate.as_str()) {
                 return invalid(format!(
-                    "{at}: alternate_provider must differ from provider"
+                    "{at}: alternate_providers must name distinct providers other than provider"
                 ));
             }
             let definition = self.stage_provider(&at, alternate)?;
