@@ -104,8 +104,9 @@ fn a_parse_error_has_no_os_error_code() {
 
 #[test]
 fn an_error_without_a_cause_has_no_os_error_code() {
-    let err = fit(&Scorer::default(), &[], &FitOptions::default())
-        .expect_err("fitting no examples should fail");
+    let start = Scorer::new(Weights::default()).expect("test setup failed");
+    let err =
+        fit(&start, &[], &FitOptions::default()).expect_err("fitting no examples should fail");
     assert!(
         matches!(err, Error::NoExamples),
         "fitting no examples should report NoExamples, got: {err}"

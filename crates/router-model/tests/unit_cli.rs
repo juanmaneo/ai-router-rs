@@ -3,6 +3,7 @@
 use router_model::data::{Example, is_holdout};
 use router_shared::scorer::Weights;
 use router_shared::{DecisionRecord, Tier};
+use serde_json::json;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -70,7 +71,7 @@ fn fails(args: &[&str]) -> String {
 fn write_examples(path: &PathBuf, examples: &[Example]) {
     let lines: Vec<String> = examples
         .iter()
-        .map(|e| serde_json::to_string(e).expect("test setup failed"))
+        .map(|e| json!({ "text": e.text, "label": e.label.as_str() }).to_string())
         .collect();
     std::fs::write(path, lines.join("\n") + "\n").expect("test setup failed");
 }
@@ -319,6 +320,27 @@ fn fit_refuses_to_write_weights_that_do_worse_on_the_held_out_examples() {
 fn missing_data_files_are_reported_by_name() {
     let e = fails(&["eval", "--data", "/nonexistent/labels.jsonl"]);
     assert!(e.contains("/nonexistent/labels.jsonl"), "{e}");
+}
+
+#[test]
+fn eval_names_a_weights_file_that_is_not_usable() {
+    let d = Dir::new("eval-bad-weights");
+    write_examples(
+        &d.file("labels.jsonl"),
+        &[example("rename variable".to_owned(), Tier::Local)],
+    );
+    std::fs::write(d.file("bad.toml"), "not = [valid").expect("test setup failed");
+    let e = fails(&[
+        "eval",
+        "--data",
+        &d.arg("labels.jsonl"),
+        "--weights",
+        &d.arg("bad.toml"),
+    ]);
+    assert!(
+        e.contains("bad.toml"),
+        "the failure should name the weights file, got: {e}"
+    );
 }
 
 /// `count` labelled examples, half of which need remote work.

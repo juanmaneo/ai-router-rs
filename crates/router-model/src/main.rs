@@ -10,7 +10,8 @@ use router_model::data::{self, Example};
 use router_model::eval::Metrics;
 use router_model::fit::{self, FitOptions};
 use router_shared::Tier;
-use router_shared::scorer::{FEATURES, Measures, Scorer};
+use router_shared::scorer::{FEATURES, Measures, Scorer, Weights};
+use serde_json::{Map, Value};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -119,7 +120,7 @@ fn expand_home(path: &str) -> PathBuf {
 
 fn load_scorer(path: Option<&Path>) -> Result<Scorer> {
     match path {
-        None => Ok(Scorer::default()),
+        None => Scorer::new(Weights::default()).context("built-in weights are invalid"),
         Some(p) => {
             let text = std::fs::read_to_string(p)
                 .with_context(|| format!("cannot read {}", p.display()))?;
@@ -187,6 +188,15 @@ fn explain(scorer: &Scorer, text: &str, context_tokens: Option<usize>) -> Result
     Ok(())
 }
 
+fn eval_report(refs: &[&Example], path: Option<&Path>) -> Result<String> {
+    let scorer = load_scorer(path)?;
+    let label = path.map_or_else(
+        || "built-in weights".to_owned(),
+        |p| p.display().to_string(),
+    );
+    Ok(format!("{label}:\n{}", Metrics::of(&scorer, refs)))
+}
+
 fn load_examples(paths: &[PathBuf]) -> Result<Vec<Example>> {
     let (examples, stats) = data::load(paths)?;
     stderrln!(
@@ -199,17 +209,30 @@ fn load_examples(paths: &[PathBuf]) -> Result<Vec<Example>> {
     Ok(examples)
 }
 
-// WHY: an `Example` is strings, an enum, numbers and options of them, with no
-// map keys or custom serializers: serde_json cannot fail on it, so there is
-// no error path to propagate or test.
-#[allow(clippy::expect_used)]
+fn review_record(example: &Example) -> Value {
+    let stats = example.stats.map(|s| {
+        Value::Object(Map::from_iter([
+            ("chars".to_owned(), Value::from(s.chars)),
+            ("files".to_owned(), Value::from(s.files)),
+            ("code_lines".to_owned(), Value::from(s.code_lines)),
+        ]))
+    });
+    Value::Object(Map::from_iter([
+        ("text".to_owned(), Value::from(example.text.as_str())),
+        ("label".to_owned(), Value::from(example.label.as_str())),
+        (
+            "context_tokens".to_owned(),
+            Value::from(example.context_tokens),
+        ),
+        ("stats".to_owned(), Value::from(stats)),
+    ]))
+}
+
 fn review_jsonl(lines: &[Example]) -> String {
-    let mut text = String::new();
-    for line in lines {
-        text.push_str(&serde_json::to_string(line).expect("review line serializes to JSON"));
-        text.push('\n');
-    }
-    text
+    lines
+        .iter()
+        .map(|line| format!("{}\n", review_record(line)))
+        .collect()
 }
 
 fn review_output(lines: &[Example], record_count: usize, out: &Path, force: bool) -> Result<()> {
@@ -257,13 +280,8 @@ fn main() -> Result<()> {
         } => {
             let examples = load_examples(&data_files)?;
             let refs: Vec<&Example> = examples.iter().collect();
-            stdoutln!(
-                "built-in weights:\n{}",
-                Metrics::of(&Scorer::default(), &refs)
-            );
-            if let Some(p) = weights {
-                let scorer = load_scorer(Some(&p))?;
-                stdoutln!("{}:\n{}", p.display(), Metrics::of(&scorer, &refs));
+            for target in std::iter::once(None).chain(weights.as_deref().map(Some)) {
+                stdoutln!("{}", eval_report(&refs, target)?);
             }
         }
         Cmd::Fit {

@@ -3,7 +3,7 @@
 use router_model::data::Example;
 use router_model::eval::Metrics;
 use router_shared::Tier;
-use router_shared::scorer::Scorer;
+use router_shared::scorer::{Scorer, Weights};
 
 #[test]
 fn rates_from_a_known_confusion_matrix() {
@@ -35,7 +35,10 @@ fn measures_the_real_scorer() {
         ex("rename y", Tier::Remote),
     ];
     let refs: Vec<&Example> = data.iter().collect();
-    let m = Metrics::of(&Scorer::default(), &refs);
+    let m = Metrics::of(
+        &Scorer::new(Weights::default()).expect("test setup failed"),
+        &refs,
+    );
     assert_eq!(m.confusion, [[1, 0, 0], [1, 0, 0], [0, 0, 1]]);
     assert!(m.to_string().contains("3 examples, accuracy 66.7%"));
 }

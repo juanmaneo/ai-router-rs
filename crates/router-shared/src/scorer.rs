@@ -10,10 +10,10 @@
 //! the decision log.
 
 use crate::Tier;
+use lazy_regex::regex;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::sync::LazyLock;
 use thiserror::Error;
 
 /// Errors raised while parsing or validating scorer weights.
@@ -80,15 +80,7 @@ impl Measures {
 
 /// Distinct file paths or `@`-mentions with a source or config extension.
 fn count_files(text: &str) -> usize {
-    // The pattern is a literal, so compiling it cannot fail; the test suite compiles it on every run.
-    #[allow(clippy::expect_used)]
-    static FILE_RE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"[\w.\-/]+\.(rs|py|js|jsx|ts|tsx|go|java|kt|c|h|cc|cpp|hpp|cs|rb|php|swift|sh|sql|md|toml|yaml|yml|json|html|css)\b",
-        )
-        .expect("the file pattern is a valid regex")
-    });
-    FILE_RE
+    regex!(r"[\w.\-/]+\.(rs|py|js|jsx|ts|tsx|go|java|kt|c|h|cc|cpp|hpp|cs|rb|php|swift|sh|sql|md|toml|yaml|yml|json|html|css)\b")
         .find_iter(text)
         .map(|m| m.as_str())
         .collect::<HashSet<_>>()
@@ -110,7 +102,7 @@ fn count_code_lines(text: &str) -> usize {
 }
 
 /// Where the 0/1 features switch on.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Thresholds {
     /// `big_context`: the whole conversation is longer than this (tokens).
@@ -139,7 +131,7 @@ impl Default for Thresholds {
 
 /// Regex fragments, case-insensitive and word-bounded, one list per keyword
 /// feature. Any of them matching switches the feature on.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Keywords {
     /// Regex fragments that activate the cloud feature.
@@ -189,7 +181,7 @@ impl Default for Keywords {
 
 /// One tier's weights. Every field is required when the table is present, so
 /// a partial table cannot silently zero the others.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TierWeights {
     /// Constant score added regardless of request features.
@@ -242,7 +234,7 @@ impl TierWeights {
 }
 
 /// The whole scorer as data: this is what `weights.toml` holds.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Weights {
     /// Thresholds that activate numeric features.
@@ -304,22 +296,42 @@ impl Weights {
         Ok(w)
     }
 
-    /// Serializes weights as a readable TOML document.
-    ///
-    /// # Panics
-    ///
-    /// Never: every field is a number, a string or a list of strings, which TOML
-    /// always encodes.
-    #[allow(clippy::expect_used)]
+    /// Serializes weights as a readable TOML document that `from_toml_str` reads back.
+    /// A non-finite weight is written as `nan` or `inf`, which parse and are then rejected.
     #[must_use]
     pub fn to_toml_string(&self) -> String {
-        let body = toml::to_string_pretty(self).expect("weights are always TOML-serializable");
-        format!(
+        let t = &self.thresholds;
+        let mut out = format!(
             "# ai-router scoring weights (see the README, \"How `auto` picks a tier\").\n\
              # score(tier) = bias + sum(weight * feature); the highest score is the minimum\n\
              # tier, and a tie goes to the cheaper tier. Keywords are case-insensitive,\n\
-             # word-bounded regex fragments.\n\n{body}"
-        )
+             # word-bounded regex fragments.\n\n\
+             [thresholds]\n\
+             context_tokens = {}\n\
+             long_request_chars = {}\n\
+             substantial_request_chars = {}\n\
+             big_code_lines = {}\n\
+             many_files = {}\n\n\
+             [keywords]\n",
+            t.context_tokens,
+            t.long_request_chars,
+            t.substantial_request_chars,
+            t.big_code_lines,
+            t.many_files,
+        );
+        push_toml_list(&mut out, "cloud", &self.keywords.cloud);
+        push_toml_list(&mut out, "remote", &self.keywords.remote);
+        for (name, w) in [
+            ("local", &self.local),
+            ("remote", &self.remote),
+            ("cloud", &self.cloud),
+        ] {
+            out.push_str(&format!("\n[{name}]\nbias = {}\n", toml_float(w.bias)));
+            for (feature, value) in FEATURES.iter().zip(w.values()) {
+                out.push_str(&format!("{feature} = {}\n", toml_float(value)));
+            }
+        }
+        out
     }
 
     fn validate(&self) -> Result<(), ScorerError> {
@@ -339,6 +351,40 @@ impl Weights {
         }
         Ok(())
     }
+}
+
+fn push_toml_list(out: &mut String, name: &str, patterns: &[String]) {
+    out.push_str(&format!("{name} = [\n"));
+    for pattern in patterns {
+        out.push_str(&format!("  {},\n", toml_string(pattern)));
+    }
+    out.push_str("]\n");
+}
+
+/// Writes a TOML float. TOML spells the non-finite values lowercase (`nan`, `inf`), so `NaN` would not parse.
+fn toml_float(value: f64) -> String {
+    if value.is_finite() {
+        format!("{value:?}")
+    } else if value.is_nan() {
+        "nan".to_owned()
+    } else {
+        value.to_string()
+    }
+}
+
+/// Writes a TOML basic string. Only quotes, backslashes and control characters need escaping.
+fn toml_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            _ if c.is_control() => out.push_str(&format!("\\u{:04X}", u32::from(c))),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// A selected tier and the explanation for that decision.
@@ -515,13 +561,5 @@ impl Scorer {
             .map(|(c, label)| format!("{label} {c:+.1}"))
             .collect();
         format!("scorer: {tier} ({})", list.join(", "))
-    }
-}
-
-impl Default for Scorer {
-    // The default weights are constants that the test suite builds on every run, so they cannot fail.
-    #[allow(clippy::expect_used)]
-    fn default() -> Self {
-        Scorer::new(Weights::default()).expect("the default weights are valid")
     }
 }

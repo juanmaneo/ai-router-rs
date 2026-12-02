@@ -27,7 +27,7 @@ fn legacy(text: &str, context_tokens: usize) -> Tier {
 
 #[test]
 fn built_in_weights_reproduce_the_original_rules() {
-    let scorer = Scorer::default();
+    let scorer = Scorer::new(Weights::default()).expect("test setup failed");
     let mut cases = 0;
     for cloud_kw in [None, Some("why is there a deadlock")] {
         for remote_kw in [None, Some("refactor this")] {
@@ -56,7 +56,7 @@ fn built_in_weights_reproduce_the_original_rules() {
 
 #[test]
 fn the_reason_names_the_features_that_fired() {
-    let s = Scorer::default();
+    let s = Scorer::new(Weights::default()).expect("test setup failed");
     let cloud = s.decide("why does this deadlock under load?", 100);
     assert_eq!(cloud.tier, Tier::Cloud);
     assert_eq!(
@@ -76,7 +76,7 @@ fn the_reason_names_the_features_that_fired() {
 
 #[test]
 fn files_and_code_size_are_inert_until_weighted() {
-    let s = Scorer::default();
+    let s = Scorer::new(Weights::default()).expect("test setup failed");
     let big = Measures {
         chars: 100,
         files: 9,
@@ -116,6 +116,25 @@ fn weights_roundtrip_through_toml() {
 }
 
 #[test]
+fn custom_weights_and_keywords_roundtrip_through_toml() {
+    let mut w = Weights::default();
+    w.thresholds.big_code_lines = 77;
+    w.local.bias = -0.25;
+    w.keywords.cloud = vec![
+        "say \"hi\"".into(),
+        "a\\\\b".into(),
+        "tab\there\u{1}".into(),
+    ];
+    w.keywords.remote = vec!["plain".into()];
+    let text = w.to_toml_string();
+    assert_eq!(
+        Weights::from_toml_str(&text).expect("test setup failed"),
+        w,
+        "{text}"
+    );
+}
+
+#[test]
 fn a_partial_override_keeps_the_other_defaults() {
     let w =
         Weights::from_toml_str("[thresholds]\nbig_code_lines = 50\n").expect("test setup failed");
@@ -139,6 +158,21 @@ fn bad_weight_files_are_rejected() {
     assert!(err("[keywords]\ncloud = [\"(\"]\n").contains("keywords.cloud"));
     assert!(err("[keywords]\nremote = [\"(\"]\n").contains("keywords.remote"));
     assert!(err("[keywords]\nremote = [\" \"]\n").contains("empty entry"));
+}
+
+#[test]
+fn infinite_weights_are_written_as_inf_and_rejected_on_load() {
+    let mut w = Weights::default();
+    w.cloud.bias = f64::NEG_INFINITY;
+    let text = w.to_toml_string();
+    assert!(
+        text.contains("bias = -inf"),
+        "infinite weights must be written as TOML `-inf`, got: {text}"
+    );
+    let err = Scorer::from_toml_str(&text)
+        .expect_err("an infinite weight must be rejected")
+        .to_string();
+    assert!(err.contains("finite"), "{err}");
 }
 
 #[test]

@@ -43,6 +43,7 @@ bytes = "1"
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 lumen-flashkv = "0.1"
+lazy-regex = "3"
 log = "0.4"
 rand = "0.10"
 regex = "1"

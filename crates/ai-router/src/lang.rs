@@ -3,8 +3,7 @@
 //! a profile. Detection is deliberately conservative: when it
 //! is unsure it returns `None` and no profile fires.
 
-use regex::Regex;
-use std::sync::LazyLock;
+use lazy_regex::regex;
 
 /// Canonical language names a profile may list in `languages`.
 pub const KNOWN: &[&str] = &[
@@ -58,26 +57,6 @@ pub fn canonical(name: &str) -> Option<&'static str> {
     Some(c)
 }
 
-// The patterns are literals, so compiling them cannot fail; every test run compiles them.
-#[allow(clippy::expect_used)]
-static FENCE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^\s*```([A-Za-z0-9_+#.-]+)\s*$").expect("the fence pattern is a valid regex")
-});
-
-#[allow(clippy::expect_used)]
-static PATH_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[\w./-]+\.(rs|jsx?|mjs|cjs|tsx?|mts|cts|py|go|java|kts?|cpp|cc|cxx|hpp|cs|rb|php|swift|sh|sql|html?|scss|css|lua|zig|c|h)\b")
-        .expect("the path pattern is a valid regex")
-});
-
-#[allow(clippy::expect_used)]
-static WORD_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)\b(rust|cargo|rustc|javascript|typescript|node\.?js|python|golang|kotlin|swift)\b",
-    )
-    .expect("the word pattern is a valid regex")
-});
-
 /// Detects the language a request is about, from (in order of strength) code
 /// fences, file paths, then plain keywords. Returns `None` when there is no
 /// signal or when strong signals disagree.
@@ -91,22 +70,27 @@ pub fn detect(text: &str) -> Option<&'static str> {
             counts.push((lang, by));
         }
     };
-    for l in FENCE_RE
+    for l in regex!(r"(?m)^\s*```([A-Za-z0-9_+#.-]+)\s*$")
         .captures_iter(text)
         .filter_map(|c| canonical(&c[1]))
     {
         bump(l, 3);
     }
-    for l in PATH_RE.captures_iter(text).filter_map(|c| canonical(&c[1])) {
+    let paths = regex!(
+        r"[\w./-]+\.(rs|jsx?|mjs|cjs|tsx?|mts|cts|py|go|java|kts?|cpp|cc|cxx|hpp|cs|rb|php|swift|sh|sql|html?|scss|css|lua|zig|c|h)\b"
+    );
+    for l in paths.captures_iter(text).filter_map(|c| canonical(&c[1])) {
         bump(l, 2);
     }
-    let words = WORD_RE
-        .captures_iter(text)
-        .map(|c| c[1].to_ascii_lowercase())
-        .map(|w| match w.as_str() {
-            "cargo" | "rustc" => "rust".to_owned(),
-            _ => w,
-        });
+    let words = regex!(
+        r"(?i)\b(rust|cargo|rustc|javascript|typescript|node\.?js|python|golang|kotlin|swift)\b"
+    )
+    .captures_iter(text)
+    .map(|c| c[1].to_ascii_lowercase())
+    .map(|w| match w.as_str() {
+        "cargo" | "rustc" => "rust".to_owned(),
+        _ => w,
+    });
     for l in words.filter_map(|w| canonical(&w)) {
         bump(l, 1);
     }

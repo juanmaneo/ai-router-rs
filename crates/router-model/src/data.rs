@@ -6,12 +6,12 @@ use router_shared::scorer::Measures;
 
 type Result<T> = std::result::Result<T, Error>;
 use router_shared::{DecisionRecord, Tier};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
 
 /// One labelled request.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Example {
     /// Last user message used as the model input.
     pub text: String,

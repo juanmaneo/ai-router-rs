@@ -10,7 +10,7 @@ pub use crate::crypto::CryptoError;
 use crate::effort::EffortLevel;
 use crate::{lang, prompts};
 use router_shared::Tier;
-use router_shared::scorer::Scorer;
+use router_shared::scorer::{Scorer, Weights};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
@@ -41,6 +41,9 @@ pub enum ConfigError {
     /// The `router.weights` file is not a valid scorer weights file.
     #[error("config: {0}: {1}")]
     WeightsParse(PathBuf, #[source] router_shared::scorer::ScorerError),
+    /// The built-in scorer weights were rejected. Unreachable in practice: the defaults are constants.
+    #[error("config: built-in scorer weights are invalid: {0}")]
+    BuiltinWeights(#[source] router_shared::scorer::ScorerError),
     /// The configured listener is not a socket address.
     #[error(
         "config: server.listen `{listen}` is not a socket address like 127.0.0.1:8787: {source}"
@@ -69,6 +72,7 @@ impl ConfigError {
             Self::ApiKeysParse(..)
             | Self::Parse(_)
             | Self::WeightsParse(..)
+            | Self::BuiltinWeights(_)
             | Self::ListenAddr { .. }
             | Self::Invalid(_) => None,
         }
@@ -85,6 +89,7 @@ impl ConfigError {
             Self::ApiKeysParse(..)
             | Self::Parse(_)
             | Self::WeightsParse(..)
+            | Self::BuiltinWeights(_)
             | Self::ListenAddr { .. }
             | Self::Invalid(_) => None,
         }
@@ -1218,7 +1223,7 @@ impl Config {
             .as_deref()
             .filter(|p| !p.trim().is_empty())
         else {
-            return Ok(Scorer::default());
+            return Scorer::new(Weights::default()).map_err(ConfigError::BuiltinWeights);
         };
         let weights_path = expand_home(path);
         let text = match std::fs::read_to_string(&weights_path) {

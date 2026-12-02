@@ -42,9 +42,9 @@ axum.workspace = true
 bytes.workspace = true
 clap.workspace = true
 futures-util.workspace = true
+lazy-regex.workspace = true
 lumen-flashkv.workspace = true
 rand.workspace = true
-regex.workspace = true
 reqwest.workspace = true
 ring.workspace = true
 router-shared.workspace = true
@@ -56,6 +56,11 @@ toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+
+[build-dependencies]
+anyhow.workspace = true
+serde.workspace = true
+toml.workspace = true
 
 [dev-dependencies]
 log.workspace = true

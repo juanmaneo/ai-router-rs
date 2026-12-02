@@ -49,7 +49,7 @@ fn many_files_need_remote() -> Vec<Example> {
 fn the_fit_learns_a_missing_signal() {
     let data = many_files_need_remote();
     let refs: Vec<&Example> = data.iter().collect();
-    let start = Scorer::default();
+    let start = Scorer::new(Weights::default()).expect("test setup failed");
     assert!((Metrics::of(&start, &refs).accuracy() - 0.5).abs() < 1e-9);
 
     let (w, report) = fit(&start, &refs, &FitOptions::default()).expect("test setup failed");
@@ -68,7 +68,7 @@ fn the_fit_learns_a_missing_signal() {
 fn the_fit_learns_cloud_labeled_examples() {
     let example = ex("ordinary request".to_owned(), Tier::Cloud, 0);
     let examples = [&example];
-    let start = Scorer::default();
+    let start = Scorer::new(Weights::default()).expect("test setup failed");
 
     let (weights, report) = fit(&start, &examples, &FitOptions::default())
         .expect("a cloud-labelled example should fit successfully");
@@ -93,7 +93,7 @@ fn the_fit_learns_cloud_labeled_examples() {
 fn the_prior_bounds_the_drift() {
     let data = many_files_need_remote();
     let refs: Vec<&Example> = data.iter().collect();
-    let start = Scorer::default();
+    let start = Scorer::new(Weights::default()).expect("test setup failed");
     let drift = |prior: f64| {
         let opts = FitOptions {
             prior,
@@ -113,7 +113,8 @@ fn the_prior_bounds_the_drift() {
 
 #[test]
 fn fitting_nothing_is_an_error() {
-    let err = fit(&Scorer::default(), &[], &FitOptions::default()).expect_err("test setup failed");
+    let start = Scorer::new(Weights::default()).expect("test setup failed");
+    let err = fit(&start, &[], &FitOptions::default()).expect_err("test setup failed");
     assert!(err.to_string().contains("no examples"), "{err}");
 }
 

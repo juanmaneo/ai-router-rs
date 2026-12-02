@@ -4,42 +4,10 @@
 
 use crate::config::Task;
 use crate::ir::{Conversation, Role};
-use regex::Regex;
-use std::sync::LazyLock;
+use lazy_regex::regex;
 
 /// Phrase `xtask coverage` prints when its gate fails; `percent_re` alone reads it as 100%.
 const GATE_FAILURE: &str = "coverage is not 100%";
-
-// The patterns are literals, so compiling them cannot fail; every test run compiles them.
-#[allow(clippy::expect_used)]
-static COVERAGE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)(100\s*%|\bfull(y)?\b|\bcomplete(ly)?\b).{0,40}\b(coverage|covered)\b|\b(coverage|covered)\b.{0,40}(100\s*%|\bfull(y)?\b|\bcomplete(ly)?\b)",
-    )
-    .expect("the coverage pattern is a valid regex")
-});
-
-#[allow(clippy::expect_used)]
-static PERCENT_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)\b(lines?|regions?|branch(?:es)?|functions?|coverage)\b[^\n%]{0,40}?(\d+(?:\.\d+)?)%",
-    )
-    .expect("the percent pattern is a valid regex")
-});
-
-#[allow(clippy::expect_used)]
-static DOCS_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(documentation|readme|write (the )?docs)\b")
-        .expect("the docs pattern is a valid regex")
-});
-
-#[allow(clippy::expect_used)]
-static CODEGEN_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?i)\b(write|implement|create|generate|add|build|code|refactor|fix|rewrite|port|convert)\b.{0,60}\b(function|fn|method|struct|enum|trait|class|module|crate|component|endpoint|test|tests|program|script|cli|parser|impl|code|bug|it|this)\b",
-    )
-    .expect("the codegen pattern is a valid regex")
-});
 
 /// Task kind of the latest request; `Chat` when unsure.
 #[must_use]
@@ -64,11 +32,11 @@ pub fn task(conv: &Conversation) -> Task {
     } else {
         instruction.as_str()
     };
-    if COVERAGE_RE.is_match(head) {
+    if regex!(r"(?i)(100\s*%|\bfull(y)?\b|\bcomplete(ly)?\b).{0,40}\b(coverage|covered)\b|\b(coverage|covered)\b.{0,40}(100\s*%|\bfull(y)?\b|\bcomplete(ly)?\b)").is_match(head) {
         Task::Coverage
-    } else if DOCS_RE.is_match(head) {
+    } else if regex!(r"(?i)\b(documentation|readme|write (the )?docs)\b").is_match(head) {
         Task::Docs
-    } else if CODEGEN_RE.is_match(head) {
+    } else if regex!(r"(?i)\b(write|implement|create|generate|add|build|code|refactor|fix|rewrite|port|convert)\b.{0,60}\b(function|fn|method|struct|enum|trait|class|module|crate|component|endpoint|test|tests|program|script|cli|parser|impl|code|bug|it|this)\b").is_match(head) {
         Task::Codegen
     } else {
         Task::Chat
@@ -88,12 +56,14 @@ pub fn coverage_report_is_short(text: &str) -> Option<bool> {
     if text.contains(GATE_FAILURE) {
         return Some(true);
     }
-    let values: Vec<f64> = PERCENT_RE
-        .captures_iter(text)
-        .filter_map(|c| c.get(2))
-        // The capture is digits-only by regex, so a parse miss is skipped, not a failure.
-        .filter_map(|m| m.as_str().parse().ok())
-        .collect();
+    let values: Vec<f64> = regex!(
+        r"(?i)\b(lines?|regions?|branch(?:es)?|functions?|coverage)\b[^\n%]{0,40}?(\d+(?:\.\d+)?)%"
+    )
+    .captures_iter(text)
+    .filter_map(|c| c.get(2))
+    // The capture is digits-only by regex, so a parse miss is skipped, not a failure.
+    .filter_map(|m| m.as_str().parse().ok())
+    .collect();
     if values.is_empty() {
         return None;
     }
