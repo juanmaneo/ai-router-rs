@@ -86,11 +86,11 @@ models = [
 ]
 ```
 
-Each entry requires `id`; `alias` is optional and `support_image` defaults to `false`. The provider prefix disambiguates identical aliases. A profile stage names its `provider`, so its `model` may be that provider's alias (`model = "astra"`).
+Each entry requires `id`; `alias` is optional and `support_image` defaults to `false`. The provider prefix disambiguates identical aliases. A profile stage names its `provider`, so its `model` may be that provider's alias (`model = "sol"`).
 
 Profiles in `config.example.toml`:
 
-- **Auto effort:** `standard` runs Gemini Hydrogen, Luna, Haiku; `medium` runs Neon, Terra, Sonnet; `extra` runs Argon, Sol, Opus; `max` runs Carbon, Astra, Fable. Each stage sets its provider thinking effort explicitly.
+- **Auto effort:** `standard` runs Gemini Hydrogen, Luna, Haiku; `medium` runs Neon, Terra, Sonnet; `extra` runs Argon, Sol, Terra; `max` runs Carbon, Sol. Each stage sets its provider thinking effort explicitly.
 - **Code:** a three-stage `codegen` pipeline runs Gemini Hydrogen, then Luna, then Haiku.
 
 Pipeline stages run in order. Failed intermediate stages are skipped; only a failed final stage triggers fallback to `auto`, then `cycle`. Only the final stage streams. A stage's `alternate_providers` list runs the same model on those providers, in order, when the primary is disabled or fails.

@@ -219,10 +219,7 @@ fn user_order_config(local: &Mock, openai: &Mock, native: &NativeMock) -> String
             "anthropic.sonnet",
             "gemini.argon",
             "openai.sol",
-            "anthropic.opus",
             "gemini.carbon",
-            "openai.astra",
-            "anthropic.fable",
             "openrouter.auto",
         ]
         .map(toml::Value::from)
@@ -239,6 +236,17 @@ fn estimated_order_config(local: &Mock, openai: &Mock, native: &NativeMock) -> S
     example["router"]["timeout_estimator"]["enabled"] = true.into();
     example["router"]["timeout_estimator"]["model"] = "claude-haiku-5-5".into();
     toml::to_string(&example).expect("the estimated order config should serialize")
+}
+
+/// The wire effort each provider receives at a repeat count (standard=0, medium=2, extra=3,
+/// max=4), as set by the stages of `config.example.toml`. Anthropic has no extra or max stage.
+fn example_effort(provider: &str, repeats: usize) -> Option<&'static str> {
+    match (provider, repeats) {
+        ("openai", 0) | ("anthropic", 0) => Some("low"),
+        ("openai", 2) | ("openai", 4) | ("anthropic", 2) => Some("medium"),
+        ("openai", 3) => Some("high"),
+        _ => None,
+    }
 }
 
 #[tokio::test]
@@ -266,16 +274,13 @@ async fn example_cycles_all_interleaved_models_and_wraps_at_every_effort_level()
         ("anthropic", "claude-sonnet-5-5"),
         ("gemini", "gemini-4-argon"),
         ("openai", "gpt-6.2-sol"),
-        ("anthropic", "claude-opus-5-5"),
         ("gemini", "gemini-4-carbon"),
-        ("openai", "gpt-6.2-astra"),
-        ("anthropic", "claude-fable-5-1"),
     ];
     // Each model runs at all four levels, with the level also changing mid-cycle.
     for round in 0..4 {
         for (index, (provider_name, model)) in expected.iter().enumerate() {
-            let (repeats, effort) =
-                [(0, "low"), (2, "medium"), (3, "high"), (4, "medium")][(round + index) % 4];
+            let repeats = [0, 2, 3, 4][(round + index) % 4];
+            let effort = example_effort(provider_name, repeats);
             match *provider_name {
                 "anthropic" => native.reply(200, anthropic_reply()),
                 "gemini" => native.reply(200, gemini_reply()),
@@ -291,7 +296,8 @@ async fn example_cycles_all_interleaved_models_and_wraps_at_every_effort_level()
                         "the alias should resolve on the wire"
                     );
                     assert_eq!(
-                        body["reasoning_effort"], effort,
+                        body["reasoning_effort"].as_str(),
+                        effort,
                         "OpenAI should inherit the active provider stage's effort"
                     );
                 }
@@ -303,7 +309,8 @@ async fn example_cycles_all_interleaved_models_and_wraps_at_every_effort_level()
                         "the alias should resolve on the wire"
                     );
                     assert_eq!(
-                        call.body["output_config"]["effort"], effort,
+                        call.body["output_config"]["effort"].as_str(),
+                        effort,
                         "Anthropic should inherit the active provider stage's effort"
                     );
                 }
@@ -354,13 +361,13 @@ async fn example_cycles_all_interleaved_models_and_wraps_at_every_effort_level()
     );
     assert_eq!(
         openai.seen("/v1/chat/completions").len(),
-        16,
+        12,
         "disabled OpenRouter entries must not add requests or turns"
     );
     assert_eq!(
         native.calls("/v1/messages").len(),
-        16,
-        "all four Anthropic models should run once per cycle"
+        8,
+        "both enabled Anthropic models should run once per cycle"
     );
     assert_eq!(
         native.calls("/v1beta/models/").len(),
@@ -577,7 +584,7 @@ async fn compat_effort_prefers_exact_stages_then_extrapolates_only_to_supported_
         ("google/gemini-4-hydrogen", "hydrogen"),
         ("mistralai/devstral-2512", "other"),
         ("some/o10-model", "near"),
-        ("openai/gpt-6.2-astra", "silent"),
+        ("openai/gpt-6.2-sol", "silent"),
     ];
     let harness = start(&configuration(
         &[
@@ -1221,17 +1228,14 @@ async fn cycle_wraps_back_to_the_start_after_the_last_enabled_model() {
         "claude-sonnet-5-5",
         "gemini-4-argon",
         "gpt-6.2-sol",
-        "claude-opus-5-5",
         "gemini-4-carbon",
-        "gpt-6.2-astra",
-        "claude-fable-5-1",
     ];
     for model in expected.iter().chain(expected.iter()) {
         match *model {
             "gemini-4-hydrogen" | "gemini-4-neon" | "gemini-4-argon" | "gemini-4-carbon" => {
                 native.reply(200, gemini_reply());
             }
-            "claude-haiku-5-5" | "claude-sonnet-5-5" | "claude-opus-5-5" | "claude-fable-5-1" => {
+            "claude-haiku-5-5" | "claude-sonnet-5-5" => {
                 native.reply(200, anthropic_reply());
             }
             _ => {}
@@ -1276,10 +1280,7 @@ async fn cycle_moves_past_a_failing_gemini_model_to_the_next_enabled_model() {
         "claude-sonnet-5-5",
         "gpt-6.2-sol",
         "gpt-6.2-sol",
-        "claude-opus-5-5",
-        "gpt-6.2-astra",
-        "gpt-6.2-astra",
-        "claude-fable-5-1",
+        "lfm3:latest",
     ];
     for model in served.iter().chain(served.iter()) {
         if model.starts_with("claude") {
@@ -1371,10 +1372,7 @@ async fn cycle_with_effort_estimator_visits_every_enabled_model_in_ring_order() 
         "claude-sonnet-5-5",
         "gpt-6.2-sol",
         "gpt-6.2-sol",
-        "claude-opus-5-5",
-        "gpt-6.2-astra",
-        "gpt-6.2-astra",
-        "claude-fable-5-1",
+        "lfm3:latest",
     ];
     for model in served.iter().chain(served.iter()) {
         native.reply_to("/v1/messages", 200, anthropic_text("standard"));

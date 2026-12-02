@@ -1485,8 +1485,8 @@ fn extra_level_pool_holds_only_the_extra_profile_models() {
     assert_eq!(
         auto_pool(&app, &conversation_with_batches(&["{}", "{}", "{}"])),
         [
-            "anthropic/claude-opus-5-5",
             "gemini/gemini-4-argon",
+            "openai/gpt-6.1-terra",
             "openai/gpt-6.2-sol"
         ],
         "the extra level should draw only from the extra profile"
@@ -1498,11 +1498,7 @@ fn max_level_pool_holds_only_the_max_profile_models() {
     let app = App::new(example_cfg()).expect("test setup failed");
     assert_eq!(
         auto_pool(&app, &conversation_with_batches(&["{}", "{}", "{}", "{}"])),
-        [
-            "anthropic/claude-fable-5-1",
-            "gemini/gemini-4-carbon",
-            "openai/gpt-6.2-astra"
-        ],
+        ["gemini/gemini-4-carbon", "openai/gpt-6.2-sol"],
         "the max level should draw only from the max profile"
     );
 }
@@ -1534,11 +1530,7 @@ fn denied_models_leave_the_level_pool() {
 #[test]
 fn auto_at_the_max_level_is_refused_when_no_max_model_is_enabled() {
     let mut config = example_cfg();
-    config.global.deny_models = vec![
-        "claude-fable-5-1".into(),
-        "gpt-6.2-astra".into(),
-        "gemini-4-carbon".into(),
-    ];
+    config.global.deny_models = vec!["gpt-6.2-sol".into(), "gemini-4-carbon".into()];
     let app = App::new(config).expect("test setup failed");
     let error = app
         .chain_for(
@@ -1579,17 +1571,23 @@ fn auto_effort_uses_the_selected_profile_stages_configured_effort() {
     set_stage_effort(&mut config, "standard", "low-haiku-review", "low");
     set_stage_effort(&mut config, "extra", "high-argon-code", "xhigh");
     set_stage_effort(&mut config, "extra", "high-sol-code", "xhigh");
-    set_stage_effort(&mut config, "extra", "high-opus-review", "xhigh");
+    set_stage_effort(&mut config, "extra", "high-terra-review", "xhigh");
     set_stage_effort(&mut config, "max", "max-carbon-code", "high");
-    set_stage_effort(&mut config, "max", "max-astra-code", "high");
-    set_stage_effort(&mut config, "max", "max-fable-review", "high");
+    set_stage_effort(&mut config, "max", "max-sol-review", "high");
     let app = App::new(config).expect("test setup failed");
-    let cases: [(Vec<&str>, &str); 3] = [
-        (vec![], "low"),
-        (vec!["{}", "{}", "{}"], "xhigh"),
-        (vec!["{}", "{}", "{}", "{}"], "high"),
+    type Efforts = &'static [Option<&'static str>];
+    // Anthropic has no stage at extra or max, so it contributes no step there.
+    let cases: [(Vec<&str>, usize, Efforts, Efforts); 3] = [
+        (vec![], 3, &[Some("low")], &[Some("low")]),
+        (
+            vec!["{}", "{}", "{}"],
+            3,
+            &[Some("xhigh"), Some("xhigh")],
+            &[],
+        ),
+        (vec!["{}", "{}", "{}", "{}"], 2, &[Some("high")], &[]),
     ];
-    for (arguments, expected) in cases {
+    for (arguments, expected_steps, expected_openai, expected_anthropic) in cases {
         let decision = app
             .chain_for(
                 "auto",
@@ -1599,8 +1597,9 @@ fn auto_effort_uses_the_selected_profile_stages_configured_effort() {
             .expect("auto should route");
         assert_eq!(
             decision.steps.len(),
-            3,
-            "all three level providers should remain"
+            expected_steps,
+            "every enabled model of the {:?} level should remain",
+            decision.effort
         );
         for provider in [ProfileProvider::Anthropic, ProfileProvider::Openai] {
             let efforts: Vec<Option<&str>> = decision
@@ -1615,9 +1614,13 @@ fn auto_effort_uses_the_selected_profile_stages_configured_effort() {
                     _ => None,
                 })
                 .collect();
+            let expected_efforts = if provider == ProfileProvider::Anthropic {
+                expected_anthropic
+            } else {
+                expected_openai
+            };
             assert_eq!(
-                efforts,
-                [Some(expected)],
+                efforts, expected_efforts,
                 "auto effort {:?} should apply stage settings for {provider:?}",
                 decision.effort
             );
@@ -1719,10 +1722,7 @@ fn cycle_pool_lists_every_enabled_model_in_configured_order() {
             "anthropic/claude-sonnet-5-5",
             "gemini/gemini-4-argon",
             "openai/gpt-6.2-sol",
-            "anthropic/claude-opus-5-5",
             "gemini/gemini-4-carbon",
-            "openai/gpt-6.2-astra",
-            "anthropic/claude-fable-5-1",
         ],
         "cycle should try every enabled model in the configured order"
     );
@@ -1817,7 +1817,7 @@ fn cycle_effort_follows_the_active_level_for_each_provider() {
         "openai.luna".into(),
         "openai.terra".into(),
         "anthropic.haiku".into(),
-        "anthropic.fable".into(),
+        "anthropic.sonnet".into(),
     ];
     let app = App::new(config).expect("test setup failed");
     let steps = app
@@ -1837,7 +1837,7 @@ fn cycle_effort_follows_the_active_level_for_each_provider() {
             ("openai/gpt-6-luna", Some("low")),
             ("openai/gpt-6.1-terra", Some("low")),
             ("anthropic/claude-haiku-5-5", Some("low")),
-            ("anthropic/claude-fable-5-1", Some("low")),
+            ("anthropic/claude-sonnet-5-5", Some("low")),
         ],
         "cycle should take supported effort from the standard profile, leaving Ollama and Gemini without effort"
     );
@@ -1852,7 +1852,7 @@ fn extra_level_cycle_efforts_respect_each_providers_capabilities() {
         "anthropic.sonnet".into(),
         "openai.sol".into(),
         "gemini.argon".into(),
-        "anthropic.opus".into(),
+        "openai.terra".into(),
     ];
     let app = App::new(config).expect("test setup failed");
     let steps = app
@@ -1872,13 +1872,13 @@ fn extra_level_cycle_efforts_respect_each_providers_capabilities() {
         efforts,
         [
             ("openai/gpt-6-luna", Some("high")),
-            ("anthropic/claude-haiku-5-5", Some("high")),
-            ("anthropic/claude-sonnet-5-5", Some("high")),
+            ("anthropic/claude-haiku-5-5", None),
+            ("anthropic/claude-sonnet-5-5", None),
             ("openai/gpt-6.2-sol", Some("high")),
             ("gemini/gemini-4-argon", None),
-            ("anthropic/claude-opus-5-5", Some("high")),
+            ("openai/gpt-6.1-terra", Some("high")),
         ],
-        "the extra level should apply high effort to supported providers without adding effort to Gemini"
+        "the extra level should apply high effort to OpenAI, and no effort to Anthropic (no extra stage) or Gemini"
     );
 }
 
@@ -2472,25 +2472,20 @@ async fn auto_length_response_is_discarded_then_cycle_answers_and_auto_restarts(
 #[tokio::test]
 async fn configured_effort_reaches_upstream_in_auto_and_cycle_modes() {
     let native = unit_support::spawn_native().await;
-    for _ in 0..6 {
+    for _ in 0..4 {
         native.reply(200, anthropic_text_stream("ok"));
     }
     let mut config = cycle_pair_cfg();
     config.cache = None;
     set_stage_effort(&mut config, "standard", "low-haiku-review", "low");
-    set_stage_effort(&mut config, "extra", "high-opus-review", "xhigh");
-    set_stage_effort(&mut config, "max", "max-fable-review", "high");
+    set_stage_effort(&mut config, "medium", "medium-sonnet-review", "xhigh");
     provider_mut(&mut config, "openai", BackendKind::Openai, "").enabled = false;
     let anthropic = provider_mut(&mut config, "anthropic", BackendKind::Anthropic, "");
     anthropic.base_url = Some(format!("{}/v1", native.url));
     anthropic.api_key = Some("test-key".into());
     anthropic.api_key_env = None;
     let app = Arc::new(App::new(config).expect("test setup failed"));
-    let cases: [(Vec<&str>, &str); 3] = [
-        (vec![], "low"),
-        (vec!["{}", "{}", "{}"], "xhigh"),
-        (vec!["{}", "{}", "{}", "{}"], "high"),
-    ];
+    let cases: [(Vec<&str>, &str); 2] = [(vec![], "low"), (vec!["{}", "{}"], "xhigh")];
 
     for (arguments, expected) in cases {
         for model in ["auto", "cycle"] {

@@ -74,8 +74,8 @@ fn example_enables_configured_providers_and_model_aliases() {
         );
     }
     assert!(
-        !config.provider_enabled("ollama"),
-        "Ollama should be configured but disabled"
+        config.provider_enabled("ollama"),
+        "Ollama should be enabled"
     );
     assert!(
         !config.provider_enabled("openrouter"),
@@ -128,11 +128,8 @@ fn example_enables_configured_providers_and_model_aliases() {
             "openai/gpt-6-luna",
             "openai/gpt-6.1-terra",
             "openai/gpt-6.2-sol",
-            "openai/gpt-6.2-astra",
             "anthropic/claude-haiku-5-5",
             "anthropic/claude-sonnet-5-5",
-            "anthropic/claude-opus-5-5",
-            "anthropic/claude-fable-5-1",
             "google/gemini-4-hydrogen",
             "google/gemini-4-neon",
             "google/gemini-4-argon",
@@ -160,14 +157,14 @@ fn example_config_parses_and_matches_the_decisions() {
     assert!(c.tier(Tier::Local).is_none());
     assert!(
         c.provider("ollama")
-            .is_some_and(|provider| !provider.enabled)
+            .is_some_and(|provider| provider.enabled)
     );
     assert!(
         c.provider_enabled("openai")
             && c.provider_enabled("anthropic")
             && c.provider_enabled("gemini")
     );
-    assert!(!c.provider_enabled("ollama"));
+    assert!(c.provider_enabled("ollama"));
     assert!(c.openrouter().is_none());
     assert!(c.provider("mistral").is_none());
     assert!(c.model_allowed("openai", "gpt-6-luna"));
@@ -177,18 +174,14 @@ fn example_config_parses_and_matches_the_decisions() {
             .iter()
             .map(|model| model.id.as_str())
             .collect::<Vec<_>>(),
-        [
-            "gpt-6-luna",
-            "gpt-6.1-terra",
-            "gpt-6.2-sol",
-            "gpt-6.2-astra"
-        ]
+        ["gpt-6-luna", "gpt-6.1-terra", "gpt-6.2-sol"]
     );
     assert!(c.model_allowed("anthropic", "claude-haiku-5-5"));
-    assert!(c.model_allowed("anthropic", "claude-opus-5-5"));
+    assert!(!c.model_allowed("anthropic", "claude-opus-5-5"));
     assert!(c.model_allowed("anthropic", "claude-sonnet-5-5"));
-    assert!(c.model_allowed("anthropic", "claude-fable-5-1"));
+    assert!(!c.model_allowed("anthropic", "claude-fable-5-1"));
     assert!(!c.model_allowed("anthropic", "claude-fable-5-2"));
+    assert!(!c.model_allowed("openai", "gpt-6.2-astra"));
     assert!(c.model_allowed("gemini", "gemini-4-hydrogen"));
     assert_eq!(
         crate::support::provider_models(&c, "gemini")
@@ -214,11 +207,8 @@ fn example_config_parses_and_matches_the_decisions() {
             "openai/gpt-6-luna",
             "openai/gpt-6.1-terra",
             "openai/gpt-6.2-sol",
-            "openai/gpt-6.2-astra",
             "anthropic/claude-haiku-5-5",
             "anthropic/claude-sonnet-5-5",
-            "anthropic/claude-opus-5-5",
-            "anthropic/claude-fable-5-1",
             "google/gemini-4-hydrogen",
             "google/gemini-4-neon",
             "google/gemini-4-argon",
@@ -246,10 +236,7 @@ fn example_config_parses_and_matches_the_decisions() {
             "anthropic.sonnet",
             "gemini.argon",
             "openai.sol",
-            "anthropic.opus",
             "gemini.carbon",
-            "openai.astra",
-            "anthropic.fable",
             "openrouter.nemo",
             "openrouter.ergo",
             "openrouter.devstral",
@@ -306,8 +293,8 @@ fn example_config_parses_and_matches_the_decisions() {
         .collect();
     assert_eq!(
         extra_models,
-        ["argon", "sol", "opus"],
-        "extra effort should use Gemini Argon, GPT-6 Sol and Claude Opus"
+        ["argon", "sol", "terra"],
+        "extra effort should use Gemini Argon, GPT-6 Sol and GPT-6.1 Terra"
     );
     for profile in &c.profiles {
         for stage in &profile.stages {
@@ -1651,13 +1638,13 @@ fn provider_validation_rejects_invalid_definitions_and_aliases() {
 #[test]
 fn provider_and_global_validation_cover_rejections() {
     let mut config = Config::from_toml_str(EXAMPLE).expect("example parses");
-    config.global.deny_models = ["claude-opus-5-5".into()].into();
+    config.global.deny_models = ["gemini-4-carbon".into()].into();
     let message = config
         .validate()
         .expect_err("a denied model used by a level profile must fail validation")
         .to_string();
     assert!(
-        message.contains("high-opus-review") && message.contains("claude-opus-5-5"),
+        message.contains("max-carbon-code") && message.contains("gemini-4-carbon"),
         "{message}"
     );
 

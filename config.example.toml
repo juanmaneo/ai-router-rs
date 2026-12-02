@@ -44,9 +44,17 @@ max_stage_timeout_seconds = 120
 # gemini_url = "https://ai.google.dev/gemini-api/docs/pricing.md.txt"
 # openrouter_url = "https://openrouter.ai/api/v1/models"
 
-# Fable 5.2 was unreliable when mixed with older models.
+# Opus, Fable and Astra are banned under every provider's id. Fable 5.2 was unreliable with older models.
 [global]
-deny_models = ["claude-fable-5-2"]
+deny_models = [
+    "claude-fable-5-2",
+    "claude-opus-5-5",
+    "claude-fable-5-1",
+    "gpt-6.2-astra",
+    "anthropic/claude-opus-5-5",
+    "anthropic/claude-fable-5-1",
+    "openai/gpt-6.2-astra",
+]
 # Extra in-place retries after a server error or timeout, per <provider>.<model-or-alias>.
 # Unlisted cloud models retry once.
 model_retries = { "gemini.hydrogen" = 5 }
@@ -65,10 +73,7 @@ cycling_models_order = [
     "anthropic.sonnet",
     "gemini.argon",
     "openai.sol",
-    "anthropic.opus",
     "gemini.carbon",
-    "openai.astra",
-    "anthropic.fable",
     "openrouter.nemo",
     "openrouter.ergo",
     "openrouter.devstral",
@@ -93,7 +98,7 @@ model = "claude-haiku-5-5"
 
 [[provider.definition]]
 name = "ollama"
-enabled = false
+enabled = true
 priority = 10
 backend = "ollama"
 hosts = ["http://127.0.0.1:11434"]
@@ -119,11 +124,8 @@ models = [
     { id = "openai/gpt-6-luna", alias = "luna", support_image = true },
     { id = "openai/gpt-6.1-terra", alias = "terra", support_image = true },
     { id = "openai/gpt-6.2-sol", alias = "sol", support_image = true },
-    { id = "openai/gpt-6.2-astra", alias = "astra", support_image = true },
     { id = "anthropic/claude-haiku-5-5", alias = "haiku", support_image = true },
     { id = "anthropic/claude-sonnet-5-5", alias = "sonnet", support_image = true },
-    { id = "anthropic/claude-opus-5-5", alias = "opus", support_image = true },
-    { id = "anthropic/claude-fable-5-1", alias = "fable", support_image = true },
     { id = "google/gemini-4-hydrogen", alias = "hydrogen", support_image = true },
     { id = "google/gemini-4-neon", alias = "neon", support_image = true },
     { id = "google/gemini-4-argon", alias = "argon", support_image = true },
@@ -144,7 +146,6 @@ models = [
     { id = "gpt-6-luna", alias = "luna", support_image = true },
     { id = "gpt-6.1-terra", alias = "terra", support_image = true },
     { id = "gpt-6.2-sol", alias = "sol", support_image = true },
-    { id = "gpt-6.2-astra", alias = "astra", support_image = true },
 ]
 
 [[provider.definition]]
@@ -156,8 +157,6 @@ api_key_env = "ANTHROPIC_API_KEY"
 models = [
     { id = "claude-haiku-5-5", alias = "haiku", support_image = true },
     { id = "claude-sonnet-5-5", alias = "sonnet", support_image = true },
-    { id = "claude-opus-5-5", alias = "opus", support_image = true },
-    { id = "claude-fable-5-1", alias = "fable", support_image = true },
 ]
 
 [[provider.definition]]
@@ -311,10 +310,10 @@ name = "extra"
   timeout_seconds = 120
 
   [[profiles.stages]]
-  name = "high-opus-review"
-  provider = "anthropic"
+  name = "high-terra-review"
+  provider = "openai"
   alternate_providers = ["openrouter"]
-  model = "opus"
+  model = "terra"
   effort = "high"
   prompt = "refine"
   input = "request+previous"
@@ -334,20 +333,10 @@ name = "max"
   timeout_seconds = 120
 
   [[profiles.stages]]
-  name = "max-astra-code"
+  name = "max-sol-review"
   provider = "openai"
   alternate_providers = ["openrouter"]
-  model = "astra"
-  effort = "medium"
-  prompt = "refine"
-  input = "request+previous"
-  timeout_seconds = 120
-
-  [[profiles.stages]]
-  name = "max-fable-review"
-  provider = "anthropic"
-  alternate_providers = ["openrouter"]
-  model = "fable"
+  model = "sol"
   effort = "medium"
   prompt = "refine"
   input = "request+previous"
