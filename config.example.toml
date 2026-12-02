@@ -133,9 +133,9 @@ backend = "openai"
 api_key_env = "OPENAI_API_KEY"
 models = [
     { id = "gpt-6-luna", alias = "luna", support_image = true },
-    { id = "gpt-6-sol", alias = "sol", support_image = true },
-    { id = "gpt-6-terra", alias = "terra", support_image = true },
-    { id = "gpt-6-astra", alias = "astra", support_image = true },
+    { id = "gpt-6.2-sol", alias = "sol", support_image = true },
+    { id = "gpt-6.1-terra", alias = "terra", support_image = true },
+    { id = "gpt-6.2-astra", alias = "astra", support_image = true },
 ]
 
 [[provider.definition]]
@@ -168,8 +168,8 @@ models = [
 # ------------------------------------------------------- profiles / pipelines
 # A profile maps a kind of request (language and/or task) to one stage, configured
 # directly on [[profiles]], or a multi-stage pipeline under [[profiles.stages]].
-# Providers above are selected by name in each profile stage. Profiles can also
-# be selected explicitly with `profile/<name>`.
+# Providers above are selected by name in each profile stage; `model` is an ID or
+# that provider's alias. Profiles can also be selected explicitly with `profile/<name>`.
 #
 # Selection: explicit id > task "docs" > language + task > normal routing.
 # Earlier stages are internal text steps; if the final stage is skipped, the last
@@ -190,7 +190,7 @@ name = "standard"
   [[profiles.stages]]
   name = "standard-luna"
   provider = "openai"
-  model = "gpt-6-luna"
+  model = "luna"
   effort = "xhigh"
   prompt = "passthrough"
   input = "request"
@@ -199,7 +199,7 @@ name = "standard"
   [[profiles.stages]]
   name = "standard-haiku"
   provider = "anthropic"
-  model = "claude-haiku-5-5"
+  model = "haiku"
   effort = "xhigh"
   prompt = "refine"
   input = "request+previous"
@@ -211,7 +211,7 @@ name = "extra"
   [[profiles.stages]]
   name = "extra-sol"
   provider = "openai"
-  model = "gpt-6-sol"
+  model = "sol"
   effort = "high"
   prompt = "passthrough"
   input = "request"
@@ -220,7 +220,7 @@ name = "extra"
   [[profiles.stages]]
   name = "extra-opus"
   provider = "anthropic"
-  model = "claude-opus-5-5"
+  model = "opus"
   effort = "high"
   prompt = "refine"
   input = "request+previous"
@@ -232,7 +232,7 @@ name = "max"
   [[profiles.stages]]
   name = "max-astra"
   provider = "openai"
-  model = "gpt-6-astra"
+  model = "astra"
   effort = "medium"
   prompt = "passthrough"
   input = "request"
@@ -241,7 +241,7 @@ name = "max"
   [[profiles.stages]]
   name = "max-fable"
   provider = "anthropic"
-  model = "claude-fable-5-1"
+  model = "fable"
   effort = "medium"
   prompt = "refine"
   input = "request+previous"
@@ -255,7 +255,7 @@ tasks = ["codegen"]
   [[profiles.stages]]
   name = "cloud-code"
   provider = "openai"
-  model = "gpt-6-luna"
+  model = "luna"
   effort = "max"
   prompt = "refine"
   input = "request"
@@ -264,7 +264,7 @@ tasks = ["codegen"]
   [[profiles.stages]]
   name = "cloud-final-review"
   provider = "anthropic"
-  model = "claude-haiku-5-5"
+  model = "haiku"
   effort = "max"
   prompt = "refine"
   input = "request+previous"

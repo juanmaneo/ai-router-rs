@@ -86,11 +86,11 @@ models = [
 ]
 ```
 
-Each entry requires `id`; `alias` is optional and `support_image` defaults to `false`. The provider prefix disambiguates identical aliases.
+Each entry requires `id`; `alias` is optional and `support_image` defaults to `false`. The provider prefix disambiguates identical aliases. A profile stage names its `provider`, so its `model` may be that provider's alias (`model = "astra"`).
 
 Profiles in `config.example.toml`:
 
-- **Auto effort:** `standard` uses Luna and Haiku; `extra` uses GPT-6 Sol and Opus; `max` uses GPT-6 Astra and Fable 5.1. Each stage sets its provider thinking effort explicitly.
+- **Auto effort:** `standard` uses Luna and Haiku; `extra` uses GPT-6.2 Sol and Opus; `max` uses GPT-6.2 Astra and Fable 5.1. Each stage sets its provider thinking effort explicitly.
 - **Code:** a two-stage `codegen` pipeline runs GPT-6 Luna, then Claude Haiku.
 
 Pipeline stages run in order. Failed intermediate stages are skipped; only a failed final stage triggers fallback to `auto`, then `cycle`. Only the final stage streams.
