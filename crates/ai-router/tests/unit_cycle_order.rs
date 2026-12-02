@@ -4,9 +4,12 @@ use crate::support::{
     Harness, Mock, NO_PRICING, NativeMock, spawn_compat, spawn_native, spawn_ollama, sse, start,
 };
 use ai_router::config::Config;
+use ai_router::server::ServerError;
 use serde_json::{Value, json};
+use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 const MODELS: &[(&str, &str)] = &[
     ("first", "one"),
@@ -1622,46 +1625,13 @@ async fn an_abandoned_cycle_request_still_falls_back_to_the_next_model() {
 /// Abandons one `cycle` request once `first` is asked, then stops the server. Stopping waits for
 /// every request task, so the models asked afterwards are the complete fallback chain.
 async fn abandon_then_stop(mock: &Mock, order: &[&str], delivery: Delivery) -> Vec<String> {
-    let listen = {
-        let listener =
-            std::net::TcpListener::bind("127.0.0.1:0").expect("loopback must be available");
-        listener
-            .local_addr()
-            .expect("the probe listener should have an address")
-    };
-    let definitions = provider("gateway", "openai_compat", &mock.url, MODELS);
-    let profiles = levels("gateway", &[("one", None), ("three", None)]);
-    let toml = format!(
-        "{}\n[server]\nlisten = {:?}\n{NO_PRICING}",
-        configuration(order, &definitions, &profiles, &[]),
-        listen.to_string()
-    );
-    let mut cfg = Config::from_toml_str(&toml).expect("the shutdown test config should parse");
-    cfg.router.ollama_catalog_path = std::env::temp_dir()
-        .join(format!(
-            "ai-router-test-{}-ollama-models.json",
-            uuid::Uuid::new_v4()
-        ))
-        .to_string_lossy()
-        .into_owned();
-    let (trigger, stopped) = oneshot::channel::<()>();
-    let server = tokio::spawn(ai_router::server::run(cfg, async move {
-        stopped
-            .await
-            .expect("the test keeps the shutdown trigger alive until it stops the server");
-    }));
     let client = reqwest::Client::builder()
         .no_proxy()
         .build()
         .expect("the test client should build");
-    let health = format!("http://{listen}/health");
-    for _ in 0..500 {
-        match client.get(&health).send().await {
-            Ok(response) if response.status().is_success() => break,
-            // The server task may still be binding; refused connections are expected until it is up.
-            _ => tokio::time::sleep(Duration::from_millis(10)).await,
-        }
-    }
+    let definitions = provider("gateway", "openai_compat", &mock.url, MODELS);
+    let profiles = levels("gateway", &[("one", None), ("three", None)]);
+    let (listen, trigger, server) = run_gateway(&client, order, &definitions, &profiles).await;
     let base = format!("http://{listen}");
     match delivery {
         Delivery::Buffered => {
@@ -1679,6 +1649,82 @@ async fn abandon_then_stop(mock: &Mock, order: &[&str], delivery: Delivery) -> V
         .expect("the server task should not panic")
         .expect("the server should stop cleanly");
     asked_models(mock)
+}
+
+const BIND_ATTEMPTS: usize = 5;
+
+/// Starts `server::run` on a loopback port and returns once `/health` answers.
+///
+/// `server::run` binds the address itself, so a port probed here can be taken by another process
+/// before the bind. A lost race is retried on a fresh port; any other startup failure fails the test.
+async fn run_gateway(
+    client: &reqwest::Client,
+    order: &[&str],
+    definitions: &str,
+    profiles: &str,
+) -> (
+    SocketAddr,
+    oneshot::Sender<()>,
+    JoinHandle<Result<(), ServerError>>,
+) {
+    for _ in 0..BIND_ATTEMPTS {
+        let listen = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("loopback must be available")
+            .local_addr()
+            .expect("the probe listener should have an address");
+        let toml = format!(
+            "{}\n[server]\nlisten = {:?}\n{NO_PRICING}",
+            configuration(order, definitions, profiles, &[]),
+            listen.to_string()
+        );
+        let mut cfg = Config::from_toml_str(&toml).expect("the shutdown test config should parse");
+        cfg.router.ollama_catalog_path = std::env::temp_dir()
+            .join(format!(
+                "ai-router-test-{}-ollama-models.json",
+                uuid::Uuid::new_v4()
+            ))
+            .to_string_lossy()
+            .into_owned();
+        let (trigger, stopped) = oneshot::channel::<()>();
+        let server = tokio::spawn(ai_router::server::run(cfg, async move {
+            stopped
+                .await
+                .expect("the test keeps the shutdown trigger alive until it stops the server");
+        }));
+        if wait_until_serving(client, listen, &server).await {
+            return (listen, trigger, server);
+        }
+        let error = server
+            .await
+            .expect("the server task should not panic")
+            .expect_err("a server that stopped before serving should have failed to bind");
+        assert!(
+            matches!(error, ServerError::Bind { .. }),
+            "only a lost port race should be retried: {error}"
+        );
+    }
+    panic!("no loopback port stayed free for the server after {BIND_ATTEMPTS} attempts");
+}
+
+/// Polls `/health` until it answers. Returns `false` when the server task has already ended,
+/// which means startup failed.
+async fn wait_until_serving(
+    client: &reqwest::Client,
+    listen: SocketAddr,
+    server: &JoinHandle<Result<(), ServerError>>,
+) -> bool {
+    let health = format!("http://{listen}/health");
+    for _ in 0..500 {
+        if server.is_finished() {
+            return false;
+        }
+        match client.get(&health).send().await {
+            Ok(response) if response.status().is_success() => return true,
+            // The server task may still be binding; refused connections are expected until it is up.
+            _ => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    }
+    panic!("the server did not answer /health on {listen} within 5 seconds");
 }
 
 #[tokio::test]
