@@ -576,6 +576,7 @@ enum Try {
 
 /// Request-local ring position and each scheduled step's offset from it.
 pub(crate) struct CycleSlot {
+    thread_key: u64,
     claimed: usize,
     offsets: Vec<usize>,
 }
@@ -615,6 +616,44 @@ impl<V: Clone> Sticky<V> {
     }
 }
 
+/// Ring position per agent thread. Positions never expire: a ring that restarted at the first
+/// model after an idle period would look like the same bug again.
+#[derive(Default)]
+pub struct CycleCursors {
+    map: Mutex<HashMap<u64, usize>>,
+}
+
+impl CycleCursors {
+    /// Returns the thread's current slot and stores `advance(current)` in one step, so
+    /// concurrent requests on the same thread never read the same value.
+    pub fn claim(&self, key: u64, advance: impl FnOnce(usize) -> usize) -> usize {
+        let mut m = lock(&self.map);
+        let current = m.get(&key).copied().unwrap_or(0);
+        Self::bound(&mut m);
+        m.insert(key, advance(current));
+        current
+    }
+
+    /// Moves the thread's position up to `next`, never backwards, so a slow request that
+    /// finishes late cannot step the ring back.
+    pub fn advance_to(&self, key: u64, next: usize) {
+        let mut m = lock(&self.map);
+        let current = m.get(&key).copied().unwrap_or(0);
+        Self::bound(&mut m);
+        m.insert(key, current.max(next));
+    }
+
+    /// Drops an arbitrary entry once the map is full, so distinct prompts cannot grow it forever.
+    fn bound(m: &mut HashMap<u64, usize>) {
+        const MAX_THREADS: usize = 100_000;
+        if m.len() >= MAX_THREADS
+            && let Some(&evicted) = m.keys().next()
+        {
+            m.remove(&evicted);
+        }
+    }
+}
+
 /// Shared application state for routing and serving requests.
 pub struct App {
     /// Validated router configuration.
@@ -640,7 +679,9 @@ pub struct App {
     /// Per-token prices for the cost estimate, refreshed in the background.
     pub prices: PriceBook,
     pub(crate) auth_token: Option<String>,
-    cycle_cursor: std::sync::atomic::AtomicUsize,
+    /// Next ring slot for each agent thread. Subagents have their own threads, so each one
+    /// walks the ring from its own start without advancing the main agent's position.
+    cycle_cursors: CycleCursors,
     // Requests run as detached tasks so a client disconnect cannot cancel their fallback chain.
     pub(crate) requests: TaskTracker,
 }
@@ -878,7 +919,7 @@ impl App {
             artifacts: Arc::new(Artifacts::new(4096)),
             prices: PriceBook::default(),
             auth_token,
-            cycle_cursor: std::sync::atomic::AtomicUsize::new(0),
+            cycle_cursors: CycleCursors::default(),
             requests: TaskTracker::new(),
             lan,
             cloud,
@@ -3200,22 +3241,25 @@ impl App {
         conv: &Conversation,
         base: EffortLevel,
     ) -> Result<(Decision, CycleSlot), ChainError> {
-        let claimed = self
-            .cycle_cursor
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let thread_key = conv.cycle_key();
+        let claimed = self.cycle_cursors.claim(thread_key, |current| current + 1);
         let (decision, offsets) =
             self.cycle_decision(base.escalated(conv.trailing_tool_repeats()), claimed)?;
-        Ok((decision, CycleSlot { claimed, offsets }))
+        Ok((
+            decision,
+            CycleSlot {
+                thread_key,
+                claimed,
+                offsets,
+            },
+        ))
     }
 
-    /// Moves the ring past the model that served this request, including failed slots.
+    /// Moves the thread's ring past the model that served this request, including failed slots.
     fn resume_cycle_after(&self, slot: &CycleSlot, served: usize) {
         let offset = slot.offsets.get(served).copied().unwrap_or(0);
-        // A slow prompt finishing after later ones must not step the ring back.
-        self.cycle_cursor.fetch_max(
-            slot.claimed + offset + 1,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        self.cycle_cursors
+            .advance_to(slot.thread_key, slot.claimed + offset + 1);
     }
 
     /// A configured order is global: levels change effort, never membership or turn count.

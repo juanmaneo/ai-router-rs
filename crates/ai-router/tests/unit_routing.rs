@@ -145,7 +145,7 @@ cycling_models_order = ["gateway.three", "gateway.one", "gateway.one"]
     .await;
 
     for expected in ["third", "first", "first", "third", "first", "first"] {
-        let response = h.chat("cycle", user(expected), false).await;
+        let response = h.chat("cycle", user("fix the build"), false).await;
         assert_eq!(response.status, 200, "{}", response.body);
         assert_eq!(response.json()["model"], expected);
     }
@@ -193,7 +193,7 @@ async fn cycle_cloud_failures_do_not_suppress_order_or_later_turns() {
 
     // In-request failures and ordinary requests must not consume cycle turns.
     for expected in ["second", "third", "first"] {
-        let r = h.chat("cycle", user(expected), false).await;
+        let r = h.chat("cycle", user("exhaust the cycle"), false).await;
         assert_eq!(r.status, 200, "{}", r.body);
         assert_eq!(r.json()["model"], expected);
     }
@@ -288,7 +288,9 @@ async fn cycle_ollama_bypasses_inherited_cooldowns_and_retries_failed_turns() {
         cycle_failure.body
     );
     for expected in ["second:latest", "first:latest"] {
-        let r = h.chat("cycle", user(expected), false).await;
+        let r = h
+            .chat("cycle", user("try both despite cooldown"), false)
+            .await;
         assert_eq!(r.status, 200, "{}", r.body);
         assert_eq!(r.json()["model"], expected);
     }
@@ -335,9 +337,7 @@ async fn cycle_reachable_host_keeps_later_models_after_http_or_stream_failure() 
                 .into_iter()
                 .enumerate()
             {
-                let r = h
-                    .chat("cycle", user(&format!("request {request}")), stream)
-                    .await;
+                let r = h.chat("cycle", user("fix the build"), stream).await;
                 assert_eq!(r.status, 200, "{}", r.body);
                 let content = if stream {
                     r.streamed_answer()

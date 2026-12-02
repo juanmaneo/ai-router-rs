@@ -131,7 +131,7 @@ async fn cycle_retries_a_failed_model_on_each_ring_turn_until_it_recovers() {
 
     // The ring resumes after the model that served: while Luna fails, Haiku answers and
     // the next prompt wraps back to Luna, which is retried on every prompt until it recovers.
-    let first = h.chat("cycle", user("first"), false).await;
+    let first = h.chat("cycle", user("fix the build"), false).await;
     assert_eq!(first.status, 200, "{}", first.body);
     assert_eq!(
         first.json()["model"],
@@ -145,7 +145,7 @@ async fn cycle_retries_a_failed_model_on_each_ring_turn_until_it_recovers() {
         "Luna should be tried first, with one immediate retry"
     );
 
-    let second = h.chat("cycle", user("second"), false).await;
+    let second = h.chat("cycle", user("fix the build"), false).await;
     assert_eq!(second.status, 200, "{}", second.body);
     assert_eq!(
         second.json()["model"],
@@ -158,7 +158,7 @@ async fn cycle_retries_a_failed_model_on_each_ring_turn_until_it_recovers() {
         "Luna is retried on the prompt after Haiku served"
     );
 
-    let third = h.chat("cycle", user("third"), false).await;
+    let third = h.chat("cycle", user("fix the build"), false).await;
     assert_eq!(third.status, 200, "{}", third.body);
     assert_eq!(
         third.json()["model"],
@@ -172,7 +172,7 @@ async fn cycle_retries_a_failed_model_on_each_ring_turn_until_it_recovers() {
     );
 
     luna.set(|behavior| behavior.model_errors.clear());
-    let fourth = h.chat("cycle", user("fourth"), false).await;
+    let fourth = h.chat("cycle", user("fix the build"), false).await;
     assert_eq!(fourth.status, 200, "{}", fourth.body);
     assert_eq!(
         fourth.json()["model"],
@@ -185,7 +185,7 @@ async fn cycle_retries_a_failed_model_on_each_ring_turn_until_it_recovers() {
         "the recovered Luna answers once without a retry"
     );
 
-    let fifth = h.chat("cycle", user("fifth"), false).await;
+    let fifth = h.chat("cycle", user("fix the build"), false).await;
     assert_eq!(fifth.status, 200, "{}", fifth.body);
     assert_eq!(
         fifth.json()["model"],

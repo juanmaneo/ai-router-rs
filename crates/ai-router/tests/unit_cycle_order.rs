@@ -402,6 +402,116 @@ async fn default_order_with_only_openai_and_anthropic_rotates_every_request() {
     }
 }
 
+/// Clients such as agent CLIs put a date or request id in the system prompt, so every request
+/// carries different system text. The ring must still advance.
+#[tokio::test]
+async fn default_order_with_a_changing_system_prompt_still_rotates() {
+    let locals = [
+        "lfm3:latest",
+        "nemotron-3.5-lightning:latest",
+        "granite4.2:latest",
+        "gemma4:26b",
+    ];
+    let local = spawn_ollama(&locals, &locals).await;
+    let openai = spawn_compat().await;
+    let native = spawn_native().await;
+    let mut config: toml::Value =
+        toml::from_str(&mocked_example(&local, &openai, &native)).expect("valid TOML");
+    config["router"]["timeout_estimator"]["enabled"] = false.into();
+    let harness = start(&toml::to_string(&config).expect("valid config")).await;
+    let expected = [
+        "lfm3:latest",
+        "nemotron-3.5-lightning:latest",
+        "granite4.2:latest",
+        "gemma4:26b",
+        "gemini-4-hydrogen",
+        "gpt-6-luna",
+        "claude-haiku-5-5",
+        "gemini-4-neon",
+    ];
+    for (request, model) in expected.iter().enumerate() {
+        native.reply_to("/v1/messages", 200, anthropic_text("standard"));
+        match *model {
+            m if m.starts_with("gemini") => native.reply(200, gemini_reply()),
+            "claude-haiku-5-5" => native.reply_to("/v1/messages", 200, anthropic_reply()),
+            _ => {}
+        }
+        let history = json!([
+            {"role": "system", "content": format!("date: 2026-12-{request:02}")},
+            {"role": "user", "content": "fix the build"},
+        ]);
+        let response = harness.chat("cycle", history, false).await;
+        assert_eq!(response.status, 200, "{}", response.body);
+        assert_eq!(
+            response.json()["model"],
+            *model,
+            "request {request} must advance past the previous model despite a new system prompt"
+        );
+    }
+}
+
+#[tokio::test]
+async fn default_config_with_all_four_providers_walks_the_bundled_ring_in_order() {
+    let locals = [
+        "lfm3:latest",
+        "nemotron-3.5-lightning:latest",
+        "granite4.2:latest",
+        "gemma4:26b",
+    ];
+    let local = spawn_ollama(&locals, &locals).await;
+    let openai = spawn_compat().await;
+    let native = spawn_native().await;
+    let mut config: toml::Value =
+        toml::from_str(&mocked_example(&local, &openai, &native)).expect("valid TOML");
+    config["router"]["timeout_estimator"]["enabled"] = true.into();
+    config["router"]["timeout_estimator"]["model"] = "claude-haiku-5-5".into();
+    let harness = start(&toml::to_string(&config).expect("valid config")).await;
+    let expected = [
+        "lfm3:latest",
+        "nemotron-3.5-lightning:latest",
+        "granite4.2:latest",
+        "gemma4:26b",
+        "gemini-4-hydrogen",
+        "gpt-6-luna",
+        "claude-haiku-5-5",
+        "gemini-4-neon",
+        "gpt-6.1-terra",
+        "claude-sonnet-5-5",
+        "gemini-4-argon",
+        "gpt-6.2-sol",
+        "gemini-4-carbon",
+    ];
+    for (request, model) in expected.iter().cycle().take(expected.len() * 2).enumerate() {
+        native.reply_to("/v1/messages", 200, anthropic_text("standard"));
+        match *model {
+            "claude-haiku-5-5" | "claude-sonnet-5-5" => {
+                native.reply_to("/v1/messages", 200, anthropic_reply());
+            }
+            m if m.starts_with("gemini") => native.reply(200, gemini_reply()),
+            _ => {}
+        }
+        let response = harness.chat("cycle", messages(request), false).await;
+        assert_eq!(response.status, 200, "{}", response.body);
+        assert_eq!(
+            response.json()["model"],
+            *model,
+            "request {request} must take the next ring slot across all four providers"
+        );
+    }
+}
+
+#[tokio::test]
+async fn each_agent_thread_walks_the_ring_from_its_own_start() {
+    let mock = spawn_compat().await;
+    let harness = gateway(&mock, &["gateway.one", "gateway.two", "gateway.three"]).await;
+    assert_history(&harness, thread_messages("main task", 0), "first").await;
+    assert_history(&harness, thread_messages("subagent task", 0), "first").await;
+    assert_history(&harness, thread_messages("main task", 0), "second").await;
+    assert_history(&harness, thread_messages("subagent task", 0), "second").await;
+    assert_history(&harness, thread_messages("subagent task", 0), "third").await;
+    assert_history(&harness, thread_messages("main task", 0), "third").await;
+}
+
 #[tokio::test]
 async fn example_cycles_all_interleaved_models_and_wraps_at_every_effort_level() {
     let locals = [
@@ -439,12 +549,7 @@ async fn example_cycles_all_interleaved_models_and_wraps_at_every_effort_level()
                 "gemini" => native.reply(200, gemini_reply()),
                 _ => {}
             }
-            assert_history(
-                &harness,
-                thread_messages(&format!("prompt {round}.{index}"), repeats),
-                model,
-            )
-            .await;
+            assert_history(&harness, thread_messages("fix the build", repeats), model).await;
             match *provider_name {
                 "openai" => {
                     let requests = openai.seen("/v1/chat/completions");
@@ -568,13 +673,8 @@ async fn explicit_order_skips_disabled_denied_unknown_and_unlisted_candidates() 
     ))
     .await;
     let turns = [(0, "second"), (2, "first"), (3, "second"), (0, "first")];
-    for (index, (repeats, model)) in turns.into_iter().enumerate() {
-        assert_history(
-            &harness,
-            thread_messages(&format!("prompt {index}"), repeats),
-            model,
-        )
-        .await;
+    for (repeats, model) in turns {
+        assert_history(&harness, thread_messages("fix the build", repeats), model).await;
     }
     assert_eq!(
         asked_models(&mock),
@@ -1553,6 +1653,40 @@ async fn cycle_rotation_and_failover_do_not_depend_on_sticky_ttl() {
 }
 
 #[tokio::test]
+async fn the_ring_position_survives_the_sticky_session_lifetime() {
+    let mock = spawn_compat().await;
+    let config = configuration(
+        &["gateway.one", "gateway.two", "gateway.three"],
+        &provider("gateway", "openai_compat", &mock.url, MODELS),
+        &levels("gateway", &[("one", None), ("three", None)]),
+        &[],
+    )
+    .replacen("[router]\n", "[router]\nsticky_ttl_seconds = 0\n", 1);
+    let harness = start(&config).await;
+    for model in ["first", "second", "third"] {
+        assert_turn(&harness, 0, model).await;
+    }
+    assert_eq!(
+        asked_models(&mock),
+        ["first", "second", "third"],
+        "the ring must not restart at the first model when its sticky lifetime expires"
+    );
+}
+
+#[tokio::test]
+async fn a_changing_system_prompt_keeps_the_same_ring() {
+    let mock = spawn_compat().await;
+    let harness = gateway(&mock, &["gateway.one", "gateway.two", "gateway.three"]).await;
+    for (index, model) in ["first", "second", "third"].into_iter().enumerate() {
+        let history = json!([
+            {"role": "system", "content": format!("today is request {index}")},
+            {"role": "user", "content": "fix the build"},
+        ]);
+        assert_history(&harness, history, model).await;
+    }
+}
+
+#[tokio::test]
 async fn cycle_shows_each_failed_model_before_the_answer() {
     for stream in [false, true] {
         let mock = spawn_compat().await;
@@ -1777,7 +1911,7 @@ async fn tool_follow_up_on_a_fresh_thread_claims_one_slot() {
     let mock = spawn_compat().await;
     let harness = gateway(&mock, &["gateway.one", "gateway.two", "gateway.three"]).await;
     let response = harness
-        .chat("cycle", thread_messages("write the parser", 1), false)
+        .chat("cycle", thread_messages("fix the build", 1), false)
         .await;
     assert_eq!(response.status, 200, "{}", response.body);
     assert_eq!(response.json()["model"], "first");

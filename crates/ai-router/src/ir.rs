@@ -218,6 +218,18 @@ impl Conversation {
         h.finish()
     }
 
+    /// Identity of the agent thread for the cycle ring: the first user message only. System
+    /// prompts often carry volatile text (dates, request ids), so they must not start a new ring.
+    #[must_use]
+    pub fn cycle_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        if let Some(first) = self.messages.iter().find(|m| m.role == Role::User) {
+            first.text.hash(&mut h);
+        }
+        h.finish()
+    }
+
     /// Replaces trailing tool-loop structure (assistant tool calls + their
     /// results) with plain text, so a model that did not emit those calls can
     /// continue the turn. Earlier, completed exchanges
