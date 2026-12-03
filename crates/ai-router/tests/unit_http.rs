@@ -85,6 +85,41 @@ async fn the_model_list_offers_gemini_only_when_it_is_configured() {
 }
 
 #[tokio::test]
+async fn code_workflow_profiles_are_hidden_from_the_model_list_but_still_selectable() {
+    let cloud = spawn_compat().await;
+    let toml = format!(
+        "{}{}{}\n[[profiles]]\nname = \"code\"\nworkflow = \"code\"\ntasks = [\"codegen\"]\n\n\
+         [[profiles.stages]]\nname = \"implement\"\nauto_effort = \"medium\"\nprompt = \"code-implement\"\n\
+         input = \"request\"\ntools = true\n",
+        router_section(),
+        cloud_tier(&cloud.url),
+        DISABLED_LEVEL_PROFILES
+    );
+    let h = start(&toml).await;
+    let ids: Vec<String> = h.get("/v1/models").await.json()["data"]
+        .as_array()
+        .expect("test setup failed")
+        .iter()
+        .map(|m| m["id"].as_str().expect("test setup failed").to_owned())
+        .collect();
+    assert!(ids.contains(&"profile/standard".to_owned()), "{ids:?}");
+    assert!(!ids.contains(&"profile/code".to_owned()), "{ids:?}");
+
+    let response = h
+        .chat(
+            "profile/code",
+            json!([{"role": "user", "content": "hello"}]),
+            false,
+        )
+        .await;
+    assert!(
+        !response.body.contains("unknown profile"),
+        "{}",
+        response.body
+    );
+}
+
+#[tokio::test]
 async fn the_status_page_names_the_decision_log_when_there_is_one() {
     let scratch = std::env::temp_dir().join(format!("ai-router-http-{}", std::process::id()));
     let log = scratch.join("decisions.jsonl");

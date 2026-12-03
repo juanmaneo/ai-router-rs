@@ -268,10 +268,12 @@ async fn models(State(app): State<Arc<App>>) -> Json<Value> {
         "auto:local".into(),
         "auto:cloud".into(),
     ];
+    // Code workflows are chosen by Auto itself; they stay callable as `profile/<name>` but are not offered in the list.
     ids.extend(
         app.cfg
             .profiles
             .iter()
+            .filter(|p| p.workflow != Some(crate::config::ProfileWorkflow::Code))
             .map(|p| format!("profile/{}", p.name)),
     );
     for provider in app
