@@ -31,6 +31,7 @@ fn read_request(reader: &mut BufReader<TcpStream>) -> String {
     }
     let mut body = vec![0; content_length];
     reader.read_exact(&mut body).expect("test setup failed");
+    request.push_str(&String::from_utf8_lossy(&body));
     request
 }
 
@@ -156,5 +157,245 @@ async fn uses_the_first_party_endpoint_and_streams_chat_events() {
         received
             .iter()
             .any(|event| matches!(event, ai_router::openai::Event::Done(_)))
+    );
+}
+
+/// Serves one HTTP response and returns the base URL and the request the server received.
+fn serve_once(status: &'static str, body: String) -> (String, thread::JoinHandle<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("test setup failed");
+    let address = listener.local_addr().expect("test setup failed");
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("test setup failed");
+        let mut reader = BufReader::new(socket.try_clone().expect("test setup failed"));
+        let request = read_request(&mut reader);
+        write!(
+            socket,
+            "HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .expect("test setup failed");
+        request
+    });
+    (format!("http://{address}/v1"), server)
+}
+
+fn server_sent_events(events: &[serde_json::Value]) -> String {
+    events
+        .iter()
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap_or_default()
+            )
+        })
+        .collect()
+}
+
+fn request_json(request: &str) -> serde_json::Value {
+    let (_, body) = request.split_once("\r\n\r\n").expect("test setup failed");
+    serde_json::from_str(body).expect("test setup failed")
+}
+
+async fn stream_results(
+    openai: &Openai,
+    body: serde_json::Value,
+) -> Vec<Result<ai_router::openai::Event, BackendError>> {
+    let mut events = openai.chat(body).await.expect("test setup failed");
+    let mut received = Vec::new();
+    while let Some(event) = events.next().await {
+        received.push(event);
+    }
+    received
+}
+
+#[tokio::test]
+async fn tool_calls_with_an_effort_are_sent_to_the_responses_api() {
+    let (base, server) = serve_once(
+        "200 OK",
+        server_sent_events(&[
+            json!({"type": "response.output_item.done", "item": {
+                "type": "function_call", "call_id": "call_1", "name": "ls",
+                "arguments": "{\"path\":\".\"}"
+            }}),
+            json!({"type": "response.completed", "response": {
+                "usage": {"input_tokens": 9, "output_tokens": 3}
+            }}),
+        ]),
+    );
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("test setup failed");
+    let openai = Openai::new(client, &base, "secret".into());
+    let body = json!({
+        "model": "gpt-test", "stream": true, "reasoning_effort": "low",
+        "messages": [{"role": "user", "content": "list"}],
+        "tools": [{"type": "function", "function": {"name": "ls", "parameters": {"type": "object"}}}],
+    });
+    let events: Vec<_> = stream_results(&openai, body)
+        .await
+        .into_iter()
+        .map(|event| event.expect("test setup failed"))
+        .collect();
+    let request = server.join().expect("test setup failed");
+
+    assert!(request.starts_with("POST /v1/responses "));
+    assert_eq!(
+        request_json(&request)["reasoning"],
+        json!({"effort": "low"})
+    );
+    let ai_router::openai::Event::ToolCall(call) = &events[0] else {
+        panic!("the function call should be the first event: {events:?}");
+    };
+    assert_eq!(call.name, "ls");
+    assert_eq!(call.arguments, "{\"path\":\".\"}");
+    assert_eq!(
+        events[1..],
+        [
+            ai_router::openai::Event::Usage {
+                prompt_tokens: 9,
+                completion_tokens: 3
+            },
+            ai_router::openai::Event::Done(ai_router::openai::FinishReason::ToolCalls),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn responses_streams_text_and_finishes_when_the_response_completes() {
+    let (base, _server) = serve_once(
+        "200 OK",
+        server_sent_events(&[
+            json!({"type": "response.output_text.delta", "delta": "he"}),
+            json!({"type": "response.output_text.delta", "delta": "llo"}),
+            json!({"type": "response.completed", "response": {"usage": {"input_tokens": 2, "output_tokens": 1}}}),
+        ]),
+    );
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("test setup failed");
+    let openai = Openai::new(client, &base, "secret".into());
+    let events: Vec<_> = stream_results(
+        &openai,
+        json!({"model": "gpt-test", "reasoning_effort": "low", "tools": [{"type": "function", "function": {"name": "ls"}}]}),
+    )
+    .await
+    .into_iter()
+    .map(|event| event.expect("test setup failed"))
+    .collect();
+
+    assert_eq!(
+        events,
+        [
+            ai_router::openai::Event::Text("he".into()),
+            ai_router::openai::Event::Text("llo".into()),
+            ai_router::openai::Event::Usage {
+                prompt_tokens: 2,
+                completion_tokens: 1
+            },
+            ai_router::openai::Event::Done(ai_router::openai::FinishReason::Stop),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_responses_stream_that_ends_before_completing_is_a_stream_error() {
+    let (base, _server) = serve_once(
+        "200 OK",
+        server_sent_events(&[json!({"type": "response.output_text.delta", "delta": "he"})]),
+    );
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("test setup failed");
+    let openai = Openai::new(client, &base, "secret".into());
+    let received = stream_results(
+        &openai,
+        json!({"model": "gpt-test", "reasoning_effort": "low", "tools": [{"type": "function", "function": {"name": "ls"}}]}),
+    )
+    .await;
+
+    let Some(Err(error)) = received.last() else {
+        panic!("the cut-off stream should end with an error: {received:?}");
+    };
+    assert_eq!(error.kind(), "stream");
+}
+
+#[tokio::test]
+async fn a_quota_failure_inside_a_responses_stream_keeps_its_quota_category() {
+    let (base, _server) = serve_once(
+        "200 OK",
+        server_sent_events(&[
+            json!({"type": "response.failed", "response": {"status": "failed", "error": {
+                "code": "rate_limit_exceeded", "message": "Rate limit reached for requests"
+            }}}),
+        ]),
+    );
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("test setup failed");
+    let openai = Openai::new(client, &base, "secret".into());
+    let received = stream_results(
+        &openai,
+        json!({"model": "gpt-test", "reasoning_effort": "low", "tools": [{"type": "function", "function": {"name": "ls"}}]}),
+    )
+    .await;
+
+    assert!(matches!(
+        received.last(),
+        Some(Err(BackendError::Quota { .. }))
+    ));
+}
+
+#[test]
+fn responses_body_carries_the_conversation_and_tools_into_the_responses_shape() {
+    let chat = json!({
+        "model": "gpt-test",
+        "stream": true,
+        "stream_options": {"include_usage": true},
+        "messages": [
+            {"role": "system", "content": "be brief"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "look"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}
+            ]},
+            {"role": "assistant", "content": null, "tool_calls": [
+                {"id": "call-1", "type": "function", "function": {"name": "ls", "arguments": "{}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "call-1", "content": "a.txt"},
+            {"role": "assistant", "content": "one file"}
+        ],
+        "tools": [{"type": "function", "function": {"name": "ls", "description": "list", "parameters": {"type": "object"}}}],
+        "tool_choice": {"type": "function", "function": {"name": "ls"}},
+        "parallel_tool_calls": false,
+        "max_completion_tokens": 512,
+        "stop": ["\n"],
+        "reasoning_effort": "medium"
+    });
+
+    assert_eq!(
+        responses_body(&chat),
+        json!({
+            "model": "gpt-test",
+            "stream": true,
+            "store": false,
+            "reasoning": {"effort": "medium"},
+            "input": [
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": [
+                    {"type": "input_text", "text": "look"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AA", "detail": "auto"}
+                ]},
+                {"type": "function_call", "call_id": "call-1", "name": "ls", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call-1", "output": "a.txt"},
+                {"role": "assistant", "content": "one file"}
+            ],
+            "tools": [{"type": "function", "name": "ls", "description": "list", "parameters": {"type": "object"}, "strict": false}],
+            "tool_choice": {"type": "function", "name": "ls"},
+            "parallel_tool_calls": false,
+            "max_output_tokens": 512
+        })
     );
 }

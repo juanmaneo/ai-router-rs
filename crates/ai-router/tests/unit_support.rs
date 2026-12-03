@@ -371,11 +371,17 @@ pub async fn spawn_ollama_with_vision(
     }
 }
 
-async fn compat_chat(State(s): State<Arc<MockState>>, Json(body): Json<Value>) -> Response {
+/// Records a request on `path`, applies the scripted delays and HTTP errors, and returns the
+/// behavior to answer with. An `Err` is the response to send instead of an answer.
+async fn scripted_outcome(
+    s: &MockState,
+    path: &str,
+    body: &Value,
+) -> Result<Behavior, Box<Response>> {
     s.seen
         .lock()
         .expect("test setup failed")
-        .push(("/v1/chat/completions".into(), body.clone()));
+        .push((path.into(), body.clone()));
     let b = s.behavior.lock().expect("test setup failed").clone();
     if let Some(d) = b.delay {
         tokio::time::sleep(d).await;
@@ -384,27 +390,41 @@ async fn compat_chat(State(s): State<Arc<MockState>>, Json(body): Json<Value>) -
         tokio::time::sleep(*d).await;
     }
     if let Some(code) = b.status {
-        return (
-            StatusCode::from_u16(code).expect("test setup failed"),
-            [(header::CONTENT_TYPE, "application/json")],
-            b.error_body,
-        )
-            .into_response();
+        return Err(Box::new(
+            (
+                StatusCode::from_u16(code).expect("test setup failed"),
+                [(header::CONTENT_TYPE, "application/json")],
+                b.error_body,
+            )
+                .into_response(),
+        ));
     }
     if let Some((code, text)) = body["model"]
         .as_str()
-        .and_then(|model| model_error(&s, &b, model))
+        .and_then(|model| model_error(s, &b, model))
     {
-        return (
-            StatusCode::from_u16(code).expect("test setup failed"),
-            [(header::CONTENT_TYPE, "application/json")],
-            text,
-        )
-            .into_response();
+        return Err(Box::new(
+            (
+                StatusCode::from_u16(code).expect("test setup failed"),
+                [(header::CONTENT_TYPE, "application/json")],
+                text,
+            )
+                .into_response(),
+        ));
     }
     if let Some(raw) = &b.raw {
-        return ([(header::CONTENT_TYPE, "text/event-stream")], raw.clone()).into_response();
+        return Err(Box::new(
+            ([(header::CONTENT_TYPE, "text/event-stream")], raw.clone()).into_response(),
+        ));
     }
+    Ok(b)
+}
+
+async fn compat_chat(State(s): State<Arc<MockState>>, Json(body): Json<Value>) -> Response {
+    let b = match scripted_outcome(&s, "/v1/chat/completions", &body).await {
+        Ok(b) => b,
+        Err(response) => return *response,
+    };
     let model = body["model"].as_str().unwrap_or("").to_owned();
     let mut out = String::new();
     let mut push = |v: Value| out.push_str(&format!("data: {v}\n\n"));
@@ -428,6 +448,28 @@ async fn compat_chat(State(s): State<Arc<MockState>>, Json(body): Json<Value>) -
     ([(header::CONTENT_TYPE, "text/event-stream")], out).into_response()
 }
 
+/// OpenAI's Responses API, streamed: a text answer or one function call, then `response.completed`.
+async fn responses_call(State(s): State<Arc<MockState>>, Json(body): Json<Value>) -> Response {
+    let b = match scripted_outcome(&s, "/v1/responses", &body).await {
+        Ok(b) => b,
+        Err(response) => return *response,
+    };
+    let mut events = Vec::new();
+    if let Reply::ToolCall { name, args } = &b.reply {
+        events.push(json!({"type": "response.output_item.done", "item": {
+            "type": "function_call", "call_id": "call_FOREIGN", "name": name,
+            "arguments": args.to_string(), "status": "completed"
+        }}));
+    } else {
+        let model = body["model"].as_str().unwrap_or("");
+        events.push(json!({"type": "response.output_text.delta", "delta": reply_text(&b, model)}));
+    }
+    events.push(json!({"type": "response.completed", "response": {
+        "status": "completed", "usage": {"input_tokens": 11, "output_tokens": 4, "total_tokens": 15}
+    }}));
+    ([(header::CONTENT_TYPE, "text/event-stream")], sse(&events)).into_response()
+}
+
 pub async fn spawn_compat() -> Mock {
     let state = Arc::new(MockState {
         behavior: Mutex::new(Behavior::default()),
@@ -440,6 +482,7 @@ pub async fn spawn_compat() -> Mock {
     });
     let app = Router::new()
         .route("/v1/chat/completions", post(compat_chat))
+        .route("/v1/responses", post(responses_call))
         .with_state(state.clone());
     Mock {
         state,

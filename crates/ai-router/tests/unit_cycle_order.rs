@@ -502,7 +502,7 @@ async fn default_config_with_all_four_providers_walks_the_bundled_ring_in_order(
 }
 
 #[tokio::test]
-async fn cycle_retries_openai_tool_effort_rejections_in_place_but_skips_gemini_quota() {
+async fn cycle_sends_openai_tool_requests_with_effort_to_responses_and_skips_gemini_quota() {
     for stream in [false, true] {
         let openai = spawn_compat().await;
         let native = spawn_native().await;
@@ -543,14 +543,6 @@ async fn cycle_retries_openai_tool_effort_rejections_in_place_but_skips_gemini_q
             &[],
         ))
         .await;
-        openai.set(|behavior| {
-            for model in ["gpt-6-luna", "gpt-6.1-terra"] {
-                let error = json!({"error": {"message": format!(
-                    "Function tools with reasoning_effort are not supported for {model} in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to ‘none’."
-                )}});
-                behavior.model_error_sequences.insert(model.into(), vec![(400, error.to_string())]);
-            }
-        });
         native.reply_to("/v1beta/models/gemini-4-hydrogen:", 200, gemini_reply());
         native.reply_to("/v1/messages", 200, anthropic_reply());
         native.reply_to(
@@ -578,20 +570,34 @@ async fn cycle_retries_openai_tool_effort_rejections_in_place_but_skips_gemini_q
             };
             assert_eq!(served, model, "turn {turn} (stream={stream})");
         }
-        assert_eq!(
-            asked_models(&openai),
-            ["gpt-6-luna", "gpt-6-luna", "gpt-6.1-terra", "gpt-6.1-terra"]
-        );
-        let calls = openai.seen("/v1/chat/completions");
-        let (pairs, _) = calls.as_chunks::<2>();
-        for (pair, effort) in pairs.iter().zip(["low", "medium"]) {
-            let [first, retry] = pair;
-            assert_eq!(first["tools"], tools());
-            assert_eq!(first["reasoning_effort"], effort);
-            let mut expected_retry = first.clone();
-            expected_retry["reasoning_effort"] = json!("none");
-            assert_eq!(retry, &expected_retry);
+        assert!(openai.seen("/v1/chat/completions").is_empty());
+        let calls = openai.seen("/v1/responses");
+        let asked: Vec<Value> = calls.iter().map(|call| call["model"].clone()).collect();
+        assert_eq!(asked, ["gpt-6-luna", "gpt-6.1-terra"]);
+        for (call, effort) in calls.iter().zip(["low", "medium"]) {
+            assert_eq!(call["reasoning"]["effort"], effort);
+            assert_eq!(call["tools"][0]["name"], "ls");
+            assert!(call["tools"][0].get("function").is_none());
+            assert_eq!(call["store"], false);
+            assert_eq!(call["stream"], true);
         }
+        let luna_input = calls[0]["input"]
+            .as_array()
+            .expect("responses input is a list");
+        assert!(
+            luna_input
+                .iter()
+                .all(|item| item["type"] != "function_call"
+                    && item["type"] != "function_call_output"),
+            "cycle turns are textualized, so no dangling tool items reach the model"
+        );
+        let handoff = luna_input.last().expect("handoff note is present");
+        assert_eq!(handoff["role"], "user");
+        assert!(
+            handoff["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("build failed"))
+        );
         assert_eq!(native.calls("/v1beta/models/gemini-4-neon:").len(), 1);
     }
 }

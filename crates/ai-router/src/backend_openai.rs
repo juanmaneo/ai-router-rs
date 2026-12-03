@@ -1,21 +1,24 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
-//! OpenAI's first-party Chat Completions API adapter. Kept separate from
-//! [`super::compat`] so provider auth, endpoint, and future OpenAI-specific
-//! behavior do not leak into third-party compatibility hosts.
+//! OpenAI's first-party adapter. Chat Completions serves ordinary requests. Requests that
+//! combine function tools with a reasoning effort go to the Responses API, which accepts that
+//! combination where Chat Completions rejects it for some models. Kept separate from
+//! [`super::compat`] so provider auth, endpoint, and OpenAI-specific behavior do not leak into
+//! third-party compatibility hosts.
 
-use super::{BackendError, EventStream, from_reqwest, lines, read_http_error, retry_after};
+use super::{
+    BackendError, EventStream, classify_http_error, from_json, from_reqwest, lines,
+    read_http_error, retry_after,
+};
 use crate::backends::compat::{self, SseState};
+use crate::ir::{ToolCall, new_tool_call_id};
+use crate::openai::{Event, FinishReason};
 use futures_util::StreamExt;
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 
 /// Stable identifier for the OpenAI backend.
 pub const PROVIDER: &str = "openai";
 
-fn rejects_tool_effort(message: &str) -> bool {
-    message.contains("reasoning_effort") && message.contains("not supported")
-}
-
-/// Client for OpenAI's first-party Chat Completions endpoint.
+/// Client for OpenAI's first-party endpoints.
 pub struct Openai {
     client: reqwest::Client,
     base_url: String,
@@ -41,44 +44,11 @@ impl Openai {
         self.chat_ref(&body).await
     }
 
-    /// OpenAI rejects function tools combined with a reasoning effort on Chat Completions for
-    /// some models. The same request with `reasoning_effort: "none"` is the answer it asks for,
-    /// so it is retried here, in place, instead of letting the cycle skip the model.
     pub(crate) async fn chat_ref(&self, body: &Value) -> Result<EventStream, BackendError> {
-        match self.open(body).await {
-            Err(BackendError::Rejected {
-                status: 400,
-                message,
-            }) if body["reasoning_effort"]
-                .as_str()
-                .is_some_and(|effort| effort != "none")
-                && rejects_tool_effort(&message.to_string()) =>
-            {
-                let mut retry = body.clone();
-                retry["reasoning_effort"] = "none".into();
-                self.open(&retry).await
-            }
-            other => other,
+        if needs_responses(body) {
+            return self.responses(&responses_body(body)).await;
         }
-    }
-
-    async fn open(&self, body: &Value) -> Result<EventStream, BackendError> {
-        let model = body["model"].as_str().unwrap_or("?");
-        let what = format!("{} {model}", self.base_url);
-        let response = self
-            .client
-            .post(format!("{}/chat/completions", self.base_url))
-            .bearer_auth(&self.api_key)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|error| from_reqwest(error, &what))?;
-        let status = response.status().as_u16();
-        if status >= 400 {
-            let retry_after = retry_after(response.headers());
-            return Err(read_http_error(response, &what, retry_after).await);
-        }
-
+        let response = self.post("/chat/completions", body).await?;
         let mut stream = Box::pin(lines(response.bytes_stream()));
         Ok(Box::pin(async_stream::try_stream! {
             let mut state = SseState::default();
@@ -96,5 +66,291 @@ impl Openai {
                 yield event;
             }
         }))
+    }
+
+    async fn responses(&self, body: &Value) -> Result<EventStream, BackendError> {
+        let response = self.post("/responses", body).await?;
+        let mut stream = Box::pin(lines(response.bytes_stream()));
+        Ok(Box::pin(async_stream::try_stream! {
+            let mut state = ResponsesState::default();
+            while let Some(line) = stream.next().await {
+                for event in parse_responses_line(&line?, &mut state)? {
+                    yield event;
+                }
+            }
+            let finish = state.finish.ok_or_else(|| {
+                BackendError::Stream("response ended before it completed".into())
+            })?;
+            yield Event::Done(finish);
+        }))
+    }
+
+    async fn post(&self, path: &str, body: &Value) -> Result<reqwest::Response, BackendError> {
+        let model = body["model"].as_str().unwrap_or("?");
+        let what = format!("{} {model}", self.base_url);
+        let response = self
+            .client
+            .post(format!("{}{path}", self.base_url))
+            .bearer_auth(&self.api_key)
+            .json(body)
+            .send()
+            .await
+            .map_err(|error| from_reqwest(error, &what))?;
+        let status = response.status().as_u16();
+        if status >= 400 {
+            let retry_after = retry_after(response.headers());
+            return Err(read_http_error(response, &what, retry_after).await);
+        }
+        Ok(response)
+    }
+}
+
+/// Chat Completions rejects function tools combined with a reasoning effort for some models,
+/// such as `gpt-6.1-terra`. Those requests go to the Responses API. Requests without tools, or
+/// with effort `none`, stay on Chat Completions.
+fn needs_responses(body: &Value) -> bool {
+    body["tools"]
+        .as_array()
+        .is_some_and(|tools| !tools.is_empty())
+        && body["reasoning_effort"]
+            .as_str()
+            .is_some_and(|effort| effort != "none")
+}
+
+/// Translates a Chat Completions request body into a streaming Responses request.
+///
+/// The router never sends provider reasoning items back, and `store` is off, so the
+/// Responses request carries only what the Chat Completions history carried.
+#[must_use]
+pub fn responses_body(chat: &Value) -> Value {
+    let mut body = Map::new();
+    body.insert("model".into(), chat["model"].clone());
+    body.insert(
+        "input".into(),
+        Value::Array(responses_input(
+            chat["messages"].as_array().into_iter().flatten(),
+        )),
+    );
+    body.insert("stream".into(), true.into());
+    body.insert("store".into(), false.into());
+    if let Some(effort) = chat["reasoning_effort"].as_str() {
+        body.insert("reasoning".into(), json!({"effort": effort}));
+    }
+    if let Some(tools) = chat["tools"].as_array() {
+        body.insert(
+            "tools".into(),
+            Value::Array(tools.iter().map(responses_tool).collect()),
+        );
+    }
+    if let Some(choice) = chat.get("tool_choice") {
+        body.insert("tool_choice".into(), responses_tool_choice(choice));
+    }
+    for key in ["parallel_tool_calls", "temperature", "top_p"] {
+        if let Some(value) = chat.get(key) {
+            body.insert(key.into(), value.clone());
+        }
+    }
+    if let Some(limit) = chat
+        .get("max_completion_tokens")
+        .or_else(|| chat.get("max_tokens"))
+    {
+        body.insert("max_output_tokens".into(), limit.clone());
+    }
+    Value::Object(body)
+}
+
+fn responses_input<'a>(messages: impl Iterator<Item = &'a Value>) -> Vec<Value> {
+    let mut input = Vec::new();
+    for message in messages {
+        match message["role"].as_str() {
+            Some("tool") => input.push(json!({
+                "type": "function_call_output",
+                "call_id": message["tool_call_id"],
+                "output": plain_text(&message["content"]),
+            })),
+            Some("assistant") => {
+                let text = plain_text(&message["content"]);
+                if !text.is_empty() {
+                    input.push(json!({"role": "assistant", "content": text}));
+                }
+                for call in message["tool_calls"].as_array().into_iter().flatten() {
+                    input.push(json!({
+                        "type": "function_call",
+                        "call_id": call["id"],
+                        "name": call["function"]["name"],
+                        "arguments": call["function"]["arguments"],
+                    }));
+                }
+            }
+            _ => input.push(json!({
+                "role": message["role"],
+                "content": input_content(&message["content"]),
+            })),
+        }
+    }
+    input
+}
+
+/// Message content for user, system, and developer roles: a string, or text and image parts.
+fn input_content(content: &Value) -> Value {
+    let Value::Array(parts) = content else {
+        return content.clone();
+    };
+    Value::Array(
+        parts
+            .iter()
+            .filter_map(|part| match part["type"].as_str() {
+                Some("text") => Some(json!({"type": "input_text", "text": part["text"]})),
+                Some("image_url") => Some(json!({
+                    "type": "input_image",
+                    "image_url": part["image_url"]["url"],
+                    "detail": "auto",
+                })),
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
+/// The text of a message whose content is a string or a list of parts.
+fn plain_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter(|part| part["type"].as_str() == Some("text"))
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// Responses tools are flat: the function fields sit beside `type`, not under `function`.
+fn responses_tool(tool: &Value) -> Value {
+    let function = &tool["function"];
+    let mut out = Map::new();
+    out.insert("type".into(), "function".into());
+    out.insert("name".into(), function["name"].clone());
+    if let Some(description) = function.get("description") {
+        out.insert("description".into(), description.clone());
+    }
+    out.insert(
+        "parameters".into(),
+        function
+            .get("parameters")
+            .cloned()
+            .unwrap_or_else(|| json!({"type": "object", "properties": {}})),
+    );
+    // Strict mode rejects most real schemas, so it is opt-in exactly as it is on Chat Completions.
+    out.insert(
+        "strict".into(),
+        function["strict"].as_bool().unwrap_or(false).into(),
+    );
+    Value::Object(out)
+}
+
+fn responses_tool_choice(choice: &Value) -> Value {
+    match choice["function"]["name"].as_str() {
+        Some(name) => json!({"type": "function", "name": name}),
+        None => choice.clone(),
+    }
+}
+
+/// Accumulates state across Responses stream events.
+#[derive(Default)]
+struct ResponsesState {
+    calls: usize,
+    finish: Option<FinishReason>,
+}
+
+impl ResponsesState {
+    fn settle(&mut self, reason: FinishReason) {
+        self.finish = Some(if self.calls > 0 {
+            FinishReason::ToolCalls
+        } else {
+            reason
+        });
+    }
+}
+
+/// One Responses stream line -> events. The final `Done` is emitted by the stream once the
+/// response has completed, so a stream that ends early is reported as an error.
+fn parse_responses_line(
+    line: &str,
+    state: &mut ResponsesState,
+) -> Result<Vec<Event>, BackendError> {
+    let Some(raw_data) = line.strip_prefix("data:") else {
+        return Ok(vec![]);
+    };
+    let data = raw_data.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return Ok(vec![]);
+    }
+    let event: Value =
+        serde_json::from_str(data).map_err(|error| from_json(error, "bad SSE data"))?;
+    match event["type"].as_str() {
+        Some("response.output_text.delta" | "response.refusal.delta") => Ok(event["delta"]
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .map(|text| vec![Event::Text(text.to_owned())])
+            .unwrap_or_default()),
+        Some("response.output_item.done") => Ok(completed_item(&event["item"], state)),
+        Some("response.completed") => {
+            state.settle(FinishReason::Stop);
+            Ok(usage(&event["response"]))
+        }
+        Some("response.incomplete") => {
+            let reason = match event["response"]["incomplete_details"]["reason"].as_str() {
+                Some("max_output_tokens") => FinishReason::Length,
+                Some("content_filter") => FinishReason::ContentFilter,
+                _ => FinishReason::Stop,
+            };
+            state.settle(reason);
+            Ok(usage(&event["response"]))
+        }
+        Some("response.failed") => Err(stream_failure(&event["response"]["error"])),
+        Some("error") => Err(stream_failure(&event)),
+        _ => Ok(vec![]),
+    }
+}
+
+/// A finished function call becomes a complete tool call with a fresh router id, as on Chat
+/// Completions. Other finished items (messages, reasoning) carry nothing the router uses.
+fn completed_item(item: &Value, state: &mut ResponsesState) -> Vec<Event> {
+    let name = item["name"].as_str().unwrap_or_default();
+    if item["type"].as_str() != Some("function_call") || name.is_empty() {
+        return vec![];
+    }
+    state.calls += 1;
+    let raw = item["arguments"].as_str().unwrap_or_default();
+    let arguments = if raw.trim().is_empty() { "{}" } else { raw };
+    vec![Event::ToolCall(ToolCall {
+        id: new_tool_call_id(),
+        name: name.to_owned(),
+        arguments: arguments.to_owned(),
+    })]
+}
+
+fn usage(response: &Value) -> Vec<Event> {
+    match (
+        response["usage"]["input_tokens"].as_u64(),
+        response["usage"]["output_tokens"].as_u64(),
+    ) {
+        (Some(prompt_tokens), Some(completion_tokens)) => vec![Event::Usage {
+            prompt_tokens,
+            completion_tokens,
+        }],
+        _ => vec![],
+    }
+}
+
+/// A provider error sent inside the stream. Quota errors keep their own category so the
+/// cycle moves on to the next provider; anything else is a stream failure.
+fn stream_failure(error: &Value) -> BackendError {
+    let body = json!({ "error": error }).to_string();
+    match classify_http_error(400, &body, None) {
+        quota @ BackendError::Quota { .. } => quota,
+        other => BackendError::Stream(other.to_string().into()),
     }
 }
