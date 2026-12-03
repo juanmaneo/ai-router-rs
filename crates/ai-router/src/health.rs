@@ -44,6 +44,32 @@ struct Inner {
     quota_reason: Option<String>,
     /// (month index, tokens used) for the optional Anthropic budget.
     anthropic_tokens: (u64, u64),
+    quota_errors: HashMap<String, DailyQuotaErrors>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DailyQuotaErrors {
+    day: u64,
+    count: u32,
+}
+
+/// Quota-classified errors one provider/model has returned today.
+#[derive(Debug, Clone, Serialize)]
+pub struct QuotaErrorView {
+    /// Provider and resolved model, as `<provider>/<model>`.
+    pub key: String,
+    /// Quota-classified errors recorded on the current UTC day.
+    pub errors_today: u32,
+    /// Whether the model is skipped until the next UTC day.
+    pub marked: bool,
+}
+
+fn errors_on(entry: DailyQuotaErrors, day: u64) -> u32 {
+    if entry.day == day { entry.count } else { 0 }
+}
+
+fn reached(count: u32, threshold: u32) -> bool {
+    threshold > 0 && count >= threshold
 }
 
 /// In-memory health, probe-cache, breaker, and provider-quota state.
@@ -202,6 +228,47 @@ impl Health {
         g.quota_reason = Some(reason.to_owned());
     }
 
+    /// Adds one quota-classified error for `key` on UTC day `day`; returns that day's total.
+    pub fn record_quota_error(&self, key: &str, day: u64) -> u32 {
+        let mut g = self.lock();
+        let entry = g
+            .quota_errors
+            .entry(key.to_owned())
+            .or_insert(DailyQuotaErrors { day, count: 0 });
+        if entry.day != day {
+            *entry = DailyQuotaErrors { day, count: 0 };
+        }
+        entry.count = entry.count.saturating_add(1);
+        entry.count
+    }
+
+    /// Whether `key` has reached `threshold` quota errors on UTC day `day`. A zero threshold never marks.
+    pub fn quota_error_marked(&self, key: &str, day: u64, threshold: u32) -> bool {
+        let g = self.lock();
+        g.quota_errors
+            .get(key)
+            .is_some_and(|entry| reached(errors_on(*entry, day), threshold))
+    }
+
+    /// Returns today's quota-error counts, sorted by key, for keys with at least one error.
+    pub fn quota_error_views(&self, day: u64, threshold: u32) -> Vec<QuotaErrorView> {
+        let g = self.lock();
+        let mut v: Vec<_> = g
+            .quota_errors
+            .iter()
+            .filter_map(|(key, entry)| {
+                let errors_today = errors_on(*entry, day);
+                (errors_today > 0).then(|| QuotaErrorView {
+                    key: key.clone(),
+                    errors_today,
+                    marked: reached(errors_today, threshold),
+                })
+            })
+            .collect();
+        v.sort_by(|a, b| a.key.cmp(&b.key));
+        v
+    }
+
     /// Adds tokens to this month's Anthropic counter; returns the new total.
     pub fn add_anthropic_tokens(&self, month: u64, tokens: u64) -> u64 {
         let mut g = self.lock();
@@ -221,6 +288,12 @@ impl Health {
             0
         }
     }
+}
+
+/// UTC day index (days since the Unix epoch) of a Unix timestamp.
+#[must_use]
+pub fn utc_day(unix_secs: u64) -> u64 {
+    unix_secs / 86_400
 }
 
 /// Month index (years * 12 + month) of a Unix timestamp, UTC.

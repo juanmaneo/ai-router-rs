@@ -24,6 +24,16 @@ fn profile_named<'a>(config: &'a Config, name: &str) -> &'a ProfileConfig {
         .expect("test setup failed")
 }
 
+#[test]
+fn global_quota_error_threshold_defaults_to_five_and_can_be_disabled() {
+    let default = Config::from_toml_str(MIN).expect("minimal config should be valid");
+    assert_eq!(default.global.quota_error_threshold, 5);
+
+    let disabled = Config::from_toml_str(&format!("{MIN}\n[global]\nquota_error_threshold = 0\n"))
+        .expect("a zero quota threshold should be valid");
+    assert_eq!(disabled.global.quota_error_threshold, 0);
+}
+
 const MIN: &str = r#"
 [[tiers]]
 name = "local"

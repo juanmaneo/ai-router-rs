@@ -41,8 +41,6 @@ Start the router, then merge this into your existing `~/.config/zed/settings.jso
           { "name": "auto", "display_name": "AI Router (auto)", "max_tokens": 200000,
             "capabilities": { "tools": true, "images": true, "parallel_tool_calls": true, "prompt_cache_key": false } },
           { "name": "cycle", "display_name": "AI Router (cycle)", "max_tokens": 200000,
-            "capabilities": { "tools": true, "images": true, "parallel_tool_calls": true, "prompt_cache_key": false } },
-          { "name": "profile/code", "display_name": "AI Router (code pipeline)", "max_tokens": 200000,
             "capabilities": { "tools": true, "images": true, "parallel_tool_calls": true, "prompt_cache_key": false } }
         ]
       }
@@ -51,7 +49,7 @@ Start the router, then merge this into your existing `~/.config/zed/settings.jso
 }
 ```
 
-Choose **AI Router (auto)** for automatic routing: chitchat goes directly to the `standard` pool, bypassing the coding workflow, while coding requests use the five-stage `code` workflow. Choose **AI Router (cycle)** to rotate through `[global].cycling_models_order`, or **AI Router (code pipeline)** to select `profile/code` explicitly.
+Choose **AI Router (auto)** for automatic routing: coding requests can be handled by the five-stage `code` workflow, then subsequent non-coding requests return to normal auto routing. The code workflow is selected automatically and is not listed as a separate Zed model. Choose **AI Router (cycle)** to rotate through `[global].cycling_models_order`.
 
 To keep Zed's Thinking blocks expanded (if you want to see citation without click interraction), add this under `agent` in `settings.json`:
 

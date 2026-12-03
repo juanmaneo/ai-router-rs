@@ -87,6 +87,40 @@ fn quota_window() {
 }
 
 #[test]
+fn quota_error_counts_are_per_model_and_reset_on_a_new_utc_day() {
+    let health = h();
+    assert_eq!(health.record_quota_error("gemini/hydrogen", 10), 1);
+    assert_eq!(health.record_quota_error("gemini/hydrogen", 10), 2);
+    assert_eq!(health.record_quota_error("gemini/neon", 10), 1);
+    assert!(!health.quota_error_marked("gemini/hydrogen", 10, 3));
+    assert!(health.quota_error_marked("gemini/hydrogen", 10, 2));
+    assert!(!health.quota_error_marked("gemini/hydrogen", 11, 1));
+    assert_eq!(health.record_quota_error("gemini/hydrogen", 11), 1);
+    assert!(health.quota_error_marked("gemini/hydrogen", 11, 1));
+}
+
+#[test]
+fn zero_quota_error_threshold_disables_marking() {
+    let health = h();
+    health.record_quota_error("openai/luna", 10);
+    assert!(!health.quota_error_marked("openai/luna", 10, 0));
+}
+
+#[test]
+fn quota_error_views_only_show_the_current_day_sorted_by_key() {
+    let health = h();
+    health.record_quota_error("gemini/hydrogen", 10);
+    health.record_quota_error("openai/luna", 10);
+    health.record_quota_error("openai/luna", 10);
+    health.record_quota_error("anthropic/haiku", 9);
+    let views = health.quota_error_views(10, 2);
+    let keys: Vec<&str> = views.iter().map(|view| view.key.as_str()).collect();
+    assert_eq!(keys, ["gemini/hydrogen", "openai/luna"]);
+    assert!(!views[0].marked);
+    assert!(views[1].marked);
+}
+
+#[test]
 fn token_budget_resets_monthly() {
     let h = h();
     assert_eq!(h.add_anthropic_tokens(5, 10), 10);

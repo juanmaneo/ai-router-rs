@@ -60,6 +60,9 @@ deny_models = [
     "anthropic/claude-fable-5-1",
     "openai/gpt-6.2-astra",
 ]
+# Quota-classified errors per provider/model in one UTC day before skipping that model.
+# 0 disables daily quota skipping. The default is 5.
+quota_error_threshold = 5
 # Extra in-place retries after a server error or timeout, per <provider>.<model-or-alias>.
 # Unlisted cloud models retry once.
 model_retries = { "gemini.hydrogen" = 5 }

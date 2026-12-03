@@ -380,11 +380,17 @@ async fn status(State(app): State<Arc<App>>) -> Json<Value> {
     let quota = app.health.quota_exhausted_for().map(
         |(left, why)| json!({"exhausted": true, "retry_in_seconds": left.as_secs(), "reason": why}),
     );
+    let quota_errors = app.health.quota_error_views(
+        crate::health::utc_day(crate::health::now_unix()),
+        app.cfg.global.quota_error_threshold,
+    );
     Json(json!({
         "ollama": hosts,
         "anthropic": cloud,
         "gemini_fallback": gemini,
         "anthropic_quota": quota,
+        "quota_error_threshold": app.cfg.global.quota_error_threshold,
+        "daily_quota_errors": quota_errors,
         "anthropic_tokens_this_month": app.health.anthropic_tokens(crate::health::month_index(crate::health::now_unix())),
         "breakers": app.health.breakers(),
         "cache": app.cache.as_deref().map(crate::cache::ResponseCache::stats),

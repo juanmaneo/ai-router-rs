@@ -826,7 +826,7 @@ impl ProviderDefinition {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 /// Global model restrictions and cycle-mode ordering.
 pub struct GlobalConfig {
@@ -842,6 +842,21 @@ pub struct GlobalConfig {
     /// Extra in-place retries after a server error or timeout, keyed by
     /// `<provider>.<model-or-alias>`. Unlisted cloud models retry once.
     pub model_retries: BTreeMap<String, u32>,
+    #[serde(default = "d_quota_error_threshold")]
+    /// Quota-classified errors per provider/model in one UTC day before that model is
+    /// skipped until the next day. 0 disables the daily skip.
+    pub quota_error_threshold: u32,
+}
+
+impl Default for GlobalConfig {
+    fn default() -> Self {
+        Self {
+            deny_models: Vec::new(),
+            cycling_models_order: Vec::new(),
+            model_retries: BTreeMap::new(),
+            quota_error_threshold: d_quota_error_threshold(),
+        }
+    }
 }
 
 /// The `[[provider.definition]]` list: every provider, built-in or not, is
@@ -1181,6 +1196,10 @@ fn d_max_stage_timeout() -> u64 {
 
 fn d_quota_cooldown() -> u64 {
     300
+}
+
+fn d_quota_error_threshold() -> u32 {
+    5
 }
 fn d_gemini_dialect() -> Dialect {
     Dialect::Gemini

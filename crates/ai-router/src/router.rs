@@ -19,7 +19,7 @@ use crate::config::{
 };
 use crate::decisions::DecisionLog;
 use crate::effort::EffortLevel;
-use crate::health::{Health, month_index, now_unix};
+use crate::health::{Health, month_index, now_unix, utc_day};
 use crate::ir::{Conversation, ToolCall, ToolDef, new_tool_call_id};
 use crate::ollama_catalog::OllamaCatalog;
 use crate::openai::{Event, Params};
@@ -2253,6 +2253,18 @@ impl App {
                         unavailable: false,
                     };
                 }
+                let quota_key = format!("{}/{}", ep.provider.unwrap_or(&t.backend_label()), model);
+                let day = utc_day(now_unix());
+                let quota_threshold = self.cfg.global.quota_error_threshold;
+                if self
+                    .health
+                    .quota_error_marked(&quota_key, day, quota_threshold)
+                {
+                    return Try::Skip {
+                        why: format!("daily quota error threshold reached for {quota_key}"),
+                        unavailable: true,
+                    };
+                }
                 if t.is_primary_cloud() {
                     if let Some((left, why)) = self.health.quota_exhausted_for() {
                         return Try::Skip {
@@ -2385,7 +2397,21 @@ impl App {
                     .and_then(|name| self.cfg.model_retries(name, model))
                     .unwrap_or(u32::from(t.tier() == Tier::Cloud));
                 let mut r = start(first_timeout, |_| true, cloud.open(model, &opts.params)).await;
-                while retries_left > 0 && matches!(&r, Err(e) if e.retry_once()) {
+                loop {
+                    if quota_threshold > 0
+                        && let Err(BackendError::Quota { .. }) = &r
+                    {
+                        let errors_today = self.health.record_quota_error(&quota_key, day);
+                        if errors_today >= quota_threshold {
+                            warn!(
+                                "daily quota threshold reached for {quota_key}: {errors_today} errors"
+                            );
+                            break;
+                        }
+                    }
+                    if retries_left == 0 || !matches!(&r, Err(e) if e.retry_once()) {
+                        break;
+                    }
                     retries_left -= 1;
                     info!(
                         "retrying {key} {model} after {}",
