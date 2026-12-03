@@ -88,7 +88,7 @@ Each entry requires `id`; `alias` is optional and `support_image` defaults to `f
 
 Profiles in `config.example.toml`:
 
-- **Auto effort:** `standard` runs Gemini Hydrogen, Luna, Haiku; `medium` runs Neon, Terra, Sonnet; `extra` runs Argon, Sol, Terra; `max` runs Carbon, Sol. Each stage sets its provider thinking effort explicitly.
+- **Auto effort:** `standard` runs Gemini Hydrogen, Luna, Haiku; `medium` runs Neon, Terra, Sonnet; `extra` runs Carbon, Sol, Terra; `max` runs Carbon, Sol. Each stage sets its provider thinking effort explicitly.
 - **Code:** the `code` profile explicitly sets `workflow = "code"` and `tasks = ["codegen"]`. Its five stages route through auto-effort pools rather than fixed models:
 
   | Stage | Prompt key | `auto_effort` pool | Purpose |
