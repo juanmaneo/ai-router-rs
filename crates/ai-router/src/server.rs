@@ -595,11 +595,10 @@ async fn run_profile_attempt(
     reason: String,
     finalizers: &FinalizerContext,
 ) -> CollectedAttempt {
-    let piped = profiles::run(
+    let piped = profiles::run_with_locality(
         Arc::clone(&app),
         profile.clone(),
-        intent.language,
-        intent.task,
+        intent,
         conv,
         params,
         finalizers.bill.clone(),
@@ -747,13 +746,18 @@ async fn run_profile_fallback(
     };
     let first_failure = initial_error.to_string();
     let mut history = keep_progress(initial.events);
+    let fallback_mode = if intent.local_only {
+        "auto:local"
+    } else {
+        "auto"
+    };
     history.push(progress_message(format!(
-        "profile {} failed ({first_failure}); switching to auto",
+        "profile {} failed ({first_failure}); switching to {fallback_mode}",
         profile.name
     )));
     let mut auto_conv = conv.clone();
     apply_request_style(&mut auto_conv, "auto", intent.task);
-    let base = if intent.task == Some(crate::config::Task::Chat) {
+    let base = if intent.local_only || intent.task == Some(crate::config::Task::Chat) {
         EffortLevel::Standard
     } else {
         profiles::estimated_effort(&app, &auto_conv, &finalizers.bill).await
@@ -769,7 +773,7 @@ async fn run_profile_fallback(
 
     let auto_result = run_mode_attempt(
         Arc::clone(&app),
-        "auto",
+        fallback_mode,
         &auto_conv,
         &opts,
         finalizers,
@@ -818,10 +822,21 @@ async fn run_profile_fallback(
             return Ok(mode_outcome(
                 progress_events(history),
                 auto,
-                &format!("profile {} failed; fallback to auto", profile.name),
+                &format!(
+                    "profile {} failed; fallback to {fallback_mode}",
+                    profile.name
+                ),
             ));
         }
 
+        Err(mut error) if intent.local_only => {
+            let local_failure = error.message.clone();
+            let progress = progress_text(&history);
+            error.message = format!(
+                "{progress}\nprofile failed ({first_failure}); auto:local could not start ({local_failure})"
+            );
+            return Err(error);
+        }
         Err(error) => {
             let failure = error.message;
             history.push(progress_message(format!(
@@ -845,7 +860,7 @@ async fn run_profile_fallback(
             let cycle_model = format!("{} {}", cycle.backend, cycle.model_name);
             match run_mode_attempt(
                 Arc::clone(&app),
-                "auto",
+                fallback_mode,
                 &auto_conv,
                 &opts,
                 finalizers,
@@ -1173,7 +1188,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         && !classify::coverage_goal(&requested, &conv)
     {
         Some(
-            profiles::classify_code_intent(&app, &conv, &bill)
+            profiles::classify_code_intent_for_mode(&app, &conv, &bill, requested == "auto:local")
                 .await
                 .map_err(|error| ApiError::from_backend(&error))?,
         )
@@ -1205,7 +1220,9 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
             // not bypass their workflow state on the next client request.
             let code_workflow = sel.profile.workflow == Some(crate::config::ProfileWorkflow::Code);
             if code_workflow || (pinned.is_none() && !stuck) {
-                if profiles::tools_ok(&app, sel.profile, &conv).await {
+                if profiles::tools_ok_for_mode(&app, sel.profile, &conv, requested == "auto:local")
+                    .await
+                {
                     selection = Some(sel);
                 } else {
                     profile_note = Some(format!(
@@ -1235,6 +1252,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         let intent = profiles::ProfileIntent {
             language: chosen.language,
             task: chosen.code_task,
+            local_only: requested == "auto:local",
         };
         let reason = chosen.reason;
         if req.stream {

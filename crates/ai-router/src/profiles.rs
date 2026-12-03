@@ -41,6 +41,7 @@ pub struct Selection<'a> {
 pub(crate) struct ProfileIntent {
     pub language: Option<&'static str>,
     pub task: Option<Task>,
+    pub local_only: bool,
 }
 
 /// Why a requested profile cannot be selected.
@@ -195,9 +196,16 @@ pub async fn classify_code_intent(
     conv: &Conversation,
     bill: &Bill,
 ) -> Result<Task, BackendError> {
-    let mut steps = app
-        .auto_effort_steps(EffortLevel::Standard)
-        .map_err(|error| BackendError::Stream(error.to_string().into()))?;
+    classify_code_intent_for_mode(app, conv, bill, false).await
+}
+
+pub(crate) async fn classify_code_intent_for_mode(
+    app: &App,
+    conv: &Conversation,
+    bill: &Bill,
+    local_only: bool,
+) -> Result<Task, BackendError> {
+    let mut steps = code_steps(app, conv, EffortLevel::Standard, local_only)?;
     force_step_effort(&mut steps, "low");
     let mut earlier = conv
         .messages
@@ -276,6 +284,15 @@ fn parse_code_intent(answer: &str) -> Option<Task> {
 /// `true` when the profile's last stage can answer a request that carries
 /// tools. Stages before the last never receive tools.
 pub async fn tools_ok(app: &App, p: &ProfileConfig, conv: &Conversation) -> bool {
+    tools_ok_for_mode(app, p, conv, false).await
+}
+
+pub(crate) async fn tools_ok_for_mode(
+    app: &App,
+    p: &ProfileConfig,
+    conv: &Conversation,
+    local_only: bool,
+) -> bool {
     if conv.tools.is_empty() {
         return true;
     }
@@ -284,7 +301,13 @@ pub async fn tools_ok(app: &App, p: &ProfileConfig, conv: &Conversation) -> bool
             .stages
             .iter()
             .filter_map(|stage| stage.auto_effort)
-            .any(|level| app.auto_effort_steps(level).is_ok());
+            .any(|level| {
+                if local_only {
+                    app.chain_for("auto:local", conv, level).is_ok()
+                } else {
+                    app.auto_effort_steps(level).is_ok()
+                }
+            });
     }
     let Some(last) = p.stages.last() else {
         return false;
@@ -613,6 +636,22 @@ fn code_stage_conversation(
     }
 }
 
+fn code_steps(
+    app: &App,
+    conv: &Conversation,
+    level: EffortLevel,
+    local_only: bool,
+) -> Result<Vec<Step>, BackendError> {
+    if local_only {
+        app.chain_for("auto:local", conv, level)
+            .map(|decision| decision.steps)
+            .map_err(|error| BackendError::Stream(error.to_string().into()))
+    } else {
+        app.auto_effort_steps(level)
+            .map_err(|error| BackendError::Stream(error.to_string().into()))
+    }
+}
+
 fn provider_effort(level: EffortLevel) -> &'static str {
     match level {
         EffortLevel::Standard => "low",
@@ -667,10 +706,9 @@ async fn run_code_chat(
     params: Params,
     bill: &Bill,
     final_target: &Arc<Mutex<Option<Target>>>,
+    local_only: bool,
 ) -> Result<Vec<Event>, BackendError> {
-    let mut steps = app
-        .auto_effort_steps(EffortLevel::Standard)
-        .map_err(|error| BackendError::Stream(error.to_string().into()))?;
+    let mut steps = code_steps(app, conv, EffortLevel::Standard, local_only)?;
     force_step_effort(&mut steps, "low");
     let opts = CallOpts {
         params,
@@ -700,7 +738,7 @@ async fn run_code_workflow(
     final_target: &Arc<Mutex<Option<Target>>>,
 ) -> Result<Vec<Event>, BackendError> {
     if intent.task.unwrap_or_else(|| classify::task(conv)) == Task::Chat {
-        return run_code_chat(app, conv, params, bill, final_target).await;
+        return run_code_chat(app, conv, params, bill, final_target, intent.local_only).await;
     }
     if profile.stages.is_empty() {
         return Err(BackendError::Stream("code workflow has no stages".into()));
@@ -734,9 +772,7 @@ async fn run_code_workflow(
         );
         output.push(Event::Progress(prompt));
 
-        let steps = app
-            .auto_effort_steps(level)
-            .map_err(|error| BackendError::Stream(error.to_string().into()))?;
+        let steps = code_steps(app, conv, level, intent.local_only)?;
         let effort = provider_effort(level);
         let opts = CallOpts {
             params: Params {
@@ -1049,6 +1085,28 @@ pub fn run(
     profile: ProfileConfig,
     language: Option<&'static str>,
     code_task: Option<Task>,
+    conv: Conversation,
+    params: Params,
+    bill: Bill,
+) -> Piped {
+    run_with_locality(
+        app,
+        profile,
+        ProfileIntent {
+            language,
+            task: code_task,
+            local_only: false,
+        },
+        conv,
+        params,
+        bill,
+    )
+}
+
+pub(crate) fn run_with_locality(
+    app: Arc<App>,
+    profile: ProfileConfig,
+    intent: ProfileIntent,
     mut conv: Conversation,
     mut params: Params,
     bill: Bill,
@@ -1060,10 +1118,7 @@ pub fn run(
             match run_code_workflow(
                 &app,
                 &profile,
-                ProfileIntent {
-                    language,
-                    task: code_task,
-                },
+                intent,
                 &conv,
                 params,
                 &bill,
@@ -1087,7 +1142,7 @@ pub fn run(
     let ft = Arc::clone(&final_target);
     let stream = async_stream::stream! {
         let n = profile.stages.len();
-        let lang_name = language.unwrap_or("the language of the request");
+        let lang_name = intent.language.unwrap_or("the language of the request");
 
         let mut previous = String::new();
         for (i, stage) in profile.stages.iter().enumerate() {

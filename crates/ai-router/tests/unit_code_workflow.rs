@@ -537,6 +537,78 @@ async fn streamed_auto_selects_the_code_workflow_for_coding() {
 }
 
 #[tokio::test]
+async fn auto_local_keeps_classifier_and_every_code_stage_on_lan() {
+    let w = world().await;
+    let original = conversation();
+    let response = request(&w, "auto:local", &original, false).await;
+
+    assert_eq!(answer(&response, false), format!("reply from {QWEN}"));
+    assert_eq!(response.header("x-ai-router-profile"), "code");
+    let lan_calls = w.local.seen("/api/chat").len() + w.remote.seen("/api/chat").len();
+    assert_eq!(lan_calls, 6, "one classifier call and five code stages");
+    let classifier_calls = w
+        .local
+        .seen("/api/chat")
+        .into_iter()
+        .chain(w.remote.seen("/api/chat"))
+        .filter(is_classifier)
+        .count();
+    assert_eq!(
+        classifier_calls, 1,
+        "the intent decision must also stay on LAN"
+    );
+    for pool in &w.pools {
+        assert_eq!(
+            pool.count(CHAT),
+            0,
+            "auto:local must not use effort cloud pools"
+        );
+    }
+    assert_eq!(w.alternate.count(CHAT), 0);
+    assert_eq!(w.cloud.count(CHAT), 0);
+    assert_eq!(w.gemini.count(CHAT), 0);
+}
+
+#[tokio::test]
+async fn auto_local_keeps_chitchat_classifier_and_reply_on_lan() {
+    let w = world().await;
+    w.local
+        .set(|behavior| behavior.classifier_reply = Some("CHITCHAT".into()));
+    w.remote
+        .set(|behavior| behavior.classifier_reply = Some("CHITCHAT".into()));
+    let response =
+        w.h.chat(
+            "auto:local",
+            json!([{"role": "user", "content": "hello"}]),
+            false,
+        )
+        .await;
+
+    assert_eq!(answer(&response, false), format!("reply from {QWEN}"));
+    let lan_calls = w.local.seen("/api/chat").len() + w.remote.seen("/api/chat").len();
+    assert_eq!(lan_calls, 2, "one classifier call and one low-effort reply");
+    assert_eq!(
+        w.local
+            .seen("/api/chat")
+            .into_iter()
+            .chain(w.remote.seen("/api/chat"))
+            .filter(is_classifier)
+            .count(),
+        1
+    );
+    for pool in &w.pools {
+        assert_eq!(
+            pool.count(CHAT),
+            0,
+            "auto:local must not use effort cloud pools"
+        );
+    }
+    assert_eq!(w.alternate.count(CHAT), 0);
+    assert_eq!(w.cloud.count(CHAT), 0);
+    assert_eq!(w.gemini.count(CHAT), 0);
+}
+
+#[tokio::test]
 async fn classifier_decision_routes_question_form_coding_request_to_workflow() {
     let w = world().await;
     let original = json!([{

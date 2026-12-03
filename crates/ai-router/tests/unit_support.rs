@@ -293,13 +293,24 @@ async fn ollama_chat(State(s): State<Arc<MockState>>, Json(body): Json<Value>) -
             json!({"message": {"role": "assistant", "content": "", "thinking": t}, "done": false})
         ));
     }
-    if let Reply::ToolCall { name, args } = &b.reply {
+    if let Reply::ToolCall { name, args } = &b.reply
+        && !body["messages"]
+            .to_string()
+            .contains("ai-router code-mode classifier")
+    {
         out.push_str(&format!(
             "{}\n",
             json!({"message": {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": name, "arguments": args}}]}, "done": false})
         ));
     } else {
-        let text = reply_text(&b, &model);
+        let text = if body["messages"]
+            .to_string()
+            .contains("ai-router code-mode classifier")
+        {
+            b.classifier_reply.as_deref().unwrap_or("CODING").to_owned()
+        } else {
+            reply_text(&b, &model)
+        };
         let half = text.len() / 2;
         let mid = (0..=half)
             .rev()
