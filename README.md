@@ -2,7 +2,7 @@
 
 # ai-router
 
-An OpenAI-compatible API router for Zed and other clients. The example demonstrates provider-first routing, direct-provider profiles, and optional autocomplete.
+An OpenAI-compatible API router for Zed and other clients, with configurable routing across local and cloud models.
 
 ## Quick start
 
