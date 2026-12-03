@@ -362,7 +362,8 @@ pub struct RouterConfig {
     #[serde(default = "d_ollama_startup_keep_alive")]
     pub ollama_startup_keep_alive: String,
     /// Where the persistent Ollama model catalog lives. Empty means the default
-    /// `~/.local/share/ai-router/ollama-models.json`.
+    /// `~/.local/share/ai-router/ollama-models.json`. The monthly spend ledger
+    /// (`ollama-models.spend.json`) is stored beside it.
     #[serde(default)]
     pub ollama_catalog_path: String,
     #[serde(default)]

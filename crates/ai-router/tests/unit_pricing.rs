@@ -4,6 +4,7 @@
 use crate::support as common;
 
 use ai_router::config::{BackendKind, Config, Dialect, PricingConfig};
+use ai_router::health::{month_index, now_unix};
 use ai_router::ir::{Conversation, Message, Role};
 use ai_router::openai::Event;
 use ai_router::pricing::{
@@ -11,6 +12,7 @@ use ai_router::pricing::{
     summary_text,
 };
 use ai_router::router::{CallOpts, Started, Step};
+use ai_router::spend::{LedgerError, SpendLedger};
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -465,10 +467,30 @@ fn only_the_router_summary_is_stripped_from_returned_messages() {
     let cases = [
         ("answer\n\nTime: 1.0s  \nCost: $0\n", "answer"),
         ("Time: 1.0s  \nCost: $0\n", ""),
+        (
+            "answer\n\nTime: 1.0s  \nRequest cost estimation: $0\n",
+            "answer",
+        ),
         ("x Time: 1s\nCost: $0", "x Time: 1s\nCost: $0"),
         ("a\nTime: 1s\nNot cost", "a\nTime: 1s\nNot cost"),
         ("a\nTime: 1s\nCost: $0\nmore", "a\nTime: 1s\nCost: $0\nmore"),
         ("a\nTime: 1s", "a\nTime: 1s"),
+        (
+            "answer\n\nTime: 1.0s  \nRequest cost estimation: ~$0.0071  \nMonthly cost estimation: ~$1.0088  \nUsage stats: 66% (openai) 34% (anthropic)\n",
+            "answer",
+        ),
+        (
+            "a\nTime: 1s\nRequest cost estimation: $0\nMonthly cost estimation: $0\nNot usage",
+            "a\nTime: 1s\nRequest cost estimation: $0\nMonthly cost estimation: $0\nNot usage",
+        ),
+        (
+            "a\nTime: 1s\nRequest cost estimation: $0\nMonthly cost estimation: $0\n",
+            "a\nTime: 1s\nRequest cost estimation: $0\nMonthly cost estimation: $0\n",
+        ),
+        (
+            "a\nTime: 1s\nCost: $0\nUsage stats: 100% (openai)",
+            "a\nTime: 1s\nCost: $0\nUsage stats: 100% (openai)",
+        ),
     ];
     for (text, kept) in cases {
         let mut message = text.to_owned();
@@ -477,12 +499,472 @@ fn only_the_router_summary_is_stripped_from_returned_messages() {
     }
 }
 
+fn priced(pico: u128) -> Cost {
+    Cost {
+        priced_pico: Some(pico),
+        ..Cost::default()
+    }
+}
+
 #[test]
-fn the_summary_puts_time_one_line_above_cost() {
+fn the_summary_puts_time_one_line_above_the_request_cost() {
     assert_eq!(
-        summary_text(Duration::from_millis(1500), &Cost::default()),
-        "\n\nTime: 1.5s  \nCost: $0 (no model call)\n",
-        "the summary must close with Time then Cost"
+        summary_text(Duration::from_millis(1500), &Cost::default(), &[]),
+        "\n\nTime: 1.5s  \nRequest cost estimation: $0 (no model call)\n",
+        "without enabled providers the summary closes with Time then the request cost"
+    );
+}
+
+#[test]
+fn the_summary_adds_the_monthly_total_and_each_providers_share() {
+    assert_eq!(
+        summary_text(
+            Duration::from_millis(3600),
+            &priced(7_100_000_000),
+            &[
+                ("openai".into(), priced(2_000_000_000_000)),
+                ("anthropic".into(), priced(1_000_000_000_000)),
+            ],
+        ),
+        "\n\nTime: 3.6s  \nRequest cost estimation: ~$0.0071  \nMonthly cost estimation: ~$3.0000  \nUsage stats: 67% (openai) 33% (anthropic)\n",
+        "the monthly total sums every enabled provider and the shares split it"
+    );
+}
+
+#[test]
+fn a_single_provider_has_the_whole_usage() {
+    assert_eq!(
+        summary_text(
+            Duration::from_secs(1),
+            &priced(7_100_000_000),
+            &[("openai".into(), priced(7_100_000_000))],
+        ),
+        "\n\nTime: 1.0s  \nRequest cost estimation: ~$0.0071  \nMonthly cost estimation: ~$0.0071  \nUsage stats: 100% (openai)\n",
+    );
+}
+
+#[test]
+fn an_idle_provider_shows_zero_usage_next_to_a_busy_one() {
+    assert_eq!(
+        summary_text(
+            Duration::from_secs(1),
+            &Cost::default(),
+            &[
+                ("ollama".into(), priced(0)),
+                ("openai".into(), priced(500_000_000_000)),
+            ],
+        ),
+        "\n\nTime: 1.0s  \nRequest cost estimation: $0 (no model call)  \nMonthly cost estimation: ~$0.5000  \nUsage stats: 0% (ollama) 100% (openai)\n",
+    );
+}
+
+#[test]
+fn a_month_without_priced_spend_shows_zero_instead_of_dividing_by_zero() {
+    assert_eq!(
+        summary_text(
+            Duration::from_secs(1),
+            &Cost::default(),
+            &[
+                ("openai".into(), priced(0)),
+                ("anthropic".into(), priced(0))
+            ],
+        ),
+        "\n\nTime: 1.0s  \nRequest cost estimation: $0 (no model call)  \nMonthly cost estimation: $0  \nUsage stats: 0% (openai) 0% (anthropic)\n",
+    );
+}
+
+#[test]
+fn unknown_monthly_spend_is_never_shown_as_zero() {
+    let unknown_only = Cost {
+        unknown: BTreeSet::from(["claude-haiku-5-5".to_owned()]),
+        ..Cost::default()
+    };
+    assert_eq!(
+        summary_text(
+            Duration::from_secs(1),
+            &Cost::default(),
+            &[
+                ("anthropic".into(), unknown_only),
+                ("gemini".into(), priced(0)),
+            ],
+        ),
+        "\n\nTime: 1.0s  \nRequest cost estimation: $0 (no model call)  \nMonthly cost estimation: unknown (claude-haiku-5-5)  \nUsage stats: unknown (anthropic) 0% (gemini)\n",
+        "a provider with only unpriced calls is unknown, not 0%, and the month total says so"
+    );
+    let mixed = Cost {
+        priced_pico: Some(1_000_000_000_000),
+        unknown: BTreeSet::from(["claude-haiku-5-5".to_owned()]),
+        ..Cost::default()
+    };
+    assert_eq!(
+        summary_text(
+            Duration::from_secs(1),
+            &Cost::default(),
+            &[
+                ("openai".into(), priced(3_000_000_000_000)),
+                ("anthropic".into(), mixed),
+            ],
+        ),
+        "\n\nTime: 1.0s  \nRequest cost estimation: $0 (no model call)  \nMonthly cost estimation: ~$4.0000 + unknown (claude-haiku-5-5)  \nUsage stats: 75% (openai) 25% (anthropic)\n",
+        "priced spend stays visible next to unknown models, and shares count priced spend only"
+    );
+}
+
+#[test]
+fn spend_ledger_accumulates_per_provider_across_reopens() {
+    let directory = tempfile::tempdir().expect("ledger test directory should be created");
+    let path = directory.path().join("monthly-spend.json");
+    let first = SpendLedger::new(path.clone());
+    first
+        .record(
+            "openai",
+            &Cost {
+                priced_pico: Some(500),
+                ..Cost::default()
+            },
+            1_735_689_600,
+        )
+        .expect("spend should be persisted");
+    first
+        .record(
+            "anthropic",
+            &Cost {
+                priced_pico: Some(900),
+                ..Cost::default()
+            },
+            1_735_689_600,
+        )
+        .expect("spend should be persisted");
+    drop(first);
+
+    let reopened = SpendLedger::new(path);
+    assert_eq!(
+        reopened
+            .totals(
+                1_735_689_600,
+                &["anthropic".to_owned(), "openai".to_owned()]
+            )
+            .expect("totals should load"),
+        vec![
+            (
+                "anthropic".to_owned(),
+                Cost {
+                    priced_pico: Some(900),
+                    ..Cost::default()
+                }
+            ),
+            (
+                "openai".to_owned(),
+                Cost {
+                    priced_pico: Some(500),
+                    ..Cost::default()
+                }
+            ),
+        ],
+        "reopening during the same UTC month must retain every provider total"
+    );
+}
+
+#[test]
+fn spend_ledger_resets_all_providers_when_utc_month_changes() {
+    let directory = tempfile::tempdir().expect("ledger test directory should be created");
+    let path = directory.path().join("monthly-spend.json");
+    let ledger = SpendLedger::new(path);
+    ledger
+        .record(
+            "openai",
+            &Cost {
+                priced_pico: Some(500),
+                ..Cost::default()
+            },
+            1_735_689_600,
+        )
+        .expect("spend should be persisted");
+
+    assert_eq!(
+        ledger
+            .totals(1_738_368_000, &["openai".to_owned()])
+            .expect("totals should load"),
+        vec![(
+            "openai".to_owned(),
+            Cost {
+                priced_pico: Some(0),
+                ..Cost::default()
+            }
+        )],
+        "the first read in a new UTC month must clear the prior month's totals"
+    );
+    ledger
+        .record(
+            "gemini",
+            &Cost {
+                priced_pico: Some(700),
+                ..Cost::default()
+            },
+            1_738_368_000,
+        )
+        .expect("new month spend should persist");
+    assert_eq!(
+        ledger
+            .totals(1_738_368_000, &["gemini".to_owned()])
+            .expect("totals should load"),
+        vec![(
+            "gemini".to_owned(),
+            Cost {
+                priced_pico: Some(700),
+                ..Cost::default()
+            }
+        )],
+        "only current-month provider spend may remain after rollover"
+    );
+}
+
+#[test]
+fn spend_ledger_serializes_concurrent_provider_updates() {
+    let directory = tempfile::tempdir().expect("ledger test directory should be created");
+    let path = directory.path().join("monthly-spend.json");
+    let ledger = SpendLedger::new(path);
+    let workers = (0..8)
+        .map(|_| {
+            let shared = ledger.clone();
+            std::thread::spawn(move || {
+                for _ in 0..20 {
+                    shared
+                        .record(
+                            "openai",
+                            &Cost {
+                                priced_pico: Some(1),
+                                ..Cost::default()
+                            },
+                            1_735_689_600,
+                        )
+                        .expect("concurrent spend should persist");
+                }
+            })
+        })
+        .collect::<Vec<_>>();
+    for worker in workers {
+        worker.join().expect("spend update worker should finish");
+    }
+    assert_eq!(
+        ledger
+            .totals(1_735_689_600, &["openai".to_owned()])
+            .expect("totals should load"),
+        vec![(
+            "openai".to_owned(),
+            Cost {
+                priced_pico: Some(160),
+                ..Cost::default()
+            }
+        )],
+        "concurrent requests must not lose provider spend"
+    );
+}
+
+#[test]
+fn spend_ledger_keeps_priced_spend_next_to_unknown_models() {
+    let directory = tempfile::tempdir().expect("ledger test directory should be created");
+    let path = directory.path().join("monthly-spend.json");
+    let ledger = SpendLedger::new(path);
+    ledger
+        .record(
+            "anthropic",
+            &Cost {
+                priced_pico: Some(900),
+                unknown: BTreeSet::from(["claude-haiku-5-5".to_owned()]),
+                ..Cost::default()
+            },
+            1_735_689_600,
+        )
+        .expect("spend should be persisted");
+    ledger
+        .record(
+            "gemini",
+            &Cost {
+                unknown: BTreeSet::from(["gemini-4-neon".to_owned()]),
+                ..Cost::default()
+            },
+            1_735_689_600,
+        )
+        .expect("spend should be persisted");
+    assert_eq!(
+        ledger
+            .totals(
+                1_735_689_600,
+                &["anthropic".to_owned(), "gemini".to_owned()]
+            )
+            .expect("totals should load"),
+        vec![
+            (
+                "anthropic".to_owned(),
+                Cost {
+                    priced_pico: Some(900),
+                    unknown: BTreeSet::from(["claude-haiku-5-5".to_owned()]),
+                    ..Cost::default()
+                }
+            ),
+            (
+                "gemini".to_owned(),
+                Cost {
+                    priced_pico: None,
+                    unknown: BTreeSet::from(["gemini-4-neon".to_owned()]),
+                    ..Cost::default()
+                }
+            ),
+        ],
+        "a provider with unknown calls must keep its priced spend and never show a false zero"
+    );
+}
+
+#[test]
+fn spend_ledger_reports_a_corrupt_file_with_its_path_and_cause() {
+    let directory = tempfile::tempdir().expect("ledger test directory should be created");
+    let path = directory.path().join("monthly-spend.json");
+    std::fs::write(&path, b"{not json").expect("corrupt ledger should be written");
+    let error = SpendLedger::new(path.clone())
+        .totals(1_735_689_600, &["openai".to_owned()])
+        .expect_err("a corrupt ledger must not be silently reset");
+    assert!(
+        matches!(&error, LedgerError::Decode { path: failed, .. } if *failed == path),
+        "corrupt JSON must surface as a decode error naming the file, got {error:?}"
+    );
+    assert!(
+        std::error::Error::source(&error).is_some(),
+        "the JSON cause must stay attached"
+    );
+}
+
+#[test]
+fn spend_ledger_reports_an_unreadable_path_as_a_read_error() {
+    let directory = tempfile::tempdir().expect("ledger test directory should be created");
+    let path = directory.path().join("monthly-spend.json");
+    std::fs::create_dir(&path).expect("directory should block the ledger file");
+    let error = SpendLedger::new(path)
+        .totals(1_735_689_600, &["openai".to_owned()])
+        .expect_err("a directory at the ledger path must fail to read");
+    assert!(
+        matches!(error, LedgerError::Read { .. }),
+        "an unreadable ledger path must surface as a read error, got {error:?}"
+    );
+}
+
+#[test]
+fn spend_ledger_reports_a_parent_that_is_not_a_directory_as_a_read_error() {
+    let directory = tempfile::tempdir().expect("ledger test directory should be created");
+    let parent = directory.path().join("ledger-dir");
+    std::fs::write(&parent, b"a file, not a directory").expect("blocking file should be written");
+    let path = parent.join("monthly-spend.json");
+    let error = SpendLedger::new(path.clone())
+        .record("openai", &priced(1), 1_735_689_600)
+        .expect_err("a ledger under a regular file must fail");
+    assert!(
+        matches!(&error, LedgerError::Read { path: failed, .. } if *failed == path),
+        "an unreadable ledger must surface as a read error naming the file, got {error:?}"
+    );
+    assert!(
+        std::error::Error::source(&error).is_some(),
+        "the filesystem cause must stay attached"
+    );
+}
+
+#[test]
+fn spend_ledger_reports_an_unpersistable_ledger_as_a_write_error() {
+    let directory = tempfile::tempdir().expect("ledger test directory should be created");
+    // The dangling link reads as "not found", yet its directory can be neither created nor used,
+    // whoever runs the test.
+    let parent = directory.path().join("ledger-dir");
+    std::os::unix::fs::symlink(directory.path().join("missing"), &parent)
+        .expect("dangling link should be created");
+    let path = parent.join("monthly-spend.json");
+    let error = SpendLedger::new(path.clone())
+        .record("openai", &priced(1), 1_735_689_600)
+        .expect_err("a ledger that cannot be persisted must fail");
+    assert!(
+        matches!(&error, LedgerError::Write { path: failed, .. } if *failed == path),
+        "an unpersistable ledger must surface as a write error naming the file, got {error:?}"
+    );
+    assert!(
+        std::error::Error::source(&error).is_some(),
+        "the filesystem cause must stay attached"
+    );
+}
+
+#[test]
+fn a_failed_ledger_write_keeps_the_last_good_totals() {
+    let directory = tempfile::tempdir().expect("ledger test directory should be created");
+    let seeded = directory.path().join("monthly-spend.json");
+    SpendLedger::new(seeded.clone())
+        .record("openai", &priced(5), 1_735_689_600)
+        .expect("first call should persist");
+    // A name at the 255-byte filesystem limit leaves no room for the temp file's suffix, so the
+    // write fails while the ledger itself still reads.
+    let path = directory.path().join(format!("{}.json", "m".repeat(250)));
+    std::fs::rename(&seeded, &path).expect("ledger should move to the long name");
+    let ledger = SpendLedger::new(path.clone());
+    let error = ledger
+        .record("openai", &priced(7), 1_735_689_600)
+        .expect_err("a temp file name past the limit must fail the write");
+    assert!(
+        matches!(&error, LedgerError::Write { path: failed, .. } if *failed == path),
+        "a failed temp write must surface as a write error naming the ledger, got {error:?}"
+    );
+    let totals = ledger
+        .totals(1_735_689_600, &["openai".to_owned()])
+        .expect("the last good ledger should still load");
+    assert_eq!(
+        totals[0].1.priced_pico,
+        Some(5),
+        "a failed write must leave the previous totals untouched"
+    );
+}
+
+#[test]
+fn a_cache_hit_adds_nothing_to_the_monthly_total() {
+    let directory = tempfile::tempdir().expect("ledger test directory should be created");
+    let path = directory.path().join("monthly-spend.json");
+    let ledger = SpendLedger::new(path);
+    ledger
+        .record(
+            "openai",
+            &Cost {
+                priced_pico: Some(5),
+                ..Cost::default()
+            },
+            1_735_689_600,
+        )
+        .expect("priced call should persist");
+    ledger
+        .record(
+            "openai",
+            &Cost {
+                cache_hit: true,
+                ..Cost::default()
+            },
+            1_735_689_600,
+        )
+        .expect("cache hit should persist");
+    let totals = ledger
+        .totals(1_735_689_600, &["openai".to_owned()])
+        .expect("totals should load");
+    assert_eq!(
+        totals[0].1.priced_pico,
+        Some(5),
+        "a cache hit must not change the provider's monthly total"
+    );
+}
+
+#[test]
+fn utc_month_index_changes_on_the_first_day_at_midnight() {
+    let before = month_index(1_735_689_599);
+    let after = month_index(1_735_689_600);
+    assert_eq!(
+        after,
+        before + 1,
+        "UTC monthly accounting changes at midnight on January 1"
+    );
+    assert!(
+        now_unix() > 0,
+        "system clock should be after the Unix epoch"
     );
 }
 
@@ -532,7 +1014,23 @@ backend = "anthropic"
 base_url = "{cloud}/v1"
 api_key = "anthropic-key"
 models = ["claude-haiku-5-5"]
-{DISABLED_LEVEL_PROFILES}"#
+{DISABLED_LEVEL_PROFILES}
+[[provider.definition]]
+name = "anthropic"
+enabled = true
+backend = "anthropic"
+base_url = "{cloud}/v1"
+api_key = "anthropic-key"
+models = [
+    {{ id = "claude-haiku-5-5", alias = "haiku" }},
+    {{ id = "gpt-6-luna", alias = "luna" }},
+]
+
+[[provider.definition]]
+name = "openai"
+enabled = false
+backend = "openai"
+"#
     )
 }
 
@@ -611,9 +1109,66 @@ async fn a_priced_call_ends_with_its_estimated_cost() {
         .expect("message content is a string")
         .to_owned();
     assert!(
-        content.starts_with("Hello.") && content.ends_with("Cost: ~$0.0004\n"),
-        "325 prompt and 9 output tokens at $1/$5 per MTok must cost ~$0.0004: {content:?}"
+        content.starts_with("Hello.")
+            && content.ends_with("Request cost estimation: ~$0.0004  \nMonthly cost estimation: ~$0.0004  \nUsage stats: 100% (anthropic)\n"),
+        "325 prompt and 9 output tokens at $1/$5 per MTok must add ~$0.0004 to anthropic: {content:?}"
     );
+}
+
+#[tokio::test]
+async fn the_monthly_cost_grows_with_each_request_while_the_request_cost_does_not() {
+    let (cloud, h) = priced_world().await;
+    cloud.reply(200, claude_text("One."));
+    cloud.reply(200, claude_text("Two."));
+    for (answer, monthly) in [("One.", "~$0.0004"), ("Two.", "~$0.0007")] {
+        let r = h.chat("cloud/claude-haiku-5-5", user("hi"), false).await;
+        assert_eq!(r.status, 200, "{}", r.body);
+        let content = r.json()["choices"][0]["message"]["content"]
+            .as_str()
+            .expect("message content is a string")
+            .to_owned();
+        assert!(
+            content.starts_with(answer)
+                && content.contains("Request cost estimation: ~$0.0004  \n")
+                && content.ends_with(&format!(
+                    "Monthly cost estimation: {monthly}  \nUsage stats: 100% (anthropic)\n"
+                )),
+            "each request costs ~$0.0004 and the month adds up to {monthly}: {content:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unreadable_ledger_keeps_the_answer_and_reports_the_error_in_the_footer() {
+    let (cloud, h) = priced_world().await;
+    let ledger =
+        std::path::Path::new(&h.app.cfg.router.ollama_catalog_path).with_extension("spend.json");
+    std::fs::create_dir(&ledger).expect("directory should block the ledger file");
+    cloud.reply(200, claude_text("Blocking."));
+    cloud.reply(200, claude_text("Streamed."));
+    let blocking = h.chat("cloud/claude-haiku-5-5", user("hi"), false).await;
+    let streamed = h.chat("cloud/claude-haiku-5-5", user("hi"), true).await;
+    std::fs::remove_dir(&ledger).expect("blocking directory should be removed");
+    assert_eq!(blocking.status, 200, "{}", blocking.body);
+    let blocking_text = blocking.json()["choices"][0]["message"]["content"]
+        .as_str()
+        .expect("message content is a string")
+        .to_owned();
+    for (text, answer) in [
+        (blocking_text, "Blocking."),
+        (streamed.sse_text("content"), "Streamed."),
+    ] {
+        assert!(
+            text.starts_with(answer)
+                && text.contains(
+                    "\n\n[ai-router error: monthly spend ledger: reading monthly spend ledger "
+                )
+                && text.contains("]\n\nTime: ")
+                && text.ends_with("Request cost estimation: ~$0.0004\n")
+                && !text.contains("Monthly cost estimation"),
+            "the answer must arrive with its time, request cost and the ledger error: {text:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -630,8 +1185,9 @@ async fn the_effort_estimator_call_is_part_of_the_cost() {
         .expect("message content is a string")
         .to_owned();
     assert!(
-        content.starts_with("Hello.") && content.ends_with("Cost: ~$0.0007\n"),
-        "the effort estimate and the answer are two priced calls (~$0.0004 each): {content:?}"
+        content.starts_with("Hello.")
+            && content.ends_with("Request cost estimation: ~$0.0007  \nMonthly cost estimation: ~$0.0007  \nUsage stats: 100% (anthropic)\n"),
+        "the estimator and answer cost ~$0.0007 total, attributed to anthropic: {content:?}"
     );
 }
 
@@ -650,7 +1206,10 @@ async fn a_call_failing_mid_stream_has_an_unknown_cost() {
     let r = h.chat("cloud/claude-haiku-5-5", user("hi"), true).await;
     let text = r.sse_text("content");
     assert!(
-        text.starts_with("partial") && text.ends_with("Cost: unknown (claude-haiku-5-5)\n"),
+        text.starts_with("partial")
+                    && text.ends_with(
+                        "Request cost estimation: unknown (claude-haiku-5-5)  \nMonthly cost estimation: unknown (claude-haiku-5-5)  \nUsage stats: unknown (anthropic)\n",
+                    ),
         "a call without a usage report must list its model as unknown: {text:?}"
     );
 }
@@ -827,13 +1386,20 @@ fn assert_closing_summary(content: &str, mode: &str) {
         .unwrap_or_else(|| panic!("{mode} must end with a Time line: {content:?}"));
     let lines: Vec<&str> = summary.split('\n').collect();
     assert!(
-        matches!(lines.as_slice(), [time, cost, ""] if time.ends_with("s  ") && cost.starts_with("Cost: ")),
-        "{mode} must close with the Time line directly above the Cost line: {summary:?}"
+        matches!(
+            lines.as_slice(),
+            [time, request, monthly, usage, ""]
+                if time.ends_with("s  ")
+                    && request.starts_with("Request cost estimation: ")
+                    && monthly.starts_with("Monthly cost estimation: ")
+                    && usage.starts_with("Usage stats: ")
+        ),
+        "{mode} must close with Time, request cost, monthly cost and usage lines: {summary:?}"
     );
 }
 
 #[tokio::test]
-async fn every_mode_closes_with_time_above_cost_after_the_citation() {
+async fn every_mode_closes_with_the_cost_summary_after_the_citation() {
     let mock = spawn_compat().await;
     let h = start(&gateway_config(&mock.url)).await;
     for mode in ["auto", "cycle", "gateway.two", "profile/standard"] {
@@ -875,7 +1441,7 @@ async fn every_mode_closes_with_time_above_cost_after_the_citation() {
 }
 
 #[tokio::test]
-async fn time_above_cost_closes_every_mode_whatever_the_reasoning_field() {
+async fn the_cost_summary_closes_every_mode_whatever_the_reasoning_field() {
     let mock = spawn_compat().await;
     for field in ["reasoning", "none"] {
         let config = gateway_config(&mock.url).replace(

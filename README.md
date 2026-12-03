@@ -120,7 +120,19 @@ In any mode, code-producing requests receive the generic and detected-language r
 - `auto` tries candidates by provider priority; failures and truncations advance to the next.
 - `cycle` gives each prompt one ring slot: a new prompt advances the ring once, and its tool follow-ups reuse that model. A failing model falls forward to the next candidate; the ring wraps at the end of the list.
 - `/v1/router/status` reports model health and routing decisions.
-- Every answer ends with a `Time:` line, then a `Cost:` estimate of every model call, estimators included. Prices come from the OpenAI, Anthropic and Gemini pricing pages and the OpenRouter model list, fetched at startup and every `[pricing].refresh_seconds` (daily; `0` = startup only). An empty `[pricing].*_url` disables that source; its models then show as `unknown`. Local models cost `$0`.
+- Every answer ends with a footer, estimators included in the costs:
+
+  ```
+  Time: 3.6s
+  Request cost estimation: ~$0.0071
+  Monthly cost estimation: ~$1.0088
+  Usage stats: 66% (openai) 34% (anthropic)
+  ```
+
+  - `Request cost estimation` covers every model call of this request. Prices come from the OpenAI, Anthropic and Gemini pricing pages and the OpenRouter model list, fetched at startup and every `[pricing].refresh_seconds` (daily; `0` = startup only). An empty `[pricing].*_url` disables that source; its models then show as `unknown`. Local models cost `$0`, and a response-cache hit costs nothing and is not added to the month.
+  - `Monthly cost estimation` is the sum of the request estimates of the current UTC month, over the enabled providers only. Disabled providers are left out, and their past spend is kept in the ledger. It resets at the first midnight UTC of each month, and the previous month's totals are discarded, not archived.
+  - `Usage stats` is each enabled provider's share of that month's priced spend, rounded to whole percents, so the shares may not add up to exactly 100%. A provider with no priced spend shows `0%`. Unknown spend is never counted as `$0`: the monthly line then reads `+ unknown (model, ...)`, and a provider whose only spend is unpriced shows `unknown` instead of a share.
+  - The totals live in `ollama-models.spend.json`, next to the Ollama model catalog (`[router].ollama_catalog_path`, default `~/.local/share/ai-router/`). It is plain JSON and ignores `encrypt_storage`. If it cannot be read or written, the answer ends with `[ai-router error: monthly spend ledger: ...]` instead of the totals. Run one router per ledger file: two processes sharing it can overwrite each other's updates.
 
 ## Configuration and privacy
 
@@ -157,3 +169,7 @@ If you want to contribute, I recommend using `ai-router-rs` to work on its own c
 ## License
 
 MIT; see [LICENSE](LICENSE).
+
+## Related project
+
+For a more complete, production-ready LLM gateway, see [llmtrack](https://github.com/rustrak/llmtrack).

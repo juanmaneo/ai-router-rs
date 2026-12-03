@@ -10,7 +10,7 @@ use crate::openai::Event;
 use crate::sync::lock;
 use futures_util::StreamExt;
 use serde::Deserialize;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -229,29 +229,55 @@ impl fmt::Display for Cost {
 
 /// Running cost of one request, shared by every model call it makes.
 #[derive(Debug, Clone, Default)]
-pub struct Bill(Arc<Mutex<Cost>>);
+pub struct Bill(Arc<Mutex<BTreeMap<String, Cost>>>);
 
 impl Bill {
     /// The cost accumulated so far.
     #[must_use]
     pub fn total(&self) -> Cost {
-        lock(&self.0).clone()
+        let costs = lock(&self.0);
+        costs.values().fold(Cost::default(), |mut total, cost| {
+            if let Some(pico) = cost.priced_pico {
+                total.priced_pico = Some(total.priced_pico.unwrap_or(0).saturating_add(pico));
+            }
+            total.local |= cost.local;
+            total.cache_hit |= cost.cache_hit;
+            total.unknown.extend(cost.unknown.iter().cloned());
+            total
+        })
     }
 
-    pub(crate) fn add_local(&self) {
-        lock(&self.0).local = true;
+    /// Per-provider cost breakdown for settled calls in this request.
+    #[must_use]
+    pub fn provider_totals(&self) -> Vec<(String, Cost)> {
+        lock(&self.0)
+            .iter()
+            .map(|(provider, cost)| (provider.clone(), cost.clone()))
+            .collect()
     }
 
-    pub(crate) fn add_cache_hit(&self) {
-        lock(&self.0).cache_hit = true;
+    pub(crate) fn add_local(&self, provider: &str) {
+        lock(&self.0).entry(provider.to_owned()).or_default().local = true;
     }
 
-    pub(crate) fn add_unknown(&self, model: &str) {
-        lock(&self.0).unknown.insert(model.to_owned());
+    pub(crate) fn add_cache_hit(&self, provider: &str) {
+        lock(&self.0)
+            .entry(provider.to_owned())
+            .or_default()
+            .cache_hit = true;
     }
 
-    pub(crate) fn add_priced(&self, pico: u128) {
-        let mut cost = lock(&self.0);
+    pub(crate) fn add_unknown(&self, provider: &str, model: &str) {
+        lock(&self.0)
+            .entry(provider.to_owned())
+            .or_default()
+            .unknown
+            .insert(model.to_owned());
+    }
+
+    pub(crate) fn add_priced(&self, provider: &str, pico: u128) {
+        let mut costs = lock(&self.0);
+        let cost = costs.entry(provider.to_owned()).or_default();
         cost.priced_pico = Some(cost.priced_pico.unwrap_or(0).saturating_add(pico));
     }
 }
@@ -260,6 +286,7 @@ impl Bill {
 /// once the stream ends or fails; without a usage report its model is listed as unknown.
 pub(crate) fn meter(
     rate: Rate,
+    provider: &str,
     model: &str,
     bill: &Bill,
     first: &Event,
@@ -267,11 +294,11 @@ pub(crate) fn meter(
 ) -> EventStream {
     let price = match rate {
         Rate::Local => {
-            bill.add_local();
+            bill.add_local(provider);
             return rest;
         }
         Rate::Unpriced => {
-            bill.add_unknown(model);
+            bill.add_unknown(provider, model);
             return rest;
         }
         Rate::PerToken(price) => price,
@@ -279,6 +306,7 @@ pub(crate) fn meter(
     let mut meter = Meter {
         bill: bill.clone(),
         price,
+        provider: provider.to_owned(),
         model: model.to_owned(),
         usage: usage_of(first),
         settled: false,
@@ -305,6 +333,7 @@ pub(crate) fn meter(
 struct Meter {
     bill: Bill,
     price: TokenPrice,
+    provider: String,
     model: String,
     usage: Option<(u64, u64)>,
     settled: bool,
@@ -322,8 +351,10 @@ impl Meter {
             return;
         }
         match self.usage {
-            Some((prompt, completion)) => self.bill.add_priced(self.price.cost(prompt, completion)),
-            None => self.bill.add_unknown(&self.model),
+            Some((prompt, completion)) => self
+                .bill
+                .add_priced(&self.provider, self.price.cost(prompt, completion)),
+            None => self.bill.add_unknown(&self.provider, &self.model),
         }
     }
 }
@@ -348,26 +379,93 @@ pub(crate) fn fmt_secs(elapsed: Duration) -> String {
     format!("{:.1}s", elapsed.as_secs_f64())
 }
 
-/// The closing lines of an answer: elapsed time, then estimated cost.
+const TIME_LABEL: &str = "Time: ";
+const REQUEST_LABEL: &str = "Request cost estimation: ";
+const MONTHLY_LABEL: &str = "Monthly cost estimation: ";
+const USAGE_LABEL: &str = "Usage stats: ";
+/// The request cost label of footers written before the monthly lines existed.
+const LEGACY_COST_LABEL: &str = "Cost: ";
+
+/// The closing lines of an answer: elapsed time, request cost and, when `totals` lists the
+/// enabled providers' spend this month, the monthly cost and each provider's share of it.
 #[must_use]
-pub fn summary_text(elapsed: Duration, cost: &Cost) -> String {
-    format!("\n\nTime: {}  \nCost: {cost}\n", fmt_secs(elapsed))
+pub fn summary_text(elapsed: Duration, cost: &Cost, totals: &[(String, Cost)]) -> String {
+    let time = fmt_secs(elapsed);
+    if totals.is_empty() {
+        return format!("\n\n{TIME_LABEL}{time}  \n{REQUEST_LABEL}{cost}\n");
+    }
+    let monthly = monthly_total(totals);
+    let usage = usage_shares(totals, &monthly);
+    format!(
+        "\n\n{TIME_LABEL}{time}  \n{REQUEST_LABEL}{cost}  \n{MONTHLY_LABEL}{monthly}  \n{USAGE_LABEL}{usage}\n"
+    )
+}
+
+/// The month's spend over every listed provider. Like a provider's own total, it is unknown
+/// (never `$0`) when unpriced calls are its only content.
+fn monthly_total(totals: &[(String, Cost)]) -> Cost {
+    let priced = totals
+        .iter()
+        .filter_map(|(_, cost)| cost.priced_pico)
+        .fold(0, u128::saturating_add);
+    let unknown = totals
+        .iter()
+        .flat_map(|(_, cost)| cost.unknown.iter().cloned())
+        .collect::<BTreeSet<_>>();
+    Cost {
+        priced_pico: (priced > 0 || unknown.is_empty()).then_some(priced),
+        unknown,
+        ..Cost::default()
+    }
+}
+
+/// Each provider's rounded share of the month's priced spend. A provider whose only spend
+/// is unpriced has no share to show, so it reads `unknown`.
+fn usage_shares(totals: &[(String, Cost)], monthly: &Cost) -> String {
+    let all = monthly.priced_pico.unwrap_or(0);
+    totals
+        .iter()
+        .map(|(provider, cost)| {
+            let priced = cost.priced_pico.unwrap_or(0);
+            if priced == 0 && !cost.unknown.is_empty() {
+                return format!("unknown ({provider})");
+            }
+            // Spend beyond 3e36 pico-USD saturates and only blurs the percentage.
+            let percent = priced
+                .saturating_mul(100)
+                .saturating_add(all / 2)
+                .checked_div(all)
+                .unwrap_or(0);
+            format!("{percent}% ({provider})")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Removes a trailing [`summary_text`] from an assistant message sent back by a client,
 /// so the model never sees (and imitates) the router's own footer.
 pub fn strip_summary(text: &mut String) {
     let Some(start) = text
-        .rmatch_indices("Time: ")
+        .rmatch_indices(TIME_LABEL)
         .map(|(at, _)| at)
         .find(|&at| at == 0 || text[..at].ends_with('\n'))
     else {
         return;
     };
-    let is_summary = text[start..]
-        .trim_end()
-        .split_once('\n')
-        .is_some_and(|(_, cost)| cost.starts_with("Cost: ") && !cost.contains('\n'));
+    let lines = text[start..].trim_end().lines().collect::<Vec<_>>();
+    let is_summary = match lines.as_slice() {
+        [time, cost] => {
+            time.starts_with(TIME_LABEL)
+                && (cost.starts_with(REQUEST_LABEL) || cost.starts_with(LEGACY_COST_LABEL))
+        }
+        [time, request, monthly, usage] => {
+            time.starts_with(TIME_LABEL)
+                && request.starts_with(REQUEST_LABEL)
+                && monthly.starts_with(MONTHLY_LABEL)
+                && usage.starts_with(USAGE_LABEL)
+        }
+        _ => false,
+    };
     if is_summary {
         let kept = text[..start].trim_end_matches('\n').len();
         text.truncate(kept);

@@ -714,6 +714,7 @@ pub const DISABLED_LEVEL_PROFILES: &str = r#"
 name = "unused"
 enabled = false
 backend = "openai"
+models = [{ id = "gpt-6-luna", alias = "luna" }]
 
 [[profiles]]
 name = "standard"
@@ -806,7 +807,7 @@ backend = "openai_compat"
 dialect = "anthropic"
 base_url = "{cloud}"
 api_key = "anthropic-key"
-models = ["claude-haiku-5-5"]
+models = ["claude-haiku-5-5", "gpt-6-luna"]
 image_models = ["claude-haiku-5-5"]
 
 [cloud.quota_fallback]
@@ -821,6 +822,21 @@ image_models = ["gemini-flash-latest"]
 {extra}
 "#
     )
+}
+
+/// `App::new` for tests that do not pick their own catalog. The default catalog and its
+/// spend ledger live in the user's data directory, so an unset path gets a unique temp file.
+pub fn new_app(mut cfg: Config) -> Result<App, ai_router::router::AppError> {
+    if cfg.router.ollama_catalog_path.trim().is_empty() {
+        cfg.router.ollama_catalog_path = std::env::temp_dir()
+            .join(format!(
+                "ai-router-test-{}-ollama-models.json",
+                uuid::Uuid::new_v4()
+            ))
+            .to_string_lossy()
+            .into_owned();
+    }
+    App::new(cfg)
 }
 
 pub async fn start(toml: &str) -> Harness {
@@ -905,7 +921,7 @@ impl Resp {
     }
 }
 
-/// Strips the `Time:` / `Cost:` summary that closes every chat answer.
+/// Strips the `Time:` / cost summary that closes every chat answer.
 pub fn without_summary(text: &str) -> &str {
     text.rsplit_once("\n\nTime: ")
         .map_or(text, |(answer, _)| answer)

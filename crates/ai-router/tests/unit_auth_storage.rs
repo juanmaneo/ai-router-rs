@@ -135,7 +135,7 @@ async fn auth_storage_server_process() -> Result<(), AuthServerError> {
     let pending_path = config_path.with_extension("port.pending");
     let app = tokio::task::spawn_blocking(move || -> Result<App, AuthServerError> {
         let config = Config::load(&config_path)?;
-        Ok(App::new(config)?)
+        Ok(crate::support::new_app(config)?)
     })
     .await??;
     let shared_app = Arc::new(app);

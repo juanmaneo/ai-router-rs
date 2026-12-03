@@ -444,7 +444,7 @@ async fn broken_and_empty_answers_are_not_cached() {
 async fn chat_stream_stores_are_joined_and_survive_restart() {
     use ai_router::config::{CacheConfig, Config};
     use ai_router::ir::{Conversation, Message, Role};
-    use ai_router::router::{App, CallOpts};
+    use ai_router::router::CallOpts;
     use futures_util::StreamExt;
 
     let dir = tokio::task::spawn_blocking(tempfile::tempdir)
@@ -466,7 +466,7 @@ async fn chat_stream_stores_are_joined_and_survive_restart() {
     let opts = CallOpts::default();
     for cached in [false, true] {
         let router_cfg = cfg.clone();
-        let app = tokio::task::spawn_blocking(move || App::new(router_cfg))
+        let app = tokio::task::spawn_blocking(move || crate::support::new_app(router_cfg))
             .await
             .expect("router initialization should join")
             .expect("the router should open its cache");
@@ -582,7 +582,6 @@ async fn assert_cache_chat(app: &ai_router::router::App, cached: bool) {
 fn cache_worker_panic(failure: &CacheFailure) {
     use ai_router::cache::Key;
     use ai_router::config::{CacheConfig, Config};
-    use ai_router::router::App;
     use std::sync::{Arc, Mutex};
 
     let lines = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -616,7 +615,7 @@ fn cache_worker_panic(failure: &CacheFailure) {
             max_value_bytes: 8 << 20,
             ..CacheConfig::default()
         });
-        let app = tokio::task::spawn_blocking(move || App::new(cfg))
+        let app = tokio::task::spawn_blocking(move || crate::support::new_app(cfg))
             .await
             .expect("cache router startup should join")
             .expect("the cache router should start");

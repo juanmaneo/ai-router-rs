@@ -13,7 +13,7 @@ fn app() -> App {
         .expect("the example has a [cache]")
         .path
         .clear();
-    App::new(cfg).expect("the example config should build an app")
+    crate::support::new_app(cfg).expect("the example config should build an app")
 }
 
 fn quota_fallback_step(model: &str) -> Step {

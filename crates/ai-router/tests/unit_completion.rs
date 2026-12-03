@@ -4,7 +4,6 @@ use crate::support;
 
 use ai_router::backends::BackendError;
 use ai_router::completion::*;
-use ai_router::router::App;
 
 use serde_json::json;
 use std::error::Error;
@@ -161,7 +160,7 @@ model = "autocomplete"
         ))
         .display()
         .to_string();
-    let app = App::new(cfg)?;
+    let app = crate::support::new_app(cfg)?;
     let req: CompletionRequest = serde_json::from_value(json!({"prompt": "fn a() {"}))?;
     match complete(&app, &req).await {
         Ok(_) => Err("a completion without its tier must not succeed".into()),
@@ -207,7 +206,7 @@ fn completion_cache_lookups_wait_for_the_blocking_pool() {
             null,
             []
         ]));
-        let app = App::new(cfg).expect("the app should initialize");
+        let app = crate::support::new_app(cfg).expect("the app should initialize");
         let cache = app.cache.as_ref().expect("the cache is configured");
         let body = if valid {
             json!({"text": "cached", "finish": "stop", "backend": "ollama@127.0.0.1:1", "tier": "local"})
@@ -273,7 +272,7 @@ async fn completion_stores_are_finished_before_return_and_survive_restart() {
     let dir = tempfile::tempdir().expect("the cache directory should be created");
     let local = support::spawn_ollama(&["mellum:latest"], &[]).await;
     let cfg = cached_config(&local.url, dir.path());
-    let app = App::new(cfg.clone()).expect("the app should initialize");
+    let app = crate::support::new_app(cfg.clone()).expect("the app should initialize");
     let req: CompletionRequest =
         serde_json::from_value(json!({"prompt": "prefix"})).expect("the request should parse");
     let first = complete(&app, &req)
@@ -286,7 +285,7 @@ async fn completion_stores_are_finished_before_return_and_survive_restart() {
     );
     drop(app);
 
-    let reopened = App::new(cfg).expect("the app should reopen its disk cache");
+    let reopened = crate::support::new_app(cfg).expect("the app should reopen its disk cache");
     let second = complete(&reopened, &req)
         .await
         .expect("the disk cache should answer");

@@ -124,7 +124,7 @@ models = ["m", "other", "missing"]
         ))
         .expect("valid test config");
         cfg.router.ollama_catalog_path = scratch.path().join("catalog.json").display().to_string();
-        let app = Arc::new(App::new(cfg).expect("application"));
+        let app = Arc::new(crate::support::new_app(cfg).expect("application"));
         let (base, router_task) = serve(build_router(Arc::clone(&app))).await;
         Self {
             app,

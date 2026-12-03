@@ -299,7 +299,7 @@ fn guard_checks_the_whole_text_when_there_are_no_fences() {
 async fn tools_and_completion_rewarm_handle_missing_stage_configuration() {
     let mut config = cfg();
     config.tiers.clear();
-    let app = std::sync::Arc::new(App::new(config).expect("test app builds"));
+    let app = std::sync::Arc::new(crate::support::new_app(config).expect("test app builds"));
     let mut conversation = conv("hi");
     assert!(tools_ok(&app, &ProfileConfig::default(), &conversation).await);
     conversation.tools.push(ai_router::ir::ToolDef {
@@ -345,7 +345,8 @@ async fn tools_and_completion_rewarm_handle_missing_stage_configuration() {
         llama_cpp_url: None,
         fallback_tiers: Vec::new(),
     });
-    let completion_app = std::sync::Arc::new(App::new(completion_config).expect("test app builds"));
+    let completion_app =
+        std::sync::Arc::new(crate::support::new_app(completion_config).expect("test app builds"));
     completion_app.rewarm_completion_model(&profile).await;
 }
 

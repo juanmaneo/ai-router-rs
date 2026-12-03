@@ -1246,7 +1246,8 @@ async fn rust_pipeline_chains_stages_and_streams_only_the_last() {
     assert_eq!(r.status, 200, "{}", r.body);
     let content = r.sse_text("content");
     assert!(
-        content.starts_with("FINAL_CODE\n\nTime: ") && content.contains("\nCost: "),
+        content.starts_with("FINAL_CODE\n\nTime: ")
+            && content.contains("\nRequest cost estimation: "),
         "intermediate output must not reach the client, only the final stage and its summary: {content}"
     );
     let progress = r.sse_text("reasoning_content");
@@ -1319,7 +1320,8 @@ async fn pipeline_non_streaming_returns_the_last_stage_only() {
     assert!(
         content
             .as_str()
-            .is_some_and(|text| text.starts_with("FINAL\n\nTime: ") && text.contains("\nCost: ")),
+            .is_some_and(|text| text.starts_with("FINAL\n\nTime: ")
+                && text.contains("\nRequest cost estimation: ")),
         "the last stage output and its summary must be returned: {content}"
     );
 }

@@ -25,4 +25,5 @@ pub mod prompts;
 pub mod render;
 pub mod router;
 pub mod server;
+pub mod spend;
 mod sync;

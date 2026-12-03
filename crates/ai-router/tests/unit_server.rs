@@ -5,7 +5,6 @@
 use crate::support;
 
 use ai_router::config::Config;
-use ai_router::router::App;
 use ai_router::server::build_router;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -436,7 +435,9 @@ async fn four_identical_tool_call_batches_escalate_auto_to_the_max_level() {
 async fn serve(mut cfg: Config) -> String {
     let catalog = tempfile::NamedTempFile::new().expect("a temp catalog file should be created");
     cfg.router.ollama_catalog_path = catalog.path().to_string_lossy().into_owned();
-    let app = Arc::new(App::new(cfg).expect("the example configuration should build an app"));
+    let app = Arc::new(
+        crate::support::new_app(cfg).expect("the example configuration should build an app"),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("a loopback port should be free");

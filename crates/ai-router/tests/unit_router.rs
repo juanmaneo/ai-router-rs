@@ -142,7 +142,7 @@ async fn display_backend_labels_include_the_endpoint_scheme() {
     );
     provider.api_key = Some("test-key".into());
     provider.models = vec![model_definition("model")];
-    let app = Arc::new(App::new(config).expect("app should initialize"));
+    let app = Arc::new(crate::support::new_app(config).expect("app should initialize"));
     let response = chat(&app, "custom-http.model", user_message()).await;
     assert_eq!(response.status, 200, "{}", response.body);
     let body = response.json();
@@ -157,7 +157,7 @@ async fn display_backend_labels_include_the_endpoint_scheme() {
 
     let ollama = unit_support::spawn_ollama(&["model:latest"], &[]).await;
     let local = Arc::new(
-        App::new(ollama_config(&ollama.url, r#"["model"]"#, None, false))
+        crate::support::new_app(ollama_config(&ollama.url, r#"["model"]"#, None, false))
             .expect("local app should initialize"),
     );
     cache_ollama_state(&local, &ollama.url, &["model:latest"]);
@@ -381,7 +381,7 @@ async fn openai_and_mistral_tier_adapters_stream_from_their_native_dispatches() 
         cloud.api_key = Some("test-key".into());
         cloud.api_key_env = None;
         cloud.models = vec![model.into()];
-        let app = App::new(config).expect("test setup failed");
+        let app = crate::support::new_app(config).expect("test setup failed");
         let conversation = Conversation {
             tools: vec![ToolDef {
                 name: "test-tool".into(),
@@ -435,7 +435,8 @@ async fn tier_provider_host_and_whitelist_gates_return_no_candidates() {
         &format!("{host}/v1"),
     )
     .enabled = false;
-    let disabled = App::new(config.clone()).expect("disabled config should initialize");
+    let disabled =
+        crate::support::new_app(config.clone()).expect("disabled config should initialize");
     let disabled_failure = failed_walk(
         &disabled,
         vec![Step::Tier {
@@ -467,7 +468,7 @@ async fn tier_provider_host_and_whitelist_gates_return_no_candidates() {
         &format!("{host}/v1"),
     )
     .models = vec![model_definition("allowed-only")];
-    let whitelist = App::new(config).expect("whitelist config should initialize");
+    let whitelist = crate::support::new_app(config).expect("whitelist config should initialize");
     let whitelist_failure = failed_walk(
         &whitelist,
         vec![Step::Tier {
@@ -496,7 +497,8 @@ async fn tier_provider_host_and_whitelist_gates_return_no_candidates() {
         "https://api.cortecs.invalid/v1",
     )
     .enabled = false;
-    let cortecs = App::new(cortecs_config).expect("disabled host config should initialize");
+    let cortecs =
+        crate::support::new_app(cortecs_config).expect("disabled host config should initialize");
     let cortecs_failure = failed_walk(
         &cortecs,
         vec![Step::Tier {
@@ -510,7 +512,7 @@ async fn tier_provider_host_and_whitelist_gates_return_no_candidates() {
         "disabled Cortecs host should yield no candidates"
     );
 
-    let local = App::new(ollama_config(host, r#"["blocked"]"#, None, false))
+    let local = crate::support::new_app(ollama_config(host, r#"["blocked"]"#, None, false))
         .expect("local config should initialize");
     cache_ollama_state(&local, host, &["installed:latest"]);
     let local_failure = failed_walk(
@@ -568,7 +570,7 @@ async fn provider_whitelists_skip_quota_and_profile_steps() {
         vec![model_definition("other")];
     provider_mut(&mut config, "anthropic", BackendKind::Anthropic, "").models =
         vec![model_definition("other")];
-    let app = App::new(config).expect("test setup failed");
+    let app = crate::support::new_app(config).expect("test setup failed");
     let walk_result = app
         .walk(
             vec![
@@ -643,7 +645,7 @@ async fn direct_compat_calls_honor_a_disabled_provider_host() {
         "https://api.cortecs.invalid/v1",
     )
     .enabled = false;
-    let app = App::new(config).expect("test setup failed");
+    let app = crate::support::new_app(config).expect("test setup failed");
     let target = Target::Compat {
         tier: Tier::Cloud,
         quota_fallback: true,
@@ -677,7 +679,7 @@ fn cycle_mode_rejects_a_level_without_an_enabled_model() {
     for definition in &mut config.provider.definition {
         definition.enabled = false;
     }
-    let app = App::new(config).expect("test setup failed");
+    let app = crate::support::new_app(config).expect("test setup failed");
     let error = app
         .chain_for("cycle", &Conversation::default(), EffortLevel::Standard)
         .expect_err("cycle mode without any enabled model should be refused");
@@ -708,7 +710,7 @@ async fn named_ollama_provider_profile_stage_uses_its_configured_host() {
     let provider = provider_mut(&mut config, "private-ollama", BackendKind::Ollama, "");
     provider.hosts = vec![host.clone()];
     provider.models = vec![model_definition("stage-model")];
-    let app = App::new(config).expect("test setup failed");
+    let app = crate::support::new_app(config).expect("test setup failed");
     cache_ollama_state(&app, &host, &["stage-model:latest"]);
 
     let started = app
@@ -745,7 +747,7 @@ async fn disabled_named_ollama_provider_is_skipped_without_calling_its_host() {
     provider.enabled = false;
     provider.hosts = vec![host];
     provider.models = vec![model_definition("allowed-model")];
-    let app = App::new(config).expect("test setup failed");
+    let app = crate::support::new_app(config).expect("test setup failed");
 
     let error = match app
         .walk(
@@ -794,7 +796,7 @@ async fn ollama_tier_uses_custom_provider_settings_when_the_host_matches() {
     provider.models = vec![model_definition("stage-model")];
     provider.keep_alive = Some("45m".into());
     provider.num_ctx = Some(8192);
-    let app = App::new(config).expect("test setup failed");
+    let app = crate::support::new_app(config).expect("test setup failed");
     cache_ollama_state(&app, &host, &["stage-model:latest"]);
 
     app.walk(
@@ -830,7 +832,7 @@ async fn installed_models_are_attempted_in_order_until_one_starts() {
         ),
         (200, "application/x-ndjson", success.into()),
     ]);
-    let app = App::new(ollama_config(
+    let app = crate::support::new_app(ollama_config(
         &host,
         r#"["not-installed", "bad", "good", "after"]"#,
         None,
@@ -879,7 +881,7 @@ async fn all_ollama_candidates_are_exhausted_before_cloud_even_if_breaker_opens(
         (500, "application/json", failed),
         (200, "text/event-stream", cloud_stream.into()),
     ]);
-    let app = App::new(ollama_config(
+    let app = crate::support::new_app(ollama_config(
         &host,
         r#"["local-a", "local-b"]"#,
         Some(r#"["remote-c"]"#),
@@ -967,7 +969,7 @@ async fn quota_fallback_models_are_tried_in_configured_order() {
     fallback.api_key_env = None;
     fallback.dialect = Dialect::Generic;
     fallback.models = vec!["first-model".into(), "second-model".into()];
-    let app = App::new(config).expect("test setup failed");
+    let app = crate::support::new_app(config).expect("test setup failed");
     let steps = vec![
         Step::QuotaFallback {
             model: "first-model".into(),
@@ -1036,7 +1038,7 @@ async fn configured_fallback_runs_after_a_request_rejection() {
     fallback.dialect = Dialect::Generic;
     fallback.models = vec!["fallback-model".into()];
 
-    let app = App::new(config).expect("test setup failed");
+    let app = crate::support::new_app(config).expect("test setup failed");
     let started = app
         .walk(
             vec![
@@ -1064,7 +1066,7 @@ async fn configured_fallback_runs_after_a_request_rejection() {
 #[tokio::test]
 async fn ollama_tier_skips_uninstalled_models_and_stops_after_unreachable_first_install() {
     let host = "http://127.0.0.1:1";
-    let app = App::new(ollama_config(host, r#"["a", "b"]"#, None, false))
+    let app = crate::support::new_app(ollama_config(host, r#"["a", "b"]"#, None, false))
         .expect("test setup should initialize");
     cache_ollama_state(&app, host, &["other:latest"]);
     let uninstalled = failed_walk(
@@ -1085,7 +1087,7 @@ async fn ollama_tier_skips_uninstalled_models_and_stops_after_unreachable_first_
         "configured models absent from tags should be skipped: {uninstalled:?}"
     );
 
-    let unavailable_app = App::new(ollama_config(host, "[]", None, false))
+    let unavailable_app = crate::support::new_app(ollama_config(host, "[]", None, false))
         .expect("unreachable-host config should initialize");
     cache_ollama_state(&unavailable_app, host, &["alpha:latest", "beta:latest"]);
     let unavailable = failed_walk(
@@ -1160,7 +1162,7 @@ async fn profile_provider_uses_the_configured_openai_endpoint() {
     let openai = provider_mut(&mut config, "openai", BackendKind::Openai, &backend.url);
     openai.api_key = Some("test-key".into());
     openai.models = vec![model_definition("gpt-6-luna")];
-    let app = App::new(config).expect("configured profile app should initialize");
+    let app = crate::support::new_app(config).expect("configured profile app should initialize");
     let (target, events) = successful_walk(
         &app,
         vec![Step::ProfileProvider {
@@ -1215,7 +1217,7 @@ async fn anthropic_profile_provider_uses_the_configured_quota_fallback() {
     fallback.base_url = format!("{}/v1", backend.url);
     fallback.api_key = Some("test-key".into());
     fallback.api_key_env = None;
-    let app = App::new(config).expect("Anthropic fallback app should initialize");
+    let app = crate::support::new_app(config).expect("Anthropic fallback app should initialize");
     let (target, events) = successful_walk(
         &app,
         vec![Step::ProfileProvider {
@@ -1257,7 +1259,8 @@ async fn profile_and_fallback_dialects_follow_the_openai_base_url() {
         &standard_backend.url,
     );
     openai.api_key = Some("test-key".into());
-    let standard_app = App::new(standard_config).expect("OpenAI endpoint config should initialize");
+    let standard_app =
+        crate::support::new_app(standard_config).expect("OpenAI endpoint config should initialize");
     successful_walk(
         &standard_app,
         vec![Step::ProfileProvider {
@@ -1285,8 +1288,8 @@ async fn profile_and_fallback_dialects_follow_the_openai_base_url() {
     fallback.base_url = generic_backend.url.clone();
     fallback.api_key = Some("test-key".into());
     fallback.api_key_env = None;
-    let generic_app =
-        App::new(generic_config).expect("compatible endpoint config should initialize");
+    let generic_app = crate::support::new_app(generic_config)
+        .expect("compatible endpoint config should initialize");
     successful_walk(
         &generic_app,
         vec![Step::ProfileProvider {
@@ -1382,7 +1385,7 @@ fn auto_pool(app: &App, conv: &Conversation) -> Vec<String> {
 
 #[test]
 fn fresh_and_once_repeated_tool_loops_stay_on_the_standard_level() {
-    let app = App::new(example_cfg()).expect("test setup failed");
+    let app = crate::support::new_app(example_cfg()).expect("test setup failed");
     assert_eq!(
         auto_effort(&app, &conversation_with_batches(&[])),
         Some(EffortLevel::Standard),
@@ -1397,7 +1400,7 @@ fn fresh_and_once_repeated_tool_loops_stay_on_the_standard_level() {
 
 #[test]
 fn each_repeated_tool_batch_escalates_one_level_up_to_max() {
-    let app = App::new(example_cfg()).expect("test setup failed");
+    let app = crate::support::new_app(example_cfg()).expect("test setup failed");
     for (batches, expected) in [
         (&["{}", "{}"][..], EffortLevel::Medium),
         (&["{}", "{}", "{}"][..], EffortLevel::Extra),
@@ -1415,7 +1418,7 @@ fn each_repeated_tool_batch_escalates_one_level_up_to_max() {
 
 #[test]
 fn escalation_starts_from_the_estimated_level() {
-    let app = App::new(example_cfg()).expect("test setup failed");
+    let app = crate::support::new_app(example_cfg()).expect("test setup failed");
     for (base, batches, expected) in [
         (EffortLevel::Medium, &[][..], EffortLevel::Medium),
         (EffortLevel::Extra, &["{}"][..], EffortLevel::Extra),
@@ -1440,7 +1443,7 @@ fn escalation_starts_from_the_estimated_level() {
 
 #[test]
 fn an_unstuck_tool_batch_returns_to_the_standard_level() {
-    let app = App::new(example_cfg()).expect("test setup failed");
+    let app = crate::support::new_app(example_cfg()).expect("test setup failed");
     assert_eq!(
         auto_effort(
             &app,
@@ -1453,7 +1456,7 @@ fn an_unstuck_tool_batch_returns_to_the_standard_level() {
 
 #[test]
 fn standard_level_pool_holds_only_the_standard_profile_models() {
-    let app = App::new(example_cfg()).expect("test setup failed");
+    let app = crate::support::new_app(example_cfg()).expect("test setup failed");
     assert_eq!(
         auto_pool(&app, &Conversation::default()),
         [
@@ -1467,7 +1470,7 @@ fn standard_level_pool_holds_only_the_standard_profile_models() {
 
 #[test]
 fn medium_level_pool_holds_only_the_medium_profile_models() {
-    let app = App::new(example_cfg()).expect("test setup failed");
+    let app = crate::support::new_app(example_cfg()).expect("test setup failed");
     assert_eq!(
         auto_pool(&app, &conversation_with_batches(&["{}", "{}"])),
         [
@@ -1481,7 +1484,7 @@ fn medium_level_pool_holds_only_the_medium_profile_models() {
 
 #[test]
 fn extra_level_pool_holds_only_the_extra_profile_models() {
-    let app = App::new(example_cfg()).expect("test setup failed");
+    let app = crate::support::new_app(example_cfg()).expect("test setup failed");
     assert_eq!(
         auto_pool(&app, &conversation_with_batches(&["{}", "{}", "{}"])),
         [
@@ -1495,7 +1498,7 @@ fn extra_level_pool_holds_only_the_extra_profile_models() {
 
 #[test]
 fn max_level_pool_holds_only_the_max_profile_models() {
-    let app = App::new(example_cfg()).expect("test setup failed");
+    let app = crate::support::new_app(example_cfg()).expect("test setup failed");
     assert_eq!(
         auto_pool(&app, &conversation_with_batches(&["{}", "{}", "{}", "{}"])),
         ["gemini/gemini-4-carbon", "openai/gpt-6.2-sol"],
@@ -1507,7 +1510,7 @@ fn max_level_pool_holds_only_the_max_profile_models() {
 fn disabled_provider_leaves_the_level_pool() {
     let mut config = example_cfg();
     provider_mut(&mut config, "anthropic", BackendKind::Anthropic, "").enabled = false;
-    let app = App::new(config).expect("test setup failed");
+    let app = crate::support::new_app(config).expect("test setup failed");
     assert_eq!(
         auto_pool(&app, &Conversation::default()),
         ["gemini/gemini-4-hydrogen", "openai/gpt-6-luna"],
@@ -1519,7 +1522,7 @@ fn disabled_provider_leaves_the_level_pool() {
 fn denied_models_leave_the_level_pool() {
     let mut config = example_cfg();
     config.global.deny_models = vec!["claude-haiku-5-5".into()];
-    let app = App::new(config).expect("test setup failed");
+    let app = crate::support::new_app(config).expect("test setup failed");
     assert_eq!(
         auto_pool(&app, &Conversation::default()),
         ["gemini/gemini-4-hydrogen", "openai/gpt-6-luna"],
@@ -1531,7 +1534,7 @@ fn denied_models_leave_the_level_pool() {
 fn auto_at_the_max_level_is_refused_when_no_max_model_is_enabled() {
     let mut config = example_cfg();
     config.global.deny_models = vec!["gpt-6.2-sol".into(), "gemini-4-carbon".into()];
-    let app = App::new(config).expect("test setup failed");
+    let app = crate::support::new_app(config).expect("test setup failed");
     let error = app
         .chain_for(
             "auto",
@@ -1574,7 +1577,7 @@ fn auto_effort_uses_the_selected_profile_stages_configured_effort() {
     set_stage_effort(&mut config, "extra", "high-terra-review", "xhigh");
     set_stage_effort(&mut config, "max", "max-carbon-code", "high");
     set_stage_effort(&mut config, "max", "max-sol-review", "high");
-    let app = App::new(config).expect("test setup failed");
+    let app = crate::support::new_app(config).expect("test setup failed");
     type Efforts = &'static [Option<&'static str>];
     // Anthropic has no stage at extra or max, so it contributes no step there.
     let cases: [(Vec<&str>, usize, Efforts, Efforts); 3] = [
@@ -1650,7 +1653,7 @@ fn cycle_starts_each_request_at_the_next_model_and_wraps_around() {
         "openai.luna".into(),
         "anthropic.haiku".into(),
     ];
-    let app = App::new(config).expect("test setup failed");
+    let app = crate::support::new_app(config).expect("test setup failed");
     let conv = Conversation::default();
     for (request, expected) in [
         [
@@ -1701,7 +1704,7 @@ fn cycle_starts_each_request_at_the_next_model_and_wraps_around() {
 
 #[test]
 fn cycle_pool_lists_every_enabled_model_in_configured_order() {
-    let app = App::new(example_cfg_with_ollama()).expect("test setup failed");
+    let app = crate::support::new_app(example_cfg_with_ollama()).expect("test setup failed");
     let names = pool_names(
         &app.chain_for("cycle", &Conversation::default(), EffortLevel::Standard)
             .expect("cycle should route")
@@ -1731,7 +1734,7 @@ fn cycle_pool_lists_every_enabled_model_in_configured_order() {
 fn cycle_pool_excludes_unlisted_level_models() {
     let mut config = example_cfg_with_ollama();
     config.global.cycling_models_order = vec!["ollama.lfm".into()];
-    let app = App::new(config).expect("test setup failed");
+    let app = crate::support::new_app(config).expect("test setup failed");
     for arguments in [vec![], vec!["{}", "{}"], vec!["{}", "{}", "{}"], vec![]] {
         let names = pool_names(
             &app.chain_for(
@@ -1758,7 +1761,7 @@ fn cycle_skips_selectors_naming_an_unknown_provider_without_openrouter() {
         .definition
         .retain(|definition| definition.name != "openrouter");
     config.global.cycling_models_order = vec!["nowhere.model".into(), "openai.luna".into()];
-    let app = App::new(config).expect("test setup failed");
+    let app = crate::support::new_app(config).expect("test setup failed");
     let names = pool_names(
         &app.chain_for("cycle", &Conversation::default(), EffortLevel::Standard)
             .expect("cycle should route")
@@ -1775,7 +1778,7 @@ fn cycle_skips_selectors_naming_an_unknown_provider_without_openrouter() {
 fn cycle_without_an_order_rotates_over_the_standard_level() {
     let mut config = example_cfg();
     config.global.cycling_models_order.clear();
-    let app = App::new(config).expect("test setup failed");
+    let app = crate::support::new_app(config).expect("test setup failed");
     let conv = Conversation::default();
     let first = pool_names(
         &app.chain_for("cycle", &conv, EffortLevel::Standard)
@@ -1818,7 +1821,7 @@ fn cycle_effort_follows_the_active_level_for_each_provider() {
         "anthropic.haiku".into(),
         "anthropic.sonnet".into(),
     ];
-    let app = App::new(config).expect("test setup failed");
+    let app = crate::support::new_app(config).expect("test setup failed");
     let steps = app
         .chain_for("cycle", &Conversation::default(), EffortLevel::Standard)
         .expect("cycle should route")
@@ -1853,7 +1856,7 @@ fn extra_level_cycle_efforts_respect_each_providers_capabilities() {
         "gemini.carbon".into(),
         "openai.terra".into(),
     ];
-    let app = App::new(config).expect("test setup failed");
+    let app = crate::support::new_app(config).expect("test setup failed");
     let steps = app
         .chain_for(
             "cycle",
@@ -1886,7 +1889,7 @@ fn disabled_providers_leave_the_cycle_pool() {
     let mut config = example_cfg_with_ollama();
     provider_mut(&mut config, "openai", BackendKind::Openai, "").enabled = false;
     provider_mut(&mut config, "anthropic", BackendKind::Anthropic, "").enabled = false;
-    let app = App::new(config).expect("test setup failed");
+    let app = crate::support::new_app(config).expect("test setup failed");
     let names = pool_names(
         &app.chain_for("cycle", &Conversation::default(), EffortLevel::Standard)
             .expect("cycle should route")
@@ -1912,7 +1915,7 @@ fn cycle_selectors_resolve_openrouter_models_by_alias_or_raw_id() {
     let mut config = example_cfg();
     provider_mut(&mut config, "openrouter", BackendKind::OpenaiCompat, "").enabled = true;
     config.global.cycling_models_order = vec!["openai/gpt-6-luna".into(), "openrouter.free".into()];
-    let app = App::new(config).expect("test setup failed");
+    let app = crate::support::new_app(config).expect("test setup failed");
     let names = pool_names(
         &app.chain_for("cycle", &Conversation::default(), EffortLevel::Standard)
             .expect("cycle should route")
@@ -1930,7 +1933,7 @@ fn weighted_auto_candidates_favor_the_lower_priority_provider() {
     let mut config = example_cfg();
     provider_mut(&mut config, "openai", BackendKind::Openai, "").priority = 1;
     provider_mut(&mut config, "anthropic", BackendKind::Anthropic, "").priority = 1000;
-    let app = App::new(config).expect("test setup failed");
+    let app = crate::support::new_app(config).expect("test setup failed");
     let openai_first = (0..256)
         .filter(|_| {
             matches!(
@@ -1953,7 +1956,7 @@ fn weighted_auto_candidates_favor_the_lower_priority_provider() {
 
 #[test]
 fn coverage_goals_use_the_configured_ordered_ladder_and_escalate_from_reports() {
-    let app = App::new(cfg()).expect("test setup failed");
+    let app = crate::support::new_app(cfg()).expect("test setup failed");
     let mut conv = Conversation::default();
     conv.messages.push(Message::text(
         Role::User,
@@ -2001,7 +2004,7 @@ fn coverage_goals_use_the_configured_ordered_ladder_and_escalate_from_reports() 
 fn coverage_ladder_without_remote_configured_ends_at_local() {
     let mut config = cfg();
     config.tiers.retain(|tier| tier.name != Tier::Remote);
-    let app = App::new(config).expect("test setup failed");
+    let app = crate::support::new_app(config).expect("test setup failed");
     let mut conv = Conversation::default();
     conv.messages
         .push(Message::text(Role::User, "Reach full coverage"));
@@ -2052,7 +2055,7 @@ fn provider_only_ollama_definition_routes_hosts_and_models() {
         models: None,
     }));
 
-    let app = App::new(config).expect("test setup failed");
+    let app = crate::support::new_app(config).expect("test setup failed");
     assert_eq!(
         app.chain_for(
             "ollama.sample",
@@ -2083,7 +2086,7 @@ fn provider_aliases_select_the_configured_provider_without_ambiguous_bare_models
         ..model_definition("claude-haiku-5-5")
     }];
 
-    let app = App::new(config).expect("test setup failed");
+    let app = crate::support::new_app(config).expect("test setup failed");
     let conv = Conversation::default();
     assert_eq!(
         app.chain_for("openrouter.luna", &conv, EffortLevel::Standard)
@@ -2115,7 +2118,7 @@ fn provider_aliases_select_the_configured_provider_without_ambiguous_bare_models
 
 #[test]
 fn explicit_ids() {
-    let app = App::new(cfg()).expect("test setup failed");
+    let app = crate::support::new_app(cfg()).expect("test setup failed");
     let conv = Conversation::default();
     let d = app
         .chain_for("local/lfm3:latest", &conv, EffortLevel::Standard)
@@ -2167,7 +2170,7 @@ fn anthropic_dialect_counts_as_an_anthropic_quota_fallback() {
         .expect("test setup failed");
     fallback.backend = BackendKind::OpenaiCompat;
     fallback.dialect = Dialect::Anthropic;
-    let app = App::new(c.clone()).expect("test setup failed");
+    let app = crate::support::new_app(c.clone()).expect("test setup failed");
     let decision = app
         .chain_for(
             "anthropic/claude-haiku-5-5",
@@ -2207,7 +2210,7 @@ async fn provider_definition_effort_and_max_tokens_reach_a_native_provider() {
     anthropic.models = vec![model_definition("claude-haiku-5-5")];
     anthropic.effort = Some("high".into());
     anthropic.max_tokens = Some(512);
-    let app = App::new(config).expect("Anthropic provider app should initialize");
+    let app = crate::support::new_app(config).expect("Anthropic provider app should initialize");
     let (target, events) = successful_walk(
         &app,
         vec![Step::Provider {
@@ -2245,7 +2248,7 @@ async fn configured_compatible_provider_routes_without_a_tier() {
     definition.api_key = Some("test-key".into());
     definition.api_key_env = None;
     definition.priority = 15;
-    let app = App::new(config).expect("provider app should initialize");
+    let app = crate::support::new_app(config).expect("provider app should initialize");
     let (target, _) = successful_walk(
         &app,
         vec![Step::Provider {
@@ -2271,7 +2274,7 @@ async fn mistral_profile_provider_uses_its_configured_endpoint() {
     let mut config = cfg();
     let mistral = provider_mut(&mut config, "mistral", BackendKind::Mistral, &backend.url);
     mistral.api_key = Some("test-key".into());
-    let app = App::new(config).expect("Mistral profile app should initialize");
+    let app = crate::support::new_app(config).expect("Mistral profile app should initialize");
     let (target, _) = successful_walk(
         &app,
         vec![Step::ProfileProvider {
@@ -2303,7 +2306,7 @@ async fn mistral_profile_provider_uses_its_configured_endpoint() {
 fn an_openai_fallback_alone_does_not_enable_explicit_gemini_ids() {
     let mut c = cfg();
     c.cloud.as_mut().expect("test setup failed").quota_fallback = None;
-    let app = App::new(c).expect("test setup failed");
+    let app = crate::support::new_app(c).expect("test setup failed");
     let err = app
         .chain_for(
             "gemini/gemini-4-hydrogen",
@@ -2379,7 +2382,7 @@ async fn cycle_length_response_is_discarded_and_falls_through_to_next_model() {
     anthropic.base_url = Some(format!("{}/v1", native.url));
     anthropic.api_key = Some("test-key".into());
     anthropic.api_key_env = None;
-    let app = Arc::new(App::new(config).expect("test setup failed"));
+    let app = Arc::new(crate::support::new_app(config).expect("test setup failed"));
 
     let response = chat(&app, "cycle", user_message()).await;
 
@@ -2439,7 +2442,7 @@ async fn auto_length_response_is_discarded_then_cycle_answers_and_auto_restarts(
     openai.base_url = Some(format!("{base}/v1"));
     openai.api_key = Some("test-key".into());
     openai.api_key_env = None;
-    let app = Arc::new(App::new(config).expect("test setup failed"));
+    let app = Arc::new(crate::support::new_app(config).expect("test setup failed"));
 
     let response = chat(&app, "auto", user_message()).await;
 
@@ -2486,7 +2489,7 @@ async fn configured_effort_reaches_upstream_in_auto_and_cycle_modes() {
     anthropic.base_url = Some(format!("{}/v1", native.url));
     anthropic.api_key = Some("test-key".into());
     anthropic.api_key_env = None;
-    let app = Arc::new(App::new(config).expect("test setup failed"));
+    let app = Arc::new(crate::support::new_app(config).expect("test setup failed"));
     let cases: [(Vec<&str>, &str); 2] = [(vec![], "low"), (vec!["{}", "{}"], "xhigh")];
 
     for (arguments, expected) in cases {
@@ -2522,7 +2525,7 @@ async fn explicit_profile_sends_its_stage_configured_effort_upstream() {
     anthropic.base_url = Some(format!("{}/v1", native.url));
     anthropic.api_key = Some("test-key".into());
     anthropic.api_key_env = None;
-    let app = Arc::new(App::new(config).expect("test setup failed"));
+    let app = Arc::new(crate::support::new_app(config).expect("test setup failed"));
 
     let response = chat(&app, "profile/standard", user_message()).await;
 
@@ -2554,7 +2557,7 @@ async fn cycle_retests_a_failing_model_on_every_turn_of_the_ring() {
     anthropic.base_url = Some(format!("{}/v1", native.url));
     anthropic.api_key = Some("test-key".into());
     anthropic.api_key_env = None;
-    let app = Arc::new(App::new(config).expect("test setup failed"));
+    let app = Arc::new(crate::support::new_app(config).expect("test setup failed"));
 
     // Luna is dead and Haiku serves every prompt, so the ring wraps back to Luna each
     // time and retries it before Haiku answers again.
@@ -2587,7 +2590,7 @@ async fn cycle_exhaustion_reports_that_every_model_failed_in_a_full_circle() {
     anthropic.base_url = Some(format!("{}/v1", native.url));
     anthropic.api_key = Some("test-key".into());
     anthropic.api_key_env = None;
-    let app = Arc::new(App::new(config).expect("test setup failed"));
+    let app = Arc::new(crate::support::new_app(config).expect("test setup failed"));
 
     let first = chat(&app, "cycle", user_message()).await;
     let second = chat(&app, "cycle", user_message()).await;
@@ -2614,7 +2617,7 @@ async fn cycle_exhaustion_reports_that_every_model_failed_in_a_full_circle() {
 
 #[tokio::test]
 async fn unconfigured_quota_fallback_is_reported_as_skipped() {
-    let app = App::new(ollama_config(
+    let app = crate::support::new_app(ollama_config(
         "http://127.0.0.1:1",
         "[\"local\"]",
         None,
@@ -2648,7 +2651,8 @@ async fn disabled_provider_and_gemini_backend_are_exercised_through_walk() {
     );
     disabled.enabled = false;
     disabled.models = vec![model_definition("blocked-model")];
-    let disabled_app = App::new(disabled_config).expect("disabled provider config should load");
+    let disabled_app =
+        crate::support::new_app(disabled_config).expect("disabled provider config should load");
     let disabled_failure = failed_walk(
         &disabled_app,
         vec![Step::Provider {
@@ -2671,7 +2675,8 @@ async fn disabled_provider_and_gemini_backend_are_exercised_through_walk() {
     );
     gemini.api_key = Some("test-key".into());
     gemini.models = vec![model_definition("gemini-test")];
-    let gemini_app = App::new(gemini_config).expect("Gemini provider config should load");
+    let gemini_app =
+        crate::support::new_app(gemini_config).expect("Gemini provider config should load");
     let gemini_failure = failed_walk(
         &gemini_app,
         vec![Step::Provider {

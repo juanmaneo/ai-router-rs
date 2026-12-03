@@ -139,7 +139,7 @@ fn config(text: &str) -> Config {
 }
 
 fn app(text: &str) -> App {
-    App::new(config(text)).expect("the router should initialize")
+    crate::support::new_app(config(text)).expect("the router should initialize")
 }
 
 fn user(text: &str) -> Conversation {
@@ -298,7 +298,7 @@ models = ["remote-model"]
     ));
     settings.provider = Default::default();
     settings.cache = None;
-    let router = App::new(settings).expect("the example scorer should load");
+    let router = crate::support::new_app(settings).expect("the example scorer should load");
     let conversation = user("is this deadlock real?");
     let decision = router
         .chain_for("auto", &conversation, EffortLevel::Standard)
@@ -523,7 +523,8 @@ fn cycle_reports_an_empty_level_when_its_models_are_disabled() {
         levels("custom", &["a"])
     ));
     settings.provider.definition[0].enabled = false;
-    let disabled = App::new(settings).expect("a disabled provider should still configure");
+    let disabled =
+        crate::support::new_app(settings).expect("a disabled provider should still configure");
     assert_eq!(
         disabled
             .chain_for("cycle", &Conversation::default(), EffortLevel::Standard)
@@ -646,7 +647,7 @@ hosts = ["http://127.0.0.1:2"]
                 model: "gpt-test".into(),
             },
         ];
-        let router = App::new(settings).expect("coverage config should load");
+        let router = crate::support::new_app(settings).expect("coverage config should load");
         let mut conversation = user("Get this crate to 100% test coverage");
         let initial = router
             .chain_for("auto", &conversation, EffortLevel::Standard)
@@ -678,7 +679,7 @@ hosts = ["http://127.0.0.1:2"]
         provider: LadderProvider::Anthropic,
         model: "legacy".into(),
     }];
-    let legacy_app = App::new(missing).expect("legacy ladder should load");
+    let legacy_app = crate::support::new_app(missing).expect("legacy ladder should load");
     assert_eq!(
         legacy_app
             .chain_for("auto", &user("100% coverage"), EffortLevel::Standard)
@@ -872,7 +873,7 @@ async fn provider_only_ollama_and_tier_walk_stop_at_the_first_started_host() {
         } else {
             settings.tiers[0].hosts.push(later.url.clone());
         }
-        let router = App::new(settings).expect("multiple hosts should configure");
+        let router = crate::support::new_app(settings).expect("multiple hosts should configure");
         for step in [tier_step(Tier::Local), provider_step("ollama", "m")] {
             if !provider_only && matches!(step, Step::Provider { .. }) {
                 continue;
@@ -944,7 +945,8 @@ async fn ollama_discovery_and_missing_requested_models_have_distinct_results() {
     assert_eq!(installed.count("/api/chat"), 1);
     let mut duplicated = config(&ollama_toml(&installed.url, &[], false));
     duplicated.tiers[0].hosts.push(installed.url.clone());
-    let catalog_app = App::new(duplicated).expect("duplicate discovery hosts should configure");
+    let catalog_app =
+        crate::support::new_app(duplicated).expect("duplicate discovery hosts should configure");
     assert_eq!(
         catalog_app
             .ollama_tags(&installed.url)
@@ -1314,7 +1316,8 @@ async fn empty_cached_answer_is_treated_as_a_miss_by_the_public_walk() {
         path: String::new(),
         ..CacheConfig::default()
     });
-    let router = App::new(settings).expect("the router with response caching should initialize");
+    let router = crate::support::new_app(settings)
+        .expect("the router with response caching should initialize");
     let conversation = user("hello");
     let opts = CallOpts::default();
     let material = json!([
@@ -1688,7 +1691,8 @@ async fn reasoning_without_an_answer_times_out_through_walk() {
     let mock = ProbeServer::spawn(&["m:latest"], &[], StatusCode::OK, true).await;
     let mut settings = config(&ollama_toml(&mock.url, &["m"], false));
     settings.router.first_event_timeout_seconds = 1;
-    let router = App::new(settings).expect("a short startup deadline should configure");
+    let router =
+        crate::support::new_app(settings).expect("a short startup deadline should configure");
     let rejected = failure(
         &router,
         vec![tier_step(Tier::Local)],
@@ -1713,7 +1717,8 @@ async fn background_catalog_persists_and_skips_an_already_loaded_model() {
     let mock = ProbeServer::spawn(&["m:latest"], &["m"], StatusCode::OK, false).await;
     let settings = config(&ollama_toml(&mock.url, &["m"], true));
     let restored_settings = settings.clone();
-    let router = Arc::new(App::new(settings).expect("background config should load"));
+    let router =
+        Arc::new(crate::support::new_app(settings).expect("background config should load"));
     Arc::clone(&router).run_ollama_background().await;
     assert_eq!(mock.seen("/api/tags").len(), 1);
     assert_eq!(mock.seen("/api/ps").len(), 1);
@@ -1723,7 +1728,8 @@ async fn background_catalog_persists_and_skips_an_already_loaded_model() {
     );
     assert_eq!(mock.seen("/api/show")[0]["model"], "m:latest");
     drop(router);
-    let restored = App::new(restored_settings).expect("the persistent catalog should reopen");
+    let restored =
+        crate::support::new_app(restored_settings).expect("the persistent catalog should reopen");
     assert_eq!(
         restored
             .ollama_tags(&mock.url)
@@ -1753,7 +1759,7 @@ async fn background_handles_no_hosts_disabled_ollama_and_catalog_failures() {
         ProbeServer::spawn(&["m:latest"], &[], StatusCode::INTERNAL_SERVER_ERROR, false).await;
     let mut disabled = config(&ollama_toml(&mock.url, &["m"], true));
     disabled.provider.definition[0].enabled = false;
-    Arc::new(App::new(disabled).expect("disabled provider should configure"))
+    Arc::new(crate::support::new_app(disabled).expect("disabled provider should configure"))
         .run_ollama_background()
         .await;
     assert!(mock.seen("/api/tags").is_empty());
@@ -1865,7 +1871,8 @@ async fn periodic_unchanged_catalog_refresh_does_not_warm_again() {
     let mock = ProbeServer::spawn(&["m:latest"], &[], StatusCode::OK, false).await;
     let mut settings = config(&ollama_toml(&mock.url, &["m"], true));
     settings.router.ollama_catalog_refresh_seconds = 1;
-    let router = Arc::new(App::new(settings).expect("periodic refresh should configure"));
+    let router =
+        Arc::new(crate::support::new_app(settings).expect("periodic refresh should configure"));
     let task = tokio::spawn(Arc::clone(&router).run_ollama_background());
     tokio::time::timeout(Duration::from_secs(5), async {
         while mock.seen("/api/tags").len() < 2 {
@@ -1906,7 +1913,9 @@ async fn catalog_refresh_covers_empty_duplicate_host_and_changed_background_snap
     );
     let mut settings = config(&text);
     settings.router.ollama_catalog_refresh_seconds = 1;
-    let router = Arc::new(App::new(settings).expect("duplicate-host config should initialize"));
+    let router = Arc::new(
+        crate::support::new_app(settings).expect("duplicate-host config should initialize"),
+    );
     router
         .ollama_catalog
         .update(

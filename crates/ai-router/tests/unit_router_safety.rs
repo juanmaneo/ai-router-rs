@@ -4,7 +4,7 @@ use crate::support as common;
 
 use ai_router::config::{BackendKind, Config};
 use ai_router::ir::Conversation;
-use ai_router::router::{App, AppError, CallOpts, Step};
+use ai_router::router::{AppError, CallOpts, Step};
 use router_shared::Tier;
 
 fn config() -> Config {
@@ -66,7 +66,7 @@ fn app_new_returns_client_error_for_invalid_crypto_provider() {
     provider
         .install_default()
         .expect("child process should not already have a crypto provider");
-    let error = match App::new(config()) {
+    let error = match crate::support::new_app(config()) {
         Err(error) => error,
         Ok(_) => panic!("an invalid crypto provider must prevent HTTP client construction"),
     };
@@ -169,7 +169,7 @@ fn app_new_returns_cloud_client_error_after_lan_client_succeeds() {
         .install_default()
         .expect("child process should not already have a crypto provider");
 
-    let result = App::new(config());
+    let result = crate::support::new_app(config());
     assert_eq!(
         group.validations.load(Ordering::SeqCst),
         2,
@@ -209,7 +209,7 @@ fn app_new_propagates_auth_resolution_and_scorer_errors() {
         std::process::id(),
         uuid::Uuid::new_v4().simple()
     ));
-    let auth_result = App::new(missing_auth);
+    let auth_result = crate::support::new_app(missing_auth);
     assert!(
         matches!(auth_result, Err(AppError::Config(_))),
         "App construction should preserve auth-resolution errors"
@@ -224,7 +224,7 @@ fn app_new_propagates_auth_resolution_and_scorer_errors() {
             .expect("temporary path should be UTF-8")
             .to_owned(),
     );
-    let scorer_result = App::new(invalid_scorer);
+    let scorer_result = crate::support::new_app(invalid_scorer);
     assert!(
         matches!(scorer_result, Err(AppError::Config(_))),
         "App construction should preserve scorer-loading errors"
@@ -267,7 +267,8 @@ async fn missing_tier_endpoint_is_skipped_without_backend_failure_or_health_chan
         cloud.backend = backend;
         cloud.base_url = None;
         cloud.api_key = Some("test-key".into());
-        let app = App::new(settings).expect("app should initialize without an endpoint");
+        let app =
+            crate::support::new_app(settings).expect("app should initialize without an endpoint");
         let failure = match app
             .walk(
                 vec![Step::Tier {

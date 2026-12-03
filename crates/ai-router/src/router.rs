@@ -678,6 +678,8 @@ pub struct App {
     pub artifacts: Arc<Artifacts>,
     /// Per-token prices for the cost estimate, refreshed in the background.
     pub prices: PriceBook,
+    /// Persistent monthly provider spend totals.
+    pub spend: crate::spend::SpendLedger,
     pub(crate) auth_token: Option<String>,
     /// Next ring slot for each agent thread. Subagents have their own threads, so each one
     /// walks the ring from its own start without advancing the main agent's position.
@@ -897,6 +899,12 @@ impl App {
             .build()?;
         let log_path = (!r.log_decisions.trim().is_empty())
             .then(|| crate::config::expand_home(&r.log_decisions));
+        let catalog_path = if r.ollama_catalog_path.trim().is_empty() {
+            OllamaCatalog::default_path()
+        } else {
+            crate::config::expand_home(&r.ollama_catalog_path)
+        };
+        let spend_path = catalog_path.with_extension("spend.json");
         Ok(App {
             health: Health::new(
                 Duration::from_secs(r.breaker_cooldown_seconds),
@@ -904,11 +912,7 @@ impl App {
                 Duration::from_secs(r.network_probe_ttl_seconds),
             ),
 
-            ollama_catalog: OllamaCatalog::open(if r.ollama_catalog_path.trim().is_empty() {
-                OllamaCatalog::default_path()
-            } else {
-                crate::config::expand_home(&r.ollama_catalog_path)
-            }),
+            ollama_catalog: OllamaCatalog::open(catalog_path),
             sticky: Sticky::new(Duration::from_secs(r.sticky_ttl_seconds)),
             log: DecisionLog::with_storage_key(log_path, storage_key.as_ref().map(Arc::clone))?,
             scorer: cfg.load_scorer()?,
@@ -920,6 +924,7 @@ impl App {
             }),
             artifacts: Arc::new(Artifacts::new(4096)),
             prices: PriceBook::default(),
+            spend: crate::spend::SpendLedger::new(spend_path),
             auth_token,
             cycle_cursors: CycleCursors::default(),
             code_workflows: Sticky::new(Duration::from_secs(r.sticky_ttl_seconds)),
@@ -2100,7 +2105,11 @@ impl App {
     ) -> Option<Try> {
         let (cache, key) = self.chat_key(t, conv, opts, ollama_provider, endpoint)?;
         let hit = replay(cache.get_async(key).await?)?;
-        opts.bill.add_cache_hit();
+        let provider = match t {
+            Target::Ollama { .. } => ollama_provider.unwrap_or("ollama"),
+            Target::Compat { provider, .. } => provider,
+        };
+        opts.bill.add_cache_hit(provider);
         Some(hit)
     }
 
@@ -2234,7 +2243,9 @@ impl App {
                         Duration::from_secs,
                     );
                 let r = start(timeout, is_answer, ollama.chat(conv, &chat)).await;
-                let charge = (Rate::Local, &opts.bill);
+                let provider_name =
+                    provider.map_or("ollama", |definition| definition.name.as_str());
+                let charge = (Rate::Local, provider_name, &opts.bill);
                 self.finish_try(
                     &key,
                     model,
@@ -2444,7 +2455,9 @@ impl App {
                 } else {
                     self.prices.rate(ep.kind, ep.dialect, model)
                 };
-                self.finish_try(&key, model, r, 1, record, (rate, &opts.bill))
+                let fallback_provider = t.backend_label();
+                let provider_name = ep.provider.unwrap_or(&fallback_provider);
+                self.finish_try(&key, model, r, 1, record, (rate, provider_name, &opts.bill))
             }
         }
     }
@@ -2456,7 +2469,7 @@ impl App {
         r: Result<(Event, EventStream), BackendError>,
         threshold: u32,
         record: Option<(&Arc<ResponseCache>, Key)>,
-        (rate, bill): (Rate, &Bill),
+        (rate, provider, bill): (Rate, &str, &Bill),
     ) -> Try {
         match r {
             Ok((first, rest)) => {
@@ -2465,7 +2478,7 @@ impl App {
                     Some((cache, k)) => tee(Arc::clone(cache), k, &first, rest),
                     None => rest,
                 };
-                let recorded = crate::pricing::meter(rate, model, bill, &first, teed);
+                let recorded = crate::pricing::meter(rate, provider, model, bill, &first, teed);
                 Try::Started(StartedResponse {
                     first,
                     rest: recorded,

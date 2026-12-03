@@ -501,11 +501,38 @@ struct FinalizerContext {
 }
 
 impl FinalizerContext {
+    /// The closing footer. A ledger failure is shown in place of the monthly lines, so the
+    /// answer still arrives with its time and request cost.
     fn summary(&self) -> Event {
-        Event::Text(pricing::summary_text(
-            self.begun.elapsed(),
-            &self.bill.total(),
-        ))
+        let elapsed = self.begun.elapsed();
+        let cost = self.bill.total();
+        Event::Text(match self.monthly_totals() {
+            Ok(totals) => pricing::summary_text(elapsed, &cost, &totals),
+            Err(error) => format!(
+                "\n\n[ai-router error: monthly spend ledger: {error}]{}",
+                pricing::summary_text(elapsed, &cost, &[])
+            ),
+        })
+    }
+
+    /// Records this request's bill, then reads the month's totals for enabled providers.
+    /// Each request builds exactly one summary, so the bill is recorded exactly once.
+    fn monthly_totals(&self) -> Result<Vec<(String, pricing::Cost)>, crate::spend::LedgerError> {
+        for (provider, cost) in self.bill.provider_totals() {
+            self.app
+                .spend
+                .record(&provider, &cost, crate::health::now_unix())?;
+        }
+        let enabled = self
+            .app
+            .cfg
+            .provider
+            .definition
+            .iter()
+            .filter(|definition| definition.enabled)
+            .map(|definition| definition.name.clone())
+            .collect::<Vec<_>>();
+        self.app.spend.totals(crate::health::now_unix(), &enabled)
     }
 
     /// Puts the summary before the final `Done`, so it closes the visible answer.
