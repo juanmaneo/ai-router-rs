@@ -833,6 +833,12 @@ async fn run_code_workflow(
             return Ok(output);
         }
 
+        if events
+            .iter()
+            .any(|event| matches!(event, Event::Done(FinishReason::ContentFilter)))
+        {
+            return Err(refusal_error());
+        }
         let text = events
             .iter()
             .filter_map(|event| match event {
@@ -858,14 +864,19 @@ async fn collect_text(mut stream: EventStream, first: Event) -> Result<String, B
     while let Some(ev) = next {
         match ev? {
             Event::Text(t) => text.push_str(&t),
-            Event::Done(crate::openai::FinishReason::Length) => {
+            Event::Done(FinishReason::Length) => {
                 warn!("stage output was cut off (length)");
             }
+            Event::Done(FinishReason::ContentFilter) => return Err(refusal_error()),
             _ => {}
         }
         next = stream.next().await;
     }
     Ok(text)
+}
+
+fn refusal_error() -> BackendError {
+    BackendError::Stream("the model refused the prompt (content filter)".into())
 }
 
 fn done_line(begun: Instant) -> String {

@@ -261,6 +261,7 @@ fn responses_tool_choice(choice: &Value) -> Value {
 #[derive(Default)]
 struct ResponsesState {
     calls: usize,
+    refused: bool,
     finish: Option<FinishReason>,
 }
 
@@ -268,6 +269,8 @@ impl ResponsesState {
     fn settle(&mut self, reason: FinishReason) {
         self.finish = Some(if self.calls > 0 {
             FinishReason::ToolCalls
+        } else if self.refused {
+            FinishReason::ContentFilter
         } else {
             reason
         });
@@ -290,11 +293,16 @@ fn parse_responses_line(
     let event: Value =
         serde_json::from_str(data).map_err(|error| from_json(error, "bad SSE data"))?;
     match event["type"].as_str() {
-        Some("response.output_text.delta" | "response.refusal.delta") => Ok(event["delta"]
-            .as_str()
-            .filter(|text| !text.is_empty())
-            .map(|text| vec![Event::Text(text.to_owned())])
-            .unwrap_or_default()),
+        Some("response.output_text.delta") => Ok(text_delta(&event["delta"])),
+        Some("response.refusal.delta") => {
+            state.refused = true;
+            Ok(text_delta(&event["delta"]))
+        }
+        // The text already streamed as deltas; `done` only repeats it, so it just marks the refusal.
+        Some("response.refusal.done") => {
+            state.refused = true;
+            Ok(vec![])
+        }
         Some("response.output_item.done") => Ok(completed_item(&event["item"], state)),
         Some("response.completed") => {
             state.settle(FinishReason::Stop);
@@ -313,6 +321,14 @@ fn parse_responses_line(
         Some("error") => Err(stream_failure(&event)),
         _ => Ok(vec![]),
     }
+}
+
+fn text_delta(delta: &Value) -> Vec<Event> {
+    delta
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .map(|text| vec![Event::Text(text.to_owned())])
+        .unwrap_or_default()
 }
 
 /// A finished function call becomes a complete tool call with a fresh router id, as on Chat

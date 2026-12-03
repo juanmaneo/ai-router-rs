@@ -1050,3 +1050,162 @@ languages = ["javascript"]
     assert_eq!(r.header("x-ai-router-backend"), "pipeline:javascript");
     assert_eq!(cloud.count("/v1/chat/completions"), 1, "the cloud answered");
 }
+
+const REFUSAL: &str = "REFUSAL_MARKER I cannot help with that";
+const QUOTA_MARKER: &str = "QUOTA_MARKER exceeded your quota";
+
+/// Two providers: `draft-cloud` (plus `draft-alternate` when `alternate` is set) feeding
+/// a `final-cloud` stage that receives the request and the previous stage's output.
+fn two_stage_config(draft: &Mock, alternate: Option<&Mock>, final_stage: &Mock) -> String {
+    let alternate_provider = alternate.map_or_else(String::new, |mock| {
+        format!(
+            r#"
+[[provider.definition]]
+name = "draft-alternate"
+backend = "openai_compat"
+base_url = "{}"
+api_key = "test-key"
+models = [{{ id = "draft-model" }}]
+"#,
+            mock.url
+        )
+    });
+    let alternates = if alternate.is_some() {
+        "alternate_providers = [\"draft-alternate\"]"
+    } else {
+        ""
+    };
+    format!(
+        r#"
+[router]
+log_decisions = ""
+first_event_timeout_seconds = 20
+
+[router.timeout_estimator]
+enabled = false
+
+[[provider.definition]]
+name = "draft-cloud"
+backend = "openai_compat"
+base_url = "{}"
+api_key = "test-key"
+models = [{{ id = "draft-model" }}]
+{alternate_provider}
+[[provider.definition]]
+name = "final-cloud"
+backend = "openai_compat"
+base_url = "{}"
+api_key = "test-key"
+models = [{{ id = "final-model" }}]
+
+[[profiles]]
+name = "rust"
+tasks = ["codegen"]
+
+  [[profiles.stages]]
+  name = "draft"
+  provider = "draft-cloud"
+  {alternates}
+  model = "draft-model"
+  prompt = "draft"
+
+  [[profiles.stages]]
+  name = "final"
+  provider = "final-cloud"
+  model = "final-model"
+  prompt = "refine"
+  input = "request+previous"
+{DISABLED_LEVEL_PROFILES}"#,
+        draft.url, final_stage.url
+    )
+}
+
+#[tokio::test]
+async fn an_intermediate_content_filter_refusal_is_not_forwarded_to_the_next_stage() {
+    let draft = spawn_compat().await;
+    let final_stage = spawn_compat().await;
+    let harness = start(&two_stage_config(&draft, None, &final_stage)).await;
+    let refusal_stream = [
+        json!({"choices": [{"index": 0, "delta": {"content": REFUSAL}}]}),
+        json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "content_filter"}]}),
+    ]
+    .iter()
+    .map(|event| format!("data: {event}\n\n"))
+    .chain(["data: [DONE]\n\n".to_owned()])
+    .collect::<String>();
+    draft.set(|behavior| behavior.raw = Some(refusal_stream));
+
+    let response = harness.chat("auto", user(ASK), false).await;
+
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.header("x-ai-router-profile"), "rust");
+    assert_eq!(
+        final_stage.count("/v1/chat/completions"),
+        1,
+        "the final stage should still run: {}",
+        response.body
+    );
+    let final_request = final_stage.seen("/v1/chat/completions")[0].to_string();
+    assert!(
+        !final_request.contains("REFUSAL_MARKER"),
+        "a content-filter refusal from an intermediate stage must not reach the next stage: {final_request}"
+    );
+    assert!(
+        !response.body.contains("REFUSAL_MARKER"),
+        "the refusal must not be forwarded to the client: {}",
+        response.body
+    );
+    assert_eq!(
+        response.answer(),
+        "reply from final-model",
+        "{}",
+        response.body
+    );
+}
+
+#[tokio::test]
+async fn a_quota_failure_followed_by_success_does_not_contaminate_the_next_stage() {
+    let draft = spawn_compat().await;
+    let alternate = spawn_compat().await;
+    let final_stage = spawn_compat().await;
+    let harness = start(&two_stage_config(&draft, Some(&alternate), &final_stage)).await;
+    draft.set(|behavior| {
+        behavior.model_errors.insert(
+            "draft-model".into(),
+            (
+                429,
+                format!(r#"{{"error":{{"message":"{QUOTA_MARKER}"}}}}"#),
+            ),
+        );
+    });
+
+    let response = harness.chat("auto", user(ASK), false).await;
+
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(
+        response.answer(),
+        "reply from final-model",
+        "{}",
+        response.body
+    );
+    assert_eq!(
+        draft.count("/v1/chat/completions"),
+        1,
+        "the quota-limited provider is tried once"
+    );
+    assert_eq!(
+        alternate.count("/v1/chat/completions"),
+        1,
+        "the alternate provider answers the draft stage"
+    );
+    assert_eq!(final_stage.count("/v1/chat/completions"), 1);
+    let final_request = final_stage.seen("/v1/chat/completions")[0].to_string();
+    assert!(
+        final_request.contains("reply from draft-model"),
+        "the next stage should receive the successful draft output: {final_request}"
+    );
+    assert!(
+        !final_request.contains("QUOTA_MARKER"),
+        "the earlier quota failure must not leak into the next stage: {final_request}"
+    );
+}

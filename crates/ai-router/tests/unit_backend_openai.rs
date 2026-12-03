@@ -300,6 +300,101 @@ async fn responses_streams_text_and_finishes_when_the_response_completes() {
 }
 
 #[tokio::test]
+async fn responses_refusal_events_finish_with_content_filter() {
+    let (base, _server) = serve_once(
+        "200 OK",
+        server_sent_events(&[
+            json!({"type": "response.refusal.delta", "delta": "I cannot help with that."}),
+            json!({"type": "response.refusal.done", "refusal": "I cannot help with that."}),
+            json!({"type": "response.completed", "response": {"usage": {"input_tokens": 2, "output_tokens": 5}}}),
+        ]),
+    );
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("test setup failed");
+    let openai = Openai::new(client, &base, "secret".into());
+    let events: Vec<_> = stream_results(
+        &openai,
+        json!({"model": "gpt-test", "reasoning_effort": "low", "tools": [{"type": "function", "function": {"name": "ls"}}]}),
+    )
+    .await
+    .into_iter()
+    .map(|event| event.expect("test setup failed"))
+    .collect();
+
+    assert_eq!(
+        events,
+        [
+            ai_router::openai::Event::Text("I cannot help with that.".into()),
+            ai_router::openai::Event::Usage {
+                prompt_tokens: 2,
+                completion_tokens: 5,
+            },
+            ai_router::openai::Event::Done(ai_router::openai::FinishReason::ContentFilter),
+        ],
+        "provider-marked refusal should finish as a content filter",
+    );
+}
+
+#[tokio::test]
+async fn responses_refusal_delta_alone_marks_a_refusal() {
+    let (base, server) = serve_once(
+        "200 OK",
+        server_sent_events(&[
+            json!({"type": "response.refusal.delta", "delta": "No"}),
+            json!({"type": "response.completed", "response": {}}),
+        ]),
+    );
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("client should build");
+    let openai = Openai::new(client, &base, "secret".into());
+    let events: Vec<_> = stream_results(
+        &openai,
+        json!({"model": "gpt-test", "reasoning_effort": "low", "tools": [{"type": "function", "function": {"name": "ls"}}]}),
+    ).await.into_iter().map(|event| event.expect("stream should succeed")).collect();
+    server.join().expect("server should finish");
+    assert_eq!(
+        events,
+        [
+            ai_router::openai::Event::Text("No".into()),
+            ai_router::openai::Event::Done(ai_router::openai::FinishReason::ContentFilter)
+        ],
+        "refusal delta should mark the finish and preserve text"
+    );
+}
+
+#[tokio::test]
+async fn responses_refusal_done_marks_a_refusal_without_repeating_text() {
+    let (base, server) = serve_once(
+        "200 OK",
+        server_sent_events(&[
+            json!({"type": "response.refusal.done", "refusal": "No"}),
+            json!({"type": "response.completed", "response": {}}),
+        ]),
+    );
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("client should build");
+    let openai = Openai::new(client, &base, "secret".into());
+    let events: Vec<_> = stream_results(
+        &openai,
+        json!({"model": "gpt-test", "reasoning_effort": "low", "tools": [{"type": "function", "function": {"name": "ls"}}]}),
+    ).await.into_iter().map(|event| event.expect("stream should succeed")).collect();
+    server.join().expect("server should finish");
+    assert_eq!(
+        events,
+        [ai_router::openai::Event::Done(
+            ai_router::openai::FinishReason::ContentFilter
+        )],
+        "refusal done should mark the finish without duplicating text"
+    );
+}
+
+#[tokio::test]
 async fn a_responses_stream_that_ends_before_completing_is_a_stream_error() {
     let (base, _server) = serve_once(
         "200 OK",
