@@ -82,7 +82,10 @@ fn security_runs_audit_then_deny_advisories() {
         fake.captured,
         ["cargo audit --version", "cargo deny --version"]
     );
-    assert_eq!(fake.ran, ["cargo audit", "cargo deny check advisories"]);
+    assert_eq!(
+        fake.ran,
+        ["cargo audit --deny warnings", "cargo deny check advisories"]
+    );
     assert!(out.ends_with("security: all checks passed\n"));
 }
 
@@ -125,10 +128,13 @@ fn security_stops_when_the_audit_finds_a_vulnerability() {
     assert_eq!(code, 1);
     assert_eq!(
         fake.ran,
-        ["cargo audit"],
+        ["cargo audit --deny warnings"],
         "deny must not run after audit failed"
     );
-    assert!(err.contains("`cargo audit` failed"), "{err}");
+    assert!(
+        err.contains("`cargo audit --deny warnings` failed"),
+        "{err}"
+    );
 }
 
 #[test]

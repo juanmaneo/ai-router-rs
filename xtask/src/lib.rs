@@ -293,7 +293,7 @@ fn security(runner: &mut dyn Runner, out: &mut dyn Write) -> Result<(), Error> {
         require_installed(runner, subcommand, package)?;
     }
     let checks = [
-        Cmd::cargo(&["audit"]),
+        Cmd::cargo(&["audit", "--deny", "warnings"]),
         Cmd::cargo(&["deny", "check", "advisories"]),
     ];
     for check in &checks {
