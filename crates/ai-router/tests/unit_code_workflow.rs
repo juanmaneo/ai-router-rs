@@ -16,6 +16,7 @@ const MODELS: [&str; 4] = [
     "gpt-code-max",
 ];
 const EFFORTS: [&str; 4] = ["low", "medium", "high", "xhigh"];
+const REFUSAL_STREAM: &str = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"REFUSAL_MARKER I cannot help with that\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n";
 const ARTIFACTS: [&str; 4] = [
     "DOCUMENTATION_ARTIFACT",
     "IMPLEMENTATION_ARTIFACT",
@@ -899,6 +900,83 @@ async fn disabled_primary_is_filtered_and_the_enabled_alternate_runs_each_pool()
     );
     assert_pipeline(&w.alternate, &messages);
     assert_no_legacy_calls(&w);
+}
+
+#[tokio::test]
+async fn refusals_retry_the_same_pipeline_stage_and_the_final_stage() {
+    let w = world_with(true, |config| enable_alternate(&config)).await;
+    w.pools[2].set(|behavior| {
+        behavior
+            .model_raw
+            .insert(MODELS[2].into(), REFUSAL_STREAM.into());
+    });
+    let messages = conversation();
+
+    let response = request(&w, "profile/code", &messages, false).await;
+
+    assert_eq!(answer(&response, false), ARTIFACTS[2], "{}", response.body);
+    assert!(
+        !response.body.contains("REFUSAL_MARKER"),
+        "{}",
+        response.body
+    );
+    let alternate = w.alternate.seen(CHAT);
+    assert_eq!(
+        alternate.len(),
+        2,
+        "tests and final review each retry on the alternate"
+    );
+    assert!(alternate.iter().all(|body| body["model"] == MODELS[2]));
+    assert!(alternate[0]["messages"].to_string().contains(STAGES[1].2));
+    assert!(alternate[1]["messages"].to_string().contains(STAGES[4].2));
+    let implementation = w.pools[1]
+        .seen(CHAT)
+        .into_iter()
+        .find(|body| !is_classifier(body))
+        .expect("the implementation stage should run");
+    assert!(
+        implementation["messages"]
+            .to_string()
+            .contains(ARTIFACTS[2]),
+        "the next stage should receive the alternate's successful tests output: {implementation}"
+    );
+}
+
+#[tokio::test]
+async fn refusals_from_every_pipeline_candidate_return_a_clear_failure() {
+    let w = world_with(true, |config| enable_alternate(&config)).await;
+    for mock in [&w.pools[3], &w.alternate] {
+        mock.set(|behavior| {
+            behavior
+                .model_raw
+                .insert(MODELS[3].into(), REFUSAL_STREAM.into());
+        });
+    }
+
+    let response = request(&w, "profile/code", &conversation(), false).await;
+
+    assert_eq!(response.status, 400, "{}", response.body);
+    assert_eq!(response.json()["error"]["type"], "content_filter");
+    assert!(
+        response.body.contains("model refused the prompt"),
+        "{}",
+        response.body
+    );
+    assert!(
+        !response.body.contains("REFUSAL_MARKER"),
+        "{}",
+        response.body
+    );
+    assert_eq!(
+        w.pools[0].count(CHAT),
+        1,
+        "classification succeeds before planning"
+    );
+    assert_eq!(
+        w.pools[1].count(CHAT),
+        0,
+        "the workflow must not advance after refusal"
+    );
 }
 
 #[tokio::test]

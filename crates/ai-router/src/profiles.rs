@@ -249,7 +249,7 @@ pub(crate) async fn classify_code_intent_for_mode(
         let started = app
             .walk_auto(None, steps, &classifier_conv, &opts)
             .await
-            .map_err(|failure| BackendError::Stream(failure.message().into()))?;
+            .map_err(|failure| route_failure_error(&failure))?;
         let answer = collect_text(started.rest, started.first).await?;
         parse_code_intent(&answer).ok_or_else(|| {
             BackendError::Stream(
@@ -721,7 +721,7 @@ async fn run_code_chat(
     let started = tokio::time::timeout_at(deadline, app.walk_auto(None, steps, conv, &opts))
         .await
         .map_err(|_elapsed| BackendError::Timeout("chitchat request exceeded its deadline".into()))?
-        .map_err(|failure| BackendError::Stream(failure.message().into()))?;
+        .map_err(|failure| route_failure_error(&failure))?;
     let (target, events) = code_stage_events(started, deadline).await?;
     *lock(final_target) = Some(target);
     Ok(events)
@@ -795,7 +795,7 @@ async fn run_code_workflow(
                         format!("stage {} exceeded its deadline", stage.name).into(),
                     )
                 })?
-                .map_err(|failure| BackendError::Stream(failure.message().into()))?;
+                .map_err(|failure| route_failure_error(&failure))?;
         let (target, events) = code_stage_events(started, deadline).await?;
         let has_tool_calls = events
             .iter()
@@ -875,7 +875,16 @@ async fn collect_text(mut stream: EventStream, first: Event) -> Result<String, B
 }
 
 fn refusal_error() -> BackendError {
-    BackendError::Stream("the model refused the prompt (content filter)".into())
+    BackendError::Refusal("the model refused the prompt (content filter)".into())
+}
+
+fn route_failure_error(failure: &crate::router::RouteFailure) -> BackendError {
+    let message = failure.message();
+    if matches!(failure.last_error, Some(BackendError::Refusal(_))) {
+        BackendError::Refusal(message)
+    } else {
+        BackendError::Stream(message.into())
+    }
 }
 
 fn done_line(begun: Instant) -> String {

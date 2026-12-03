@@ -1659,6 +1659,19 @@ impl App {
                                 continue;
                             }
                             if events.iter().any(|event| {
+                                matches!(
+                                    event,
+                                    Event::Done(crate::openai::FinishReason::ContentFilter)
+                                )
+                            }) {
+                                let error = BackendError::Refusal(
+                                    "model refused the prompt (content filter)".into(),
+                                );
+                                attempts.push(format!("{label}: {error}"));
+                                last_error = Some(error);
+                                continue;
+                            }
+                            if events.iter().any(|event| {
                                 matches!(event, Event::Done(crate::openai::FinishReason::Length))
                             }) {
                                 attempts

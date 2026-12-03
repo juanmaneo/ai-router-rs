@@ -46,6 +46,8 @@ pub struct Behavior {
     pub model_delays: HashMap<String, std::time::Duration>,
     /// Sends this body verbatim with status 200 instead of a reply.
     pub raw: Option<String>,
+    /// Sends a verbatim response for successive requests naming each model.
+    pub model_raw: HashMap<String, String>,
     /// Emits a valid answer event followed by an Ollama stream error event.
     pub stream_error_after_answer: Option<String>,
     /// Per-model stream outcomes on successive requests: `Some(message)` answers then fails
@@ -73,6 +75,7 @@ impl Default for Behavior {
             delay: None,
             model_delays: HashMap::new(),
             raw: None,
+            model_raw: HashMap::new(),
             stream_error_after_answer: None,
             model_stream_sequences: HashMap::new(),
 
@@ -424,6 +427,14 @@ async fn scripted_outcome(
                 text,
             )
                 .into_response(),
+        ));
+    }
+    if let Some(raw) = body["model"]
+        .as_str()
+        .and_then(|model| b.model_raw.get(model))
+    {
+        return Err(Box::new(
+            ([(header::CONTENT_TYPE, "text/event-stream")], raw.clone()).into_response(),
         ));
     }
     if let Some(raw) = &b.raw {

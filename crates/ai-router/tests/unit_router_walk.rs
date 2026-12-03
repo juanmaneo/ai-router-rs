@@ -2050,3 +2050,38 @@ async fn cycle_walks_compat_and_openrouter_level_pools() {
         "the cycle should reach the openrouter level pool"
     );
 }
+
+#[tokio::test]
+async fn cycle_refusal_advances_to_the_next_configured_model() {
+    let mock = spawn_compat().await;
+    mock.set(|behavior| {
+        behavior.model_raw.insert(
+            "a".into(),
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"REFUSAL_MARKER\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n".into(),
+        );
+    });
+    let harness = start(&format!(
+        "{SETTINGS}[global]\ncycling_models_order = [\"custom.a\", \"custom.b\"]\n{}{}",
+        compat_definition("custom", &mock.url, &["a", "b"]),
+        levels("custom", &["a", "b"])
+    ))
+    .await;
+
+    let response = harness.chat("cycle", messages(), false).await;
+
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(response.answer(), "reply from b");
+    assert!(
+        !response.body.contains("REFUSAL_MARKER"),
+        "{}",
+        response.body
+    );
+    let seen = mock.seen("/v1/chat/completions");
+    assert_eq!(
+        seen.len(),
+        2,
+        "the refused candidate is followed by one cycle candidate"
+    );
+    assert_eq!(seen[0]["model"], "a");
+    assert_eq!(seen[1]["model"], "b");
+}

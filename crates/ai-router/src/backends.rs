@@ -168,6 +168,9 @@ pub enum BackendError {
         #[source]
         message: BackendCause,
     },
+    /// The model refused the request or its response was blocked by a content filter.
+    #[error("model refused the prompt (content filter): {0}")]
+    Refusal(String),
     /// The response stream or payload could not be processed.
     #[error("stream error: {0}")]
     Stream(#[source] BackendCause),
@@ -207,6 +210,7 @@ impl BackendError {
             BackendError::Server { .. } => "server",
             BackendError::ModelMissing(_) => "model_missing",
             BackendError::Rejected { .. } => "rejected",
+            BackendError::Refusal(_) => "content_filter",
             BackendError::Stream(_) => "stream",
         }
     }

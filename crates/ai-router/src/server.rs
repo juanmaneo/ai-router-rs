@@ -155,6 +155,7 @@ impl ApiError {
             Some(BackendError::Rejected { .. }) => {
                 (StatusCode::BAD_REQUEST, "invalid_request_error")
             }
+            Some(BackendError::Refusal(_)) => (StatusCode::BAD_REQUEST, "content_filter"),
             Some(BackendError::Timeout(_)) => (StatusCode::GATEWAY_TIMEOUT, "upstream_timeout"),
             Some(_) => (StatusCode::BAD_GATEWAY, "upstream_error"),
             None => (StatusCode::SERVICE_UNAVAILABLE, "no_backend_available"),
@@ -168,7 +169,10 @@ impl ApiError {
     }
 
     fn from_backend(e: &BackendError) -> Self {
-        ApiError::new(502, "upstream_error", e.to_string())
+        match e {
+            BackendError::Refusal(_) => ApiError::new(400, "content_filter", e.to_string()),
+            _ => ApiError::new(502, "upstream_error", e.to_string()),
+        }
     }
 }
 
@@ -750,6 +754,9 @@ async fn run_profile_fallback(
     let Some(initial_error) = initial.error.as_ref() else {
         return Ok(profile_outcome(&profile, vec![], initial, profile_reason));
     };
+    if matches!(initial_error, BackendError::Refusal(_)) {
+        return Err(ApiError::from_backend(initial_error));
+    }
     let first_failure = initial_error.to_string();
     let mut history = keep_progress(initial.events);
     let fallback_mode = if intent.local_only {
