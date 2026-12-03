@@ -2,6 +2,7 @@
 
 use crate::support::{
     Harness, Mock, NO_PRICING, NativeMock, spawn_compat, spawn_native, spawn_ollama, sse, start,
+    tools,
 };
 use ai_router::config::Config;
 use ai_router::server::ServerError;
@@ -497,6 +498,101 @@ async fn default_config_with_all_four_providers_walks_the_bundled_ring_in_order(
             *model,
             "request {request} must take the next ring slot across all four providers"
         );
+    }
+}
+
+#[tokio::test]
+async fn cycle_retries_openai_tool_effort_rejections_in_place_but_skips_gemini_quota() {
+    for stream in [false, true] {
+        let openai = spawn_compat().await;
+        let native = spawn_native().await;
+        let definitions = [
+            provider(
+                "openai",
+                "openai",
+                &openai.url,
+                &[("gpt-6-luna", "luna"), ("gpt-6.1-terra", "terra")],
+            ),
+            provider(
+                "gemini",
+                "gemini",
+                &format!("{}/v1beta", native.url),
+                &[("gemini-4-hydrogen", "hydrogen"), ("gemini-4-neon", "neon")],
+            ),
+            provider(
+                "anthropic",
+                "anthropic",
+                &format!("{}/v1", native.url),
+                &[("claude-haiku-5-5", "haiku")],
+            ),
+        ]
+        .concat();
+        let harness = start(&configuration(
+            &[
+                "gemini.hydrogen",
+                "openai.luna",
+                "anthropic.haiku",
+                "gemini.neon",
+                "openai.terra",
+            ],
+            &definitions,
+            &levels(
+                "openai",
+                &[("luna", Some("low")), ("terra", Some("medium"))],
+            ),
+            &[],
+        ))
+        .await;
+        openai.set(|behavior| {
+            for model in ["gpt-6-luna", "gpt-6.1-terra"] {
+                let error = json!({"error": {"message": format!(
+                    "Function tools with reasoning_effort are not supported for {model} in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to ‘none’."
+                )}});
+                behavior.model_error_sequences.insert(model.into(), vec![(400, error.to_string())]);
+            }
+        });
+        native.reply_to("/v1beta/models/gemini-4-hydrogen:", 200, gemini_reply());
+        native.reply_to("/v1/messages", 200, anthropic_reply());
+        native.reply_to(
+            "/v1beta/models/gemini-4-neon:",
+            429,
+            json!({"error":{"message":"Quota exceeded"}}).to_string(),
+        );
+        native.reply_to("/v1beta/models/gemini-4-hydrogen:", 200, gemini_reply());
+        let expected = [
+            "gemini-4-hydrogen",
+            "gpt-6-luna",
+            "claude-haiku-5-5",
+            "gpt-6.1-terra",
+            "gemini-4-hydrogen",
+        ];
+        for (turn, model) in expected.into_iter().enumerate() {
+            let response = harness.post("/v1/chat/completions", json!({
+                "model": "cycle", "messages": messages(turn), "tools": tools(), "stream": stream,
+            })).await;
+            assert_eq!(response.status, 200, "{model}: {}", response.body);
+            let served = if stream {
+                response.sse()[0]["model"].clone()
+            } else {
+                response.json()["model"].clone()
+            };
+            assert_eq!(served, model, "turn {turn} (stream={stream})");
+        }
+        assert_eq!(
+            asked_models(&openai),
+            ["gpt-6-luna", "gpt-6-luna", "gpt-6.1-terra", "gpt-6.1-terra"]
+        );
+        let calls = openai.seen("/v1/chat/completions");
+        let (pairs, _) = calls.as_chunks::<2>();
+        for (pair, effort) in pairs.iter().zip(["low", "medium"]) {
+            let [first, retry] = pair;
+            assert_eq!(first["tools"], tools());
+            assert_eq!(first["reasoning_effort"], effort);
+            let mut expected_retry = first.clone();
+            expected_retry["reasoning_effort"] = json!("none");
+            assert_eq!(retry, &expected_retry);
+        }
+        assert_eq!(native.calls("/v1beta/models/gemini-4-neon:").len(), 1);
     }
 }
 
