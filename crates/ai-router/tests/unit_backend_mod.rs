@@ -63,6 +63,38 @@ fn retry_and_breaker_rules() {
     );
 }
 
+/// Current behaviour, seen live: Gemini sends no `Retry-After` header, and the message
+/// is cut at 500 bytes, so its trailing "Please retry in ..." hint is lost.
+#[test]
+fn a_gemini_daily_quota_carries_no_retry_delay_and_its_hint_is_cut_off() {
+    let message = "You exceeded your current quota, please check your plan and billing details. \
+For more information on this error, head to: https://aistudio.google.com/docs/rate-limits. \
+To monitor your current usage, head to: https://ai.dev/rate-limit.\n\
+* Quota exceeded for metric: generativelanguage.googleapis.com/generate_content_free_tier_requests, \
+limit: 20, model: gemini-4-hydrogen, description: Generate content requests per day limit exceeded \
+on Free Tier. See https://aistudio.google.com/docs/rate-limits.\nPlease retry in 41.5s.";
+    let body = serde_json::json!({
+        "error": {"code": 429, "message": message, "status": "RESOURCE_EXHAUSTED"}
+    })
+    .to_string();
+    let e = classify_http_error(429, &body, None);
+    assert!(
+        matches!(
+            &e,
+            BackendError::Quota {
+                retry_after: None,
+                ..
+            }
+        ),
+        "{e:?}"
+    );
+    assert!(!e.trips_breaker(), "a quota error never opens the breaker");
+    let shown = e.to_string();
+    assert!(shown.contains("limit: 20"), "{shown}");
+    assert!(shown.ends_with("..."), "{shown}");
+    assert!(!shown.contains("retry in"), "{shown}");
+}
+
 #[test]
 fn truncate_respects_char_boundaries() {
     assert_eq!(truncate("héllo", 2), "h...");

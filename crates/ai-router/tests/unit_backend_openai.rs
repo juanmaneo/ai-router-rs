@@ -444,6 +444,17 @@ async fn a_quota_failure_inside_a_responses_stream_keeps_its_quota_category() {
     ));
 }
 
+/// The Responses translation forwards sampling values as given and adds none: a
+/// caller that sets temperature 0.0 gets it sent, which reasoning models reject.
+#[test]
+fn responses_body_forwards_temperature_only_when_the_request_has_one() {
+    let base = json!({"model": "gpt-test", "messages": [{"role": "user", "content": "hi"}]});
+    assert!(responses_body(&base).get("temperature").is_none());
+    let mut zero = base;
+    zero["temperature"] = json!(0.0);
+    assert_eq!(responses_body(&zero)["temperature"], json!(0.0));
+}
+
 #[test]
 fn responses_body_carries_the_conversation_and_tools_into_the_responses_shape() {
     let chat = json!({

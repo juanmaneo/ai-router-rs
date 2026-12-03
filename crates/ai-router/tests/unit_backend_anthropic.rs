@@ -225,6 +225,24 @@ fn limits_caching_and_effort_follow_the_request_then_the_tier() {
     assert!(asked_body.get("stop_sequences").is_none());
 }
 
+/// Current behaviour: adaptive thinking is requested even for a tiny output budget,
+/// so a short estimator call can spend its tokens thinking and end with no text.
+#[test]
+fn a_tiny_output_budget_still_asks_for_adaptive_thinking() {
+    let c = conv(vec![Message::text(Role::User, "how long?")]);
+    let params = Params {
+        max_tokens: Some(16),
+        ..Params::default()
+    };
+    let b = request_body("claude-haiku-5-5", &c, &params, &NativeOpts::default());
+    assert_eq!(b["max_tokens"], 16);
+    assert_eq!(
+        b["thinking"],
+        json!({"type": "adaptive", "display": "summarized"})
+    );
+    assert!(b.get("output_config").is_none());
+}
+
 #[test]
 fn tool_choice_maps_to_anthropic_terms() {
     let mut c = conv(vec![Message::text(Role::User, "hi")]);
