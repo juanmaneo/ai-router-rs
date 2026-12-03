@@ -57,8 +57,15 @@ impl CodeRequest {
 /// from the user's message first, then from the paths the write calls touched.
 #[must_use]
 pub fn detect(conv: &Conversation) -> Option<CodeRequest> {
+    detect_with_intent(conv, None)
+}
+
+/// Detects a code request using the supplied model decision instead of task keywords.
+#[must_use]
+pub fn detect_with_intent(conv: &Conversation, is_coding: Option<bool>) -> Option<CodeRequest> {
     let writes: Vec<&ToolCall> = current_turn_write_calls(conv).collect();
-    let asks_code = matches!(classify::task(conv), Task::Codegen | Task::Coverage);
+    let asks_code =
+        is_coding.unwrap_or_else(|| matches!(classify::task(conv), Task::Codegen | Task::Coverage));
     if !asks_code && writes.is_empty() {
         return None;
     }

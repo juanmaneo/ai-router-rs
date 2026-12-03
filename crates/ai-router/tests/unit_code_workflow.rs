@@ -251,12 +251,18 @@ fn assert_no_legacy_calls(w: &World) {
     assert_eq!(w.gemini.count(CHAT), 0, "no Gemini answer/estimator");
 }
 
+fn is_classifier(body: &Value) -> bool {
+    body["messages"]
+        .to_string()
+        .contains("ai-router code-mode classifier")
+}
+
 fn pool_counts(w: &World) -> [usize; 4] {
     std::array::from_fn(|index| {
         w.pools[index]
             .seen(CHAT)
             .iter()
-            .filter(|body| body["model"] == MODELS[index])
+            .filter(|body| body["model"] == MODELS[index] && !is_classifier(body))
             .count()
     })
 }
@@ -324,7 +330,21 @@ fn assert_stage(body: &Value, stage: usize, prior_stages: usize) {
 }
 
 fn assert_pipeline(mock: &Mock, original: &Value) {
-    let calls = mock.seen(CHAT);
+    let all_calls = mock.seen(CHAT);
+    let classifier = all_calls
+        .iter()
+        .find(|body| is_classifier(body))
+        .expect("code-mode workflow must classify the request first");
+    assert_eq!(classifier["reasoning_effort"], "low");
+    assert!(
+        classifier["tools"]
+            .as_array()
+            .is_none_or(|tools| tools.is_empty())
+    );
+    let calls = all_calls
+        .into_iter()
+        .filter(|body| !is_classifier(body))
+        .collect::<Vec<_>>();
     assert_eq!(calls.len(), 5, "exactly five stage calls: {calls:#?}");
     for (stage, (_, pool, _)) in STAGES.iter().enumerate() {
         assert_eq!(calls[stage]["model"], MODELS[*pool], "stage {stage}");
@@ -408,6 +428,7 @@ async fn hello_uses_standard(stream: bool) {
         )
     })
     .await;
+    w.pools[0].set(|behavior| behavior.classifier_reply = Some("CHITCHAT".into()));
     let response =
         w.h.chat(
             "profile/code",
@@ -416,12 +437,22 @@ async fn hello_uses_standard(stream: bool) {
         )
         .await;
     assert_eq!(answer(&response, stream), ARTIFACTS[0]);
-    let calls = w.pools[0].seen(CHAT);
-    assert_eq!(
-        calls.len(),
-        1,
-        "chitchat must bypass the five-stage workflow"
+    let all_calls = w.pools[0].seen(CHAT);
+    let classifier = all_calls
+        .iter()
+        .find(|body| is_classifier(body))
+        .expect("code-mode request must be classified");
+    assert_eq!(classifier["reasoning_effort"], "low");
+    assert!(
+        classifier["tools"]
+            .as_array()
+            .is_none_or(|tools| tools.is_empty())
     );
+    let calls = all_calls
+        .into_iter()
+        .filter(|body| !is_classifier(body))
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 1, "chitchat bypasses the five-stage workflow");
     assert_eq!(calls[0]["model"], MODELS[0]);
     assert_eq!(calls[0]["reasoning_effort"], EFFORTS[0]);
     assert!(!calls[0].to_string().contains("Code workflow:"));
@@ -437,6 +468,33 @@ async fn explicit_code_hello_uses_one_standard_call_without_an_estimator() {
 #[tokio::test]
 async fn streamed_explicit_code_hello_uses_one_standard_call_without_an_estimator() {
     hello_uses_standard(true).await;
+}
+
+#[tokio::test]
+async fn classifier_chitchat_decision_overrides_code_keywords() {
+    let w = world().await;
+    w.pools[0].set(|behavior| behavior.classifier_reply = Some("CHITCHAT".into()));
+    let response =
+        w.h.chat(
+            "profile/code",
+            json!([{
+                "role": "user",
+                "content": "Write a Rust function that adds two numbers"
+            }]),
+            false,
+        )
+        .await;
+
+    assert_eq!(answer(&response, false), ARTIFACTS[0]);
+    let calls = w.pools[0]
+        .seen(CHAT)
+        .into_iter()
+        .filter(|body| !is_classifier(body))
+        .collect::<Vec<_>>();
+    assert_eq!(calls.len(), 1, "chitchat bypasses the code stages");
+    assert_eq!(calls[0]["model"], MODELS[0]);
+    assert_eq!(calls[0]["reasoning_effort"], EFFORTS[0]);
+    assert!(!calls[0].to_string().contains("Code workflow:"));
 }
 
 async fn coding_pipeline(model: &str, stream: bool) {
@@ -476,6 +534,38 @@ async fn auto_selects_the_code_workflow_for_coding() {
 #[tokio::test]
 async fn streamed_auto_selects_the_code_workflow_for_coding() {
     coding_pipeline("auto", true).await;
+}
+
+#[tokio::test]
+async fn classifier_decision_routes_question_form_coding_request_to_workflow() {
+    let w = world().await;
+    let original = json!([{
+        "role": "user",
+        "content": "Why does the parser panic on empty input?"
+    }]);
+    let response = request(&w, "auto", &original, false).await;
+
+    assert_eq!(answer(&response, false), ARTIFACTS[2]);
+    assert_eq!(response.header("x-ai-router-profile"), "code");
+    assert_pipeline(&w.pools[0], &original);
+}
+
+#[tokio::test]
+async fn invalid_classifier_output_fails_closed_without_running_code_stages() {
+    let w = world().await;
+    w.pools[0].set(|behavior| behavior.classifier_reply = Some("uncertain".into()));
+    let response =
+        w.h.chat(
+            "profile/code",
+            json!([{"role": "user", "content": "hello"}]),
+            false,
+        )
+        .await;
+
+    assert_eq!(response.status, 502, "{}", response.body);
+    assert!(response.body.contains("invalid label"), "{}", response.body);
+    assert_eq!(pool_counts(&w), [0; 4]);
+    assert_eq!(w.pools[0].count(CHAT), 1, "only the classifier should run");
 }
 
 async fn tool_continuation(stream: bool) {
@@ -761,7 +851,11 @@ async fn failing_primary_uses_its_pool_alternate_without_restarting_the_workflow
     let response = request(&w, "profile/code", &messages, false).await;
     assert_eq!(answer(&response, false), ARTIFACTS[2]);
     assert_eq!(response.header("x-ai-router-profile"), "code");
-    let primary = w.pools[0].seen(CHAT);
+    let primary = w.pools[0]
+        .seen(CHAT)
+        .into_iter()
+        .filter(|body| !is_classifier(body))
+        .collect::<Vec<_>>();
     let alternate = w.alternate.seen(CHAT);
     assert_eq!(primary.len(), 5, "one primary attempt per stage");
     assert_eq!(

@@ -508,6 +508,7 @@ async fn drive(app: Arc<App>, profile: ProfileConfig, conversation: Conversation
         app,
         profile,
         Some("rust"),
+        None,
         conversation,
         Params::default(),
         Bill::default(),

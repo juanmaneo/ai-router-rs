@@ -589,7 +589,7 @@ fn progress_events(events: Vec<String>) -> Vec<Event> {
 async fn run_profile_attempt(
     app: Arc<App>,
     profile: &crate::config::ProfileConfig,
-    language: Option<&'static str>,
+    intent: profiles::ProfileIntent,
     conv: crate::ir::Conversation,
     params: crate::openai::Params,
     reason: String,
@@ -598,7 +598,8 @@ async fn run_profile_attempt(
     let piped = profiles::run(
         Arc::clone(&app),
         profile.clone(),
-        language,
+        intent.language,
+        intent.task,
         conv,
         params,
         finalizers.bill.clone(),
@@ -725,7 +726,7 @@ fn mode_outcome(mut events: Vec<Event>, attempt: ModeAttempt, reason: &str) -> R
 async fn run_profile_fallback(
     app: Arc<App>,
     profile: crate::config::ProfileConfig,
-    language: Option<&'static str>,
+    intent: profiles::ProfileIntent,
     profile_reason: String,
     conv: crate::ir::Conversation,
     params: crate::openai::Params,
@@ -734,7 +735,7 @@ async fn run_profile_fallback(
     let initial = run_profile_attempt(
         Arc::clone(&app),
         &profile,
-        language,
+        intent,
         conv.clone(),
         params.clone(),
         profile_reason.clone(),
@@ -751,8 +752,12 @@ async fn run_profile_fallback(
         profile.name
     )));
     let mut auto_conv = conv.clone();
-    apply_request_style(&mut auto_conv, "auto");
-    let base = profiles::estimated_effort(&app, &auto_conv, &finalizers.bill).await;
+    apply_request_style(&mut auto_conv, "auto", intent.task);
+    let base = if intent.task == Some(crate::config::Task::Chat) {
+        EffortLevel::Standard
+    } else {
+        profiles::estimated_effort(&app, &auto_conv, &finalizers.bill).await
+    };
     let opts = CallOpts {
         params: params.clone(),
         num_ctx: None,
@@ -782,7 +787,7 @@ async fn run_profile_fallback(
                 let retry = run_profile_attempt(
                     Arc::clone(&app),
                     &profile,
-                    language,
+                    intent,
                     conv.clone(),
                     params.clone(),
                     format!(
@@ -858,7 +863,7 @@ async fn run_profile_fallback(
                         let retry = run_profile_attempt(
                             Arc::clone(&app),
                             &profile,
-                            language,
+                            intent,
                             conv.clone(),
                             params.clone(),
                             format!(
@@ -910,7 +915,7 @@ async fn run_profile_fallback(
                 let retry = run_profile_attempt(
                     Arc::clone(&app),
                     &profile,
-                    language,
+                    intent,
                     conv,
                     params,
                     format!(
@@ -1016,7 +1021,7 @@ async fn detached(
 fn profile_fallback_sse(
     app: Arc<App>,
     profile: crate::config::ProfileConfig,
-    language: Option<&'static str>,
+    intent: profiles::ProfileIntent,
     reason: String,
     conv: crate::ir::Conversation,
     params: crate::openai::Params,
@@ -1032,8 +1037,7 @@ fn profile_fallback_sse(
             &frames,
             SseEvent::default().comment("ai-router is selecting a model"),
         );
-        match run_profile_fallback(app, profile, language, reason, conv, params, &finalizers).await
-        {
+        match run_profile_fallback(app, profile, intent, reason, conv, params, &finalizers).await {
             Ok(mut outcome) => {
                 let mut writer = ChunkWriter::new(&outcome.model_name, reasoning_field);
                 if outcome.profile_name.is_none() {
@@ -1124,11 +1128,19 @@ fn insert_router_instruction(conv: &mut crate::ir::Conversation, instruction: &'
     );
 }
 
-fn apply_request_style(conv: &mut crate::ir::Conversation, model: &str) {
+fn apply_request_style(
+    conv: &mut crate::ir::Conversation,
+    model: &str,
+    code_task: Option<crate::config::Task>,
+) {
     if matches!(model, "auto" | "cycle" | "auto:local" | "auto:cloud") {
         insert_router_instruction(conv, profiles::AUTO_STYLE_PROMPT);
     }
-    if let Some(code) = crate::code_rules::detect(conv) {
+    let code_request = crate::code_rules::detect_with_intent(
+        conv,
+        code_task.map(|task| task == crate::config::Task::Codegen),
+    );
+    if let Some(code) = code_request {
         insert_router_instruction(conv, profiles::CODEGEN_WORKFLOW_PROMPT);
         if code.language == Some("rust") {
             insert_router_instruction(conv, profiles::RUST_ERROR_HANDLING_PROMPT);
@@ -1156,7 +1168,19 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     }
     let requested = req.model;
     let thread_key = conv.thread_key();
-    apply_request_style(&mut conv, &requested);
+    let bill = Bill::default();
+    let classified_task = if profiles::needs_code_intent(&app.cfg, &requested)
+        && !classify::coverage_goal(&requested, &conv)
+    {
+        Some(
+            profiles::classify_code_intent(&app, &conv, &bill)
+                .await
+                .map_err(|error| ApiError::from_backend(&error))?,
+        )
+    } else {
+        None
+    };
+    apply_request_style(&mut conv, &requested, classified_task);
 
     // A coverage goal moves up its ladder, so it is never held to the sticky backend.
     // Auto effort escalates while the newest tool-call batch keeps repeating.
@@ -1171,7 +1195,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     // 1. Profiles normally respect the sticky tool-loop model; code workflows resume their own stage.
     let mut profile_note = None;
     let mut selection = None;
-    match profiles::select(&app.cfg, &requested, &conv) {
+    match profiles::select_with_task(&app.cfg, &requested, &conv, classified_task) {
         Err(error) => {
             return Err(model_not_found(error));
         }
@@ -1201,20 +1225,23 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         prompt: conv.last_user_text().to_owned(),
         estimated_tokens: conv.estimated_tokens(),
         has_tools: !conv.tools.is_empty(),
-        bill: Bill::default(),
+        bill: bill.clone(),
         begun,
     };
     let target_cell = Arc::new(Mutex::new(None));
 
     if let Some(chosen) = selection {
         let profile = chosen.profile.clone();
-        let language = chosen.language;
+        let intent = profiles::ProfileIntent {
+            language: chosen.language,
+            task: chosen.code_task,
+        };
         let reason = chosen.reason;
         if req.stream {
             return Ok(profile_fallback_sse(
                 Arc::clone(&app),
                 profile,
-                language,
+                intent,
                 reason,
                 conv,
                 params,
@@ -1226,7 +1253,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
             let mut outcome = run_profile_fallback(
                 Arc::clone(&app),
                 profile,
-                language,
+                intent,
                 reason,
                 conv,
                 params,

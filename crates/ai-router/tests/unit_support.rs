@@ -53,6 +53,8 @@ pub struct Behavior {
     pub model_stream_sequences: HashMap<String, Vec<Option<String>>>,
 
     pub error_body: String,
+    /// Response label for the code-mode intent classifier.
+    pub classifier_reply: Option<String>,
     pub reply: Reply,
     pub thinking: Option<String>,
     pub generate: String,
@@ -75,6 +77,7 @@ impl Default for Behavior {
             model_stream_sequences: HashMap::new(),
 
             error_body: "{}".into(),
+            classifier_reply: Some("CODING".into()),
             reply: Reply::Echo,
             thinking: None,
             generate: "completion!".into(),
@@ -431,7 +434,14 @@ async fn compat_chat(State(s): State<Arc<MockState>>, Json(body): Json<Value>) -
     if let Some(t) = &b.thinking {
         push(json!({"choices": [{"index": 0, "delta": {"reasoning_content": t}}]}));
     }
-    let finish = if let Reply::ToolCall { name, args } = &b.reply {
+    let finish = if body["messages"]
+        .to_string()
+        .contains("ai-router code-mode classifier")
+    {
+        let answer = b.classifier_reply.as_deref().unwrap_or("CODING");
+        push(json!({"choices": [{"index": 0, "delta": {"content": answer}}]}));
+        "stop"
+    } else if let Reply::ToolCall { name, args } = &b.reply {
         push(
             json!({"choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "toolu_FOREIGN", "type": "function", "function": {"name": name, "arguments": args.to_string()}}]}}]}),
         );

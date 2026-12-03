@@ -2431,6 +2431,8 @@ async fn auto_length_response_is_discarded_then_cycle_answers_and_auto_restarts(
     let mut config = example_cfg();
     // No cache: the auto restart must reach the backend instead of replaying the cycle answer.
     config.cache = None;
+    // Isolate the normal router retry path from code-mode classification.
+    config.profiles.retain(|profile| profile.name != "code");
     // Leave openai as the only enabled provider so the standard level has exactly one candidate.
     for definition in &mut config.provider.definition {
         definition.enabled = definition.name == "openai";
@@ -2477,6 +2479,8 @@ async fn configured_effort_reaches_upstream_in_auto_and_cycle_modes() {
     }
     let mut config = cycle_pair_cfg();
     config.cache = None;
+    // This test verifies auto/cycle provider effort, not code-mode classification.
+    config.profiles.retain(|profile| profile.name != "code");
     set_stage_effort(&mut config, "standard", "low-haiku-review", "low");
     set_stage_effort(&mut config, "medium", "medium-sonnet-review", "xhigh");
     provider_mut(&mut config, "openai", BackendKind::Openai, "").enabled = false;
