@@ -132,7 +132,6 @@ fn example_enables_configured_providers_and_model_aliases() {
             "anthropic/claude-sonnet-5-5",
             "google/gemini-4-hydrogen",
             "google/gemini-4-neon",
-            "google/gemini-4-argon",
             "google/gemini-4-carbon",
             "amazon/ergo-1.0",
             "mistralai/mistral-large-4-0",
@@ -188,12 +187,7 @@ fn example_config_parses_and_matches_the_decisions() {
             .iter()
             .map(|model| model.id.as_str())
             .collect::<Vec<_>>(),
-        [
-            "gemini-4-hydrogen",
-            "gemini-4-neon",
-            "gemini-4-argon",
-            "gemini-4-carbon"
-        ],
+        ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"],
         "all configured Gemini models should be available"
     );
     assert_eq!(
@@ -211,7 +205,6 @@ fn example_config_parses_and_matches_the_decisions() {
             "anthropic/claude-sonnet-5-5",
             "google/gemini-4-hydrogen",
             "google/gemini-4-neon",
-            "google/gemini-4-argon",
             "google/gemini-4-carbon",
             "amazon/ergo-1.0",
             "mistralai/mistral-large-4-0",
@@ -234,9 +227,8 @@ fn example_config_parses_and_matches_the_decisions() {
             "gemini.neon",
             "openai.terra",
             "anthropic.sonnet",
-            "gemini.argon",
-            "openai.sol",
             "gemini.carbon",
+            "openai.sol",
             "openrouter.nemo",
             "openrouter.ergo",
             "openrouter.devstral",
@@ -319,8 +311,8 @@ fn example_config_parses_and_matches_the_decisions() {
         .collect();
     assert_eq!(
         extra_models,
-        ["argon", "sol", "terra"],
-        "extra effort should use Gemini Argon, GPT-6 Sol and GPT-6.1 Terra"
+        ["carbon", "sol", "terra"],
+        "extra effort should use Gemini Carbon, GPT-6 Sol and GPT-6.1 Terra"
     );
     for profile in &c.profiles {
         for stage in &profile.stages {
@@ -1676,7 +1668,7 @@ fn provider_and_global_validation_cover_rejections() {
         .expect_err("a denied model used by a level profile must fail validation")
         .to_string();
     assert!(
-        message.contains("max-carbon-code") && message.contains("gemini-4-carbon"),
+        message.contains("high-carbon-code") && message.contains("gemini-4-carbon"),
         "{message}"
     );
 

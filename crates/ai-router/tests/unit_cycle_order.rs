@@ -231,9 +231,8 @@ fn user_order_config(local: &Mock, openai: &Mock, native: &NativeMock) -> String
             "gemini.neon",
             "openai.terra",
             "anthropic.sonnet",
-            "gemini.argon",
-            "openai.sol",
             "gemini.carbon",
+            "openai.sol",
             "openrouter.auto",
         ]
         .map(toml::Value::from)
@@ -478,9 +477,8 @@ async fn default_config_with_all_four_providers_walks_the_bundled_ring_in_order(
         "gemini-4-neon",
         "gpt-6.1-terra",
         "claude-sonnet-5-5",
-        "gemini-4-argon",
-        "gpt-6.2-sol",
         "gemini-4-carbon",
+        "gpt-6.2-sol",
     ];
     for (request, model) in expected.iter().cycle().take(expected.len() * 2).enumerate() {
         native.reply_to("/v1/messages", 200, anthropic_text("standard"));
@@ -637,9 +635,8 @@ async fn example_cycles_all_interleaved_models_and_wraps_at_every_effort_level()
         ("gemini", "gemini-4-neon"),
         ("openai", "gpt-6.1-terra"),
         ("anthropic", "claude-sonnet-5-5"),
-        ("gemini", "gemini-4-argon"),
-        ("openai", "gpt-6.2-sol"),
         ("gemini", "gemini-4-carbon"),
+        ("openai", "gpt-6.2-sol"),
     ];
     // Each model runs at all four levels, with the level also changing mid-cycle.
     for round in 0..4 {
@@ -736,8 +733,8 @@ async fn example_cycles_all_interleaved_models_and_wraps_at_every_effort_level()
     );
     assert_eq!(
         native.calls("/v1beta/models/").len(),
-        16,
-        "all four Gemini models should run once per cycle"
+        12,
+        "all three Gemini models should run once per cycle"
     );
 }
 
@@ -1592,13 +1589,12 @@ async fn cycle_wraps_back_to_the_start_after_the_last_enabled_model() {
         "gemini-4-neon",
         "gpt-6.1-terra",
         "claude-sonnet-5-5",
-        "gemini-4-argon",
-        "gpt-6.2-sol",
         "gemini-4-carbon",
+        "gpt-6.2-sol",
     ];
     for model in expected.iter().chain(expected.iter()) {
         match *model {
-            "gemini-4-hydrogen" | "gemini-4-neon" | "gemini-4-argon" | "gemini-4-carbon" => {
+            "gemini-4-hydrogen" | "gemini-4-neon" | "gemini-4-carbon" => {
                 native.reply(200, gemini_reply());
             }
             "claude-haiku-5-5" | "claude-sonnet-5-5" => {

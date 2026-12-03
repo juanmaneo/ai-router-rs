@@ -1485,7 +1485,7 @@ fn extra_level_pool_holds_only_the_extra_profile_models() {
     assert_eq!(
         auto_pool(&app, &conversation_with_batches(&["{}", "{}", "{}"])),
         [
-            "gemini/gemini-4-argon",
+            "gemini/gemini-4-carbon",
             "openai/gpt-6.1-terra",
             "openai/gpt-6.2-sol"
         ],
@@ -1569,7 +1569,7 @@ fn auto_effort_uses_the_selected_profile_stages_configured_effort() {
     set_stage_effort(&mut config, "standard", "low-hydrogen-code", "low");
     set_stage_effort(&mut config, "standard", "low-luna-code", "low");
     set_stage_effort(&mut config, "standard", "low-haiku-review", "low");
-    set_stage_effort(&mut config, "extra", "high-argon-code", "xhigh");
+    set_stage_effort(&mut config, "extra", "high-carbon-code", "xhigh");
     set_stage_effort(&mut config, "extra", "high-sol-code", "xhigh");
     set_stage_effort(&mut config, "extra", "high-terra-review", "xhigh");
     set_stage_effort(&mut config, "max", "max-carbon-code", "high");
@@ -1720,9 +1720,8 @@ fn cycle_pool_lists_every_enabled_model_in_configured_order() {
             "gemini/gemini-4-neon",
             "openai/gpt-6.1-terra",
             "anthropic/claude-sonnet-5-5",
-            "gemini/gemini-4-argon",
-            "openai/gpt-6.2-sol",
             "gemini/gemini-4-carbon",
+            "openai/gpt-6.2-sol",
         ],
         "cycle should try every enabled model in the configured order"
     );
@@ -1851,7 +1850,7 @@ fn extra_level_cycle_efforts_respect_each_providers_capabilities() {
         "anthropic.haiku".into(),
         "anthropic.sonnet".into(),
         "openai.sol".into(),
-        "gemini.argon".into(),
+        "gemini.carbon".into(),
         "openai.terra".into(),
     ];
     let app = App::new(config).expect("test setup failed");
@@ -1875,7 +1874,7 @@ fn extra_level_cycle_efforts_respect_each_providers_capabilities() {
             ("anthropic/claude-haiku-5-5", None),
             ("anthropic/claude-sonnet-5-5", None),
             ("openai/gpt-6.2-sol", Some("high")),
-            ("gemini/gemini-4-argon", None),
+            ("gemini/gemini-4-carbon", None),
             ("openai/gpt-6.1-terra", Some("high")),
         ],
         "the extra level should apply high effort to OpenAI, and no effort to Anthropic (no extra stage) or Gemini"
@@ -1902,7 +1901,6 @@ fn disabled_providers_leave_the_cycle_pool() {
             "ollama/gemma4:26b",
             "gemini/gemini-4-hydrogen",
             "gemini/gemini-4-neon",
-            "gemini/gemini-4-argon",
             "gemini/gemini-4-carbon",
         ],
         "disabled providers should not appear in the cycle pool"

@@ -76,9 +76,8 @@ cycling_models_order = [
     "gemini.neon",
     "openai.terra",
     "anthropic.sonnet",
-    "gemini.argon",
-    "openai.sol",
     "gemini.carbon",
+    "openai.sol",
     "openrouter.nemo",
     "openrouter.ergo",
     "openrouter.devstral",
@@ -133,7 +132,6 @@ models = [
     { id = "anthropic/claude-sonnet-5-5", alias = "sonnet", support_image = true },
     { id = "google/gemini-4-hydrogen", alias = "hydrogen", support_image = true },
     { id = "google/gemini-4-neon", alias = "neon", support_image = true },
-    { id = "google/gemini-4-argon", alias = "argon", support_image = true },
     { id = "google/gemini-4-carbon", alias = "carbon", support_image = true },
     { id = "amazon/ergo-1.0", alias = "ergo" },
     { id = "mistralai/mistral-large-4-0", alias = "le-chonk" },
@@ -173,7 +171,6 @@ api_key_env = "GEMINI_API_KEY"
 models = [
     { id = "gemini-4-hydrogen", alias = "hydrogen", support_image = true },
     { id = "gemini-4-neon", alias = "neon", support_image = true },
-    { id = "gemini-4-argon", alias = "argon", support_image = true },
     { id = "gemini-4-carbon", alias = "carbon", support_image = true },
 ]
 
@@ -311,11 +308,11 @@ name = "medium"
 name = "extra"
 
   [[profiles.stages]]
-  name = "high-argon-code"
+  name = "high-carbon-code"
   provider = "gemini"
   alternate_providers = ["openrouter"]
-  model = "argon"
-  effort = "high"
+  model = "carbon"
+  effort = "medium"
   prompt = "passthrough"
   input = "request"
   timeout_seconds = 120
