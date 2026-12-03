@@ -238,7 +238,6 @@ pub(crate) async fn classify_code_intent_for_mode(
     let opts = CallOpts {
         params: Params {
             max_tokens: Some(8),
-            temperature: Some(0.0),
             ..Params::default()
         },
         effort: Some("low".to_owned()),
@@ -997,7 +996,6 @@ async fn ask_estimator(app: &App, prompt: String, bill: &Bill) -> Result<String,
     let opts = CallOpts {
         params: Params {
             max_tokens: Some(16),
-            temperature: Some(0.0),
             ..Params::default()
         },
         bill: bill.clone(),
