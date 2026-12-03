@@ -15,7 +15,7 @@ use crate::lang;
 use crate::openai::{Event, FinishReason, Params};
 use crate::pricing::Bill;
 use crate::prompts;
-use crate::router::{App, CallOpts, Started, Step, Target};
+use crate::router::{App, CallOpts, Step, Target};
 use crate::sync::lock;
 use crate::warn;
 use futures_util::StreamExt;
@@ -246,11 +246,17 @@ pub(crate) async fn classify_code_intent_for_mode(
         ..CallOpts::default()
     };
     let classify = async {
-        let started = app
-            .walk_auto(None, steps, &classifier_conv, &opts)
+        let (_started, events) = app
+            .walk_auto_events(None, steps, &classifier_conv, &opts)
             .await
             .map_err(|failure| route_failure_error(&failure))?;
-        let answer = collect_text(started.rest, started.first).await?;
+        let answer = events
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Text(text) => Some(text),
+                _ => None,
+            })
+            .collect::<String>();
         parse_code_intent(&answer).ok_or_else(|| {
             BackendError::Stream(
                 format!("code-mode classifier returned an invalid label: {answer:?}").into(),
@@ -642,9 +648,7 @@ fn code_steps(
     local_only: bool,
 ) -> Result<Vec<Step>, BackendError> {
     if local_only {
-        app.chain_for("auto:local", conv, level)
-            .map(|decision| decision.steps)
-            .map_err(|error| BackendError::Stream(error.to_string().into()))
+        Ok(app.auto_local_decision(conv, "auto:local").steps)
     } else {
         app.auto_effort_steps(level)
             .map_err(|error| BackendError::Stream(error.to_string().into()))
@@ -674,31 +678,6 @@ fn force_step_effort(steps: &mut [Step], effort: &str) {
     }
 }
 
-async fn code_stage_events(
-    started: Started,
-    deadline: tokio::time::Instant,
-) -> Result<(Target, Vec<Event>), BackendError> {
-    let Started {
-        target,
-        first,
-        mut rest,
-        ..
-    } = started;
-    let mut events = vec![first];
-    loop {
-        match tokio::time::timeout_at(deadline, rest.next()).await {
-            Ok(Some(Ok(event))) => events.push(event),
-            Ok(Some(Err(error))) => return Err(error),
-            Ok(None) => return Ok((target, events)),
-            Err(_) => {
-                return Err(BackendError::Timeout(
-                    "code workflow stage exceeded its deadline".into(),
-                ));
-            }
-        }
-    }
-}
-
 async fn run_code_chat(
     app: &App,
     conv: &Conversation,
@@ -718,12 +697,14 @@ async fn run_code_chat(
     };
     let timeout = Duration::from_secs(app.cfg.router.timeout_estimator.max_stage_timeout_seconds);
     let deadline = tokio::time::Instant::now() + timeout;
-    let started = tokio::time::timeout_at(deadline, app.walk_auto(None, steps, conv, &opts))
-        .await
-        .map_err(|_elapsed| BackendError::Timeout("chitchat request exceeded its deadline".into()))?
-        .map_err(|failure| route_failure_error(&failure))?;
-    let (target, events) = code_stage_events(started, deadline).await?;
-    *lock(final_target) = Some(target);
+    let (started, events) =
+        tokio::time::timeout_at(deadline, app.walk_auto_events(None, steps, conv, &opts))
+            .await
+            .map_err(|_elapsed| {
+                BackendError::Timeout("chitchat request exceeded its deadline".into())
+            })?
+            .map_err(|failure| route_failure_error(&failure))?;
+    *lock(final_target) = Some(started.target);
     Ok(events)
 }
 
@@ -751,7 +732,7 @@ async fn run_code_workflow(
     let lang_name = intent.language.unwrap_or("the language of the request");
     let mut output = Vec::new();
 
-    while stage_index < profile.stages.len() {
+    loop {
         let stage = &profile.stages[stage_index];
         let base = stage.auto_effort.unwrap_or(EffortLevel::Standard);
         let repeats = if resume_stage == Some(stage_index) {
@@ -787,16 +768,16 @@ async fn run_code_workflow(
         let timeout = stage_timeout_cap(stage, &app.cfg);
         let begun = Instant::now();
         let deadline = tokio::time::Instant::now() + timeout;
-        let started =
-            tokio::time::timeout_at(deadline, app.walk_auto(None, steps, &stage_conv, &opts))
-                .await
-                .map_err(|_elapsed| {
-                    BackendError::Timeout(
-                        format!("stage {} exceeded its deadline", stage.name).into(),
-                    )
-                })?
-                .map_err(|failure| route_failure_error(&failure))?;
-        let (target, events) = code_stage_events(started, deadline).await?;
+        let (started, events) = tokio::time::timeout_at(
+            deadline,
+            app.walk_auto_events(None, steps, &stage_conv, &opts),
+        )
+        .await
+        .map_err(|_elapsed| {
+            BackendError::Timeout(format!("stage {} exceeded its deadline", stage.name).into())
+        })?
+        .map_err(|failure| route_failure_error(&failure))?;
+        let target = started.target;
         let has_tool_calls = events
             .iter()
             .any(|event| matches!(event, Event::ToolCall(_)));
@@ -826,35 +807,43 @@ async fn run_code_workflow(
         if stage_index + 1 == profile.stages.len() {
             *lock(final_target) = Some(target);
             output.extend(events);
-            if !output.iter().any(|event| matches!(event, Event::Done(_))) {
-                output.push(Event::Done(FinishReason::Stop));
-            }
+            ensure_final_done(&mut output);
             return Ok(output);
         }
 
-        if events
-            .iter()
-            .any(|event| matches!(event, Event::Done(FinishReason::ContentFilter)))
-        {
-            return Err(refusal_error());
-        }
-        let text = events
-            .iter()
-            .filter_map(|event| match event {
-                Event::Text(text) => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<String>();
-        if text.trim().is_empty() {
-            return Err(BackendError::Stream(
-                format!("code workflow stage {} returned no text", stage.name).into(),
-            ));
-        }
+        let text = intermediate_stage_text(&stage.name, &events)?;
         artifacts.push((stage.name.clone(), text));
         output.push(Event::Progress(done_line(begun)));
         stage_index += 1;
     }
-    Ok(output)
+}
+
+fn ensure_final_done(output: &mut Vec<Event>) {
+    if !output.iter().any(|event| matches!(event, Event::Done(_))) {
+        output.push(Event::Done(FinishReason::Stop));
+    }
+}
+
+fn intermediate_stage_text(stage: &str, events: &[Event]) -> Result<String, BackendError> {
+    if events
+        .iter()
+        .any(|event| matches!(event, Event::Done(FinishReason::ContentFilter)))
+    {
+        return Err(refusal_error());
+    }
+    let text = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<String>();
+    if text.trim().is_empty() {
+        return Err(BackendError::Stream(
+            format!("code workflow stage {stage} returned no text").into(),
+        ));
+    }
+    Ok(text)
 }
 
 async fn collect_text(mut stream: EventStream, first: Event) -> Result<String, BackendError> {
@@ -1298,5 +1287,40 @@ impl App {
         {
             warn!("autocomplete model {model} could not be reloaded on {host}: {error}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::stream;
+
+    #[tokio::test]
+    async fn collect_text_propagates_a_stream_error() {
+        let stream: EventStream = Box::pin(stream::iter([Err(BackendError::Stream(
+            "broken stream".into(),
+        ))]));
+        let result = collect_text(stream, Event::Text("partial".to_owned())).await;
+
+        assert!(
+            matches!(result, Err(BackendError::Stream(message)) if message.to_string() == "broken stream")
+        );
+    }
+
+    #[test]
+    fn intermediate_refusal_is_rejected_and_final_done_is_added_only_when_missing() {
+        let refusal = intermediate_stage_text("plan", &[Event::Done(FinishReason::ContentFilter)]);
+        assert!(matches!(refusal, Err(BackendError::Refusal(_))));
+
+        let mut events = vec![Event::Text("final answer".to_owned())];
+        ensure_final_done(&mut events);
+        assert!(matches!(
+            events.last(),
+            Some(Event::Done(FinishReason::Stop))
+        ));
+
+        let mut already_done = vec![Event::Done(FinishReason::Length)];
+        ensure_final_done(&mut already_done);
+        assert_eq!(already_done.len(), 1);
     }
 }

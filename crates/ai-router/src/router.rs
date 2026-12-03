@@ -1242,7 +1242,7 @@ impl App {
     ) -> Result<Started, RouteFailure> {
         self.walk_with_policy(sticky, steps, conv, opts, WalkPolicy::Standard)
             .await
-            .map(|(started, _)| started)
+            .map(|(started, _, _)| started)
     }
 
     /// Automatic routing also advances when a response is cut off by its output limit.
@@ -1253,9 +1253,23 @@ impl App {
         conv: &Conversation,
         opts: &CallOpts,
     ) -> Result<Started, RouteFailure> {
-        self.walk_with_policy(sticky, steps, conv, opts, WalkPolicy::Auto)
+        self.walk_auto_events(sticky, steps, conv, opts)
             .await
-            .map(|(started, _)| started)
+            .map(|(started, _events)| started)
+    }
+
+    /// Like `walk_auto`, returning the already-validated response events as well as their replay stream.
+    pub(crate) async fn walk_auto_events(
+        &self,
+        sticky: Option<&Target>,
+        steps: Vec<Step>,
+        conv: &Conversation,
+        opts: &CallOpts,
+    ) -> Result<(Started, Vec<Event>), RouteFailure> {
+        let (started, _served, events) = self
+            .walk_with_policy(sticky, steps, conv, opts, WalkPolicy::Auto)
+            .await?;
+        Ok((started, events))
     }
 
     /// Cycle routing walks the steps of one prompt's slot in order and falls through every
@@ -1277,6 +1291,7 @@ impl App {
                 cached,
             },
             served,
+            _events,
         ) = self
             .walk_with_policy(None, steps, conv, opts, WalkPolicy::Cycle)
             .await?;
@@ -1370,7 +1385,7 @@ impl App {
         conv: &Conversation,
         opts: &CallOpts,
         policy: WalkPolicy,
-    ) -> Result<(Started, usize), RouteFailure> {
+    ) -> Result<(Started, usize, Vec<Event>), RouteFailure> {
         let mut attempts: Vec<String> = Vec::new();
         let mut last_error = None;
         let has_cloud_step = steps.iter().any(|step| match step {
@@ -1646,7 +1661,7 @@ impl App {
                             skipped: response.skipped,
                             cached: response.cached,
                         };
-                        if policy != WalkPolicy::Standard {
+                        let buffered_events = if policy != WalkPolicy::Standard {
                             let mut events = vec![started.first];
                             let mut stream_failure = None;
                             while let Some(item) = started.rest.next().await {
@@ -1683,13 +1698,17 @@ impl App {
                                     .push(format!("{label}: response reached its output limit"));
                                 continue;
                             }
+                            let replay_events = events.clone();
                             started.first = events.remove(0);
                             started.rest = Box::pin(futures_util::stream::iter(
                                 events.into_iter().map(Ok::<_, BackendError>),
                             ));
-                        }
+                            replay_events
+                        } else {
+                            Vec::new()
+                        };
                         started.skipped = attempts;
-                        return Ok((started, i));
+                        return Ok((started, i, buffered_events));
                     }
                     Try::Skip { why, unavailable } => {
                         debug!("candidate skipped (unavailable={unavailable}): {why}");
@@ -3055,10 +3074,15 @@ impl App {
                 effort: Some(level),
             });
         }
+        Ok(self.auto_local_decision(conv, model))
+    }
+
+    /// Builds the infallible LAN-only auto decision shared with code workflows.
+    pub(crate) fn auto_local_decision(&self, conv: &Conversation, model: &str) -> Decision {
         let d = self
             .scorer
             .decide(conv.last_user_text(), conv.estimated_tokens());
-        Ok(Decision {
+        Decision {
             steps: auto_chain(&self.cfg, d.tier),
             reason: format!(
                 "{model}: {} -> min {} (LAN only)",
@@ -3067,7 +3091,7 @@ impl App {
             ),
             min_tier: Some(d.tier),
             effort: None,
-        })
+        }
     }
 
     /// Candidate steps for one auto-effort pool, with disabled providers and models filtered.

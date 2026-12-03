@@ -1,9 +1,16 @@
 //! Dedicated non-regression tests for the code workflow through the client HTTP API.
 
 use crate::support::*;
-use ai_router::config::{Config, ProfileWorkflow};
+use ai_router::config::{Config, ProfileWorkflow, Task};
 use ai_router::effort::EffortLevel;
+use ai_router::ir::{Conversation, Message, Role};
+use ai_router::openai::{Event, Params};
+use ai_router::pricing::Bill;
+use ai_router::profiles::{Piped, run};
+use ai_router::router::App;
+use futures_util::TryStreamExt;
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::time::Duration;
 
 const CHAT: &str = "/v1/chat/completions";
@@ -225,6 +232,25 @@ fn client_tools() -> Value {
         {"type": "function", "function": {"name": "edit_file", "parameters": {"type": "object"}}},
         {"type": "function", "function": {"name": "run_tests", "parameters": {"type": "object"}}}
     ])
+}
+
+fn direct_run(app: Arc<App>, task: Option<Task>, conversation: Conversation) -> Piped {
+    let profile = app
+        .cfg
+        .profiles
+        .iter()
+        .find(|profile| profile.name == "code")
+        .expect("the test config must include the code profile")
+        .clone();
+    run(
+        app,
+        profile,
+        None,
+        task,
+        conversation,
+        Params::default(),
+        Bill::default(),
+    )
 }
 
 async fn request(w: &World, model: &str, messages: &Value, stream: bool) -> Resp {
@@ -518,6 +544,123 @@ async fn coding_pipeline(model: &str, stream: bool) {
 }
 
 #[tokio::test]
+async fn direct_code_run_classifies_locally_and_does_not_resume_an_orphan_tool_result() {
+    let w = world().await;
+    let conversation = Conversation {
+        messages: vec![
+            Message::text(Role::User, ASK),
+            Message::text(Role::Tool, "orphan tool result"),
+        ],
+        tools: vec![],
+    };
+    let piped = direct_run(Arc::clone(&w.h.app), None, conversation);
+    let events = piped
+        .stream
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("the direct code workflow should complete");
+    let visible = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<String>();
+
+    assert!(visible.contains(ARTIFACTS[2]), "{visible}");
+    let plan = w.pools[3]
+        .seen(CHAT)
+        .into_iter()
+        .find(|body| body["messages"].to_string().contains("Code workflow: plan"))
+        .expect("a dangling tool result should start the workflow at plan");
+    assert_eq!(plan["model"], MODELS[3]);
+    assert_eq!(pool_counts(&w), [1, 1, 2, 1]);
+}
+
+#[tokio::test]
+async fn direct_code_chat_uses_standard_routing_and_reports_failures() {
+    let w = world().await;
+    let conversation = Conversation {
+        messages: vec![Message::text(Role::User, "hello")],
+        tools: vec![],
+    };
+    let piped = direct_run(Arc::clone(&w.h.app), Some(Task::Chat), conversation.clone());
+    let events = piped
+        .stream
+        .try_collect::<Vec<_>>()
+        .await
+        .expect("chat should route to the standard pool");
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Event::Text(text) if text == ARTIFACTS[0]))
+    );
+    assert_eq!(w.pools[0].count(CHAT), 1);
+    assert!(
+        !w.pools[0].seen(CHAT)[0]["messages"]
+            .to_string()
+            .contains("Code workflow:")
+    );
+
+    let failed = world().await;
+    failed.pools[0].set(|behavior| {
+        behavior
+            .model_errors
+            .insert(MODELS[0].into(), (503, "chat backend unavailable".into()));
+    });
+    let failed_piped = direct_run(Arc::clone(&failed.h.app), Some(Task::Chat), conversation);
+    let result = failed_piped.stream.try_collect::<Vec<_>>().await;
+    let failed_error = match result {
+        Ok(unexpected_events) => panic!("chat unexpectedly succeeded: {unexpected_events:?}"),
+        Err(error) => error,
+    };
+    assert!(
+        failed_error
+            .to_string()
+            .contains("chat backend unavailable"),
+        "{failed_error}"
+    );
+}
+
+#[tokio::test]
+async fn direct_code_chat_reports_missing_standard_effort_candidates() {
+    let w = world().await;
+    let mut config = w.h.app.cfg.clone();
+    config.profiles.retain(|profile| profile.name != "standard");
+    let app = Arc::new(new_app(config).expect("test config should build without standard"));
+    let conversation = Conversation {
+        messages: vec![Message::text(Role::User, "hello")],
+        tools: vec![],
+    };
+    let piped = direct_run(app, Some(Task::Chat), conversation);
+    let result = piped.stream.try_collect::<Vec<_>>().await;
+    let error = match result {
+        Ok(events) => panic!("chat unexpectedly succeeded: {events:?}"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("standard"), "{error}");
+}
+
+#[tokio::test]
+async fn direct_code_workflow_reports_missing_auto_effort_candidates() {
+    let w = world().await;
+    let mut config = w.h.app.cfg.clone();
+    config.profiles.retain(|profile| profile.name != "max");
+    let app = Arc::new(new_app(config).expect("test config should build without max"));
+    let conversation = Conversation {
+        messages: vec![Message::text(Role::User, ASK)],
+        tools: vec![],
+    };
+    let piped = direct_run(app, Some(Task::Codegen), conversation);
+    let result = piped.stream.try_collect::<Vec<_>>().await;
+    let error = match result {
+        Ok(events) => panic!("code workflow unexpectedly succeeded: {events:?}"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("max"), "{error}");
+}
+
+#[tokio::test]
 async fn buffered_coding_runs_five_ordered_pools_and_retains_labeled_artifacts_and_history() {
     coding_pipeline("profile/code", false).await;
 }
@@ -639,6 +782,82 @@ async fn invalid_classifier_output_fails_closed_without_running_code_stages() {
     assert!(response.body.contains("invalid label"), "{}", response.body);
     assert_eq!(pool_counts(&w), [0; 4]);
     assert_eq!(w.pools[0].count(CHAT), 1, "only the classifier should run");
+}
+
+#[tokio::test]
+async fn public_classifier_returns_its_label_and_propagates_route_and_label_failures() {
+    let conversation = Conversation {
+        messages: vec![Message::text(Role::User, ASK)],
+        tools: vec![],
+    };
+    let w = world().await;
+    let task = ai_router::profiles::classify_code_intent(&w.h.app, &conversation, &Bill::default())
+        .await
+        .expect("the public classifier should return the backend's coding label");
+    assert_eq!(task, ai_router::config::Task::Codegen);
+    let classifier = w.pools[0]
+        .seen(CHAT)
+        .into_iter()
+        .find(is_classifier)
+        .expect("public classification must use the classifier prompt");
+    assert_eq!(classifier["reasoning_effort"], "low");
+
+    let invalid = world().await;
+    invalid.pools[0].set(|behavior| behavior.classifier_reply = Some("not a task".into()));
+    let error =
+        ai_router::profiles::classify_code_intent(&invalid.h.app, &conversation, &Bill::default())
+            .await
+            .expect_err("an unrecognized label must fail classification");
+    assert!(error.to_string().contains("invalid label"), "{error}");
+
+    let failed = world().await;
+    failed.pools[0].set(|behavior| {
+        behavior.model_errors.insert(
+            MODELS[0].into(),
+            (503, "classifier provider unavailable".into()),
+        );
+    });
+    let failed_error =
+        ai_router::profiles::classify_code_intent(&failed.h.app, &conversation, &Bill::default())
+            .await
+            .expect_err("a classifier route failure must be surfaced");
+    assert!(
+        failed_error
+            .to_string()
+            .contains("classifier provider unavailable"),
+        "{failed_error}"
+    );
+}
+
+#[tokio::test]
+async fn public_classifier_enforces_its_deadline() {
+    let w = world_with(false, |config| {
+        config.replace(
+            "[router.timeout_estimator]\nenabled = false",
+            "[router.timeout_estimator]\nenabled = false\ntimeout_seconds = 1",
+        )
+    })
+    .await;
+    w.pools[0].set(|behavior| {
+        behavior
+            .model_delays
+            .insert(MODELS[0].into(), Duration::from_millis(1_200));
+    });
+    let conversation = Conversation {
+        messages: vec![Message::text(Role::User, ASK)],
+        tools: vec![],
+    };
+
+    let error =
+        ai_router::profiles::classify_code_intent(&w.h.app, &conversation, &Bill::default())
+            .await
+            .expect_err("the delayed classifier must exceed its one-second deadline");
+    assert!(
+        error
+            .to_string()
+            .contains("classification exceeded its deadline"),
+        "{error}"
+    );
 }
 
 async fn tool_continuation(stream: bool) {
@@ -1021,4 +1240,388 @@ async fn failing_primary_uses_its_pool_alternate_without_restarting_the_workflow
         assert_history(body, &messages);
     }
     assert_no_legacy_calls(&w);
+}
+
+#[tokio::test]
+async fn tool_result_without_an_assistant_tool_batch_starts_from_the_first_stage() {
+    let w = world().await;
+    let messages = json!([
+        {"role": "user", "content": ASK},
+        {"role": "tool", "tool_call_id": "orphaned-call", "content": "orphan result"}
+    ]);
+
+    let response = request(&w, "profile/code", &messages, false).await;
+
+    assert_eq!(answer(&response, false), ARTIFACTS[2]);
+    assert_eq!(pool_counts(&w), [1, 1, 2, 1]);
+    let plan = w.pools[3]
+        .seen(CHAT)
+        .into_iter()
+        .find(|body| !is_classifier(body))
+        .expect("the plan stage should run when no resumable tool call exists");
+    assert_stage(&plan, 0, 0);
+}
+
+#[tokio::test]
+async fn previous_only_stage_omits_the_request_and_disables_client_tools() {
+    let w = world_with(false, |config| {
+        config.replace(
+            "name = \"tests\"\nauto_effort = \"extra\"\nprompt = \"code-tests\"\ninput = \"request+previous\"\ntools = true",
+            "name = \"tests\"\nauto_effort = \"extra\"\nprompt = \"code-tests\"\ninput = \"previous\"\ntools = false",
+        )
+    })
+    .await;
+    let response = request(&w, "profile/code", &conversation(), false).await;
+
+    assert_eq!(answer(&response, false), ARTIFACTS[2]);
+    let tests = w.pools[2]
+        .seen(CHAT)
+        .into_iter()
+        .find(|body| {
+            body["model"] == MODELS[2]
+                && body["messages"]
+                    .to_string()
+                    .contains("Code workflow: write or update tests first")
+        })
+        .expect("the tests stage should run");
+    let prompt = tests["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+        .and_then(|message| message["content"].as_str())
+        .expect("the stage prompt should be the last user message");
+    assert!(
+        !prompt.contains(ASK),
+        "Previous-only prompt included request: {prompt}"
+    );
+    assert!(
+        prompt.contains(ARTIFACTS[3]),
+        "previous output missing: {prompt}"
+    );
+    assert!(tests["tools"].as_array().is_none_or(Vec::is_empty));
+}
+
+#[tokio::test]
+async fn code_step_selection_errors_are_reported_when_cloud_effort_has_no_candidates() {
+    let w = world().await;
+    let mut config = w.h.app.cfg.clone();
+    config.profiles.retain(|profile| profile.name != "standard");
+    let app = new_app(config).expect("an in-memory test config should build");
+    let conversation = Conversation {
+        messages: vec![Message::text(Role::User, ASK)],
+        tools: vec![],
+    };
+
+    let error = ai_router::profiles::classify_code_intent(&app, &conversation, &Bill::default())
+        .await
+        .expect_err("classification should fail with no enabled standard-effort providers");
+
+    assert!(error.to_string().contains("standard"), "{error}");
+    assert_eq!(
+        w.pools[0].count(CHAT),
+        0,
+        "selection fails before a request"
+    );
+}
+
+#[tokio::test]
+async fn intermediate_stage_stream_errors_fail_the_workflow_without_advancing() {
+    let w = world().await;
+    w.pools[0].set(|behavior| {
+        behavior.model_raw.insert(
+            MODELS[3].into(),
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n",
+                "data: {\"error\":\"stage stream failed\"}\n\n"
+            )
+            .into(),
+        );
+    });
+
+    let response = request(&w, "profile/code", &conversation(), false).await;
+
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(
+        response.body.contains("stage stream failed"),
+        "{}",
+        response.body
+    );
+    let stage_calls = w.pools[0]
+        .seen(CHAT)
+        .into_iter()
+        .filter(|body| body["messages"].to_string().contains("Code workflow:"))
+        .collect::<Vec<_>>();
+    assert_eq!(stage_calls.len(), 1, "the failed plan must not advance");
+    assert!(stage_calls.iter().all(|body| {
+        body["messages"]
+            .to_string()
+            .contains("Code workflow: plan before making changes.")
+    }));
+}
+
+#[tokio::test]
+async fn chitchat_route_failure_is_returned_without_entering_the_stages() {
+    let w = world().await;
+    w.pools[0].set(|behavior| {
+        behavior.classifier_reply = Some("CHITCHAT".into());
+        behavior.model_outcome_sequences.insert(
+            MODELS[0].into(),
+            vec![None, Some((503, "chat backend unavailable".into()))],
+        );
+    });
+
+    let response =
+        w.h.chat(
+            "profile/code",
+            json!([{"role": "user", "content": "hello"}]),
+            false,
+        )
+        .await;
+
+    assert_eq!(response.status, 200, "{}", response.body);
+    let calls = w.pools[0].seen(CHAT);
+    assert_eq!(
+        calls.iter().filter(|body| is_classifier(body)).count(),
+        1,
+        "the classifier should run exactly once"
+    );
+    assert_eq!(
+        pool_counts(&w),
+        [2, 0, 0, 0],
+        "chitchat and HTTP fallback only"
+    );
+    assert!(
+        calls
+            .iter()
+            .filter(|body| !is_classifier(body))
+            .all(|body| !body["messages"].to_string().contains("Code workflow:")),
+        "a chitchat failure must not enter code stages: {calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn chitchat_request_timeout_is_distinct_from_classifier_timeout() {
+    let w = world_with(false, |config| {
+        config.replace(
+            "[router.timeout_estimator]\nenabled = false",
+            "[router.timeout_estimator]\nenabled = false\ntimeout_seconds = 5\nmin_stage_timeout_seconds = 1\nmax_stage_timeout_seconds = 1",
+        )
+    })
+    .await;
+    w.pools[0].set(|behavior| {
+        behavior.classifier_reply = Some("CHITCHAT".into());
+        behavior
+            .model_delays
+            .insert(MODELS[0].into(), Duration::from_millis(1_200));
+    });
+
+    let response =
+        w.h.chat(
+            "profile/code",
+            json!([{"role": "user", "content": "hello"}]),
+            false,
+        )
+        .await;
+
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(
+        response
+            .body
+            .contains("chitchat request exceeded its deadline"),
+        "{}",
+        response.body
+    );
+    assert_eq!(
+        pool_counts(&w),
+        [2, 0, 0, 0],
+        "chat timeout and HTTP fallback"
+    );
+}
+
+#[tokio::test]
+async fn code_workflow_without_stages_fails_after_classification() {
+    let w = world().await;
+    let mut config = w.h.app.cfg.clone();
+    config
+        .profiles
+        .iter_mut()
+        .find(|profile| profile.name == "code")
+        .expect("code profile")
+        .stages
+        .clear();
+    let app = std::sync::Arc::new(new_app(config).expect("app should accept a parsed test config"));
+    let router = ai_router::server::build_router(app);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback listener");
+    let base = format!("http://{}", listener.local_addr().expect("bound address"));
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .await
+            .expect("test router should remain available");
+    });
+
+    let response =
+        w.h.client
+            .post(format!("{base}{CHAT}"))
+            .json(&json!({"model": "profile/code", "messages": [{"role": "user", "content": ASK}]}))
+            .send()
+            .await
+            .expect("test request should complete");
+    let status = response.status();
+    let body = response.text().await.expect("response body");
+    server.abort();
+
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert!(body.contains("code workflow has no stages"), "{body}");
+    let calls = w.pools[0].seen(CHAT);
+    assert_eq!(calls.iter().filter(|call| is_classifier(call)).count(), 1);
+    assert_eq!(
+        pool_counts(&w),
+        [1, 0, 0, 0],
+        "the only non-classifier call is HTTP fallback"
+    );
+    assert!(
+        calls
+            .iter()
+            .filter(|call| !is_classifier(call))
+            .all(|call| !call["messages"].to_string().contains("Code workflow:"))
+    );
+}
+
+#[tokio::test]
+async fn stage_route_failure_is_returned_without_running_later_stages() {
+    let w = world().await;
+    w.pools[0].set(|behavior| {
+        behavior
+            .model_errors
+            .insert(MODELS[3].into(), (503, "plan backend unavailable".into()));
+    });
+
+    let response = request(&w, "profile/code", &conversation(), false).await;
+
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(
+        response.body.contains("plan backend unavailable"),
+        "{}",
+        response.body
+    );
+    assert_eq!(pool_counts(&w), [2, 0, 0, 2]);
+    let calls = w.pools[0].seen(CHAT);
+    assert_eq!(calls.iter().filter(|call| is_classifier(call)).count(), 1);
+    let stage_prompts = calls
+        .iter()
+        .filter_map(|call| {
+            let messages = call["messages"].to_string();
+            messages.contains("Code workflow:").then_some(messages)
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        stage_prompts.len(),
+        2,
+        "the failed plan is retried by HTTP fallback"
+    );
+    assert!(
+        stage_prompts
+            .iter()
+            .all(|prompt| prompt.contains("Code workflow: plan before making changes."))
+    );
+    assert!(
+        stage_prompts
+            .iter()
+            .all(|prompt| !prompt.contains("Code workflow: write or update tests first"))
+    );
+}
+
+#[tokio::test]
+async fn stage_deadline_cancels_a_slow_backend_before_the_next_stage() {
+    let w = world_with(false, |config| {
+        config.replace(
+            "name = \"plan\"\nauto_effort = \"max\"\nprompt = \"code-plan\"\ninput = \"request\"\ntools = true",
+            "name = \"plan\"\nauto_effort = \"max\"\nprompt = \"code-plan\"\ninput = \"request\"\ntools = true\ntimeout_seconds = 1",
+        )
+    })
+    .await;
+    w.pools[0].set(|behavior| {
+        behavior
+            .model_delays
+            .insert(MODELS[3].into(), Duration::from_millis(1_200));
+    });
+
+    let response = request(&w, "profile/code", &conversation(), false).await;
+
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(
+        response.body.contains("stage plan exceeded its deadline"),
+        "{}",
+        response.body
+    );
+    assert_eq!(pool_counts(&w), [1, 0, 0, 1]);
+}
+
+#[tokio::test]
+async fn intermediate_refusal_and_empty_text_stop_before_following_stages() {
+    let refusal = world().await;
+    refusal.pools[0].set(|behavior| {
+        behavior
+            .model_raw
+            .insert(MODELS[3].into(), REFUSAL_STREAM.into());
+    });
+    let response = request(&refusal, "profile/code", &conversation(), false).await;
+    assert_eq!(response.status, 400, "{}", response.body);
+    assert_eq!(response.json()["error"]["type"], "content_filter");
+    assert_eq!(pool_counts(&refusal), [0, 0, 0, 1]);
+
+    let empty = world().await;
+    empty.pools[0].set(|behavior| {
+        behavior.model_raw.insert(
+            MODELS[3].into(),
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .into(),
+        );
+    });
+    let empty_response = request(&empty, "profile/code", &conversation(), false).await;
+    assert_eq!(empty_response.status, 200, "{}", empty_response.body);
+    assert!(
+        empty_response.body.contains("stage plan returned no text"),
+        "{}",
+        empty_response.body
+    );
+    assert_eq!(pool_counts(&empty), [1, 0, 0, 1]);
+    let calls = empty.pools[0].seen(CHAT);
+    assert_eq!(calls.iter().filter(|call| is_classifier(call)).count(), 1);
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call["messages"].to_string().contains("Code workflow:"))
+            .count(),
+        1,
+        "an empty intermediate stage must stop the workflow"
+    );
+}
+
+#[tokio::test]
+async fn classifier_collect_text_returns_refusal_events_as_refusal_errors() {
+    let w = world().await;
+    w.pools[0].set(|behavior| {
+        behavior
+            .model_raw
+            .insert(MODELS[0].into(), REFUSAL_STREAM.into());
+    });
+    let conversation = Conversation {
+        messages: vec![Message::text(Role::User, ASK)],
+        tools: vec![],
+    };
+
+    let error =
+        ai_router::profiles::classify_code_intent(&w.h.app, &conversation, &Bill::default())
+            .await
+            .expect_err("content-filter events must not be collected as classifier text");
+
+    assert!(
+        error.to_string().contains("model refused the prompt"),
+        "{error}"
+    );
 }

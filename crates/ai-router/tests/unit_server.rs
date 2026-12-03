@@ -6,6 +6,7 @@ use crate::support;
 
 use ai_router::config::Config;
 use ai_router::server::build_router;
+use router_shared::Tier;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use support::*;
@@ -556,6 +557,105 @@ async fn a_profile_level_with_an_empty_pool_reports_the_missing_level_model() {
                 "auto could not start (auto effort level `standard` has no enabled model)"
             )),
         "the failed fallback to auto should name the empty level: {body}"
+    );
+}
+
+#[tokio::test]
+async fn cycle_maps_a_provider_refusal_to_content_filter() {
+    let refusal = spawn_compat().await;
+    refusal.set(|behavior| {
+        behavior.model_raw.insert(
+            "gpt-6-luna".into(),
+            concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"I cannot help with that.\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"content_filter\"}]}\n\n",
+                "data: [DONE]\n\n"
+            )
+            .into(),
+        );
+    });
+
+    let mut config =
+        Config::from_toml_str(EXAMPLE).expect("the example configuration should parse");
+    let openai = provider(&mut config, "openai");
+    openai.base_url = Some(refusal.url.clone());
+    openai.api_key = Some("test-key".into());
+    config.global.cycling_models_order = vec!["openai.luna".into()];
+    let base = serve(config).await;
+
+    let response = post_chat(&base, "cycle").await;
+    let status = response.status();
+    let body: Value = response
+        .json()
+        .await
+        .expect("the error body should be JSON");
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["error"]["type"], "content_filter", "{body}");
+}
+
+#[tokio::test]
+async fn auto_local_profile_failure_reports_progress_and_fallback_failure() {
+    let profile = format!(
+        "[[profiles]]\nname = \"local-chat\"\ntasks = [\"chat\"]\n[[profiles.stages]]\nname = \"local-chat-stage\"\ntier = \"local\"\nmodel = \"{QWEN}\"\nprompt = \"passthrough\"\n"
+    );
+    let local = spawn_ollama(&[QWEN], &[QWEN]).await;
+    let remote = dead_url().await;
+    let gateway = spawn_compat().await;
+    let config_toml = config_with_levels(
+        &local.url,
+        &remote,
+        &gateway.url,
+        &gateway.url,
+        &effort_levels(&gateway.url),
+        &profile,
+    );
+    let mut config =
+        Config::from_toml_str(&config_toml).expect("the integration configuration should parse");
+    config.tiers.retain(|tier| tier.name != Tier::Remote);
+    local.set(|behavior| {
+        behavior.status = Some(400);
+        behavior.error_body = json!({"error": "local backend rejected the request"}).to_string();
+    });
+    let base = serve(config).await;
+
+    let response = post_chat(&base, "auto:local").await;
+    let status = response.status();
+    let body: Value = response
+        .json()
+        .await
+        .expect("the error body should be JSON");
+    assert_eq!(status, 400, "{body}");
+    let message = body["error"]["message"]
+        .as_str()
+        .expect("the error message should be a string");
+    let (progress_line, _) = message
+        .split_once('\n')
+        .expect("the profile progress should precede the failure details");
+    let duration = progress_line
+        .strip_prefix("  done in ")
+        .and_then(|line| line.strip_suffix('s'))
+        .and_then(|seconds| seconds.parse::<f64>().ok());
+    assert!(
+        duration.is_some(),
+        "the complete progress line should be present: {message:?}"
+    );
+    let local_host = local
+        .url
+        .strip_prefix("http://")
+        .expect("the local mock should use HTTP");
+
+    let rejected = "request rejected (HTTP 400): local backend rejected the request";
+    let profile_failure = format!(
+        "stream error: stage 1/1 local-chat-stage ({QWEN}) failed: stream error: no backend could serve the request: ollama@{local_host} {QWEN}: {rejected}"
+    );
+    let local_failure =
+        format!("no backend could serve the request: ollama@{local_host} {QWEN}: {rejected}");
+    assert_eq!(
+        message,
+        format!(
+            "{progress_line}\n  profile local-chat failed ({profile_failure}); switching to auto:local\n\nprofile failed ({profile_failure}); auto:local could not start ({local_failure})"
+        ),
+        "the complete progress and both failures should be reported: {message}"
     );
 }
 

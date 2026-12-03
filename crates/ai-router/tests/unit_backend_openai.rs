@@ -477,7 +477,7 @@ fn responses_body_carries_the_conversation_and_tools_into_the_responses_shape() 
         "tool_choice": {"type": "function", "function": {"name": "ls"}},
         "parallel_tool_calls": false,
         "max_completion_tokens": 512,
-        "stop": ["\n"],
+        "stop": ["\\n"],
         "reasoning_effort": "medium"
     });
 
@@ -504,4 +504,304 @@ fn responses_body_carries_the_conversation_and_tools_into_the_responses_shape() 
             "max_output_tokens": 512
         })
     );
+}
+
+#[tokio::test]
+async fn responses_post_errors_preserve_the_quota_category() {
+    let (base, server) = serve_once(
+        "429 Too Many Requests",
+        r#"{"error":{"message":"rate limit reached"}}"#.into(),
+    );
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("test setup failed");
+    let openai = Openai::new(client, &base, "secret".into());
+
+    let Err(error) = openai
+        .chat(json!({
+            "model": "gpt-test",
+            "reasoning_effort": "low",
+            "tools": [{"type": "function", "function": {"name": "f"}}]
+        }))
+        .await
+    else {
+        panic!("the Responses request should fail");
+    };
+    let request = server.join().expect("test setup failed");
+
+    assert!(request.starts_with("POST /v1/responses "));
+    assert_eq!(error.kind(), "quota");
+    assert!(error.to_string().contains("rate limit reached"));
+}
+
+#[test]
+fn responses_body_preserves_fallback_content_and_joins_only_plain_text_parts() {
+    let body = responses_body(&json!({
+        "model": "gpt-test",
+        "messages": [
+            {"role": "user", "content": "unchanged"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "keep"},
+                {"type": "audio", "data": "drop"},
+                {"type": "image_url", "image_url": {"url": "https://example.test/image.png"}}
+            ]},
+            {"role": "assistant", "content": [
+                {"type": "text", "text": "first"},
+                {"type": "image_url", "image_url": {"url": "ignored"}},
+                {"type": "text", "text": 7},
+                {"type": "text", "text": "second"}
+            ]},
+            {"role": "tool", "tool_call_id": "call-1", "content": [
+                {"type": "text", "text": "output"},
+                {"type": "refusal", "refusal": "ignored"},
+                {"type": "text", "text": "continued"}
+            ]}
+        ]
+    }));
+
+    assert_eq!(
+        body["input"],
+        json!([
+            {"role": "user", "content": "unchanged"},
+            {"role": "user", "content": [
+                {"type": "input_text", "text": "keep"},
+                {"type": "input_image", "image_url": "https://example.test/image.png", "detail": "auto"}
+            ]},
+            {"role": "assistant", "content": "first\nsecond"},
+            {"type": "function_call_output", "call_id": "call-1", "output": "output\ncontinued"}
+        ])
+    );
+}
+
+#[test]
+fn responses_tool_choice_without_a_function_name_is_preserved() {
+    let choice = json!({"type": "auto", "provider_extension": {"mode": "safe"}});
+    let body = responses_body(&json!({
+        "model": "gpt-test",
+        "tool_choice": choice
+    }));
+
+    assert_eq!(
+        body["tool_choice"],
+        json!({"type": "auto", "provider_extension": {"mode": "safe"}})
+    );
+}
+
+#[tokio::test]
+async fn responses_empty_done_and_unknown_events_are_ignored() {
+    let body = concat!(
+        "data:\n\n",
+        "data: [DONE]\n\n",
+        r#"data: {"type":"response.future_event","payload":{}}"#,
+        "\n\n",
+        r#"data: {"type":"response.completed","response":{}}"#,
+        "\n\n"
+    );
+    let (base, server) = serve_once("200 OK", body.into());
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("test setup failed");
+    let openai = Openai::new(client, &base, "secret".into());
+    let events = stream_results(
+        &openai,
+        json!({
+            "model": "gpt-test",
+            "reasoning_effort": "low",
+            "tools": [{"type": "function", "function": {"name": "f"}}]
+        }),
+    )
+    .await;
+    server.join().expect("test setup failed");
+
+    let collected_events = events
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("empty and unknown events should not fail the stream");
+    assert_eq!(
+        collected_events,
+        [ai_router::openai::Event::Done(
+            ai_router::openai::FinishReason::Stop
+        )]
+    );
+}
+
+#[tokio::test]
+async fn malformed_responses_sse_json_is_a_stream_error() {
+    let (base, server) = serve_once("200 OK", "data: {not valid JSON}\n\n".into());
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("test setup failed");
+    let openai = Openai::new(client, &base, "secret".into());
+    let events = stream_results(
+        &openai,
+        json!({
+            "model": "gpt-test",
+            "reasoning_effort": "low",
+            "tools": [{"type": "function", "function": {"name": "f"}}]
+        }),
+    )
+    .await;
+    server.join().expect("test setup failed");
+
+    assert!(matches!(events.as_slice(), [Err(error)] if error.kind() == "stream"));
+    assert!(
+        events[0]
+            .as_ref()
+            .expect_err("bad JSON must fail the stream")
+            .to_string()
+            .contains("bad SSE data")
+    );
+}
+
+#[tokio::test]
+async fn incomplete_responses_map_finish_reasons_and_emit_only_complete_usage() {
+    use ai_router::openai::{Event, FinishReason};
+
+    for (reason, finish, usage, expected_usage) in [
+        (
+            "max_output_tokens",
+            FinishReason::Length,
+            Some(json!({"input_tokens": 4, "output_tokens": 8})),
+            Some((4, 8)),
+        ),
+        (
+            "content_filter",
+            FinishReason::ContentFilter,
+            Some(json!({"input_tokens": 4})),
+            None,
+        ),
+        ("new_provider_reason", FinishReason::Stop, None, None),
+    ] {
+        let mut response = json!({"incomplete_details": {"reason": reason}});
+        if let Some(response_usage) = usage {
+            response["usage"] = response_usage;
+        }
+        let (base, server) = serve_once(
+            "200 OK",
+            server_sent_events(&[json!({"type": "response.incomplete", "response": response})]),
+        );
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("test setup failed");
+        let openai = Openai::new(client, &base, "secret".into());
+        let events = stream_results(
+            &openai,
+            json!({
+                "model": "gpt-test",
+                "reasoning_effort": "low",
+                "tools": [{"type": "function", "function": {"name": "f"}}]
+            }),
+        )
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .expect("incomplete responses are valid streams");
+        server.join().expect("test setup failed");
+
+        let mut expected = Vec::new();
+        if let Some((prompt_tokens, completion_tokens)) = expected_usage {
+            expected.push(Event::Usage {
+                prompt_tokens,
+                completion_tokens,
+            });
+        }
+        expected.push(Event::Done(finish));
+        assert_eq!(events, expected, "incomplete reason: {reason}");
+    }
+}
+
+#[tokio::test]
+async fn responses_failed_and_error_events_wrap_non_quota_failures_as_stream_errors() {
+    for event in [
+        json!({"type": "response.failed", "response": {"error": {
+            "code": "invalid_request", "message": "failed response"
+        }}}),
+        json!({"type": "error", "code": "server_error", "message": "event error"}),
+    ] {
+        let (base, server) = serve_once("200 OK", server_sent_events(std::slice::from_ref(&event)));
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("test setup failed");
+        let openai = Openai::new(client, &base, "secret".into());
+        let received = stream_results(
+            &openai,
+            json!({
+                "model": "gpt-test",
+                "reasoning_effort": "low",
+                "tools": [{"type": "function", "function": {"name": "f"}}]
+            }),
+        )
+        .await;
+        server.join().expect("test setup failed");
+
+        let Some(Err(error)) = received.last() else {
+            panic!("provider failure should end the stream with an error: {received:?}");
+        };
+        assert_eq!(error.kind(), "stream", "event: {event}");
+        let expected_message = if event["type"] == "response.failed" {
+            "failed response"
+        } else {
+            "event error"
+        };
+        assert!(error.to_string().contains(expected_message), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn completed_responses_ignore_other_items_and_default_function_arguments() {
+    use ai_router::openai::{Event, FinishReason};
+
+    let (base, server) = serve_once(
+        "200 OK",
+        server_sent_events(&[
+            json!({"type": "response.output_item.done", "item": {"type": "message", "name": "text"}}),
+            json!({"type": "response.output_item.done", "item": {"type": "function_call", "arguments": "{}"}}),
+            json!({"type": "response.output_item.done", "item": {"type": "function_call", "name": "without_arguments"}}),
+            json!({"type": "response.output_item.done", "item": {"type": "function_call", "name": "blank_arguments", "arguments": "  "}}),
+            json!({"type": "response.completed", "response": {}}),
+        ]),
+    );
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("test setup failed");
+    let openai = Openai::new(client, &base, "secret".into());
+    let events = stream_results(
+        &openai,
+        json!({
+            "model": "gpt-test",
+            "reasoning_effort": "low",
+            "tools": [{"type": "function", "function": {"name": "f"}}]
+        }),
+    )
+    .await
+    .into_iter()
+    .collect::<Result<Vec<_>, _>>()
+    .expect("Responses stream should complete");
+    server.join().expect("test setup failed");
+
+    let calls: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::ToolCall(call) => Some((call.name.as_str(), call.arguments.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [("without_arguments", "{}"), ("blank_arguments", "{}")]
+    );
+    assert_eq!(events.last(), Some(&Event::Done(FinishReason::ToolCalls)));
+}
+
+#[test]
+fn refusal_errors_map_to_the_public_content_filter_category() {
+    let error = BackendError::Refusal("the model refused the prompt".into());
+
+    assert_eq!(error.kind(), "content_filter");
 }

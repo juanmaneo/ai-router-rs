@@ -2697,3 +2697,129 @@ async fn disabled_provider_and_gemini_backend_are_exercised_through_walk() {
             .any(|attempt| attempt.contains("gemini-test"))
     );
 }
+
+#[test]
+fn cycle_cursor_bound_eviction_preserves_the_active_ring_position() {
+    const MAX_THREADS: u64 = 100_000;
+    let cursors = CycleCursors::default();
+
+    for key in 0..MAX_THREADS {
+        assert_eq!(cursors.claim(key, |slot| slot + 1), 0);
+    }
+
+    // The next claim forces arbitrary HashMap eviction; the active cursor must still
+    // progress as a ring regardless of which unrelated entry was removed.
+    let overflow_key = MAX_THREADS;
+    assert_eq!(cursors.claim(overflow_key, |slot| slot + 1), 0);
+    assert_eq!(cursors.claim(overflow_key, |slot| (slot + 1) % 3), 1);
+    assert_eq!(cursors.claim(overflow_key, |slot| (slot + 1) % 3), 2);
+    assert_eq!(cursors.claim(overflow_key, |slot| (slot + 1) % 3), 0);
+
+    cursors.advance_to(overflow_key, 8);
+    cursors.advance_to(overflow_key, 3);
+    assert_eq!(cursors.claim(overflow_key, |slot| (slot + 1) % 3), 8);
+}
+
+#[tokio::test]
+async fn daily_quota_threshold_skips_the_provider_after_five_quota_errors() {
+    let quota_response = r#"{"error":{"message":"quota exceeded","type":"insufficient_quota"}}"#;
+    let (base, server) = mock_http(vec![(429, "application/json", quota_response.into()); 5]);
+    let mut config = example_cfg();
+    config.cache = None;
+    assert_eq!(config.global.quota_error_threshold, 5);
+    config.global.model_retries.insert("openai.luna".into(), 0);
+    let openai = provider_mut(&mut config, "openai", BackendKind::Openai, "");
+    openai.base_url = Some(format!("{base}/v1"));
+    openai.api_key = Some("test-key".into());
+    openai.api_key_env = None;
+    let app = crate::support::new_app(config).expect("test setup failed");
+    let step = || Step::Provider {
+        name: "openai".into(),
+        model: "gpt-6-luna".into(),
+        effort: None,
+    };
+
+    for _ in 0..5 {
+        let failure = failed_walk(&app, vec![step()]).await;
+        assert!(
+            matches!(
+                failure.last_error.as_ref(),
+                Some(BackendError::Quota { .. })
+            ),
+            "each request should reach the provider and receive a quota error: {failure:?}"
+        );
+    }
+
+    let day = ai_router::health::utc_day(ai_router::health::now_unix());
+    let quota_errors = app.health.quota_error_views(day, 5);
+    assert_eq!(quota_errors.len(), 1);
+    assert_eq!(quota_errors[0].key, "openai/gpt-6-luna");
+    assert_eq!(quota_errors[0].errors_today, 5);
+    assert!(quota_errors[0].marked);
+
+    // This sixth walk must skip before opening a network request.
+    let skipped = failed_walk(&app, vec![step()]).await;
+    assert!(skipped.last_error.is_none(), "{skipped:?}");
+    assert!(
+        skipped.attempts.iter().any(|attempt| {
+            attempt.contains("daily quota error threshold reached for openai/gpt-6-luna")
+        }),
+        "the marked provider/model should be reported as skipped: {skipped:?}"
+    );
+    let requests = server.join().expect("mock server should finish");
+    assert_eq!(
+        requests.len(),
+        5,
+        "only the five quota errors should go upstream"
+    );
+}
+
+#[tokio::test]
+async fn zero_daily_quota_threshold_does_not_mark_or_block_the_provider() {
+    let quota_response = r#"{"error":{"message":"quota exceeded","type":"insufficient_quota"}}"#;
+    let (base, server) = mock_http(vec![(429, "application/json", quota_response.into()); 3]);
+    let mut config = example_cfg();
+    config.cache = None;
+    config.global.quota_error_threshold = 0;
+    config.global.model_retries.insert("openai.luna".into(), 0);
+    let openai = provider_mut(&mut config, "openai", BackendKind::Openai, "");
+    openai.base_url = Some(format!("{base}/v1"));
+    openai.api_key = Some("test-key".into());
+    openai.api_key_env = None;
+    let app = crate::support::new_app(config).expect("test setup failed");
+    let step = || Step::Provider {
+        name: "openai".into(),
+        model: "gpt-6-luna".into(),
+        effort: None,
+    };
+
+    for _ in 0..3 {
+        let failure = failed_walk(&app, vec![step()]).await;
+        assert!(
+            matches!(
+                failure.last_error.as_ref(),
+                Some(BackendError::Quota { .. })
+            ),
+            "a zero threshold should continue trying the provider: {failure:?}"
+        );
+        assert!(
+            !failure
+                .attempts
+                .iter()
+                .any(|attempt| attempt.contains("daily quota error threshold reached")),
+            "a zero threshold must not report a daily skip: {failure:?}"
+        );
+    }
+
+    let day = ai_router::health::utc_day(ai_router::health::now_unix());
+    assert!(
+        app.health.quota_error_views(day, 0).is_empty(),
+        "a disabled threshold should not record daily quota errors"
+    );
+    let requests = server.join().expect("mock server should finish");
+    assert_eq!(
+        requests.len(),
+        3,
+        "each request should still reach the provider"
+    );
+}
