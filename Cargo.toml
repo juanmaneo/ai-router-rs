@@ -42,7 +42,7 @@ axum = "0.8"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
-lumen-flashkv = "0.1"
+lumen-flashkv = "0.2"
 lazy-regex = "3"
 log = "0.4"
 rand = "0.10"

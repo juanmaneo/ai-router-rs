@@ -783,18 +783,19 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "lumen-cpu"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07490765ef83b5fd1704174ca23c90a68e0f1116cdec7839dad4499c8bd98448"
+checksum = "76fbd374ee9529217b612e15672609a85ada114a5527c85acb8be9d87c5fb216"
 
 [[package]]
 name = "lumen-flashkv"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ebfd38a2830e077f0223c1db87b992e07a1a8b88fb77780bece61ab860f95a48"
+checksum = "70acec6b82bea3737ecf89db1c38ae0c58e102363b0ab7352e47f868faca9309"
 dependencies = [
  "lumen-cpu",
  "parking_lot",
+ "thiserror",
 ]
 
 [[package]]
