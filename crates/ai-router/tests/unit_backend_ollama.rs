@@ -58,18 +58,101 @@ fn think_is_sent_only_when_set() {
         model: "m",
         num_ctx: None,
         keep_alive: None,
-        think: Some(true),
+        think: Some(json!(true)),
         params: &params,
         with_tools: false,
     };
     assert_eq!(chat_body(&conv(), &on)["think"], true);
     let off = ChatOptions {
-        think: Some(false),
+        think: Some(json!(false)),
         ..on.clone()
     };
     assert_eq!(chat_body(&conv(), &off)["think"], false);
+    let named = ChatOptions {
+        think: Some(json!("high")),
+        ..off.clone()
+    };
+    assert_eq!(chat_body(&conv(), &named)["think"], "high");
     let unset = ChatOptions { think: None, ..on };
     assert!(chat_body(&conv(), &unset).get("think").is_none());
+
+    let defaults = chat_body(
+        &Conversation::default(),
+        &ChatOptions {
+            model: "m",
+            num_ctx: None,
+            keep_alive: None,
+            think: None,
+            params: &Params::default(),
+            with_tools: false,
+        },
+    );
+    assert_eq!(defaults["keep_alive"], -1);
+    assert_eq!(defaults["options"]["temperature"], 1.0);
+}
+
+#[test]
+fn think_selection_matches_model_support_and_requested_effort() {
+    let details = ModelDetails {
+        capabilities: vec!["thinking".into()],
+        context_length: Some(262_144),
+        thinking: Some(ThinkingDetails {
+            values: vec![json!(true), json!(false)],
+            default: Some(json!(true)),
+        }),
+    };
+    assert_eq!(think_value(&details, None, None), json!(false));
+    assert_eq!(think_value(&details, Some(true), None), json!(true));
+    assert_eq!(think_value(&details, Some(false), None), json!(false));
+    assert_eq!(
+        think_value(&details, Some(false), Some("high")),
+        json!(false)
+    );
+    assert_eq!(think_value(&details, None, Some("none")), json!(true));
+    assert_eq!(think_value(&details, None, Some("high")), json!(true));
+
+    let non_thinking = ModelDetails {
+        capabilities: vec!["completion".into()],
+        ..details.clone()
+    };
+    assert_eq!(think_value(&non_thinking, None, None), json!(false));
+
+    let only_none = ModelDetails {
+        thinking: Some(ThinkingDetails {
+            values: vec![json!("none")],
+            default: Some(json!("none")),
+        }),
+        ..details.clone()
+    };
+    assert_eq!(think_value(&only_none, None, None), json!(false));
+
+    let none_and_high = ModelDetails {
+        thinking: Some(ThinkingDetails {
+            values: vec![json!("none"), json!("high")],
+            default: Some(json!("high")),
+        }),
+        ..details.clone()
+    };
+    assert_eq!(
+        think_value(&none_and_high, None, Some("none")),
+        json!("none")
+    );
+
+    let effort_details = ModelDetails {
+        thinking: Some(ThinkingDetails {
+            values: vec![json!("low"), json!("high")],
+            default: Some(json!("low")),
+        }),
+        ..details
+    };
+    assert_eq!(
+        think_value(&effort_details, None, Some("high")),
+        json!("high")
+    );
+    assert_eq!(
+        think_value(&effort_details, None, Some("medium")),
+        json!("low")
+    );
 }
 
 #[test]
@@ -360,6 +443,37 @@ async fn listing_models_reports_errors_by_kind() {
     assert!(
         error.to_string().contains("could not read the error body"),
         "the response-body read failure should be retained in the server error"
+    );
+}
+
+#[tokio::test]
+async fn model_details_include_context_and_thinking_metadata_from_show() {
+    let model = host(&response(
+        "200 OK",
+        r#"{"capabilities":["completion","tools","thinking"],"model_info":{"general.architecture":"lfm","lfm.context_length":262144},"thinking":{"values":[true,false],"default":true}}"#,
+    ));
+    let details = model
+        .model_details("lfm3:latest")
+        .await
+        .expect("show details");
+    assert_eq!(details.capabilities, ["completion", "tools", "thinking"]);
+    assert_eq!(details.context_length, Some(262_144));
+    let thinking = details.thinking.expect("thinking metadata");
+    assert_eq!(thinking.values, [json!(true), json!(false)]);
+    assert_eq!(thinking.default, Some(json!(true)));
+
+    let override_model = host(&response(
+        "200 OK",
+        r#"{"parameters":"temperature 0.7\nnum_ctx 8192","model_info":{"general.architecture":"lfm","lfm.context_length":262144}}"#,
+    ));
+    assert_eq!(
+        override_model
+            .model_details("lfm3:latest")
+            .await
+            .expect("show details")
+            .context_length,
+        Some(8192),
+        "Modelfile num_ctx takes precedence over architecture context"
     );
 }
 

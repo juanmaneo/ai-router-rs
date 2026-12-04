@@ -1215,6 +1215,10 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     if req.messages.is_empty() {
         return Err(ApiError::bad_request("`messages` must not be empty"));
     }
+    let request_effort = req
+        .extra
+        .remove("reasoning_effort")
+        .and_then(|value| value.as_str().map(str::to_owned));
     let params = req.take_params();
     let (mut conv, dropped) = openai::ingest(req.messages, req.tools);
     if !dropped.is_empty() {
@@ -1367,7 +1371,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         params,
         num_ctx: None,
         keep_alive: None,
-        effort: None,
+        effort: request_effort,
         with_tools: true,
         bill: finalizers.bill.clone(),
     };

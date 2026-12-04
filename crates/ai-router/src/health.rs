@@ -4,6 +4,7 @@
 //! (never held across an `.await`).
 
 use crate::backends::BackendError;
+use crate::backends::ollama::ModelDetails;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -39,6 +40,7 @@ struct Inner {
     breakers: HashMap<String, Breaker>,
     tags: HashMap<String, (Instant, TagsResult)>,
     caps: HashMap<String, HashMap<String, Vec<String>>>,
+    model_details: HashMap<String, HashMap<String, (Instant, ModelDetails)>>,
     net: HashMap<String, (Instant, bool)>,
     quota_until: Option<Instant>,
     quota_reason: Option<String>,
@@ -177,6 +179,22 @@ impl Health {
             .insert(host.to_owned(), (Instant::now(), r));
     }
 
+    /// Returns model details cached for `host` and `model` while within the health TTL.
+    pub fn cached_model_details(&self, host: &str, model: &str) -> Option<ModelDetails> {
+        let g = self.lock();
+        let (at, details) = g.model_details.get(host)?.get(model)?;
+        (at.elapsed() < self.ttl).then(|| details.clone())
+    }
+
+    /// Replaces the cached model details for a host and model.
+    pub fn store_model_details(&self, host: &str, model: &str, details: ModelDetails) {
+        self.lock()
+            .model_details
+            .entry(host.to_owned())
+            .or_default()
+            .insert(model.to_owned(), (Instant::now(), details));
+    }
+
     /// Returns whether a cached capability probe for `model` contains `cap`.
     pub fn cached_cap(&self, host: &str, model: &str, cap: &str) -> Option<bool> {
         self.lock()
@@ -197,7 +215,9 @@ impl Health {
 
     /// Removes all cached capability probes for `host`.
     pub fn clear_caps_for_host(&self, host: &str) {
-        self.lock().caps.remove(host);
+        let mut g = self.lock();
+        g.caps.remove(host);
+        g.model_details.remove(host);
     }
 
     /// Returns a host's cached network state while it remains within `net_ttl`.

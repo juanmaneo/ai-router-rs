@@ -354,6 +354,11 @@ fn cache_ollama_state(app: &App, host: &str, models: &[&str]) {
     );
     for model in models {
         app.health.store_caps(host, model, vec![]);
+        app.health.store_model_details(
+            host,
+            model,
+            ai_router::backends::ollama::ModelDetails::default(),
+        );
     }
 }
 

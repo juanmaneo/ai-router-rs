@@ -1,6 +1,7 @@
 //! Unit tests for `ai_router::health`, exercising the public API.
 
 use ai_router::backends::BackendError;
+use ai_router::backends::ollama::{ModelDetails, ThinkingDetails};
 use ai_router::health::*;
 
 use std::time::Duration;
@@ -220,6 +221,32 @@ fn capability_cache_checks_a_single_capability_and_clears_by_host() {
     h.clear_caps_for_host("host");
     assert_eq!(h.cached_cap("host", "model", "tools"), None);
     assert_eq!(h.cached_cap("other", "model", "images"), Some(true));
+}
+
+#[test]
+fn model_details_cache_is_per_host_and_expires_with_health_ttl() {
+    let health = h();
+    let details = ModelDetails {
+        capabilities: vec!["tools".into(), "thinking".into()],
+        context_length: Some(262_144),
+        thinking: Some(ThinkingDetails {
+            values: vec![serde_json::json!(true), serde_json::json!(false)],
+            default: Some(serde_json::json!(true)),
+        }),
+    };
+    health.store_model_details("host", "lfm3:latest", details.clone());
+    assert_eq!(
+        health.cached_model_details("host", "lfm3:latest"),
+        Some(details)
+    );
+    assert!(
+        health
+            .cached_model_details("other", "lfm3:latest")
+            .is_none()
+    );
+
+    health.clear_caps_for_host("host");
+    assert!(health.cached_model_details("host", "lfm3:latest").is_none());
 }
 
 #[test]

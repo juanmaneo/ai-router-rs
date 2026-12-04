@@ -1168,23 +1168,33 @@ impl App {
         self.ollama_has_capability(host, model, "tools").await
     }
 
+    /// Returns cached Ollama model details, probing `/api/show` if needed.
+    async fn ollama_model_details(&self, host: &str, model: &str) -> Option<ollama::ModelDetails> {
+        if let Some(details) = self.health.cached_model_details(host, model) {
+            return Some(details);
+        }
+        match self.ollama(host).model_details(model).await {
+            Ok(details) => {
+                self.health
+                    .store_model_details(host, model, details.clone());
+                Some(details)
+            }
+            Err(error) => {
+                debug!("model details probe of {model} on {host} failed: {error}");
+                None
+            }
+        }
+    }
+
     /// Whether Ollama reports `cap` (`tools`, `thinking`, ...) for `model` on
     /// `host`. Cached per model; unknown (the probe failed) = no.
     pub async fn ollama_has_capability(&self, host: &str, model: &str, cap: &str) -> bool {
         if let Some(supported) = self.health.cached_cap(host, model, cap) {
             return supported;
         }
-        match self.ollama(host).capabilities(model).await {
-            Ok(caps) => {
-                let ok = caps.iter().any(|c| c == cap);
-                self.health.store_caps(host, model, caps);
-                ok
-            }
-            Err(e) => {
-                debug!("capability probe of {model} on {host} failed: {e}");
-                false
-            }
-        }
+        self.ollama_model_details(host, model)
+            .await
+            .is_some_and(|details| details.capabilities.iter().any(|value| value == cap))
     }
 
     /// Cached TCP probe so an offline machine fails fast instead of hanging.
@@ -2207,10 +2217,17 @@ impl App {
                                 && definition.hosts.iter().any(|configured| configured == host)
                         })
                     });
+                let details = self.ollama_model_details(host, model).await;
                 let num_ctx = opts
                     .num_ctx
                     .or(tc.and_then(|config| config.num_ctx))
-                    .or_else(|| provider.and_then(|definition| definition.num_ctx));
+                    .or_else(|| provider.and_then(|definition| definition.num_ctx))
+                    .or_else(|| {
+                        details
+                            .as_ref()
+                            .and_then(|model_details| model_details.context_length)
+                    })
+                    .or(Some(ollama::DEFAULT_CONTEXT_LENGTH));
                 if let Some(n) = num_ctx
                     && exceeds_context(est, n)
                 {
@@ -2231,11 +2248,15 @@ impl App {
                         unavailable: false,
                     };
                 }
-                let think = if self.ollama_has_capability(host, model, "thinking").await {
-                    Some(tc.and_then(|c| c.think).unwrap_or(true))
-                } else {
-                    None
-                };
+                let think = details.as_ref().map(|model_details| {
+                    ollama::think_value(
+                        model_details,
+                        tc.and_then(|config| config.think),
+                        opts.effort.as_deref().or_else(|| {
+                            provider.and_then(|definition| definition.effort.as_deref())
+                        }),
+                    )
+                });
                 let chat = ChatOptions {
                     model,
                     num_ctx,
@@ -2253,14 +2274,7 @@ impl App {
                 let ollama = self.ollama(host);
                 let timeout = provider
                     .and_then(|definition| definition.first_event_timeout_seconds)
-                    .map_or_else(
-                        || {
-                            self.first_event_timeout().min(Duration::from_secs(
-                                crate::config::DEFAULT_OLLAMA_FIRST_EVENT_TIMEOUT_SECS,
-                            ))
-                        },
-                        Duration::from_secs,
-                    );
+                    .map_or_else(|| self.first_event_timeout(), Duration::from_secs);
                 let r = start(timeout, is_answer, ollama.chat(conv, &chat)).await;
                 let provider_name =
                     provider.map_or("ollama", |definition| definition.name.as_str());

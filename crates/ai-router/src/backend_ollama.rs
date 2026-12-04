@@ -17,6 +17,84 @@ use serde_json::{Map, Value, json};
 use std::time::Duration;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// Zed's fallback when Ollama does not report a model context length.
+pub const DEFAULT_CONTEXT_LENGTH: u32 = 4096;
+
+/// Model capabilities and request defaults reported by Ollama's `/api/show`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelDetails {
+    /// Capabilities such as `tools`, `vision`, and `thinking`.
+    pub capabilities: Vec<String>,
+    /// Model context length, preferring a Modelfile `num_ctx` override.
+    pub context_length: Option<u32>,
+    /// Values and default accepted by the model's `think` control.
+    pub thinking: Option<ThinkingDetails>,
+}
+
+/// Thinking values advertised by an Ollama model.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThinkingDetails {
+    /// Boolean controls or named effort levels supported by the model.
+    pub values: Vec<Value>,
+    /// Model's configured default, if reported.
+    pub default: Option<Value>,
+}
+
+/// Selects Ollama's `think` value using the same rules as Zed.
+#[must_use]
+pub fn think_value(
+    details: &ModelDetails,
+    configured: Option<bool>,
+    effort: Option<&str>,
+) -> Value {
+    let advertises_thinking = details.capabilities.iter().any(|cap| cap == "thinking");
+    let supports_thinking = advertises_thinking
+        && details.thinking.as_ref().is_none_or(|thinking| {
+            thinking.values.iter().any(|value| match value {
+                Value::Bool(enabled) => *enabled,
+                Value::String(level) => level != "none",
+                _ => false,
+            })
+        });
+    // Zed's LanguageModelRequest defaults `thinking_allowed` to false. In the
+    // router, an explicit effort or `think: true` setting is the equivalent opt-in.
+    if configured == Some(false) || !supports_thinking || configured.is_none() && effort.is_none() {
+        return Value::Bool(false);
+    }
+    if let Some(requested_effort) = effort
+        && details.thinking.as_ref().is_some_and(|thinking| {
+            thinking
+                .values
+                .iter()
+                .any(|value| value == requested_effort)
+        })
+    {
+        return Value::String(requested_effort.to_owned());
+    }
+    if let Some(default @ Value::String(_)) = details
+        .thinking
+        .as_ref()
+        .and_then(|thinking| thinking.default.as_ref())
+    {
+        return default.clone();
+    }
+    // Zed defaults thinking to enabled when the user allows it, even when the
+    // model advertises a boolean default of false.
+    Value::Bool(true)
+}
+
+fn parse_context_length(value: &Value) -> Option<u32> {
+    value.as_u64().and_then(|n| u32::try_from(n).ok())
+}
+
+fn parse_num_ctx(parameters: &str) -> Option<u32> {
+    parameters.lines().find_map(|line| {
+        let (name, value) = line.split_once(char::is_whitespace)?;
+        (name == "num_ctx")
+            .then(|| value.trim().parse::<u32>().ok())
+            .flatten()
+    })
+}
 
 /// Client for Ollama's native HTTP API.
 #[derive(Clone)]
@@ -34,8 +112,8 @@ pub struct ChatOptions<'a> {
     pub num_ctx: Option<u32>,
     /// Model residency duration after the request, when configured.
     pub keep_alive: Option<&'a str>,
-    /// Ollama's `think`; sent only when set (the caller checks the capability).
-    pub think: Option<bool>,
+    /// Ollama's `think`; may be a boolean or a supported named effort.
+    pub think: Option<Value>,
     /// Sampling and output controls for the request.
     pub params: &'a Params,
     /// Send the conversation's tool definitions (false for internal stages).
@@ -115,12 +193,11 @@ impl Ollama {
         Ok(model_names(&self.get_json("/api/ps").await?))
     }
 
-    /// Capabilities as reported by the model (`completion`, `tools`,
-    /// `thinking`, `insert`, `vision`, ...).
+    /// Capabilities and request defaults as reported by `/api/show`.
     ///
     /// # Errors
     /// Returns an error if the API request fails or the response is invalid.
-    pub async fn capabilities(&self, model: &str) -> Result<Vec<String>, BackendError> {
+    pub async fn model_details(&self, model: &str) -> Result<ModelDetails, BackendError> {
         let what = format!("ollama {}/api/show", self.base);
         let r = self
             .client
@@ -136,15 +213,66 @@ impl Ollama {
             return Err(classify_http_error(status, &body, None));
         }
         let v: Value = serde_json::from_str(&body)
-            .map_err(|error| from_json(error, "Ollama capabilities JSON"))?;
-        Ok(v.get("capabilities")
+            .map_err(|error| from_json(error, "Ollama model details JSON"))?;
+        let capabilities = v
+            .get("capabilities")
             .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|c| c.as_str().map(str::to_owned))
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(|value| value.as_str().map(str::to_owned))
                     .collect()
             })
-            .unwrap_or_default())
+            .unwrap_or_default();
+        let model_info = v.get("model_info");
+        let architecture = model_info
+            .and_then(|info| info.get("general.architecture"))
+            .and_then(Value::as_str);
+        let reported_context = architecture
+            .and_then(|arch| {
+                let key = format!("{arch}.context_length");
+                model_info?.get(key.as_str())
+            })
+            .and_then(parse_context_length);
+        let context_length = v
+            .get("parameters")
+            .and_then(Value::as_str)
+            .and_then(parse_num_ctx)
+            .or(reported_context);
+        let thinking = v
+            .get("thinking")
+            .and_then(Value::as_object)
+            .map(|thinking| ThinkingDetails {
+                values: thinking
+                    .get("values")
+                    .and_then(Value::as_array)
+                    .map(|values| {
+                        values
+                            .iter()
+                            .filter(|value| value.is_boolean() || value.is_string())
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                default: thinking
+                    .get("default")
+                    .filter(|value| value.is_boolean() || value.is_string())
+                    .cloned(),
+            });
+        Ok(ModelDetails {
+            capabilities,
+            context_length,
+            thinking,
+        })
+    }
+
+    /// Capabilities as reported by the model (`completion`, `tools`,
+    /// `thinking`, `insert`, `vision`, ...).
+    ///
+    /// # Errors
+    /// Returns an error if the API request fails or the response is invalid.
+    pub async fn capabilities(&self, model: &str) -> Result<Vec<String>, BackendError> {
+        Ok(self.model_details(model).await?.capabilities)
     }
 
     /// Sends a streaming chat request.
@@ -369,11 +497,10 @@ pub fn chat_body(conv: &Conversation, opts: &ChatOptions<'_>) -> Value {
                 .collect();
             o.insert("tool_calls".into(), Value::Array(calls));
         }
-        if let Some(id) = &m.tool_call_id {
-            o.insert("tool_call_id".into(), id.clone().into());
-            if let Some(n) = names.get(id.as_str()) {
-                o.insert("tool_name".into(), (*n).into());
-            }
+        if let Some(id) = &m.tool_call_id
+            && let Some(n) = names.get(id.as_str())
+        {
+            o.insert("tool_name".into(), (*n).into());
         }
         messages.push(Value::Object(o));
     }
@@ -382,9 +509,10 @@ pub fn chat_body(conv: &Conversation, opts: &ChatOptions<'_>) -> Value {
     if let Some(n) = opts.num_ctx {
         options.insert("num_ctx".into(), n.into());
     }
-    if let Some(t) = opts.params.temperature {
-        options.insert("temperature".into(), t.into());
-    }
+    options.insert(
+        "temperature".into(),
+        opts.params.temperature.unwrap_or(1.0).into(),
+    );
     if let Some(t) = opts.params.top_p {
         options.insert("top_p".into(), t.into());
     }
@@ -395,15 +523,20 @@ pub fn chat_body(conv: &Conversation, opts: &ChatOptions<'_>) -> Value {
         options.insert("stop".into(), json!(opts.params.stop));
     }
 
-    let mut body = json!({"model": opts.model, "messages": messages, "stream": true});
+    let mut body = json!({
+        "model": opts.model,
+        "messages": messages,
+        "stream": true,
+        "keep_alive": -1
+    });
     if !options.is_empty() {
         body["options"] = Value::Object(options);
     }
     if let Some(k) = &opts.keep_alive {
         body["keep_alive"] = keep_alive_value(k);
     }
-    if let Some(t) = opts.think {
-        body["think"] = json!(t);
+    if let Some(t) = &opts.think {
+        body["think"] = t.clone();
     }
     if opts.with_tools && !conv.tools.is_empty() {
         body["tools"] = Value::Array(render_tools(conv));

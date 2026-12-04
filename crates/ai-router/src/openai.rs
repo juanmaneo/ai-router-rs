@@ -3,7 +3,8 @@
 //! expect) plus ingest into the IR and rendering of responses.
 //!
 //! Ingest is lenient on purpose: anything that is not a neutral part is
-//! dropped and logged, never rejected.
+//! dropped and logged, never rejected. The router separately consumes supported
+//! provider controls such as `reasoning_effort` when it selects a backend.
 
 use crate::ir::{self, Conversation, Image, Message, Role, ToolCall, ToolDef};
 use serde::{Deserialize, Serialize};
@@ -11,9 +12,8 @@ use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 
 /// Request fields the router understands. Everything else (`prompt_cache_key`,
-/// `reasoning_effort`, ...) lands in `extra`. It is deliberately *not*
-/// forwarded: those fields are provider-specific and a strict backend may
-/// reject them, which would break a model switch.
+/// `reasoning_effort`, ...) lands in `extra`. Provider-specific fields are not
+/// forwarded wholesale because a strict backend may reject them.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ChatRequest {
     /// Model identifier requested by the client.

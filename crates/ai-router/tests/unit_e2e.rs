@@ -2350,11 +2350,22 @@ async fn completion_num_gpu_is_passed_to_ollama() {
 }
 
 #[tokio::test]
-async fn thinking_models_are_asked_to_think() {
+async fn thinking_models_think_only_when_asked() {
     let w = world("").await;
-    let r = w.h.chat(&format!("local/{QWEN}"), user("hi"), false).await;
+    let model = format!("local/{QWEN}");
+    let r = w.h.chat(&model, user("hi"), false).await;
     assert_eq!(r.status, 200, "{}", r.body);
-    assert_eq!(w.local.seen("/api/chat")[0]["think"], true);
+    assert_eq!(w.local.seen("/api/chat")[0]["think"], false);
+
+    let asked = w
+        .h
+        .post(
+            "/v1/chat/completions",
+            json!({"model": model, "messages": user("hi"), "stream": false, "reasoning_effort": "high"}),
+        )
+        .await;
+    assert_eq!(asked.status, 200, "{}", asked.body);
+    assert_eq!(w.local.seen("/api/chat")[1]["think"], true);
 }
 
 #[tokio::test]
@@ -2375,14 +2386,14 @@ async fn a_tier_can_turn_thinking_off() {
 }
 
 #[tokio::test]
-async fn models_without_the_thinking_capability_get_no_think_field() {
+async fn models_without_the_thinking_capability_get_thinking_disabled() {
     let local = spawn_ollama_with(&[QWEN], &[QWEN], &[]).await;
     let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
     let (cloud, gem) = (spawn_compat().await, spawn_compat().await);
     let h = start(&config(&local.url, &remote.url, &cloud.url, &gem.url, "")).await;
     let r = h.chat(&format!("local/{QWEN}"), user("hi"), false).await;
     assert_eq!(r.status, 200, "{}", r.body);
-    assert!(local.seen("/api/chat")[0].get("think").is_none());
+    assert_eq!(local.seen("/api/chat")[0]["think"], false);
 }
 
 #[tokio::test]

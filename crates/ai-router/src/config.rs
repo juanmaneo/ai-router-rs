@@ -532,8 +532,9 @@ pub struct TierConfig {
     /// Model IDs from this endpoint that accept images.
     #[serde(default)]
     pub image_models: Vec<String>,
-    /// Ollama: send `think` to models that report the `thinking` capability.
-    /// Unset or `true` = on where the model can think; `false` = off.
+    /// Ollama: override the model's `think` setting. Unset follows Zed's default
+    /// (thinking off unless the request sets `reasoning_effort`); `true` opts in,
+    /// and `false` forces it off.
     pub think: Option<bool>,
     /// anthropic: `output_config.effort` (low, medium, high, xhigh, max). Unset = the
     /// model's default.
@@ -734,8 +735,8 @@ pub struct ProviderDefinition {
     pub effort: Option<String>,
     /// Default output-token limit when a request sets none.
     pub max_tokens: Option<u32>,
-    /// Ollama only: how long to wait for the first answer before skipping this
-    /// model, capped by `router.first_event_timeout_seconds`.
+    /// Ollama only: override how long to wait for the first answer before
+    /// skipping this model. Defaults to `router.first_event_timeout_seconds`.
     pub first_event_timeout_seconds: Option<u64>,
 }
 
@@ -1233,9 +1234,7 @@ fn d_net_ttl() -> u64 {
 fn d_sticky_ttl() -> u64 {
     1800
 }
-/// Ollama first-event wait when a provider does not set its own. It is still capped
-/// by `router.first_event_timeout_seconds`.
-pub const DEFAULT_OLLAMA_FIRST_EVENT_TIMEOUT_SECS: u64 = 30;
+
 fn d_connect_timeout() -> u64 {
     3
 }
