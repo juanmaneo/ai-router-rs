@@ -7,6 +7,7 @@
 
 pub mod cli;
 pub mod coverage;
+pub mod release;
 pub mod runner;
 
 use std::io::{self, Write};
@@ -76,6 +77,9 @@ pub enum Error {
         #[source]
         source: serde_json::Error,
     },
+    /// A release or publish precondition is not met. Exit status 1.
+    #[error("{0}")]
+    Refused(String),
     /// Writing task output failed.
     #[error("cannot write task output: {0}")]
     Output(#[from] io::Error),
@@ -85,6 +89,7 @@ impl PartialEq for Error {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Error::Usage(left), Error::Usage(right)) => left == right,
+            (Error::Refused(left), Error::Refused(right)) => left == right,
             (Error::CommandFailed { command: left }, Error::CommandFailed { command: right }) => {
                 left == right
             }
@@ -153,6 +158,7 @@ impl Error {
             Error::Output(error) => Some(error.kind()),
             Error::Io { source, .. } => Some(source.kind()),
             Error::Usage(_)
+            | Error::Refused(_)
             | Error::CommandFailed { .. }
             | Error::MissingSecurityTool { .. }
             | Error::CoverageIncomplete { .. }
@@ -170,6 +176,7 @@ impl Error {
             Error::Output(error) => error.raw_os_error(),
             Error::Io { source, .. } => source.raw_os_error(),
             Error::Usage(_)
+            | Error::Refused(_)
             | Error::CommandFailed { .. }
             | Error::MissingSecurityTool { .. }
             | Error::CoverageIncomplete { .. }
@@ -185,7 +192,8 @@ impl Error {
     pub fn exit_code(&self) -> u8 {
         match self {
             Error::Usage(_) => 2,
-            Error::CommandFailed { .. }
+            Error::Refused(_)
+            | Error::CommandFailed { .. }
             | Error::MissingSecurityTool { .. }
             | Error::CoverageIncomplete { .. }
             | Error::MissingCoverageTool
@@ -262,6 +270,9 @@ fn dispatch(
         Task::Ci => ci(runner, out),
         Task::Security => security(runner, out),
         Task::Coverage(options) => coverage::run(&options, root, runner, out),
+        Task::Release(version) => release::release(&version, root, runner, out),
+        Task::Publish => release::publish(root, runner, out),
+        Task::InstallHooks => release::install_hooks(root, runner, out),
     }
 }
 

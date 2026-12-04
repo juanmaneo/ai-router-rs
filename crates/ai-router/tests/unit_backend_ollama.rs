@@ -478,6 +478,64 @@ async fn model_details_include_context_and_thinking_metadata_from_show() {
 }
 
 #[tokio::test]
+async fn model_details_ignore_unusable_context_and_non_scalar_thinking_values() {
+    let malformed_num_ctx = host(&response(
+        "200 OK",
+        r#"{"parameters":"bareword\nnum_ctx notanumber","model_info":{"general.architecture":"lfm","lfm.context_length":4096}}"#,
+    ));
+    assert_eq!(
+        malformed_num_ctx
+            .model_details("lfm3:latest")
+            .await
+            .expect("show details")
+            .context_length,
+        Some(4096),
+        "an unusable num_ctx falls back to the architecture context"
+    );
+
+    for body in [
+        r#"{"capabilities":["completion"]}"#,
+        r#"{"model_info":{"lfm.context_length":4096}}"#,
+        r#"{"model_info":{"general.architecture":"lfm"}}"#,
+        r#"{"model_info":{"general.architecture":"lfm","lfm.context_length":"big"}}"#,
+    ] {
+        let model = host(&response("200 OK", body));
+        assert_eq!(
+            model
+                .model_details("lfm3:latest")
+                .await
+                .expect("show details")
+                .context_length,
+            None,
+            "no usable context length in {body}"
+        );
+    }
+
+    let mixed = host(&response(
+        "200 OK",
+        r#"{"capabilities":["thinking"],"thinking":{"values":[true,1,"high",{"x":1}],"default":5}}"#,
+    ));
+    let thinking = mixed
+        .model_details("lfm3:latest")
+        .await
+        .expect("show details")
+        .thinking
+        .expect("thinking metadata");
+    assert_eq!(thinking.values, [json!(true), json!("high")]);
+    assert_eq!(thinking.default, None);
+
+    let numeric = ModelDetails {
+        capabilities: vec!["thinking".into()],
+        context_length: None,
+        thinking: Some(ThinkingDetails {
+            values: vec![json!(1), json!(true)],
+            default: None,
+        }),
+    };
+    assert_eq!(think_value(&numeric, None, Some("high")), json!(true));
+}
+
+#[tokio::test]
 async fn the_capability_probe_reports_errors_and_tolerates_missing_fields() {
     let failed = host(&response(
         "404 Not Found",

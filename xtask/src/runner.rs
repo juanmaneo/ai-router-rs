@@ -48,6 +48,8 @@ pub struct Captured {
     pub success: bool,
     /// Captured standard output, decoded lossily as UTF-8.
     pub stdout: String,
+    /// Captured standard error, decoded lossily as UTF-8.
+    pub stderr: String,
 }
 
 /// Runs commands for workspace tasks.
@@ -64,6 +66,10 @@ pub trait Runner {
     ///
     /// Returns the I/O error if the process cannot be spawned or waited on.
     fn capture(&mut self, cmd: &Cmd) -> io::Result<Captured>;
+    /// Waits between rate-limited publish attempts. Test runners may return immediately.
+    fn pause(&mut self, duration: std::time::Duration) {
+        std::thread::sleep(duration);
+    }
 }
 
 /// Spawns real processes from a fixed working directory (the workspace root).
@@ -95,6 +101,7 @@ impl Runner for System {
         self.command(cmd).output().map(|output| Captured {
             success: output.status.success(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         })
     }
 }

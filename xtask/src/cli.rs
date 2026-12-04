@@ -12,6 +12,9 @@ Tasks:
              lines, regions and functions in every source file
   ci         cargo fmt --check, cargo clippy -D warnings, cargo test
   security   cargo audit and cargo deny check advisories (needs network access)
+  release VERSION  Bump workspace versions, validate packages, commit and tag (never pushes)
+  publish    Publish the tagged workspace crates in dependency order
+  install-hooks  Configure git to use .githooks
   help       Show this message
 
 coverage options:
@@ -31,6 +34,12 @@ pub enum Task {
     Ci,
     /// Run dependency security audits.
     Security,
+    /// Prepare, verify, commit and tag a workspace release.
+    Release(String),
+    /// Publish crates from the tagged HEAD.
+    Publish,
+    /// Configure git to use the repository's hooks.
+    InstallHooks,
     /// Run the coverage gate with the selected reports.
     Coverage(CoverageOptions),
 }
@@ -65,6 +74,12 @@ pub fn parse(args: &[String]) -> Result<Task, Error> {
         "ci" => Err(Error::Usage("`ci` takes no options".into())),
         "security" if rest.is_empty() => Ok(Task::Security),
         "security" => Err(Error::Usage("`security` takes no options".into())),
+        "release" if rest.len() == 1 => Ok(Task::Release(rest[0].clone())),
+        "release" => Err(Error::Usage("usage: cargo xtask release VERSION".into())),
+        "publish" if rest.is_empty() => Ok(Task::Publish),
+        "publish" => Err(Error::Usage("`publish` takes no options".into())),
+        "install-hooks" if rest.is_empty() => Ok(Task::InstallHooks),
+        "install-hooks" => Err(Error::Usage("`install-hooks` takes no options".into())),
         "coverage" => parse_coverage(rest).map(Task::Coverage),
         other => Err(Error::Usage(format!("unknown task `{other}`"))),
     }

@@ -228,11 +228,9 @@ impl Ollama {
         let architecture = model_info
             .and_then(|info| info.get("general.architecture"))
             .and_then(Value::as_str);
-        let reported_context = architecture
-            .and_then(|arch| {
-                let key = format!("{arch}.context_length");
-                model_info?.get(key.as_str())
-            })
+        let reported_context = model_info
+            .zip(architecture)
+            .and_then(|(info, arch)| info.get(format!("{arch}.context_length").as_str()))
             .and_then(parse_context_length);
         let context_length = v
             .get("parameters")
@@ -529,9 +527,7 @@ pub fn chat_body(conv: &Conversation, opts: &ChatOptions<'_>) -> Value {
         "stream": true,
         "keep_alive": -1
     });
-    if !options.is_empty() {
-        body["options"] = Value::Object(options);
-    }
+    body["options"] = Value::Object(options);
     if let Some(k) = &opts.keep_alive {
         body["keep_alive"] = keep_alive_value(k);
     }

@@ -3,6 +3,7 @@
 
 use std::io::{self, Write};
 use std::path::Path;
+use std::time::Duration;
 use xtask::cli::{CoverageOptions, HELP, Task, parse};
 use xtask::runner::{say, step};
 use xtask::{Cmd, Error, Runner, System, execute, workspace_root};
@@ -257,6 +258,7 @@ fn cmd_renders_program_and_arguments() {
 #[test]
 fn system_runner_reports_exit_status() {
     let mut system = System::new(std::env::current_dir().expect("test setup failed"));
+    system.pause(Duration::ZERO);
     assert!(
         system
             .run(&Cmd::cargo(&["--version"]))

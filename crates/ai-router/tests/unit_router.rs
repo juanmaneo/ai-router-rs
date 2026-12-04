@@ -353,7 +353,6 @@ fn cache_ollama_state(app: &App, host: &str, models: &[&str]) {
         Ok(models.iter().map(|model| (*model).to_owned()).collect()),
     );
     for model in models {
-        app.health.store_caps(host, model, vec![]);
         app.health.store_model_details(
             host,
             model,

@@ -969,7 +969,7 @@ impl App {
         let models = self.ollama(host).model_catalog().await?;
         let (names, changed) = self.ollama_catalog.update(host, models).await;
         if changed {
-            self.health.clear_caps_for_host(host);
+            self.health.clear_model_details_for_host(host);
         }
         self.health.store_tags(host, Ok(Arc::clone(&names)));
         Ok((names, changed))
@@ -1187,11 +1187,8 @@ impl App {
     }
 
     /// Whether Ollama reports `cap` (`tools`, `thinking`, ...) for `model` on
-    /// `host`. Cached per model; unknown (the probe failed) = no.
+    /// `host`. Cached model details prevent repeated probes; unknown (the probe failed) = no.
     pub async fn ollama_has_capability(&self, host: &str, model: &str, cap: &str) -> bool {
-        if let Some(supported) = self.health.cached_cap(host, model, cap) {
-            return supported;
-        }
         self.ollama_model_details(host, model)
             .await
             .is_some_and(|details| details.capabilities.iter().any(|value| value == cap))

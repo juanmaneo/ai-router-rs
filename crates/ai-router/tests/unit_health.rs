@@ -209,21 +209,6 @@ fn cached_answers_expire_with_their_ttl() {
 }
 
 #[test]
-fn capability_cache_checks_a_single_capability_and_clears_by_host() {
-    let h = h();
-    h.store_caps("host", "model", vec!["tools".into(), "thinking".into()]);
-    h.store_caps("other", "model", vec!["images".into()]);
-
-    assert_eq!(h.cached_cap("host", "model", "tools"), Some(true));
-    assert_eq!(h.cached_cap("host", "model", "images"), Some(false));
-    assert_eq!(h.cached_cap("host", "missing", "tools"), None);
-
-    h.clear_caps_for_host("host");
-    assert_eq!(h.cached_cap("host", "model", "tools"), None);
-    assert_eq!(h.cached_cap("other", "model", "images"), Some(true));
-}
-
-#[test]
 fn model_details_cache_is_per_host_and_expires_with_health_ttl() {
     let health = h();
     let details = ModelDetails {
@@ -245,7 +230,7 @@ fn model_details_cache_is_per_host_and_expires_with_health_ttl() {
             .is_none()
     );
 
-    health.clear_caps_for_host("host");
+    health.clear_model_details_for_host("host");
     assert!(health.cached_model_details("host", "lfm3:latest").is_none());
 }
 

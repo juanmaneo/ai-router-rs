@@ -39,7 +39,7 @@ pub struct BreakerView {
 struct Inner {
     breakers: HashMap<String, Breaker>,
     tags: HashMap<String, (Instant, TagsResult)>,
-    caps: HashMap<String, HashMap<String, Vec<String>>>,
+
     model_details: HashMap<String, HashMap<String, (Instant, ModelDetails)>>,
     net: HashMap<String, (Instant, bool)>,
     quota_until: Option<Instant>,
@@ -195,29 +195,9 @@ impl Health {
             .insert(model.to_owned(), (Instant::now(), details));
     }
 
-    /// Returns whether a cached capability probe for `model` contains `cap`.
-    pub fn cached_cap(&self, host: &str, model: &str, cap: &str) -> Option<bool> {
-        self.lock()
-            .caps
-            .get(host)?
-            .get(model)
-            .map(|caps| caps.iter().any(|cached| cached == cap))
-    }
-
-    /// Replaces the cached capabilities for a host and model.
-    pub fn store_caps(&self, host: &str, model: &str, caps: Vec<String>) {
-        self.lock()
-            .caps
-            .entry(host.to_owned())
-            .or_default()
-            .insert(model.to_owned(), caps);
-    }
-
-    /// Removes all cached capability probes for `host`.
-    pub fn clear_caps_for_host(&self, host: &str) {
-        let mut g = self.lock();
-        g.caps.remove(host);
-        g.model_details.remove(host);
+    /// Removes all cached model details for `host`.
+    pub fn clear_model_details_for_host(&self, host: &str) {
+        self.lock().model_details.remove(host);
     }
 
     /// Returns a host's cached network state while it remains within `net_ttl`.

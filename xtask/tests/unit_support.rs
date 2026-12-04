@@ -3,6 +3,7 @@
 use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::io::{self, Write};
+use std::time::Duration;
 
 use xtask::{Captured, Cmd, Error, Runner};
 
@@ -22,6 +23,8 @@ pub(super) struct Fake {
     pub(super) ran: Vec<String>,
     /// Commands passed to [`Runner::capture`], rendered, in order.
     pub(super) captured: Vec<String>,
+    /// Pauses requested through [`Runner::pause`], in order. None of them sleep.
+    pub(super) paused: Vec<Duration>,
     run_results: VecDeque<io::Result<bool>>,
     capture_results: VecDeque<io::Result<Captured>>,
 }
@@ -49,6 +52,17 @@ pub(super) fn captured(success: bool, stdout: &str) -> Captured {
     Captured {
         success,
         stdout: stdout.to_string(),
+        stderr: String::new(),
+    }
+}
+
+/// A failed captured command with the given stderr.
+#[must_use]
+pub(super) fn failed_with_stderr(stderr: &str) -> Captured {
+    Captured {
+        success: false,
+        stdout: String::new(),
+        stderr: stderr.to_string(),
     }
 }
 
@@ -88,6 +102,10 @@ impl Write for FailAfter {
 }
 
 impl Runner for Fake {
+    fn pause(&mut self, duration: Duration) {
+        self.paused.push(duration);
+    }
+
     fn run(&mut self, cmd: &Cmd) -> io::Result<bool> {
         self.ran.push(cmd.display());
         self.run_results.pop_front().unwrap_or(Ok(true))
