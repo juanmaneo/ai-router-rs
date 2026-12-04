@@ -950,9 +950,10 @@ name = "long"
 "#;
 
 fn estimator_prompts(mock: &Mock, path: &str, model: &str) -> Vec<String> {
+    // Model-specific style prompts (GLM Flash) may precede the estimate prompt.
     requests_for(mock, path, model)
         .iter()
-        .map(|body| messages_of(body)[0].1.clone())
+        .flat_map(|body| messages_of(body).into_iter().map(|(_, text)| text))
         .filter(|text| text.starts_with("Estimate a safe maximum runtime"))
         .collect()
 }
@@ -1068,9 +1069,11 @@ async fn openrouter_estimators_call_the_openrouter_definition() {
     for (setting, model) in [
         ("openrouter.luna", "openai/gpt-6-luna"),
         ("openrouter.haiku", "anthropic/claude-haiku-5.5"),
+        ("openrouter.free", "openrouter/free"),
+        ("openrouter.glm", "z-ai/glm-flash-latest"),
     ] {
         let extra = format!(
-            "{ONE_STAGE}\n[[provider.definition]]\nname = \"openrouter\"\nbackend = \"openai_compat\"\nbase_url = \"CLOUD_URL\"\napi_key = \"openrouter-key\"\nmodels = [{{ id = \"openai/gpt-6-luna\" }}, {{ id = \"anthropic/claude-haiku-5.5\" }}]\n"
+            "{ONE_STAGE}\n[[provider.definition]]\nname = \"openrouter\"\nbackend = \"openai_compat\"\nbase_url = \"CLOUD_URL\"\napi_key = \"openrouter-key\"\nmodels = [{{ id = \"openai/gpt-6-luna\" }}, {{ id = \"anthropic/claude-haiku-5.5\" }}, {{ id = \"openrouter/free\", alias = \"free\" }}, {{ id = \"z-ai/glm-flash-latest\", alias = \"glm\" }}]\n"
         );
         let w = world(
             &format!("model = \"{setting}\"\nmin_stage_timeout_seconds = 3\nmax_stage_timeout_seconds = 5"),

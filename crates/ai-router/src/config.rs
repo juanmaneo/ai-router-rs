@@ -210,34 +210,48 @@ impl ResolvedAuth {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 /// Model used to estimate profile-stage timeouts and the auto-effort level.
 pub enum TimeoutEstimatorModel {
     #[default]
-    #[serde(rename = "gpt-6-luna")]
     /// Use the built-in GPT-6 Luna timeout estimator.
     Gpt6Luna,
-    #[serde(rename = "claude-haiku-5-5")]
     /// Use the Anthropic Claude Haiku timeout estimator.
     Haiku55,
-    #[serde(rename = "nemotron-3.5-lightning:latest")]
     /// Use the local Nemotron 3.5 Lightning timeout estimator.
     Nemotron35Lightning,
-    #[serde(rename = "openrouter.luna")]
     /// Use GPT-6 Luna through OpenRouter.
     OpenRouterLuna,
-    #[serde(rename = "openrouter.haiku")]
     /// Use Claude Haiku through OpenRouter.
     OpenRouterHaiku,
-    #[serde(rename = "gemini-4-hydrogen")]
     /// Use Gemini 4 Hydrogen through the Gemini provider.
     GeminiHydrogen,
+    /// Use a model or alias from a named provider definition.
+    Provider(String),
+}
+
+impl<'de> Deserialize<'de> for TimeoutEstimatorModel {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::de::Deserializer<'de>,
+    {
+        let name = String::deserialize(deserializer)?;
+        Ok(match name.as_str() {
+            "gpt-6-luna" => Self::Gpt6Luna,
+            "claude-haiku-5-5" => Self::Haiku55,
+            "nemotron-3.5-lightning:latest" => Self::Nemotron35Lightning,
+            "openrouter.luna" => Self::OpenRouterLuna,
+            "openrouter.haiku" => Self::OpenRouterHaiku,
+            "gemini-4-hydrogen" => Self::GeminiHydrogen,
+            other => Self::Provider(other.to_owned()),
+        })
+    }
 }
 
 impl TimeoutEstimatorModel {
     /// Returns the API model identifier corresponding to this estimator choice.
     #[must_use]
-    pub fn model_id(self) -> &'static str {
+    pub fn model_id(&self) -> &str {
         match self {
             Self::Gpt6Luna => "gpt-6-luna",
             Self::Haiku55 => "claude-haiku-5-5",
@@ -245,15 +259,31 @@ impl TimeoutEstimatorModel {
             Self::OpenRouterLuna => "openai/gpt-6-luna",
             Self::OpenRouterHaiku => "anthropic/claude-haiku-5.5",
             Self::GeminiHydrogen => "gemini-4-hydrogen",
+            Self::Provider(selector) => selector
+                .split_once('.')
+                .map_or("", |(_, requested)| requested),
+        }
+    }
+
+    /// Returns the provider part of a custom `<provider>.<model-or-alias>` choice;
+    /// empty for built-in choices and malformed selectors.
+    #[must_use]
+    pub fn provider_name(&self) -> &str {
+        match self {
+            Self::Provider(selector) => selector
+                .split_once('.')
+                .map_or("", |(provider, _)| provider),
+            _ => "",
         }
     }
 
     /// The value this choice takes in the configuration file.
     #[must_use]
-    pub fn config_name(self) -> &'static str {
+    pub fn config_name(&self) -> &str {
         match self {
             Self::OpenRouterLuna => "openrouter.luna",
             Self::OpenRouterHaiku => "openrouter.haiku",
+            Self::Provider(selector) => selector,
             other => other.model_id(),
         }
     }
@@ -265,7 +295,8 @@ impl TimeoutEstimatorModel {
 pub struct TimeoutEstimatorConfig {
     /// Whether to ask the estimator; off by default because each estimate is a model call.
     pub enabled: bool,
-    /// Provider model used to produce each estimate.
+    /// Provider model used to produce each estimate; accepts a built-in name or
+    /// `<provider>.<model-or-alias>` from `[[provider.definition]]`.
     pub model: TimeoutEstimatorModel,
     /// Models tried in order when `model` fails or its provider is disabled.
     pub alternate_models: Vec<TimeoutEstimatorModel>,
@@ -1523,12 +1554,12 @@ impl Config {
         &self,
         estimator: &TimeoutEstimatorConfig,
     ) -> Result<(), ConfigError> {
-        let candidates = std::iter::once((estimator.model, "router.timeout_estimator.model"))
+        let candidates = std::iter::once((&estimator.model, "router.timeout_estimator.model"))
             .chain(
                 estimator
                     .alternate_models
                     .iter()
-                    .map(|model| (*model, "router.timeout_estimator.alternate_models")),
+                    .map(|model| (model, "router.timeout_estimator.alternate_models")),
             );
         let mut rejections = Vec::new();
         for (model, key) in candidates {
@@ -1545,7 +1576,7 @@ impl Config {
 
     fn validate_estimator_model(
         &self,
-        model: TimeoutEstimatorModel,
+        model: &TimeoutEstimatorModel,
         key: &str,
     ) -> Result<(), ConfigError> {
         let name = model.config_name();
@@ -1601,32 +1632,45 @@ impl Config {
                 }
             }
             TimeoutEstimatorModel::OpenRouterLuna | TimeoutEstimatorModel::OpenRouterHaiku => {
-                self.validate_provider_estimator_model(model, "openrouter", key)
+                self.validate_provider_estimator_model("openrouter", model.model_id(), name, key)
             }
             TimeoutEstimatorModel::GeminiHydrogen => {
-                self.validate_provider_estimator_model(model, "gemini", key)
+                self.validate_provider_estimator_model("gemini", model.model_id(), name, key)
+            }
+            TimeoutEstimatorModel::Provider(selector) => {
+                let Some((provider, requested)) = selector.split_once('.') else {
+                    return invalid(format!(
+                        "{key} = `{name}` must name a provider and model as `<provider>.<model-or-alias>`"
+                    ));
+                };
+                if provider.trim().is_empty() || requested.trim().is_empty() {
+                    return invalid(format!(
+                        "{key} = `{name}` must name a provider and model as `<provider>.<model-or-alias>`"
+                    ));
+                }
+                self.validate_provider_estimator_model(provider, requested, name, key)
             }
         }
     }
 
     fn validate_provider_estimator_model(
         &self,
-        model: TimeoutEstimatorModel,
         provider: &str,
+        requested: &str,
+        selector: &str,
         key: &str,
     ) -> Result<(), ConfigError> {
-        let name = model.config_name();
         let usable = self.provider(provider).is_some_and(|definition| {
             definition.enabled
                 && definition
-                    .resolve_model(model.model_id())
+                    .resolve_model(requested)
                     .is_some_and(|resolved| self.model_allowed(provider, &resolved))
         });
         if usable {
             Ok(())
         } else {
             invalid(format!(
-                "{key} = `{name}` requires an enabled {provider} provider that allows the model"
+                "{key} = `{selector}` requires an enabled {provider} provider that allows the model"
             ))
         }
     }

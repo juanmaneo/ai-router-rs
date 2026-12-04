@@ -466,8 +466,9 @@ fn timeout_estimator_limits_and_models_are_validated() {
     );
     assert!(err(&non_ollama_local).contains("requires an Ollama local tier"));
 
-    let invalid_model = format!("{MIN}\n[router.timeout_estimator]\nmodel = \"unknown\"\n");
-    assert!(err(&invalid_model).contains("unknown variant"));
+    let invalid_model =
+        format!("{MIN}\n[router.timeout_estimator]\nenabled = true\nmodel = \"unknown\"\n");
+    assert!(err(&invalid_model).contains("must name a provider and model"));
 }
 
 #[test]
@@ -1484,6 +1485,36 @@ fn timeout_estimator_models_map_to_their_model_ids() {
 }
 
 #[test]
+fn timeout_estimator_accepts_any_defined_provider_model_or_alias() {
+    let text = EXAMPLE
+        .replace(
+            "model = \"gemini-4-hydrogen\"",
+            "model = \"openrouter.free\"",
+        )
+        .replace(
+            "alternate_models = [\"gpt-6-luna\", \"claude-haiku-5-5\"]",
+            "alternate_models = [\"openrouter.glm\"]",
+        )
+        .replace(
+            "name = \"openrouter\"\nenabled = false",
+            "name = \"openrouter\"\nenabled = true",
+        );
+    let config = Config::from_toml_str(&text).expect("defined OpenRouter aliases should validate");
+    assert_eq!(
+        config.router.timeout_estimator.model,
+        TimeoutEstimatorModel::Provider("openrouter.free".into())
+    );
+    assert_eq!(
+        config.router.timeout_estimator.alternate_models,
+        [TimeoutEstimatorModel::Provider("openrouter.glm".into())]
+    );
+    assert!(
+        err(&format!("{MIN}\n[router.timeout_estimator]\nmodel = 5\n")).contains("invalid TOML"),
+        "a non-string estimator model is a parse error"
+    );
+}
+
+#[test]
 fn builtin_provider_urls_and_key_env_names_follow_the_backend() {
     let config = Config::from_toml_str(EXAMPLE).expect("test setup failed");
     let base = |name: &str| {
@@ -1855,6 +1886,88 @@ fn an_estimator_on_an_undefined_provider_is_rejected() {
         gemini.contains("requires an enabled gemini provider"),
         "an undefined Gemini provider cannot serve the estimator: {gemini}"
     );
+}
+
+#[test]
+fn custom_estimator_selectors_require_defined_enabled_allowed_models() {
+    let mut undefined = Config::from_toml_str(MIN).expect("minimal config parses");
+    undefined.router.timeout_estimator.enabled = true;
+    undefined.router.timeout_estimator.model =
+        TimeoutEstimatorModel::Provider("missing.free".into());
+    assert!(
+        undefined.validate().is_err(),
+        "custom selectors need a provider definition"
+    );
+
+    let mut disabled = example_primary_only();
+    disabled.router.timeout_estimator.model =
+        TimeoutEstimatorModel::Provider("openrouter.free".into());
+    assert!(
+        disabled.validate().is_err(),
+        "custom selectors cannot use a disabled provider"
+    );
+
+    let mut missing_model = example_primary_only();
+    missing_model.router.timeout_estimator.model =
+        TimeoutEstimatorModel::Provider("openrouter.unknown".into());
+    missing_model
+        .provider
+        .definition
+        .iter_mut()
+        .find(|definition| definition.name == "openrouter")
+        .expect("example defines OpenRouter")
+        .enabled = true;
+    assert!(
+        missing_model.validate().is_err(),
+        "custom selectors must resolve to a configured model or alias"
+    );
+
+    let mut denied = example_primary_only();
+    denied.router.timeout_estimator.model =
+        TimeoutEstimatorModel::Provider("openrouter.free".into());
+    denied
+        .provider
+        .definition
+        .iter_mut()
+        .find(|definition| definition.name == "openrouter")
+        .expect("example defines OpenRouter")
+        .enabled = true;
+    denied.global.deny_models.push("openrouter/free".into());
+    assert!(
+        denied.validate().is_err(),
+        "global model denials apply to the estimator"
+    );
+
+    for selector in ["free", ".free", "openrouter."] {
+        let mut malformed = example_primary_only();
+        malformed.router.timeout_estimator.model = TimeoutEstimatorModel::Provider(selector.into());
+        malformed
+            .provider
+            .definition
+            .iter_mut()
+            .find(|definition| definition.name == "openrouter")
+            .expect("example defines OpenRouter")
+            .enabled = true;
+        assert!(malformed.validate().is_err(), "`{selector}` is incomplete");
+    }
+
+    assert_eq!(
+        TimeoutEstimatorModel::Provider("openrouter.free".into()).model_id(),
+        "free"
+    );
+    assert_eq!(
+        TimeoutEstimatorModel::Provider("malformed".into()).model_id(),
+        ""
+    );
+    assert_eq!(
+        TimeoutEstimatorModel::Provider("malformed".into()).provider_name(),
+        ""
+    );
+    assert_eq!(
+        TimeoutEstimatorModel::Provider("openrouter.free".into()).provider_name(),
+        "openrouter"
+    );
+    assert_eq!(TimeoutEstimatorModel::Gpt6Luna.provider_name(), "");
 }
 
 #[test]

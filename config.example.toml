@@ -34,6 +34,7 @@ ollama_startup_keep_alive = "30m"
 [router.timeout_estimator]
 enabled = true
 model = "gemini-4-hydrogen"
+# Any configured provider model/alias also works, e.g. "openrouter.free".
 # Asked in order when the primary model fails or its provider is disabled.
 alternate_models = ["gpt-6-luna", "claude-haiku-5-5"]
 # This is a fixed hard deadline for the estimator itself, not a value it predicts.

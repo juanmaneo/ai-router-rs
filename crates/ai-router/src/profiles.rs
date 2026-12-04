@@ -894,15 +894,22 @@ enum EstimatorError {
 /// The primary model's steps, then each alternate's in order, so one walk falls back.
 fn estimator_steps(cfg: &Config) -> Vec<Step> {
     let config = &cfg.router.timeout_estimator;
-    std::iter::once(config.model)
-        .chain(config.alternate_models.iter().copied())
+    std::iter::once(&config.model)
+        .chain(config.alternate_models.iter())
         .flat_map(|model| estimator_steps_for(cfg, model))
         .collect()
 }
 
 /// Resolve one estimator model to a configured provider or legacy tier.
-fn estimator_steps_for(cfg: &Config, model: TimeoutEstimatorModel) -> Vec<Step> {
+fn estimator_steps_for(cfg: &Config, model: &TimeoutEstimatorModel) -> Vec<Step> {
     let tier = match model {
+        TimeoutEstimatorModel::Provider(_) => {
+            return vec![Step::Provider {
+                name: model.provider_name().into(),
+                model: model.model_id().into(),
+                effort: None,
+            }];
+        }
         TimeoutEstimatorModel::OpenRouterLuna | TimeoutEstimatorModel::OpenRouterHaiku => {
             return vec![Step::Provider {
                 name: "openrouter".into(),
