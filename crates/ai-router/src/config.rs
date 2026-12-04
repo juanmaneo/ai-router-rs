@@ -1088,14 +1088,41 @@ fn d_cache_path() -> String {
     "~/.local/share/ai-router/cache".into()
 }
 
-/// Which API a coverage-ladder rung calls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// Which API a coverage-ladder rung calls: a built-in provider or any configured
+/// `[[provider.definition]]` by name.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LadderProvider {
     /// OpenAI, through its provider definition or a legacy `[cloud.openai_fallback]`.
     Openai,
     /// Anthropic, through its provider definition or a legacy `[cloud.quota_fallback]`.
     Anthropic,
+    /// A configured provider definition called by name, such as `openrouter`.
+    Definition(String),
+}
+
+impl LadderProvider {
+    /// The provider-definition name of a `Definition` rung, if it is one.
+    #[must_use]
+    pub fn definition_name(&self) -> Option<&str> {
+        match self {
+            Self::Definition(name) => Some(name),
+            Self::Openai | Self::Anthropic => None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for LadderProvider {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::de::Deserializer<'de>,
+    {
+        let name = String::deserialize(deserializer)?;
+        Ok(match name.as_str() {
+            "openai" => Self::Openai,
+            "anthropic" => Self::Anthropic,
+            other => Self::Definition(other.to_owned()),
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -1704,6 +1731,18 @@ impl Config {
             .any(|r| r.model.trim().is_empty())
         {
             return invalid("coverage.ladder rungs need a model");
+        }
+        for name in self
+            .coverage
+            .ladder
+            .iter()
+            .filter_map(|r| r.provider.definition_name())
+        {
+            if self.provider(name).is_none() {
+                return invalid(format!(
+                    "coverage.ladder rung provider `{name}` needs a [[provider.definition]] with that name"
+                ));
+            }
         }
         let estimator = &self.router.timeout_estimator;
         if estimator.timeout_seconds == 0 {

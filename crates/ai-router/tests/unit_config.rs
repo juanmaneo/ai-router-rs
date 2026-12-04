@@ -361,7 +361,7 @@ fn coverage_ladder_defaults_and_validation() {
         c.coverage
             .ladder
             .iter()
-            .map(|r| (r.provider, r.model.as_str()))
+            .map(|r| (r.provider.clone(), r.model.as_str()))
             .collect::<Vec<_>>(),
         [
             (LadderProvider::Openai, "gpt-6-luna"),
@@ -382,6 +382,53 @@ fn coverage_ladder_defaults_and_validation() {
         let error = err(&format!("{MIN}\n{extra}"));
         assert!(error.contains(expected), "{error}");
     }
+}
+
+#[test]
+fn coverage_ladder_rungs_accept_provider_definition_names() {
+    let extra = r#"
+[[provider.definition]]
+name = "openrouter"
+backend = "openai_compat"
+models = [{ id = "openrouter/free" }]
+
+[coverage]
+attempts_per_rung = 5
+
+[[coverage.ladder]]
+provider = "openrouter"
+model = "openrouter/free"
+
+[[coverage.ladder]]
+provider = "openai"
+model = "gpt-6-luna"
+"#;
+    let c = Config::from_toml_str(&format!("{MIN}{extra}"))
+        .expect("definition-name rungs should be valid");
+    assert_eq!(c.coverage.attempts_per_rung, 5);
+    assert_eq!(
+        c.coverage.ladder[0].provider,
+        LadderProvider::Definition("openrouter".into()),
+        "any configured provider name should be accepted as a rung"
+    );
+    assert_eq!(c.coverage.ladder[0].model, "openrouter/free");
+    assert_eq!(
+        c.coverage.ladder[1].provider,
+        LadderProvider::Openai,
+        "built-in rungs keep their dedicated routing"
+    );
+
+    let unknown = format!("{MIN}\n[[coverage.ladder]]\nprovider = \"openroutor\"\nmodel = \"m\"\n");
+    assert!(
+        err(&unknown).contains("needs a [[provider.definition]]"),
+        "a typo'd definition rung should be rejected at startup"
+    );
+
+    let not_a_string = format!("{MIN}\n[[coverage.ladder]]\nprovider = 5\nmodel = \"m\"\n");
+    assert!(
+        err(&not_a_string).contains("invalid type"),
+        "a non-string rung provider should be a parse error"
+    );
 }
 
 #[test]

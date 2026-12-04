@@ -3410,7 +3410,7 @@ impl App {
         let rest = coverage.ladder.get(rung..).unwrap_or_default();
         let mut steps: Vec<Step> = rest
             .iter()
-            .map(|r| match r.provider {
+            .map(|r| match &r.provider {
                 LadderProvider::Openai => Step::ProfileProvider {
                     provider: ProfileProvider::Openai,
                     model: r.model.clone(),
@@ -3443,6 +3443,11 @@ impl App {
                         }
                     }
                 }
+                LadderProvider::Definition(name) => Step::Provider {
+                    name: name.clone(),
+                    model: r.model.clone(),
+                    effort: None,
+                },
             })
             .collect();
         for tier in [Tier::Remote, Tier::Local] {

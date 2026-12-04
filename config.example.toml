@@ -103,6 +103,11 @@ model = "gpt-6-luna"
 provider = "anthropic"
 model = "claude-haiku-5-5"
 
+# A rung may also name any [[provider.definition]], such as the openrouter one below:
+# [[coverage.ladder]]
+# provider = "openrouter"
+# model = "openrouter/free"
+
 [[provider.definition]]
 name = "ollama"
 enabled = true

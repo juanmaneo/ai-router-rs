@@ -362,6 +362,33 @@ async fn coverage_goal_labels_the_openai_fallback_by_its_endpoint() {
 }
 
 #[tokio::test]
+async fn a_coverage_ladder_rung_routes_through_its_provider_definition() {
+    let openrouter = spawn_compat().await;
+    let extra = format!(
+        "[[provider.definition]]\nname = \"openrouter\"\nbackend = \"openai_compat\"\nbase_url = \"{}\"\napi_key = \"test-key\"\nmodels = [{{ id = \"openrouter/free\" }}]\n\n[coverage]\nattempts_per_rung = 5\n\n[[coverage.ladder]]\nprovider = \"openrouter\"\nmodel = \"openrouter/free\"\n\n{DISABLED_LEVEL_PROFILES}",
+        openrouter.url
+    );
+    let h = start(&base("", &extra)).await;
+
+    let response = h
+        .chat("auto", user("Get this crate to 100% test coverage"), false)
+        .await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert_eq!(
+        response.answer(),
+        "reply from openrouter/free",
+        "the ladder's openrouter rung should call the provider definition"
+    );
+    assert!(
+        response
+            .header("x-ai-router-reason")
+            .contains("coverage goal, escalation rung 1 of 1 (openrouter/free)"),
+        "the reason should name the definition rung's model: {}",
+        response.header("x-ai-router-reason")
+    );
+}
+
+#[tokio::test]
 async fn an_ambiguous_provider_endpoint_is_labelled_https() {
     let gateway = spawn_compat().await;
     let definition = |name: &str| {
