@@ -18,8 +18,8 @@ use crate::prompts;
 use crate::router::{App, CallOpts, Step, Target};
 use crate::sync::lock;
 use crate::warn;
-use futures_util::StreamExt;
 use ai_router_shared::Tier;
+use futures_util::StreamExt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 

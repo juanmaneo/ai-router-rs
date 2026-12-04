@@ -3,9 +3,9 @@
 
 use crate::support as common;
 
-use common::*;
 use ai_router_shared::Tier;
 use ai_router_shared::scorer::Weights;
+use common::*;
 use serde_json::json;
 
 #[tokio::test]

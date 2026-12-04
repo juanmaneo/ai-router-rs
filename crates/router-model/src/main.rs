@@ -3,14 +3,14 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
-use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
 use ai_router_model::command::{init_cmd, write_fitted, write_new, write_safetensors};
 use ai_router_model::data::{self, Example};
 use ai_router_model::eval::Metrics;
 use ai_router_model::fit::{self, FitOptions};
 use ai_router_shared::Tier;
 use ai_router_shared::scorer::{FEATURES, Measures, Scorer, Weights};
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand};
 use serde_json::{Map, Value};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -78,7 +78,7 @@ enum Cmd {
         #[arg(short, long)]
         weights: Option<PathBuf>,
     },
-    /// Fit the tier weights to labelled examples (Candle, CPU).
+    /// Fit the tier weights to labelled examples (CPU).
     Fit {
         /// Labelled JSONL files and/or decision logs.
         #[arg(short, long, required = true, num_args = 1..)]

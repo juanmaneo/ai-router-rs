@@ -13,6 +13,8 @@ use crate::router::{App, AppError, CallOpts, RouteFailure, Target};
 use crate::sync::lock;
 use crate::{debug, info, warn};
 
+use ai_router_shared::scorer::Measures;
+use ai_router_shared::{DecisionRecord, Tier};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
@@ -22,8 +24,6 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use futures_util::StreamExt;
-use ai_router_shared::scorer::Measures;
-use ai_router_shared::{DecisionRecord, Tier};
 use serde_json::{Value, json};
 use std::convert::Infallible;
 use std::future::Future;

@@ -8,8 +8,8 @@ use ai_router::effort::EffortLevel;
 use ai_router::ir::{Conversation, Message, Role, ToolDef};
 use ai_router::openai::Event;
 use ai_router::router::*;
-use futures_util::StreamExt;
 use ai_router_shared::Tier;
+use futures_util::StreamExt;
 use serde_json::{Value, json};
 
 use crate::support as unit_support;

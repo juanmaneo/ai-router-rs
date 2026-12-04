@@ -13,13 +13,13 @@ use ai_router::openai::{Event, FinishReason};
 use ai_router::router::{
     App, CallOpts, Started, Step, Sticky, Target, auto_chain, is_private_host,
 };
+use ai_router_shared::Tier;
 use axum::body::{Body, to_bytes};
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use futures_util::StreamExt;
-use ai_router_shared::Tier;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

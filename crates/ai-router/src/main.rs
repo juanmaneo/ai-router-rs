@@ -5,9 +5,9 @@
 use ai_router::config::{self, BackendKind, Config};
 use ai_router::server;
 use ai_router::{info, warn};
+use ai_router_shared::Tier;
 use anyhow::{Context, Result};
 use clap::Parser;
-use ai_router_shared::Tier;
 
 use std::path::PathBuf;
 
