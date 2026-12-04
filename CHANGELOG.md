@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-First release.
+## [0.1.0] - 2026-12-04
 
 ### Added
 
@@ -31,3 +31,6 @@ First release.
 - Upgraded `url` to 2.5.9 to fix RUSTSEC-2026-0592.
 - Scheduled daily `cargo audit` and `cargo deny` checks in CI.
 - API keys are read from the environment or a host-local `apikeys.toml`, never from the repository.
+
+[Unreleased]: https://github.com/juanmaneo/ai-router-rs/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/juanmaneo/ai-router-rs/releases/tag/v0.1.0
