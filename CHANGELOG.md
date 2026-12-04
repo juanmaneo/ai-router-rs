@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- GitHub release workflow that builds `ai-router` binaries for Linux x86_64 and aarch64, Windows x86_64, and macOS (universal, Intel and Apple Silicon) and attaches them to each `v*` release.
+- `cargo-binstall` metadata, so `cargo binstall ai-router-rs` installs the prebuilt binaries without compiling.
+
 ## [0.1.0] - 2026-12-04
 
 ### Added
