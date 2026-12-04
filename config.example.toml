@@ -369,3 +369,23 @@ entries = 1024
 ttl_seconds = 86400
 max_value_bytes = 65536
 path = "~/.local/share/ai-router/cache" # "" = memory only
+
+# Autocomplete for Zed edit predictions: POST /v1/completions with model "autocomplete".
+# Off until [completion] is set. Uncomment both blocks together: [completion] resolves its
+# tier only from a legacy [[tiers]] entry, so provider definitions alone are not enough.
+# Use a fill-in-the-middle model that is pulled on that host (chat models will not work well).
+# [[tiers]]
+# name = "local"
+# backend = "ollama"
+# hosts = ["http://127.0.0.1:11434"]
+#
+# [completion]
+# tier = "local"
+# model = "<fim-model>"          # pulled FIM-capable Ollama model
+# fallback_tiers = []            # never "cloud"
+# keep_alive = "-1"
+# max_tokens = 128
+# temperature = 0.2
+# timeout_seconds = 10
+# num_gpu = 0                    # 0 keeps the FIM model on CPU
+# llama_cpp_url = "http://127.0.0.1:8081"  # optional; tried before the tiers

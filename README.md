@@ -61,7 +61,27 @@ This controls how Zed displays reasoning that a model returns; it does not make 
 
 If Zed asks for a provider key, it is a credential for the router—not an upstream API key. Use a placeholder when auth is unset; otherwise use the derived token from `ai-router --print-token`. Keep upstream keys in the router, not Zed settings.
 
-For edit predictions, Zed can use the router's `/v1/completions` endpoint with model `autocomplete`. Enable a local FIM model under `[completion]` in the config first.
+### Autocomplete (edit predictions)
+
+Autocomplete is optional. To enable it, uncomment the `[[tiers]]` and `[completion]` blocks in `config.example.toml` and set `model` to a fill-in-the-middle (FIM) Ollama model pulled on the configured host. Autocomplete requires a legacy tier; the Ollama provider definition alone is not sufficient. Optional fallback tiers must not be `cloud`. A configured `llama_cpp_url` is tried before the Ollama tiers.
+
+Merge the following into Zed's settings, choosing a `prompt_format` compatible with your FIM model:
+
+```json
+{
+  "edit_predictions": {
+    "provider": "open_ai_compatible_api",
+    "open_ai_compatible_api": {
+      "api_url": "http://127.0.0.1:8787/v1/completions",
+      "model": "autocomplete",
+      "prompt_format": "qwen",
+      "max_output_tokens": 128
+    }
+  }
+}
+```
+
+The router parses `star_coder`, `qwen`, `code_gemma`, `code_llama`, `deepseek_coder`, and `codestral` FIM formats. The configured `[completion].model`, not the request's model label, selects the backend model. Without `[completion]`, the endpoint returns 404; if no backend answers, it returns 503.
 
 ## Models and profiles
 
