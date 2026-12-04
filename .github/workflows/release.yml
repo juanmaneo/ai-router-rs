@@ -1,0 +1,95 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --locked -p ai-router-rs --bin ai-router --target ${{ matrix.target }}
+
+      - name: Package (unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar czf "ai-router-rs-${{ matrix.target }}.tar.gz" \
+            -C "target/${{ matrix.target }}/release" ai-router
+
+      - name: Package (windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "target/${{ matrix.target }}/release/ai-router.exe" `
+            -DestinationPath "ai-router-rs-${{ matrix.target }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: ai-router-rs-${{ matrix.target }}.*
+          if-no-files-found: error
+
+  macos-universal:
+    name: build universal-apple-darwin
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Build both architectures
+        run: |
+          cargo build --release --locked -p ai-router-rs --bin ai-router --target aarch64-apple-darwin
+          cargo build --release --locked -p ai-router-rs --bin ai-router --target x86_64-apple-darwin
+      - name: Combine into universal binary
+        run: |
+          set -euo pipefail
+          lipo -create -output ai-router \
+            target/aarch64-apple-darwin/release/ai-router \
+            target/x86_64-apple-darwin/release/ai-router
+          lipo -info ai-router
+          tar czf ai-router-rs-universal-apple-darwin.tar.gz ai-router
+      - uses: actions/upload-artifact@v4
+        with:
+          name: universal-apple-darwin
+          path: ai-router-rs-universal-apple-darwin.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: publish GitHub release
+    needs: [build, macos-universal]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          fail_on_unmatched_files: true
+          generate_release_notes: true

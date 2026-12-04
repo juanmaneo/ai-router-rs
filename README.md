@@ -4,13 +4,21 @@
 
 An OpenAI-compatible API router for Zed and other clients, with configurable routing across local and cloud models.
 
-## Install from crates.io
+## Install
+
+Prebuilt binaries are attached to each GitHub release (`v*` tag) for Linux (x86_64, aarch64), macOS (universal, Intel and Apple Silicon) and Windows (x86_64). With [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall), install them without compiling:
+
+```bash
+cargo binstall ai-router-rs
+```
+
+Or build from crates.io:
 
 ```bash
 cargo install --locked ai-router-rs
 ```
 
-This installs the `ai-router` executable. Make sure `~/.cargo/bin` is on your `PATH`.
+Both install the `ai-router` executable. Make sure `~/.cargo/bin` is on your `PATH`.
 
 ## Quick start
 
