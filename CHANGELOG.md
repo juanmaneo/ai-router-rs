@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-04
+
 ### Added
 
 - GitHub release workflow that builds `ai-router` binaries for Linux x86_64 and aarch64, Windows x86_64, and macOS (universal, Intel and Apple Silicon) and attaches them to each `v*` release.
