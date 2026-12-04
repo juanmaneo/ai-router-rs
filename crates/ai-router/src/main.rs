@@ -7,7 +7,7 @@ use ai_router::server;
 use ai_router::{info, warn};
 use anyhow::{Context, Result};
 use clap::Parser;
-use router_shared::Tier;
+use ai_router_shared::Tier;
 
 use std::path::PathBuf;
 

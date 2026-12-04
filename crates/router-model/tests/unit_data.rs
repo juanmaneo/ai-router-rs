@@ -1,8 +1,8 @@
 //! Labelled examples: reading them from hand-labelled files and decision logs,
 //! the labels a log record carries, and the hold-out split.
 
-use router_model::data::*;
-use router_shared::{DecisionRecord, Tier};
+use ai_router_model::data::*;
+use ai_router_shared::{DecisionRecord, Tier};
 
 fn rec(model: &str, ok: bool, prompt: &str) -> DecisionRecord {
     DecisionRecord {

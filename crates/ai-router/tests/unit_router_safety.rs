@@ -5,7 +5,7 @@ use crate::support as common;
 use ai_router::config::{BackendKind, Config};
 use ai_router::ir::Conversation;
 use ai_router::router::{AppError, CallOpts, Step};
-use router_shared::Tier;
+use ai_router_shared::Tier;
 
 fn config() -> Config {
     Config::from_toml_str(&format!(

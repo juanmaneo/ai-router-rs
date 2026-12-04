@@ -2,7 +2,7 @@
 
 use ai_router::config::Config;
 use ai_router::router::{App, Step, Target};
-use router_shared::Tier;
+use ai_router_shared::Tier;
 
 const EXAMPLE: &str = include_str!("../../../config.example.toml");
 

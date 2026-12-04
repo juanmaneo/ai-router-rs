@@ -14,7 +14,7 @@ use ai_router::pricing::Bill;
 use ai_router::profiles::{ProfileError, guard_rejects, run, select, tools_ok};
 use ai_router::router::App;
 use futures_util::StreamExt;
-use router_shared::Tier;
+use ai_router_shared::Tier;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;

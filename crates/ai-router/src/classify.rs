@@ -1,6 +1,6 @@
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 //! Task kind of a request, used to select profiles. The
-//! minimum tier is decided by `router_shared::scorer`, not here.
+//! minimum tier is decided by `ai_router_shared::scorer`, not here.
 
 use crate::config::Task;
 use crate::ir::{Conversation, Role};

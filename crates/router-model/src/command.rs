@@ -2,7 +2,7 @@
 
 use crate::Error;
 use crate::fit::save_safetensors;
-use router_shared::scorer::Weights;
+use ai_router_shared::scorer::Weights;
 use std::io::{self, Write};
 use std::path::Path;
 

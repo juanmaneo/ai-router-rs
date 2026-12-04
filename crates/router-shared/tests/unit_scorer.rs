@@ -1,8 +1,8 @@
-//! Tests for `router_shared::scorer` through its public API.
+//! Tests for `ai_router_shared::scorer` through its public API.
 
 use regex::Regex;
-use router_shared::Tier;
-use router_shared::scorer::*;
+use ai_router_shared::Tier;
+use ai_router_shared::scorer::*;
 
 /// The original first-match rules, kept here as the specification the
 /// built-in weights must reproduce.

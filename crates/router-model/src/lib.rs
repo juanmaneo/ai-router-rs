@@ -10,7 +10,7 @@ pub mod fit;
 use std::io;
 use std::path::PathBuf;
 
-/// Errors returned by the router-model library.
+/// Errors returned by the ai-router-model library.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {

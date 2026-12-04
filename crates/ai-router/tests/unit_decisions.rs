@@ -4,7 +4,7 @@ use ai_router::config::{Config, CryptoError};
 use ai_router::decisions::*;
 use ai_router::router::{App, AppError};
 
-use router_shared::{DecisionRecord, Tier};
+use ai_router_shared::{DecisionRecord, Tier};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -308,7 +308,7 @@ fn decision_records_round_trip_boundary_values_and_escaped_text() {
     let path = dir.path().join("decisions.jsonl");
     let mut record = rec(u64::MAX);
     record.estimated_tokens = usize::MAX;
-    record.stats = Some(router_shared::scorer::Measures {
+    record.stats = Some(ai_router_shared::scorer::Measures {
         chars: usize::MAX,
         files: usize::MAX,
         code_lines: usize::MAX,

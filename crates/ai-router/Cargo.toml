@@ -1,5 +1,5 @@
 [package]
-name = "ai-router"
+name = "ai-router-rs"
 description = "OpenAI-compatible router with configurable Ollama and cloud providers"
 version.workspace = true
 edition.workspace = true
@@ -48,7 +48,7 @@ lumen-flashkv.workspace = true
 rand.workspace = true
 reqwest.workspace = true
 ring.workspace = true
-router-shared.workspace = true
+ai-router-shared.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -1,10 +1,10 @@
 //! Fitting the tier weights and exporting them as a safetensors linear layer.
 
-use router_model::data::Example;
-use router_model::eval::Metrics;
-use router_model::fit::*;
-use router_shared::Tier;
-use router_shared::scorer::{N_FEATURES, Scorer, Weights};
+use ai_router_model::data::Example;
+use ai_router_model::eval::Metrics;
+use ai_router_model::fit::*;
+use ai_router_shared::Tier;
+use ai_router_shared::scorer::{N_FEATURES, Scorer, Weights};
 use safetensors::tensor::Dtype;
 
 fn weights_values(weights: &Weights) -> impl Iterator<Item = f64> + '_ {
@@ -16,7 +16,7 @@ fn weights_values(weights: &Weights) -> impl Iterator<Item = f64> + '_ {
 
 fn ex(text: String, label: Tier, files: usize) -> Example {
     Example {
-        stats: Some(router_shared::scorer::Measures {
+        stats: Some(ai_router_shared::scorer::Measures {
             chars: text.chars().count(),
             files,
             code_lines: 0,

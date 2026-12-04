@@ -9,8 +9,8 @@
 pub use crate::crypto::CryptoError;
 use crate::effort::EffortLevel;
 use crate::{lang, prompts};
-use router_shared::Tier;
-use router_shared::scorer::{Scorer, Weights};
+use ai_router_shared::Tier;
+use ai_router_shared::scorer::{Scorer, Weights};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
@@ -40,10 +40,10 @@ pub enum ConfigError {
     WeightsRead(PathBuf, #[source] std::io::Error),
     /// The `router.weights` file is not a valid scorer weights file.
     #[error("config: {0}: {1}")]
-    WeightsParse(PathBuf, #[source] router_shared::scorer::ScorerError),
+    WeightsParse(PathBuf, #[source] ai_router_shared::scorer::ScorerError),
     /// The built-in scorer weights were rejected. Unreachable in practice: the defaults are constants.
     #[error("config: built-in scorer weights are invalid: {0}")]
-    BuiltinWeights(#[source] router_shared::scorer::ScorerError),
+    BuiltinWeights(#[source] ai_router_shared::scorer::ScorerError),
     /// The configured listener is not a socket address.
     #[error(
         "config: server.listen `{listen}` is not a socket address like 127.0.0.1:8787: {source}"

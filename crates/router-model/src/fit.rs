@@ -6,10 +6,10 @@
 use crate::data::Example;
 use crate::eval::tier_index;
 use crate::{Error, count_as_f64};
-use router_shared::Tier;
+use ai_router_shared::Tier;
 
 type Result<T> = std::result::Result<T, Error>;
-use router_shared::scorer::{N_FEATURES, Scorer, TierWeights, Weights};
+use ai_router_shared::scorer::{N_FEATURES, Scorer, TierWeights, Weights};
 use safetensors::tensor::{Dtype, View, serialize_to_file};
 use std::borrow::Cow;
 use std::path::Path;

@@ -178,7 +178,7 @@ To run these checks automatically before pushing, enable the repository hook onc
 git config core.hooksPath .githooks
 ```
 
-The `router-model` crate provides `init`, `explain`, `review`, `fit`, and `eval` commands for the routing scorer.
+The `ai-router-model` crate provides the `router-model` command, with `init`, `explain`, `review`, `fit`, and `eval` subcommands for the routing scorer.
 
 `cargo test -p ai-router --test integration unit_router_safety::` checks error handling through the public API: HTTP client construction returns typed errors with their original cause, and a tier without an endpoint is skipped without penalizing backend health. The TLS failure test uses the real rustls provider in an isolated process, not a production test hook.
 

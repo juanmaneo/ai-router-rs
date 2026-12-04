@@ -1,8 +1,8 @@
 //! The `router-model` commands, run as the real binary.
 
-use router_model::data::{Example, is_holdout};
-use router_shared::scorer::Weights;
-use router_shared::{DecisionRecord, Tier};
+use ai_router_model::data::{Example, is_holdout};
+use ai_router_shared::scorer::Weights;
+use ai_router_shared::{DecisionRecord, Tier};
 use serde_json::json;
 use std::io::Write;
 use std::path::PathBuf;

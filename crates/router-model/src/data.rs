@@ -2,10 +2,10 @@
 //! hand-labelled JSONL files.
 
 use crate::Error;
-use router_shared::scorer::Measures;
+use ai_router_shared::scorer::Measures;
 
 type Result<T> = std::result::Result<T, Error>;
-use router_shared::{DecisionRecord, Tier};
+use ai_router_shared::{DecisionRecord, Tier};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;

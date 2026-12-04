@@ -10,7 +10,7 @@ use crate::cache::Key;
 use crate::config::CompletionConfig;
 use crate::openai::FinishReason;
 use crate::router::{App, strip_scheme};
-use router_shared::Tier;
+use ai_router_shared::Tier;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;

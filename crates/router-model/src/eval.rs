@@ -2,8 +2,8 @@
 
 use crate::count_as_f64;
 use crate::data::Example;
-use router_shared::Tier;
-use router_shared::scorer::Scorer;
+use ai_router_shared::Tier;
+use ai_router_shared::scorer::Scorer;
 use std::fmt;
 
 /// Position of a tier in [`Tier::ALL`] order, shared by the confusion matrix

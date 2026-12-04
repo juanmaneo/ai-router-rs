@@ -1,7 +1,7 @@
 //! Public configuration parsing, validation, defaults, and file behavior.
 use ai_router::config::*;
 use ai_router::effort::EffortLevel;
-use router_shared::Tier;
+use ai_router_shared::Tier;
 use std::error::Error;
 use std::path::PathBuf;
 use std::process::Command;
@@ -531,7 +531,7 @@ fn the_weights_file_is_loaded_and_checked_at_startup() {
         &Default::default()
     );
 
-    let mut w = router_shared::scorer::Weights::default();
+    let mut w = ai_router_shared::scorer::Weights::default();
     w.local.bias = 7.0;
     std::fs::write(&path, w.to_toml_string()).expect("test setup failed");
     let with_weights = Config::from_toml_str(&with(&path)).expect("test setup failed");
@@ -566,7 +566,7 @@ fn the_weights_file_is_loaded_and_checked_at_startup() {
     assert!(
         parse_error
             .source()
-            .and_then(|s| s.downcast_ref::<router_shared::scorer::ScorerError>())
+            .and_then(|s| s.downcast_ref::<ai_router_shared::scorer::ScorerError>())
             .is_some(),
         "the weights parse failure should keep its scorer cause: {parse_error}"
     );

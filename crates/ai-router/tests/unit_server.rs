@@ -6,7 +6,7 @@ use crate::support;
 
 use ai_router::config::Config;
 use ai_router::server::build_router;
-use router_shared::Tier;
+use ai_router_shared::Tier;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use support::*;

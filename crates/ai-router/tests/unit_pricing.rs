@@ -19,7 +19,7 @@ use axum::http::StatusCode;
 use axum::routing::get;
 use common::*;
 use futures_util::StreamExt;
-use router_shared::Tier;
+use ai_router_shared::Tier;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;

@@ -12,9 +12,23 @@ dependencies = [
 ]
 
 [[package]]
-name = "ai-router"
+name = "ai-router-model"
 version = "0.1.0"
 dependencies = [
+ "ai-router-shared",
+ "anyhow",
+ "clap",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "ai-router-rs"
+version = "0.1.0"
+dependencies = [
+ "ai-router-shared",
  "anyhow",
  "async-stream",
  "axum",
@@ -27,7 +41,6 @@ dependencies = [
  "rand",
  "reqwest",
  "ring",
- "router-shared",
  "rustls",
  "serde",
  "serde_json",
@@ -39,6 +52,18 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "ai-router-shared"
+version = "0.1.0"
+dependencies = [
+ "lazy-regex",
+ "regex",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "toml",
 ]
 
 [[package]]
@@ -1098,31 +1123,6 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
-]
-
-[[package]]
-name = "router-model"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "router-shared",
- "safetensors",
- "serde",
- "serde_json",
- "thiserror",
-]
-
-[[package]]
-name = "router-shared"
-version = "0.1.0"
-dependencies = [
- "lazy-regex",
- "regex",
- "serde",
- "serde_json",
- "thiserror",
- "toml",
 ]
 
 [[package]]

@@ -1,11 +1,11 @@
-//! The typed `router_model::Error`: the I/O kinds and OS codes it reports, and the
+//! The typed `ai_router_model::Error`: the I/O kinds and OS codes it reports, and the
 //! public calls that produce each failure.
 
-use router_model::Error;
-use router_model::command::{init_cmd, write_new, write_safetensors};
-use router_model::data::{load, read_records};
-use router_model::fit::{FitOptions, fit, save_safetensors};
-use router_shared::scorer::{Scorer, Weights};
+use ai_router_model::Error;
+use ai_router_model::command::{init_cmd, write_new, write_safetensors};
+use ai_router_model::data::{load, read_records};
+use ai_router_model::fit::{FitOptions, fit, save_safetensors};
+use ai_router_shared::scorer::{Scorer, Weights};
 use std::io;
 use std::path::PathBuf;
 

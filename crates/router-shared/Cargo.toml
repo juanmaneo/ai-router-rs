@@ -1,5 +1,5 @@
 [package]
-name = "router-shared"
+name = "ai-router-shared"
 description = "Types and the routing scorer shared between the ai-router server and the router-model tool"
 version.workspace = true
 edition.workspace = true

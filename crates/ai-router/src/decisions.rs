@@ -7,7 +7,7 @@ use crate::config::CryptoError;
 use crate::crypto::{self, StorageKey};
 use crate::sync::lock;
 use crate::warn;
-use router_shared::DecisionRecord;
+use ai_router_shared::DecisionRecord;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};

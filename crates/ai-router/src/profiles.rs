@@ -19,7 +19,7 @@ use crate::router::{App, CallOpts, Step, Target};
 use crate::sync::lock;
 use crate::warn;
 use futures_util::StreamExt;
-use router_shared::Tier;
+use ai_router_shared::Tier;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -328,7 +328,7 @@ pub(crate) async fn tools_ok_for_mode(
             .alias_target(&last.model)
             .unwrap_or(last.model.as_str());
         let model = crate::backends::ollama::normalize_model(resolved_model);
-        let tier = app.cfg.tier(router_shared::Tier::Local);
+        let tier = app.cfg.tier(ai_router_shared::Tier::Local);
         let hosts = if provider.hosts.is_empty() {
             tier.filter(|config| config.backend == BackendKind::Ollama)
                 .map(|config| config.hosts.as_slice())

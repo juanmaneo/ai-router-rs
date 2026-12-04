@@ -1,7 +1,7 @@
 //! Tests for the shared `Tier` and `DecisionRecord` types.
 
-use router_shared::scorer::Measures;
-use router_shared::{DecisionRecord, Tier};
+use ai_router_shared::scorer::Measures;
+use ai_router_shared::{DecisionRecord, Tier};
 
 #[test]
 fn tier_roundtrip() {

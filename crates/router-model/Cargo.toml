@@ -1,5 +1,5 @@
 [package]
-name = "router-model"
+name = "ai-router-model"
 description = "Fits, evaluates and exports the ai-router scoring weights (linear model, CPU)"
 version.workspace = true
 edition.workspace = true
@@ -20,7 +20,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 safetensors = "0.8"
 clap.workspace = true
-router-shared.workspace = true
+ai-router-shared.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
