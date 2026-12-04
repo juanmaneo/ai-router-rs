@@ -605,8 +605,8 @@ fn unknown_monthly_spend_is_never_shown_as_zero() {
                 ("anthropic".into(), mixed),
             ],
         ),
-        "\n\nTime: 1.0s  \nRequest cost estimation: $0 (no model call)  \nMonthly cost estimation: ~$4.0000 + unknown (claude-haiku-5-5)  \nUsage stats: 75% (openai) 25% (anthropic)\n",
-        "priced spend stays visible next to unknown models, and shares count priced spend only"
+        "\n\nTime: 1.0s  \nRequest cost estimation: $0 (no model call)  \nMonthly cost estimation: ~$4.0000  \nUsage stats: 75% (openai) 25% (anthropic)\n",
+        "the monthly line shows priced spend only, and shares count priced spend only"
     );
 }
 

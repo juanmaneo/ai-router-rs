@@ -401,8 +401,8 @@ pub fn summary_text(elapsed: Duration, cost: &Cost, totals: &[(String, Cost)]) -
     )
 }
 
-/// The month's spend over every listed provider. Like a provider's own total, it is unknown
-/// (never `$0`) when unpriced calls are its only content.
+/// The month's priced spend over every listed provider. Unpriced models are named only when
+/// they are all there is: the total is then unknown, never `$0`.
 fn monthly_total(totals: &[(String, Cost)]) -> Cost {
     let priced = totals
         .iter()
@@ -411,6 +411,7 @@ fn monthly_total(totals: &[(String, Cost)]) -> Cost {
     let unknown = totals
         .iter()
         .flat_map(|(_, cost)| cost.unknown.iter().cloned())
+        .filter(|_| priced == 0)
         .collect::<BTreeSet<_>>();
     Cost {
         priced_pico: (priced > 0 || unknown.is_empty()).then_some(priced),
