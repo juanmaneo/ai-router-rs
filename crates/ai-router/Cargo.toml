@@ -7,7 +7,6 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 readme = "../../README.md"
-exclude = ["tests/"]
 autotests = false
 
 [lints]
