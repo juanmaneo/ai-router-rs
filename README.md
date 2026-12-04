@@ -4,6 +4,14 @@
 
 An OpenAI-compatible API router for Zed and other clients, with configurable routing across local and cloud models.
 
+## Install from crates.io
+
+```bash
+cargo install --locked ai-router-rs
+```
+
+This installs the `ai-router` executable. Make sure `~/.cargo/bin` is on your `PATH`.
+
 ## Quick start
 
 ```bash
