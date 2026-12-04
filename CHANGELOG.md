@@ -1,0 +1,33 @@
+# Changelog
+
+All notable changes to this project are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+First release.
+
+### Added
+
+- OpenAI-compatible HTTP API with a `/v1` endpoint for Zed and other clients.
+- Provider backends: Ollama (native API), llama.cpp, OpenAI, OpenAI-compatible endpoints (including OpenRouter), Anthropic, Gemini, and Mistral.
+- Automatic routing (`auto`) that scores candidates by provider priority and effort profile, with sticky endpoints for tool loops.
+- Cycle routing (`cycle`) that rotates through `[global].cycling_models_order`, including recovery after failures and output limits.
+- Staged profiles (for example the five-stage `code` workflow) selected by task or explicit `profile/<name>`.
+- Loop detection for repeated tool-call batches, with escalation to a higher effort level.
+- Optional autocomplete through a fill-in-the-middle Ollama model or a llama.cpp server.
+- Persistent Ollama model catalog with periodic refresh and startup preloading.
+- Request cost estimation, monthly spend totals, and per-provider usage stats in response footers.
+- On-disk response cache backed by lumen-flashkv, with optional encryption (`encrypt_storage`).
+- Decision log in JSONL format for routing decisions.
+- Embedded coding rules injected into codegen requests.
+- `--check` option to validate the configuration and print a summary.
+- Client bearer-token authentication, with `--print-token` to show the derived token.
+
+### Security
+
+- Upgraded `url` to 2.5.9 to fix RUSTSEC-2026-0592.
+- Scheduled daily `cargo audit` and `cargo deny` checks in CI.
+- API keys are read from the environment or a host-local `apikeys.toml`, never from the repository.
