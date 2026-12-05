@@ -15,7 +15,7 @@ use crate::unit_support::{FailAfter, Fake, captured, error_message};
 
 const RUN_TESTS: &str = "cargo llvm-cov --workspace --no-report";
 const WRITE_JSON: &str = "cargo llvm-cov report --json --output-path target/llvm-cov/export.json";
-const WIPE: &str = "rm -rf target/llvm-cov-target";
+const WIPE: &str = "cargo clean";
 
 /// A function record as llvm-cov writes it: one code region per `(line, count)`, all in
 /// `file` (relative to `root`). Region `i` starts in column `i + 1`, so regions on the same

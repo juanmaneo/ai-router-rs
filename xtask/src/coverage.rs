@@ -33,8 +33,7 @@ use crate::runner::{Cmd, Runner, say, step};
 
 /// Directory containing coverage report artifacts.
 pub const REPORT_DIR: &str = "target/llvm-cov";
-/// Build directory cleared before collecting new coverage data.
-pub const LLVM_BUILD_DIR: &str = "target/llvm-cov-target";
+
 /// Path to the JSON coverage export consumed by the gate.
 pub const EXPORT_JSON: &str = "target/llvm-cov/export.json";
 /// Path to the optional LCOV report.
@@ -70,12 +69,13 @@ pub fn run(
     out: &mut dyn Write,
 ) -> Result<(), Error> {
     preflight(runner)?;
-    // cargo-llvm-cov writes `--output-path` files but does not create their directory.
-    fs::create_dir_all(root.join(REPORT_DIR)).map_err(|source| Error::Io {
-        context: format!("cannot create {REPORT_DIR}"),
-        source,
-    })?;
     for cmd in plan(options) {
+        // `cargo clean` removes the report directory too, and cargo-llvm-cov writes `--output-path`
+        // files without creating their directory, so it is recreated before every step.
+        fs::create_dir_all(root.join(REPORT_DIR)).map_err(|source| Error::Io {
+            context: format!("cannot create {REPORT_DIR}"),
+            source,
+        })?;
         step(runner, out, &cmd)?;
     }
 
@@ -154,8 +154,8 @@ pub fn plan(options: &CoverageOptions) -> Vec<Cmd> {
     let mut steps = Vec::new();
     if !options.report_only {
         // Artifacts left by an earlier run make the merged report lose most of its regions, and
-        // `cargo llvm-cov clean` does not remove them, so the build directory starts empty.
-        steps.push(Cmd::new("rm", &["-rf", LLVM_BUILD_DIR]));
+        // `cargo llvm-cov clean` does not remove them, so the build starts from `cargo clean`.
+        steps.push(Cmd::cargo(&["clean"]));
         steps.push(Cmd::cargo(&["llvm-cov", "--workspace", "--no-report"]));
     }
     steps.push(report(&["--json", "--output-path", EXPORT_JSON]));
