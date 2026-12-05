@@ -6,7 +6,7 @@ An OpenAI-compatible API router for Zed and other clients, with configurable rou
 
 ## Install
 
-Prebuilt binaries are attached to each GitHub release from v0.1.1 onward (`v*` tag) for Linux (x86_64, aarch64), macOS (universal, Intel and Apple Silicon) and Windows (x86_64). With [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall), install them without compiling:
+Prebuilt binaries are attached to each GitHub release from v0.1.2 onward (`v*` tag) for Linux (x86_64, aarch64), macOS (universal, Intel and Apple Silicon) and Windows (x86_64). With [`cargo-binstall`](https://github.com/cargo-bins/cargo-binstall), install them without compiling:
 
 ```bash
 cargo binstall ai-router-rs

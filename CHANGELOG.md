@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-05
+
 ### Added
 
 - Add a `unibin` universal executable for Linux, FreeBSD, macOS, and Windows 11+ on x86_64 and arm64/aarch64.
