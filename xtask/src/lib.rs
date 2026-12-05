@@ -237,7 +237,7 @@ pub fn execute(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> u8 {
-    match dispatch(args, root, runner, out) {
+    match dispatch(args, root, runner, out, err) {
         Ok(()) => 0,
         Err(error) => {
             let code = error.exit_code();
@@ -261,6 +261,7 @@ fn dispatch(
     root: &Path,
     runner: &mut dyn Runner,
     out: &mut dyn Write,
+    err: &mut dyn Write,
 ) -> Result<(), Error> {
     match cli::parse(args)? {
         Task::Help => {
@@ -271,7 +272,7 @@ fn dispatch(
         Task::Security => security(runner, out),
         Task::Coverage(options) => coverage::run(&options, root, runner, out),
         Task::Release(version) => release::release(&version, root, runner, out),
-        Task::Publish => release::publish(root, runner, out),
+        Task::Publish => release::publish(root, runner, out, err),
         Task::InstallHooks => release::install_hooks(root, runner, out),
     }
 }

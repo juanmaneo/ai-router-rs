@@ -1,20 +1,23 @@
-//! Release preparation and crates.io publishing.
+//! Release preparation and crates.io publishing, in the steps and messages of LumenDB's xtask.
 
 use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
 
-use crate::runner::{say, step};
+use crate::runner::{run_checked, say};
 use crate::{Captured, Cmd, Error, Runner};
 
-/// Crates published in dependency order: each depends only on the ones before it.
+/// The crates published to crates.io, each after the ones it depends on.
 const PUBLISH_ORDER: [&str; 3] = ["ai-router-shared", "ai-router-model", "ai-router-rs"];
 
-/// Wait after each publish so crates.io can index the new version before its dependents.
+/// Pause after each crate `cargo xtask publish` publishes: crates.io lets one
+/// new version of an existing crate through per minute (after a burst).
 const PUBLISH_PAUSE: Duration = Duration::from_secs(60);
 
-/// Retries for crates.io rate limiting (HTTP 429) before giving up.
+/// How many times `cargo xtask publish` retries a crate crates.io refused
+/// (429), after a pause each time. crates.io asks ten minutes between new
+/// crates after the first five, which this covers with room to spare.
 const PUBLISH_RETRIES: u32 = 15;
 
 fn io_error(context: String, source: io::Error) -> Error {
@@ -40,6 +43,12 @@ fn output_of(runner: &mut dyn Runner, cmd: &Cmd) -> Result<String, Error> {
             command: cmd.display(),
         })
     }
+}
+
+/// Announces a command and runs it, failing with the command line.
+fn step(runner: &mut dyn Runner, out: &mut dyn Write, cmd: &Cmd) -> Result<(), Error> {
+    say(out, &format!("xtask: {}", cmd.display())).map_err(Error::Output)?;
+    run_checked(runner, cmd)
 }
 
 fn read(path: &Path) -> Result<String, Error> {
@@ -109,7 +118,7 @@ fn release_notes(
     let marker = "## [Unreleased]\n";
     let start = text
         .find(marker)
-        .ok_or_else(|| Error::Refused("CHANGELOG.md has no `## [Unreleased]` section".into()))?
+        .ok_or_else(|| Error::Refused("CHANGELOG.md has no \"## [Unreleased]\" section".into()))?
         + marker.len();
     let rest = &text[start..];
     let end = start + rest.find("\n## [").map_or(rest.len(), |i| i + 1);
@@ -121,7 +130,7 @@ fn release_notes(
     };
     if notes.is_empty() {
         return Err(Error::Refused(
-            "nothing to release: [Unreleased] is empty and no commits follow the last tag".into(),
+            "nothing to release: the Unreleased section of CHANGELOG.md is empty, and nothing was committed since the last release".into(),
         ));
     }
     let released = format!(
@@ -132,6 +141,48 @@ fn release_notes(
     Ok((released.trim_end().to_owned() + "\n", notes.to_owned()))
 }
 
+/// The checks a release passes before it is committed.
+fn check(runner: &mut dyn Runner, out: &mut dyn Write) -> Result<(), Error> {
+    step(runner, out, &Cmd::cargo(&["update", "--workspace"]))?;
+    if !runner
+        .capture(&Cmd::cargo(&["llvm-cov", "--version"]))
+        .map_err(|source| io_error("could not check cargo-llvm-cov installation".into(), source))?
+        .success
+    {
+        return Err(Error::MissingCoverageTool);
+    }
+    step(runner, out, &Cmd::cargo(&["fmt", "--all", "--", "--check"]))?;
+    step(
+        runner,
+        out,
+        &Cmd::cargo(&[
+            "clippy",
+            "--workspace",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ]),
+    )?;
+    step(
+        runner,
+        out,
+        &Cmd::cargo(&[
+            "llvm-cov",
+            "--workspace",
+            "--fail-under-lines",
+            "100",
+            "--fail-under-regions",
+            "100",
+        ]),
+    )?;
+    step(
+        runner,
+        out,
+        &Cmd::cargo(&["publish", "--workspace", "--dry-run", "--allow-dirty"]),
+    )
+}
+
 pub(crate) fn release(
     version: &str,
     root: &Path,
@@ -140,13 +191,13 @@ pub(crate) fn release(
 ) -> Result<(), Error> {
     let new = version_parts(version).ok_or_else(|| {
         Error::Usage(format!(
-            "invalid release version `{version}`: expected MAJOR.MINOR.PATCH"
+            "invalid version {version:?}: expected MAJOR.MINOR.PATCH"
         ))
     })?;
     let changes = git_output(runner, &["status", "--porcelain"])?;
     if !changes.is_empty() {
         return Err(Error::Refused(format!(
-            "the working tree has uncommitted changes:\n{changes}"
+            "the working tree has changes: commit or stash them first\n{changes}"
         )));
     }
     let tag = format!("v{version}");
@@ -154,18 +205,18 @@ pub(crate) fn release(
         .trim()
         .is_empty()
     {
-        return Err(Error::Refused(format!("tag `{tag}` already exists")));
+        return Err(Error::Refused(format!("tag {tag} already exists")));
     }
     let manifest_path = root.join("Cargo.toml");
     let changelog_path = root.join("CHANGELOG.md");
     let manifest = read(&manifest_path)?;
     let old = workspace_version(&manifest)
-        .ok_or_else(|| Error::Refused("Cargo.toml has no [workspace.package] version".into()))?;
+        .ok_or_else(|| Error::Refused("Cargo.toml has no version in [workspace.package]".into()))?;
     let current = version_parts(old)
-        .ok_or_else(|| Error::Refused(format!("invalid workspace version `{old}`")))?;
+        .ok_or_else(|| Error::Refused(format!("invalid current workspace version {old:?}")))?;
     if current >= new {
         return Err(Error::Refused(format!(
-            "release {version} must be greater than the current version {old}"
+            "{version} does not come after the current version {old}"
         )));
     }
     let since = git_output(runner, &["log", "--format=- %s", &format!("v{old}..HEAD")])?;
@@ -173,44 +224,46 @@ pub(crate) fn release(
     let (changelog, notes) = release_notes(&read(&changelog_path)?, version, date.trim(), &since)?;
     write(&manifest_path, &bump_manifest(&manifest, old, version))?;
     write(&changelog_path, &changelog)?;
-    for cmd in [
-        Cmd::cargo(&["update", "--workspace"]),
-        Cmd::cargo(&["fmt", "--all", "--check"]),
-        Cmd::cargo(&[
-            "clippy",
-            "--workspace",
-            "--all-targets",
-            "--",
-            "-D",
-            "warnings",
-        ]),
-        Cmd::cargo(&["test", "--workspace"]),
-        Cmd::cargo(&["publish", "--workspace", "--dry-run", "--allow-dirty"]),
-    ] {
-        step(runner, out, &cmd)?;
-    }
-    let message = format!("[release] Release {version}\n\n{notes}\n");
-    step(
+    check(runner, out).map_err(|source| {
+        Error::Refused(format!(
+            "release validation failed; the new version is left in the working tree for inspection: {source}"
+        ))
+    })?;
+    run_checked(
         runner,
-        out,
-        &Cmd::new("git", &["commit", "-a", "-m", &message]),
-    )?;
-    let tag_message = format!("ai-router-rs {version}\n\n{notes}\n");
-    step(
-        runner,
-        out,
         &Cmd::new(
             "git",
-            &["tag", "-a", "--cleanup=verbatim", &tag, "-m", &tag_message],
+            &[
+                "commit",
+                "-q",
+                "-a",
+                "-m",
+                &format!("Release {version}\n\n{notes}\n"),
+            ],
+        ),
+    )?;
+    run_checked(
+        runner,
+        &Cmd::new(
+            "git",
+            &[
+                "tag",
+                "-a",
+                "--cleanup=verbatim",
+                &tag,
+                "-m",
+                &format!("ai-router-rs {version}\n\n{notes}\n"),
+            ],
         ),
     )?;
     say(
         out,
         &format!(
-            "released {version}: commit and tag {tag} created, nothing pushed\n\
+            "released {version}: commit and tag {tag} made, nothing pushed\n\
              next: `cargo xtask publish`, then `git push origin HEAD {tag}`"
         ),
-    )?;
+    )
+    .map_err(Error::Output)?;
     Ok(())
 }
 
@@ -218,64 +271,74 @@ pub(crate) fn publish(
     root: &Path,
     runner: &mut dyn Runner,
     out: &mut dyn Write,
+    err: &mut dyn Write,
 ) -> Result<(), Error> {
     let manifest = read(&root.join("Cargo.toml"))?;
     let version = workspace_version(&manifest)
-        .ok_or_else(|| Error::Refused("Cargo.toml has no [workspace.package] version".into()))?;
+        .ok_or_else(|| Error::Refused("Cargo.toml has no version in [workspace.package]".into()))?;
     let tag = format!("v{version}");
     if !git_output(runner, &["tag", "--points-at", "HEAD"])?
         .lines()
         .any(|line| line == tag)
     {
         return Err(Error::Refused(format!(
-            "HEAD is not tagged `{tag}`: run `cargo xtask release` first"
+            "HEAD is not tagged {tag}: make the release with `cargo xtask release VERSION` first"
         )));
     }
     let changes = git_output(runner, &["status", "--porcelain"])?;
     if !changes.is_empty() {
         return Err(Error::Refused(format!(
-            "the working tree has uncommitted changes:\n{changes}"
+            "the working tree has changes: commit or stash them first\n{changes}"
         )));
     }
+    let wait = PUBLISH_PAUSE.as_secs();
+    let mut done = String::new();
     for (index, name) in PUBLISH_ORDER.iter().enumerate() {
         let cmd = Cmd::cargo(&["publish", "-p", name]);
         let mut refused = 0;
         loop {
-            say(out, &format!("$ {}", cmd.display())).map_err(Error::Output)?;
+            say(out, &format!("xtask: {}", cmd.display())).map_err(Error::Output)?;
             let captured = capture(runner, &cmd)?;
+            err.write_all(captured.stderr.as_bytes())
+                .map_err(Error::Output)?;
             if captured.success {
-                say(out, &format!("{name} {version}: published")).map_err(Error::Output)?;
+                done.push_str(&format!("{name} {version}: published\n"));
+                if index + 1 < PUBLISH_ORDER.len() {
+                    say(out, &format!("xtask: {wait} s before the next crate"))
+                        .map_err(Error::Output)?;
+                    runner.pause(PUBLISH_PAUSE);
+                }
                 break;
             }
             if captured.stderr.contains("already exists") {
-                say(out, &format!("{name} {version}: already on crates.io"))
-                    .map_err(Error::Output)?;
+                done.push_str(&format!("{name} {version}: already on crates.io\n"));
                 break;
             }
-            if captured.stderr.contains("status 429") && refused < PUBLISH_RETRIES {
+            if captured.stderr.contains("status 429") {
+                if refused == PUBLISH_RETRIES {
+                    return Err(Error::Refused(format!(
+                        "{done}{name}: crates.io still refuses it (rate limit) after {PUBLISH_RETRIES} retries; run `cargo xtask publish` again later (what is published is skipped)"
+                    )));
+                }
                 refused += 1;
                 say(
                     out,
                     &format!(
-                        "crates.io refused {name} (rate limit): retry {refused}/{PUBLISH_RETRIES}"
+                        "xtask: crates.io refused {name} (rate limit): retry {refused}/{PUBLISH_RETRIES} in {wait} s"
                     ),
                 )
                 .map_err(Error::Output)?;
                 runner.pause(PUBLISH_PAUSE);
                 continue;
             }
-            say(out, captured.stderr.trim()).map_err(Error::Output)?;
-            return Err(Error::CommandFailed {
-                command: cmd.display(),
-            });
-        }
-        if index + 1 < PUBLISH_ORDER.len() {
-            runner.pause(PUBLISH_PAUSE);
+            return Err(Error::Refused(format!("{done}`{}` failed", cmd.display())));
         }
     }
     say(
         out,
-        &format!("every crate of {tag} is on crates.io, nothing pushed; push with `git push origin HEAD {tag}`"),
+        &format!(
+            "{done}every crate of {tag} is on crates.io; push with `git push origin HEAD {tag}`"
+        ),
     )
     .map_err(Error::Output)?;
     Ok(())
@@ -287,7 +350,7 @@ pub(crate) fn install_hooks(
     out: &mut dyn Write,
 ) -> Result<(), Error> {
     read(&root.join(".githooks").join("pre-push"))?;
-    step(
+    crate::runner::step(
         runner,
         out,
         &Cmd::new("git", &["config", "core.hooksPath", ".githooks"]),

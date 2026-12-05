@@ -122,6 +122,15 @@ pub fn say(out: &mut dyn Write, line: &str) -> io::Result<()> {
 /// Returns an output, process, or command-failure error.
 pub fn step(runner: &mut dyn Runner, out: &mut dyn Write, cmd: &Cmd) -> Result<(), Error> {
     say(out, &format!("$ {}", cmd.display())).map_err(Error::Output)?;
+    run_checked(runner, cmd)
+}
+
+/// Runs one command without announcing it, turning every way it can fail into an [`Error`].
+///
+/// # Errors
+///
+/// Returns a process or command-failure error.
+pub fn run_checked(runner: &mut dyn Runner, cmd: &Cmd) -> Result<(), Error> {
     match runner.run(cmd) {
         Ok(true) => Ok(()),
         Ok(false) => Err(Error::CommandFailed {

@@ -48,13 +48,10 @@ fn release_before_commit(subjects: &str) -> Fake {
     fake
 }
 
-fn release_output_before_final_message(version: &str, notes: &str) -> usize {
-    let tag = format!("v{version}");
-    let commit_message = format!("[release] Release {version}\n\n{notes}\n");
-    let tag_message = format!("ai-router-rs {version}\n\n{notes}\n");
+fn release_output_before_final_message() -> usize {
     let commands = [
         Cmd::cargo(&["update", "--workspace"]),
-        Cmd::cargo(&["fmt", "--all", "--check"]),
+        Cmd::cargo(&["fmt", "--all", "--", "--check"]),
         Cmd::cargo(&[
             "clippy",
             "--workspace",
@@ -63,28 +60,35 @@ fn release_output_before_final_message(version: &str, notes: &str) -> usize {
             "-D",
             "warnings",
         ]),
-        Cmd::cargo(&["test", "--workspace"]),
+        Cmd::cargo(&[
+            "llvm-cov",
+            "--workspace",
+            "--fail-under-lines",
+            "100",
+            "--fail-under-regions",
+            "100",
+        ]),
         Cmd::cargo(&["publish", "--workspace", "--dry-run", "--allow-dirty"]),
-        Cmd::new("git", &["commit", "-a", "-m", &commit_message]),
-        Cmd::new(
-            "git",
-            &["tag", "-a", "--cleanup=verbatim", &tag, "-m", &tag_message],
-        ),
     ];
     commands
         .iter()
-        .map(|cmd| format!("$ {}\n", cmd.display()).len())
+        .map(|cmd| format!("xtask: {}\n", cmd.display()).len())
         .sum()
 }
 
 fn publish_output_before_final_message() -> usize {
-    ["ai-router-shared", "ai-router-model", "ai-router-rs"]
+    let mut output = 0;
+    for (index, name) in ["ai-router-shared", "ai-router-model", "ai-router-rs"]
         .iter()
-        .map(|name| {
-            let command = Cmd::cargo(&["publish", "-p", name]);
-            format!("$ {}\n{name} 0.1.0: published\n", command.display()).len()
-        })
-        .sum()
+        .enumerate()
+    {
+        let command = Cmd::cargo(&["publish", "-p", name]);
+        output += format!("xtask: {}\n", command.display()).len();
+        if index < 2 {
+            output += "xtask: 60 s before the next crate\n".len();
+        }
+    }
+    output
 }
 
 fn workspace(version: &str, changelog: &str) -> TempDir {
@@ -136,7 +140,7 @@ fn release_bumps_versions_rolls_the_changelog_and_commits_and_tags_without_pushi
     assert!(
         fake.ran
             .iter()
-            .any(|c| c.starts_with("git commit -a -m [release] Release 0.2.0"))
+            .any(|c| c.starts_with("git commit -q -a -m Release 0.2.0"))
     );
     assert!(
         fake.ran
@@ -203,7 +207,7 @@ fn release_refuses_a_dirty_working_tree() {
     let mut fake = Fake::default().capture_returns(Ok(captured(true, " M Cargo.toml\n")));
     let (code, _, err) = exec(&["release", "0.2.0"], root.path(), &mut fake);
     assert_eq!(code, 1);
-    assert!(err.contains("uncommitted changes"), "{err}");
+    assert!(err.contains("the working tree has changes"), "{err}");
     assert!(fake.ran.is_empty());
 }
 
@@ -215,7 +219,7 @@ fn release_refuses_an_existing_tag() {
         .capture_returns(Ok(captured(true, "v0.2.0\n")));
     let (code, _, err) = exec(&["release", "0.2.0"], root.path(), &mut fake);
     assert_eq!(code, 1);
-    assert!(err.contains("tag `v0.2.0` already exists"), "{err}");
+    assert!(err.contains("tag v0.2.0 already exists"), "{err}");
 }
 
 #[test]
@@ -225,7 +229,7 @@ fn release_refuses_a_version_that_is_not_newer() {
     let (code, _, err) = exec(&["release", "0.1.0"], root.path(), &mut fake);
     assert_eq!(code, 1);
     assert!(
-        err.contains("must be greater than the current version 0.1.0"),
+        err.contains("0.1.0 does not come after the current version 0.1.0"),
         "{err}"
     );
 }
@@ -238,7 +242,7 @@ fn release_rejects_a_malformed_version_as_a_usage_error() {
         let (code, _, err) = exec(&["release", version], root.path(), &mut fake);
         assert_eq!(code, 2);
         assert!(
-            err.contains(&format!("invalid release version `{version}`")),
+            err.contains(&format!("invalid version {version:?}")),
             "{err}"
         );
     }
@@ -257,7 +261,7 @@ fn release_refuses_a_manifest_without_a_workspace_version() {
         .capture_returns(Ok(captured(true, "")));
     let (code, _, err) = exec(&["release", "0.2.0"], root.path(), &mut fake);
     assert_eq!(code, 1);
-    assert!(err.contains("no [workspace.package] version"), "{err}");
+    assert!(err.contains("no version in [workspace.package]"), "{err}");
 }
 
 #[test]
@@ -268,7 +272,10 @@ fn release_refuses_an_invalid_current_version() {
         .capture_returns(Ok(captured(true, "")));
     let (code, _, err) = exec(&["release", "0.2.0"], root.path(), &mut fake);
     assert_eq!(code, 1);
-    assert!(err.contains("invalid workspace version `0.1.x`"), "{err}");
+    assert!(
+        err.contains("invalid current workspace version \"0.1.x\""),
+        "{err}"
+    );
 }
 
 #[test]
@@ -362,7 +369,7 @@ fn release_reports_commit_and_tag_failures() {
     let mut commit_fake = release_before_commit("- Commit\n").run_returns(Ok(false));
     let (code, _, err) = exec(&["release", "0.2.0"], root.path(), &mut commit_fake);
     assert_eq!(code, 1);
-    assert!(err.contains("`git commit -a -m"), "{err}");
+    assert!(err.contains("`git commit -q -a -m"), "{err}");
 
     let tag_root = workspace("0.1.0", CHANGELOG);
     let mut tag_fake = release_before_commit("- Commit\n")
@@ -382,10 +389,7 @@ fn release_reports_a_failed_final_output_write() {
     let mut fake = release_before_commit("- Commit\n")
         .run_returns(Ok(true))
         .run_returns(Ok(true));
-    let mut out = FailAfter::new(release_output_before_final_message(
-        "0.2.0",
-        "- Added things",
-    ));
+    let mut out = FailAfter::new(release_output_before_final_message());
     let (code, err) = exec_with_writer(&["release", "0.2.0"], root.path(), &mut fake, &mut out);
     assert_eq!(code, 1);
     assert!(err.contains("cannot write task output"), "{err}");
@@ -397,6 +401,7 @@ fn release_stops_when_a_check_fails_after_the_files_are_written() {
     let mut fake = release_fake("- Commit\n").run_returns(Ok(false));
     let (code, _, err) = exec(&["release", "0.2.0"], root.path(), &mut fake);
     assert_eq!(code, 1);
+    assert!(err.contains("release validation failed"), "{err}");
     assert!(err.contains("`cargo update --workspace` failed"), "{err}");
     assert!(!fake.ran.iter().any(|c| c.starts_with("git commit")));
 }
@@ -408,7 +413,23 @@ fn release_stops_on_a_failing_check_command() {
     fake = fake.run_returns(Ok(true)).run_returns(Ok(false));
     let (code, _, err) = exec(&["release", "0.2.0"], root.path(), &mut fake);
     assert_eq!(code, 1);
-    assert!(err.contains("`cargo fmt --all --check` failed"), "{err}");
+    assert!(err.contains("`cargo fmt --all -- --check` failed"), "{err}");
+}
+
+#[test]
+fn release_reports_a_missing_coverage_tool_after_the_version_files_are_written() {
+    let root = workspace("0.1.0", CHANGELOG);
+    let mut fake = release_fake("- Commit\n").capture_returns(Ok(captured(false, "")));
+    let (code, _, err) = exec(&["release", "0.2.0"], root.path(), &mut fake);
+    assert_eq!(code, 1);
+    assert!(err.contains("release validation failed"), "{err}");
+    assert!(err.contains("cargo-llvm-cov is not installed"), "{err}");
+    assert!(
+        !fake
+            .ran
+            .iter()
+            .any(|command| command.starts_with("git commit"))
+    );
 }
 
 #[test]
@@ -422,6 +443,45 @@ fn release_reports_a_check_command_that_cannot_start() {
         err.contains("could not run `cargo update --workspace`"),
         "{err}"
     );
+}
+
+#[test]
+fn release_stops_at_whichever_check_step_fails() {
+    for failed_at in 0..5 {
+        let root = workspace("0.1.0", CHANGELOG);
+        let mut fake = release_fake("- Commit\n");
+        for _ in 0..failed_at {
+            fake = fake.run_returns(Ok(true));
+        }
+        fake = fake.run_returns(Ok(false));
+        let (code, _, err) = exec(&["release", "0.2.0"], root.path(), &mut fake);
+        assert_eq!(code, 1, "step {failed_at}");
+        assert!(err.contains("release validation failed"), "{err}");
+        assert!(!fake.ran.iter().any(|c| c.starts_with("git commit")));
+    }
+}
+
+#[test]
+fn release_reports_a_coverage_probe_that_cannot_start() {
+    let root = workspace("0.1.0", CHANGELOG);
+    let mut fake =
+        release_fake("- Commit\n").capture_returns(Err(io::Error::from(io::ErrorKind::NotFound)));
+    let (code, _, err) = exec(&["release", "0.2.0"], root.path(), &mut fake);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("could not check cargo-llvm-cov installation"),
+        "{err}"
+    );
+}
+
+#[test]
+fn release_reports_a_failed_step_announcement_write() {
+    let root = workspace("0.1.0", CHANGELOG);
+    let mut fake = release_fake("- Commit\n");
+    let mut out = FailAfter::new(0);
+    let (code, err) = exec_with_writer(&["release", "0.2.0"], root.path(), &mut fake, &mut out);
+    assert_eq!(code, 1);
+    assert!(err.contains("cannot write task output"), "{err}");
 }
 
 #[test]
@@ -442,7 +502,11 @@ fn publish_publishes_the_crates_in_dependency_order_one_minute_apart() {
         fake.paused,
         vec![Duration::from_secs(60), Duration::from_secs(60)]
     );
-    assert!(out.contains("nothing pushed"));
+    assert!(
+        out.contains("every crate of v0.1.0 is on crates.io"),
+        "{out}"
+    );
+    assert!(out.contains("xtask: 60 s before the next crate"));
     assert!(!fake.captured.iter().any(|c| c.contains("push")));
 }
 
@@ -469,6 +533,10 @@ fn publish_retries_rate_limits_then_succeeds() {
     let (code, out, _) = exec(&["publish"], root.path(), &mut fake);
     assert_eq!(code, 0);
     assert!(out.contains("retry 1/15"), "{out}");
+    assert!(
+        out.contains("xtask: cargo publish -p ai-router-shared"),
+        "{out}"
+    );
     assert_eq!(fake.paused.len(), 3);
 }
 
@@ -482,7 +550,7 @@ fn publish_gives_up_after_fifteen_rate_limit_retries() {
     let (code, _, err) = exec(&["publish"], root.path(), &mut fake);
     assert_eq!(code, 1);
     assert!(
-        err.contains("`cargo publish -p ai-router-shared` failed"),
+        err.contains("crates.io still refuses it (rate limit) after 15 retries"),
         "{err}"
     );
     assert_eq!(fake.captured.len(), 2 + 16);
@@ -495,7 +563,11 @@ fn publish_stops_on_any_other_failure_and_prints_its_stderr() {
         publish_fake("v0.1.0\n").capture_returns(Ok(failed_with_stderr("error: invalid manifest")));
     let (code, out, err) = exec(&["publish"], root.path(), &mut fake);
     assert_eq!(code, 1);
-    assert!(out.contains("error: invalid manifest"), "{out}");
+    assert!(
+        out.contains("xtask: cargo publish -p ai-router-shared"),
+        "{out}"
+    );
+    assert!(err.contains("error: invalid manifest"), "{err}");
     assert!(
         err.contains("`cargo publish -p ai-router-shared` failed"),
         "{err}"
@@ -509,7 +581,10 @@ fn publish_requires_head_to_be_tagged() {
     let mut fake = publish_fake("v0.0.9\n");
     let (code, _, err) = exec(&["publish"], root.path(), &mut fake);
     assert_eq!(code, 1);
-    assert!(err.contains("HEAD is not tagged `v0.1.0`"), "{err}");
+    assert!(
+        err.contains("HEAD is not tagged v0.1.0: make the release with"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -520,7 +595,7 @@ fn publish_refuses_a_dirty_working_tree() {
         .capture_returns(Ok(captured(true, "?? new\n")));
     let (code, _, err) = exec(&["publish"], root.path(), &mut fake);
     assert_eq!(code, 1);
-    assert!(err.contains("uncommitted changes"), "{err}");
+    assert!(err.contains("the working tree has changes"), "{err}");
     assert!(!fake.captured.iter().any(|c| c.starts_with("cargo publish")));
 }
 
@@ -535,7 +610,7 @@ fn publish_refuses_a_manifest_without_a_workspace_version() {
     let mut fake = Fake::default();
     let (code, _, err) = exec(&["publish"], root.path(), &mut fake);
     assert_eq!(code, 1);
-    assert!(err.contains("no [workspace.package] version"), "{err}");
+    assert!(err.contains("no version in [workspace.package]"), "{err}");
 }
 
 #[test]
@@ -587,7 +662,7 @@ fn publish_reports_a_crate_that_cannot_be_published_to_start() {
 #[test]
 fn publish_reports_output_write_failures_for_each_result_path() {
     let root = workspace("0.1.0", CHANGELOG);
-    let first_command = "$ cargo publish -p ai-router-shared\n";
+    let first_command = "xtask: cargo publish -p ai-router-shared\n";
 
     let mut header_fake = publish_fake("v0.1.0\n");
     let mut header_out = FailAfter::new(0);
@@ -646,7 +721,7 @@ fn publish_reports_output_write_failures_for_each_result_path() {
         exec_with_writer(&["publish"], root.path(), &mut error_fake, &mut error_out);
     assert_eq!(error_code, 1);
     assert!(
-        error_err.contains("cannot write task output"),
+        error_err.contains("`cargo publish -p ai-router-shared` failed"),
         "{error_err}"
     );
 }
@@ -659,6 +734,21 @@ fn publish_reports_a_failed_final_output_write() {
     let (code, err) = exec_with_writer(&["publish"], root.path(), &mut fake, &mut out);
     assert_eq!(code, 1);
     assert!(err.contains("cannot write task output"), "{err}");
+}
+
+#[test]
+fn publish_reports_a_failed_stderr_write_of_a_refused_publish() {
+    let root = workspace("0.1.0", CHANGELOG);
+    let mut fake = publish_fake("v0.1.0\n").capture_returns(Ok(failed_with_stderr("invalid")));
+    let (mut out, mut err) = (Vec::new(), FailAfter::new(0));
+    let code = execute(
+        &args(&["publish"]),
+        root.path(),
+        &mut fake,
+        &mut out,
+        &mut err,
+    );
+    assert_eq!(code, 1);
 }
 
 #[test]

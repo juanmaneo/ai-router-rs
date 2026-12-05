@@ -12,8 +12,11 @@ Tasks:
              lines, regions and functions in every source file
   ci         cargo fmt --check, cargo clippy -D warnings, cargo test
   security   cargo audit and cargo deny check advisories (needs network access)
-  release VERSION  Bump workspace versions, validate packages, commit and tag (never pushes)
-  publish    Publish the tagged workspace crates in dependency order
+  release VERSION  bump every crate to VERSION, release the Unreleased section of CHANGELOG.md
+                   (or the commit subjects since the last tag if it is empty), run the checks and
+                   a publish dry run, then commit and tag vVERSION (nothing is pushed)
+  publish          cargo publish every crate of the tagged HEAD, in dependency order, one a
+                   minute; waits out crates.io's rate limit, and skips versions already on crates.io
   install-hooks  Configure git to use .githooks
   help       Show this message
 
@@ -75,7 +78,9 @@ pub fn parse(args: &[String]) -> Result<Task, Error> {
         "security" if rest.is_empty() => Ok(Task::Security),
         "security" => Err(Error::Usage("`security` takes no options".into())),
         "release" if rest.len() == 1 => Ok(Task::Release(rest[0].clone())),
-        "release" => Err(Error::Usage("usage: cargo xtask release VERSION".into())),
+        "release" => Err(Error::Usage(
+            "release needs the new version, like 0.2.0".into(),
+        )),
         "publish" if rest.is_empty() => Ok(Task::Publish),
         "publish" => Err(Error::Usage("`publish` takes no options".into())),
         "install-hooks" if rest.is_empty() => Ok(Task::InstallHooks),
