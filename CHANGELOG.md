@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-05
+
+- [xtask] Gate release on the merged coverage report
+- [xtask] Clean artifacts before release coverage
+- [profiles] Make the final Done and refusal checks branch-free
+- [tests] Cover the timeout estimator deadline message
+- xtask coverage: start from cargo clean
+- Update lumen-flashkv to 0.2.1 (Windows support)
+- Make xtask release and publish friendlier
+
 ## [0.1.1] - 2026-12-04
 
 ### Added
