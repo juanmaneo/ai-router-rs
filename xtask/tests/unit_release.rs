@@ -7,7 +7,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use tempfile::TempDir;
-use xtask::cli::{Task, parse};
+use xtask::cli::{CoverageOptions, Task, parse};
+use xtask::coverage;
 use xtask::{Cmd, Error, execute};
 
 use crate::unit_support::{FailAfter, Fake, captured, failed_with_stderr};
@@ -42,14 +43,14 @@ fn exec_with_writer(
 
 fn release_before_commit(subjects: &str) -> Fake {
     let mut fake = release_fake(subjects);
-    for _ in 0..6 {
+    for _ in 0..7 {
         fake = fake.run_returns(Ok(true));
     }
     fake
 }
 
 fn release_output_before_final_message() -> usize {
-    let commands = [
+    let before_coverage = [
         Cmd::cargo(&["update", "--workspace"]),
         Cmd::cargo(&["fmt", "--all", "--", "--check"]),
         Cmd::cargo(&[
@@ -60,21 +61,26 @@ fn release_output_before_final_message() -> usize {
             "-D",
             "warnings",
         ]),
-        Cmd::cargo(&["clean"]),
-        Cmd::cargo(&[
-            "llvm-cov",
-            "--workspace",
-            "--fail-under-lines",
-            "100",
-            "--fail-under-regions",
-            "100",
-        ]),
-        Cmd::cargo(&["publish", "--workspace", "--dry-run", "--allow-dirty"]),
     ];
-    commands
+    let after_coverage = [Cmd::cargo(&[
+        "publish",
+        "--workspace",
+        "--dry-run",
+        "--allow-dirty",
+    ])];
+    let coverage_plan = coverage::plan(&CoverageOptions::default());
+    let announcements = before_coverage
         .iter()
+        .chain(coverage_plan.iter())
+        .chain(after_coverage.iter())
         .map(|cmd| format!("xtask: {}\n", cmd.display()).len())
-        .sum()
+        .sum::<usize>();
+    let rendered = coverage::verify(vec![], vec![])
+        .render()
+        .iter()
+        .map(|line| line.len() + 1)
+        .sum::<usize>();
+    announcements + rendered
 }
 
 fn publish_output_before_final_message() -> usize {
@@ -99,6 +105,13 @@ fn workspace(version: &str, changelog: &str) -> TempDir {
     );
     fs::write(dir.path().join("Cargo.toml"), manifest).expect("test setup failed");
     fs::write(dir.path().join("CHANGELOG.md"), changelog).expect("test setup failed");
+    let report = dir.path().join(coverage::REPORT_DIR);
+    fs::create_dir_all(&report).expect("test setup failed");
+    fs::write(
+        dir.path().join(coverage::EXPORT_JSON),
+        r#"{"data":[{"functions":[]}]}"#,
+    )
+    .expect("test setup failed");
     dir
 }
 
@@ -448,7 +461,7 @@ fn release_reports_a_check_command_that_cannot_start() {
 
 #[test]
 fn release_stops_at_whichever_check_step_fails() {
-    for failed_at in 0..6 {
+    for failed_at in 0..7 {
         let root = workspace("0.1.0", CHANGELOG);
         let mut fake = release_fake("- Commit\n");
         for _ in 0..failed_at {

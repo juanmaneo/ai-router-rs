@@ -5,6 +5,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::time::Duration;
 
+use crate::cli::CoverageOptions;
 use crate::runner::{run_checked, say};
 use crate::{Captured, Cmd, Error, Runner};
 
@@ -142,7 +143,7 @@ fn release_notes(
 }
 
 /// The checks a release passes before it is committed.
-fn check(runner: &mut dyn Runner, out: &mut dyn Write) -> Result<(), Error> {
+fn check(root: &Path, runner: &mut dyn Runner, out: &mut dyn Write) -> Result<(), Error> {
     step(runner, out, &Cmd::cargo(&["update", "--workspace"]))?;
     if !runner
         .capture(&Cmd::cargo(&["llvm-cov", "--version"]))
@@ -164,19 +165,10 @@ fn check(runner: &mut dyn Runner, out: &mut dyn Write) -> Result<(), Error> {
             "warnings",
         ]),
     )?;
-    step(runner, out, &Cmd::cargo(&["clean"]))?;
-    step(
-        runner,
-        out,
-        &Cmd::cargo(&[
-            "llvm-cov",
-            "--workspace",
-            "--fail-under-lines",
-            "100",
-            "--fail-under-regions",
-            "100",
-        ]),
-    )?;
+    // The raw llvm-cov summary counts every generic instantiation separately, so a region
+    // covered in one copy of a generic function shows as missed in another and fails a file
+    // that is fully covered. The merged gate is the project's definition of 100%.
+    crate::coverage::run(&CoverageOptions::default(), root, runner, out)?;
     step(
         runner,
         out,
@@ -225,7 +217,7 @@ pub(crate) fn release(
     let (changelog, notes) = release_notes(&read(&changelog_path)?, version, date.trim(), &since)?;
     write(&manifest_path, &bump_manifest(&manifest, old, version))?;
     write(&changelog_path, &changelog)?;
-    check(runner, out).map_err(|source| {
+    check(root, runner, out).map_err(|source| {
         Error::Refused(format!(
             "release validation failed; the new version is left in the working tree for inspection: {source}"
         ))
