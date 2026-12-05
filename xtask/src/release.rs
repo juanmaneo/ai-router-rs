@@ -164,6 +164,7 @@ fn check(runner: &mut dyn Runner, out: &mut dyn Write) -> Result<(), Error> {
             "warnings",
         ]),
     )?;
+    step(runner, out, &Cmd::cargo(&["clean"]))?;
     step(
         runner,
         out,

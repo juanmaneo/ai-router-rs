@@ -42,7 +42,7 @@ fn exec_with_writer(
 
 fn release_before_commit(subjects: &str) -> Fake {
     let mut fake = release_fake(subjects);
-    for _ in 0..5 {
+    for _ in 0..6 {
         fake = fake.run_returns(Ok(true));
     }
     fake
@@ -60,6 +60,7 @@ fn release_output_before_final_message() -> usize {
             "-D",
             "warnings",
         ]),
+        Cmd::cargo(&["clean"]),
         Cmd::cargo(&[
             "llvm-cov",
             "--workspace",
@@ -447,7 +448,7 @@ fn release_reports_a_check_command_that_cannot_start() {
 
 #[test]
 fn release_stops_at_whichever_check_step_fails() {
-    for failed_at in 0..5 {
+    for failed_at in 0..6 {
         let root = workspace("0.1.0", CHANGELOG);
         let mut fake = release_fake("- Commit\n");
         for _ in 0..failed_at {
