@@ -1330,4 +1330,12 @@ mod tests {
         ensure_final_done(&mut already_done);
         assert_eq!(already_done.len(), 1);
     }
+
+    #[test]
+    fn estimator_deadline_message_names_the_limit() {
+        assert_eq!(
+            EstimatorError::Deadline(10).to_string(),
+            "exceeded its 10s hard deadline"
+        );
+    }
 }
