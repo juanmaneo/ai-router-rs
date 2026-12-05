@@ -819,18 +819,14 @@ async fn run_code_workflow(
 }
 
 fn ensure_final_done(output: &mut Vec<Event>) {
-    if !output.iter().any(|event| matches!(event, Event::Done(_))) {
-        output.push(Event::Done(FinishReason::Stop));
-    }
+    let finished = output.iter().any(|event| matches!(event, Event::Done(_)));
+    output.extend((!finished).then_some(Event::Done(FinishReason::Stop)));
 }
 
 fn intermediate_stage_text(stage: &str, events: &[Event]) -> Result<String, BackendError> {
-    if events
+    let refused = events
         .iter()
-        .any(|event| matches!(event, Event::Done(FinishReason::ContentFilter)))
-    {
-        return Err(refusal_error());
-    }
+        .any(|event| matches!(event, Event::Done(FinishReason::ContentFilter)));
     let text = events
         .iter()
         .filter_map(|event| match event {
@@ -838,10 +834,10 @@ fn intermediate_stage_text(stage: &str, events: &[Event]) -> Result<String, Back
             _ => None,
         })
         .collect::<String>();
-    if text.trim().is_empty() {
-        return Err(BackendError::Stream(
-            format!("code workflow stage {stage} returned no text").into(),
-        ));
+    if refused || text.trim().is_empty() {
+        return Err(refused.then(refusal_error).unwrap_or_else(|| {
+            BackendError::Stream(format!("code workflow stage {stage} returned no text").into())
+        }));
     }
     Ok(text)
 }
