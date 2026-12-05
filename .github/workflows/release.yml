@@ -77,9 +77,69 @@ jobs:
           path: ai-router-rs-universal-apple-darwin.tar.gz
           if-no-files-found: error
 
+  unibin-universal:
+    name: build universal binary and cross-platform archives
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: juanmaneo/unibin
+          ref: 7237d9bafd9c454e985e8a9f89f3a02edddd2b93
+          path: unibin
+      - name: Build unibin cross-compilation image
+        run: docker build --tag ai-router-unibin unibin
+      - name: Build universal binary and cross-platform archives
+        run: |
+          set -euo pipefail
+          docker run --rm \
+            --volume "${GITHUB_WORKSPACE}:/src" \
+            --volume "${GITHUB_WORKSPACE}/unibin:/unibin:ro" \
+            --workdir /src \
+            ai-router-unibin \
+            sh -euc '
+              export CARGO_TARGET_DIR=/src/target/unibin
+              apt-get update
+              apt-get install -y --no-install-recommends zip
+              rm -rf /var/lib/apt/lists/*
+
+              cargo zigbuild --locked --release -p ai-router-rs --bin ai-router --target x86_64-unknown-linux-musl
+              cargo zigbuild --locked --release -p ai-router-rs --bin ai-router --target aarch64-unknown-linux-musl
+              cargo zigbuild --locked --release -p ai-router-rs --bin ai-router --target universal2-apple-darwin
+              cargo zigbuild --locked --release -p ai-router-rs --bin ai-router --target x86_64-unknown-freebsd
+              cargo +nightly-2026-11-08 zigbuild --locked --release -p ai-router-rs --bin ai-router --target aarch64-unknown-freebsd -Zbuild-std=std,panic_abort
+              cargo xwin build --locked --release -p ai-router-rs --bin ai-router --target x86_64-pc-windows-msvc
+              cargo xwin build --locked --release -p ai-router-rs --bin ai-router --target aarch64-pc-windows-msvc
+              cargo build --locked --release --manifest-path /unibin/Cargo.toml -p unibin-pack
+              cargo xwin build --locked --release --manifest-path /unibin/Cargo.toml -p unibin-launch --target x86_64-pc-windows-msvc
+
+              mkdir -p /src/dist
+              tar czf /src/dist/ai-router-rs-x86_64-unknown-freebsd.tar.gz -C /src/target/unibin/x86_64-unknown-freebsd/release ai-router
+              tar czf /src/dist/ai-router-rs-aarch64-unknown-freebsd.tar.gz -C /src/target/unibin/aarch64-unknown-freebsd/release ai-router
+              (cd /src/target/unibin/aarch64-pc-windows-msvc/release && zip -q /src/dist/ai-router-rs-aarch64-pc-windows-msvc.zip ai-router.exe)
+
+              /src/target/unibin/release/unibin-pack \
+                --launcher /src/target/unibin/x86_64-pc-windows-msvc/release/unibin-launch.exe \
+                --slice /src/target/unibin/x86_64-unknown-linux-musl/release/ai-router \
+                --slice /src/target/unibin/aarch64-unknown-linux-musl/release/ai-router \
+                --slice /src/target/unibin/universal2-apple-darwin/release/ai-router \
+                --slice /src/target/unibin/x86_64-unknown-freebsd/release/ai-router \
+                --slice /src/target/unibin/aarch64-unknown-freebsd/release/ai-router \
+                --slice /src/target/unibin/x86_64-pc-windows-msvc/release/ai-router.exe \
+                --slice /src/target/unibin/aarch64-pc-windows-msvc/release/ai-router.exe \
+                -o /src/dist/ai-router-rs-universal.com
+              cp /unibin/LICENSE /src/dist/LICENSE-unibin.txt
+            '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: universal-and-additional-targets
+          path: dist/*
+          if-no-files-found: error
+
   release:
     name: publish GitHub release
-    needs: [build, macos-universal]
+    needs: [build, macos-universal, unibin-universal]
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Add a `unibin` universal executable for Linux, FreeBSD, macOS, and Windows 11+ on x86_64 and arm64/aarch64.
+- Add standalone FreeBSD x86_64 and aarch64, and Windows ARM64 release archives.
+
 ## [0.1.2] - 2026-12-05
 
 - [xtask] Gate release on the merged coverage report
@@ -15,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [tests] Cover the timeout estimator deadline message
 - xtask coverage: start from cargo clean
 - Update lumen-flashkv to 0.2.1 (Windows support)
-- Make xtask release and publish friendlier
+- Make `xtask` release and publish commands friendlier for binary releases
 
 ## [0.1.1] - 2026-12-04
 
