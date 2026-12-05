@@ -38,7 +38,7 @@ jobs:
             build_std: true
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ matrix.toolchain || 'stable' }}
@@ -80,7 +80,7 @@ jobs:
           Compress-Archive -Path "target/${{ matrix.target }}/release/ai-router.exe" `
             -DestinationPath "ai-router-rs-${{ matrix.target }}.zip"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: ${{ matrix.target }}
           path: ai-router-rs-${{ matrix.target }}.*
@@ -91,7 +91,7 @@ jobs:
     needs: build
     runs-on: macos-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           pattern: "*-apple-darwin"
           path: macos
@@ -105,7 +105,7 @@ jobs:
           lipo -create -output ai-router arm64/ai-router x86_64/ai-router
           lipo -info ai-router
           tar czf ai-router-rs-universal-apple-darwin.tar.gz ai-router
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: universal-apple-darwin
           path: ai-router-rs-universal-apple-darwin.tar.gz
@@ -117,13 +117,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
         with:
           repository: juanmaneo/unibin
           ref: 7237d9bafd9c454e985e8a9f89f3a02edddd2b93
           path: unibin
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           path: artifacts
       - name: Extract slices
@@ -170,7 +170,7 @@ jobs:
                 -o /src/dist/ai-router-rs-universal.com
               cp /unibin/LICENSE /src/dist/LICENSE-unibin.txt
             '
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: unibin-universal
           path: dist/*
@@ -183,7 +183,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v5
         with:
           path: dist
           merge-multiple: true
