@@ -20,6 +20,25 @@ cargo install --locked ai-router-rs
 
 Both install the `ai-router` executable. Make sure `~/.cargo/bin` is on your `PATH`.
 
+### Universal executable
+
+`ai-router-rs-universal.com` is a single file that runs on Linux (x86_64, aarch64), FreeBSD (x86_64, aarch64), macOS (universal, Intel and Apple Silicon) and Windows 11+ (x86_64, arm64/aarch64). It is built with [unibin](https://github.com/juanmaneo/unibin).
+
+On Linux, FreeBSD and macOS, run it through `sh`:
+
+```sh
+sh ai-router-rs-universal.com
+```
+
+On Windows, run it like any executable.
+
+The `.com` file is also a zip archive containing all platform binaries. To inspect or extract them, copy it to a `.zip` name:
+
+```sh
+cp ai-router-rs-universal.com ai-router-rs-universal.zip
+unzip ai-router-rs-universal.zip
+```
+
 ## Quick start
 
 ```bash
