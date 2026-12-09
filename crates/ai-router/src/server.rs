@@ -9,7 +9,7 @@ use crate::effort::EffortLevel;
 use crate::openai::{self, ChatRequest, ChunkWriter, Event};
 use crate::pricing::{self, Bill};
 use crate::profiles;
-use crate::router::{App, AppError, CallOpts, RouteFailure, Target};
+use crate::router::{App, AppError, CallOpts, Decision, RouteFailure, Target};
 use crate::sync::lock;
 use crate::{debug, info, warn};
 
@@ -683,13 +683,17 @@ async fn run_mode_attempt(
     base_opts: &CallOpts,
     finalizers: &FinalizerContext,
     base: EffortLevel,
+    random_decision: Option<Decision>,
 ) -> Result<ModeAttempt, ApiError> {
     let (min_tier, mut reason, walked) = if mode == "cycle" {
         let (decision, slot) = app.cycle_chain(conv, base).map_err(model_not_found)?;
         let walked = app.walk_cycle(slot, decision.steps, conv, base_opts).await;
         (decision.min_tier, decision.reason, walked)
     } else {
-        let decision = app.chain_for(mode, conv, base).map_err(model_not_found)?;
+        let decision = match random_decision {
+            Some(decision) => decision,
+            None => app.chain_for(mode, conv, base).map_err(model_not_found)?,
+        };
         let walked = app.walk_auto(None, decision.steps, conv, base_opts).await;
         (decision.min_tier, decision.reason, walked)
     };
@@ -799,11 +803,16 @@ async fn run_profile_fallback(
     )));
     let mut auto_conv = conv.clone();
     apply_request_style(&mut auto_conv, "auto", intent.task);
-    let base = if intent.local_only || intent.task == Some(crate::config::Task::Chat) {
-        EffortLevel::Standard
+    let selection = if intent.local_only || intent.task == Some(crate::config::Task::Chat) {
+        profiles::AutoRouteSelection {
+            base: EffortLevel::Standard,
+            random_decision: None,
+        }
     } else {
-        profiles::estimated_effort(&app, &auto_conv, &finalizers.bill).await
+        profiles::auto_route_selection(&app, &auto_conv, &finalizers.bill).await
     };
+    let base = selection.base;
+    let random_decision = selection.random_decision;
     let opts = CallOpts {
         params: params.clone(),
         num_ctx: None,
@@ -820,6 +829,7 @@ async fn run_profile_fallback(
         &opts,
         finalizers,
         base,
+        random_decision.clone(),
     )
     .await;
     let auto_failure = match auto_result {
@@ -895,6 +905,7 @@ async fn run_profile_fallback(
         &opts,
         finalizers,
         base,
+        None,
     )
     .await;
     match cycle_result {
@@ -907,6 +918,7 @@ async fn run_profile_fallback(
                 &opts,
                 finalizers,
                 base,
+                random_decision.clone(),
             )
             .await
             {
@@ -1347,20 +1359,29 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     } else {
         &requested
     };
-    let base = if matches!(fallback_model, "auto" | "auto:cloud" | "cycle")
+    let (base, random_decision) = if matches!(fallback_model, "auto" | "auto:cloud")
         && !classify::coverage_goal(fallback_model, &conv)
     {
-        profiles::estimated_effort(&app, &conv, &finalizers.bill).await
+        let auto_selection = profiles::auto_route_selection(&app, &conv, &finalizers.bill).await;
+        (auto_selection.base, auto_selection.random_decision)
+    } else if fallback_model == "cycle" && !classify::coverage_goal(fallback_model, &conv) {
+        (
+            profiles::estimated_effort(&app, &conv, &finalizers.bill).await,
+            None,
+        )
     } else {
-        EffortLevel::Standard
+        (EffortLevel::Standard, None)
     };
     let (decision, walk) = match fallback_model {
         "cycle" => app
             .cycle_chain(&conv, base)
             .map(|(decision, slot)| (decision, Walk::Cycle(slot))),
-        "auto" | "auto:cloud" => app
-            .chain_for(fallback_model, &conv, base)
-            .map(|decision| (decision, Walk::AutoWithCycle(base))),
+        "auto" | "auto:cloud" => match random_decision {
+            Some(decision) => Ok((decision, Walk::AutoWithCycle(base))),
+            None => app
+                .chain_for(fallback_model, &conv, base)
+                .map(|decision| (decision, Walk::AutoWithCycle(base))),
+        },
         other => app
             .chain_for(other, &conv, base)
             .map(|decision| (decision, Walk::Sticky)),

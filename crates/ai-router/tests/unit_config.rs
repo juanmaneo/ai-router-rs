@@ -25,13 +25,17 @@ fn profile_named<'a>(config: &'a Config, name: &str) -> &'a ProfileConfig {
 }
 
 #[test]
-fn global_quota_error_threshold_defaults_to_five_and_can_be_disabled() {
+fn global_defaults_and_random_estimator_can_be_enabled() {
     let default = Config::from_toml_str(MIN).expect("minimal config should be valid");
     assert_eq!(default.global.quota_error_threshold, 5);
+    assert!(!default.global.random_estimator);
 
-    let disabled = Config::from_toml_str(&format!("{MIN}\n[global]\nquota_error_threshold = 0\n"))
-        .expect("a zero quota threshold should be valid");
-    assert_eq!(disabled.global.quota_error_threshold, 0);
+    let configured = Config::from_toml_str(&format!(
+        "{MIN}\n[global]\nquota_error_threshold = 0\nrandom_estimator = true\n"
+    ))
+    .expect("global options should be valid");
+    assert_eq!(configured.global.quota_error_threshold, 0);
+    assert!(configured.global.random_estimator);
 }
 
 const MIN: &str = r#"

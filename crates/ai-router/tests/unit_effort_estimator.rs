@@ -1,6 +1,6 @@
 //! Tests for the auto-effort estimator through the HTTP surface: the estimator's answer
 //! picks the starting level, its alternate model covers a failed or disabled primary,
-//! and every failure falls back to the standard level.
+//! and auto falls back to a random eligible cycle model when estimation fails.
 
 use crate::support;
 
@@ -14,6 +14,7 @@ const DISABLED_ESTIMATOR: &str = "[router.timeout_estimator]\nenabled = false";
 /// (the Haiku alternate) and `openai` the GPT-6 Luna estimator.
 struct World {
     cloud: Mock,
+    gateway: Mock,
     openai: Mock,
     h: Harness,
 }
@@ -65,7 +66,12 @@ async fn world(estimator: &str, openai_enabled: bool, extra: &str) -> World {
         &format!("[router.timeout_estimator]\nenabled = true\n{estimator}"),
     ))
     .await;
-    World { cloud, openai, h }
+    World {
+        cloud,
+        gateway,
+        openai,
+        h,
+    }
 }
 
 const LUNA_THEN_HAIKU: &str =
@@ -156,7 +162,7 @@ async fn the_alternate_estimator_answers_when_the_primary_provider_is_disabled()
 }
 
 #[tokio::test]
-async fn an_answer_without_a_level_starts_at_standard() {
+async fn an_answer_without_a_level_falls_back_to_the_standard_pool() {
     let w = world(LUNA_THEN_HAIKU, true, "").await;
     w.openai
         .set(|behavior| behavior.reply = Reply::Text("hard to say".into()));
@@ -164,7 +170,47 @@ async fn an_answer_without_a_level_starts_at_standard() {
     assert_served_by(
         &response,
         "standard-model",
-        "an unparseable answer means standard",
+        "the standard pool is the only cycle candidate when the order is empty",
+    );
+}
+
+#[tokio::test]
+async fn estimator_failure_falls_back_to_a_random_configured_cycle_model() {
+    let order = "[[provider.definition]]\nname = \"inactive\"\nenabled = false\nbackend = \"openai_compat\"\nbase_url = \"https://inactive.example\"\nmodels = [{ id = \"inactive-model\" }]\n[global]\ncycling_models_order = [\"inactive.inactive-model\", \"gateway.standard-model\", \"gateway.medium-model\", \"gateway.extra-model\", \"gateway.max-model\"]";
+    let w = world(LUNA_THEN_HAIKU, true, order).await;
+    w.openai.set(|behavior| behavior.status = Some(429));
+    w.cloud.set(|behavior| behavior.status = Some(429));
+    let response = w.h.chat("auto", user("hello"), false).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    let routed = w.gateway.seen("/v1/chat/completions");
+    assert_eq!(
+        routed.len(),
+        1,
+        "auto should try the randomly selected model"
+    );
+    assert!(
+        ["standard-model", "medium-model", "extra-model", "max-model"]
+            .contains(&routed[0]["model"].as_str().unwrap_or_default()),
+        "the random fallback must come from the configured cycle list: {routed:?}"
+    );
+}
+
+#[tokio::test]
+async fn random_estimator_setting_skips_the_effort_estimator() {
+    let options = "[global]\nrandom_estimator = true\ncycling_models_order = [\"gateway.medium-model\", \"gateway.max-model\"]";
+    let w = world(LUNA_THEN_HAIKU, true, options).await;
+    let response = w.h.chat("auto", user("hello"), false).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    let routed = w.gateway.seen("/v1/chat/completions");
+    assert_eq!(routed.len(), 1, "random estimator should select one model");
+    assert!(
+        ["medium-model", "max-model"].contains(&routed[0]["model"].as_str().unwrap_or_default()),
+        "forced random selection must use the configured cycle list: {routed:?}"
+    );
+    assert_eq!(
+        w.openai.count("/v1/chat/completions"),
+        0,
+        "forced random selection must not ask the estimator"
     );
 }
 

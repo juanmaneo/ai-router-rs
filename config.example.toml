@@ -61,6 +61,9 @@ deny_models = [
     "anthropic/claude-fable-5-1",
     "openai/gpt-6.2-astra",
 ]
+# On auto estimator failure, choose one random enabled model from cycling_models_order.
+# Set true to always use that random model instead of asking the effort estimator.
+random_estimator = false
 # Quota-classified errors per provider/model in one UTC day before skipping that model.
 # 0 disables daily quota skipping. The default is 5.
 quota_error_threshold = 5

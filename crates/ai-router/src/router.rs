@@ -3350,6 +3350,51 @@ impl App {
         ))
     }
 
+    /// Selects one eligible cycle candidate at random for auto-estimator fallback.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChainError::NoLevelModels`] when no configured cycle candidate is active.
+    pub(crate) fn random_cycle_decision(
+        &self,
+        conv: &Conversation,
+        base: EffortLevel,
+    ) -> Result<Decision, ChainError> {
+        let level = base.escalated(conv.trailing_tool_repeats());
+        let mut candidates = Vec::new();
+        for selector in &self.cfg.global.cycling_models_order {
+            if let Some(candidate) = self.cycle_selector_candidate(selector, level) {
+                candidates.push(LevelCandidate {
+                    provider: candidate.provider.as_str().to_owned(),
+                    attempts: vec![candidate],
+                });
+            }
+        }
+        if self.cfg.global.cycling_models_order.is_empty() {
+            candidates = self.level_candidates(level);
+        }
+        if candidates.is_empty() {
+            return Err(ChainError::NoLevelModels { level });
+        }
+        let index = rand::random_range(0..candidates.len());
+        let candidate = candidates.swap_remove(index);
+        let selected = candidate
+            .attempts
+            .first()
+            .map(|attempt| format!("{}.{}", attempt.provider.as_str(), attempt.model))
+            .unwrap_or_default();
+        Ok(Decision {
+            steps: candidate
+                .attempts
+                .into_iter()
+                .map(CycleCandidate::into_step)
+                .collect(),
+            reason: format!("auto: random cycle model {selected}"),
+            min_tier: None,
+            effort: Some(level),
+        })
+    }
+
     /// Moves the thread's ring past the model that served this request, including failed slots.
     fn resume_cycle_after(&self, slot: &CycleSlot, served: usize) {
         let offset = slot.offsets.get(served).copied().unwrap_or(0);

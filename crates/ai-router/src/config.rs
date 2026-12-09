@@ -872,6 +872,9 @@ pub struct GlobalConfig {
     /// order excludes unlisted models; an empty order uses the active effort profile.
     pub cycling_models_order: Vec<String>,
     #[serde(default)]
+    /// Use a random eligible cycle model for auto routing instead of the effort estimator.
+    pub random_estimator: bool,
+    #[serde(default)]
     /// Extra in-place retries after a server error or timeout, keyed by
     /// `<provider>.<model-or-alias>`. Unlisted cloud models retry once.
     pub model_retries: BTreeMap<String, u32>,
@@ -886,6 +889,7 @@ impl Default for GlobalConfig {
         Self {
             deny_models: Vec::new(),
             cycling_models_order: Vec::new(),
+            random_estimator: false,
             model_retries: BTreeMap::new(),
             quota_error_threshold: d_quota_error_threshold(),
         }

@@ -15,7 +15,7 @@ use crate::lang;
 use crate::openai::{Event, FinishReason, Params};
 use crate::pricing::Bill;
 use crate::prompts;
-use crate::router::{App, CallOpts, Step, Target};
+use crate::router::{App, CallOpts, Decision, Step, Target};
 use crate::sync::lock;
 use crate::warn;
 use ai_router_shared::Tier;
@@ -876,6 +876,12 @@ fn done_line(begun: Instant) -> String {
     format!("  done in {}\n", crate::pricing::fmt_secs(begun.elapsed()))
 }
 
+/// Auto route selection: an estimated effort pool or one randomly selected cycle model.
+pub(crate) struct AutoRouteSelection {
+    pub(crate) base: EffortLevel,
+    pub(crate) random_decision: Option<Decision>,
+}
+
 /// Why the estimator gave no answer; callers then use their fixed default.
 #[derive(Debug, thiserror::Error)]
 enum EstimatorError {
@@ -1061,8 +1067,56 @@ fn parse_effort(text: &str) -> Option<EffortLevel> {
         .find_map(EffortLevel::from_profile_name)
 }
 
+/// The auto route's estimated effort pool, or a random cycle model when estimation is
+/// forced off or does not produce a usable level.
+pub(crate) async fn auto_route_selection(
+    app: &App,
+    conv: &Conversation,
+    bill: &Bill,
+) -> AutoRouteSelection {
+    let random_fallback = || match app.random_cycle_decision(conv, EffortLevel::Standard) {
+        Ok(decision) => AutoRouteSelection {
+            base: EffortLevel::Standard,
+            random_decision: Some(decision),
+        },
+        Err(error) => {
+            warn!("random auto estimator found no cycle model ({error}); using standard auto pool");
+            AutoRouteSelection {
+                base: EffortLevel::Standard,
+                random_decision: None,
+            }
+        }
+    };
+
+    if app.cfg.global.random_estimator {
+        return random_fallback();
+    }
+    if !app.cfg.router.timeout_estimator.enabled {
+        return AutoRouteSelection {
+            base: EffortLevel::Standard,
+            random_decision: None,
+        };
+    }
+    match ask_estimator(app, effort_prompt(conv), bill).await {
+        Ok(text) => match parse_effort(&text) {
+            Some(base) => AutoRouteSelection {
+                base,
+                random_decision: None,
+            },
+            None => {
+                warn!("effort estimator gave no level ({text:?}); selecting a random cycle model");
+                random_fallback()
+            }
+        },
+        Err(error) => {
+            warn!("effort estimator failed: {error}; selecting a random cycle model");
+            random_fallback()
+        }
+    }
+}
+
 /// The auto-effort level the estimator picks for `conv`; [`EffortLevel::Standard`]
-/// when the estimator is disabled, fails or gives no level.
+/// when the estimator is disabled, fails or gives no level. Used by cycle mode.
 pub(crate) async fn estimated_effort(app: &App, conv: &Conversation, bill: &Bill) -> EffortLevel {
     if !app.cfg.router.timeout_estimator.enabled {
         return EffortLevel::Standard;
