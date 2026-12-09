@@ -175,6 +175,32 @@ async fn an_answer_without_a_level_falls_back_to_the_standard_pool() {
 }
 
 #[tokio::test]
+async fn cycle_with_an_answer_without_a_level_starts_at_standard() {
+    let w = world(LUNA_THEN_HAIKU, true, "").await;
+    w.openai
+        .set(|behavior| behavior.reply = Reply::Text("hard to say".into()));
+    let response = w.h.chat("cycle", user("hello"), false).await;
+    assert_served_by(
+        &response,
+        "standard-model",
+        "an unparseable cycle estimate should use standard",
+    );
+}
+
+#[tokio::test]
+async fn cycle_with_a_failed_estimator_starts_at_standard() {
+    let w = world(LUNA_THEN_HAIKU, true, "").await;
+    w.openai.set(|behavior| behavior.status = Some(500));
+    w.cloud.set(|behavior| behavior.status = Some(500));
+    let response = w.h.chat("cycle", user("hello"), false).await;
+    assert_served_by(
+        &response,
+        "standard-model",
+        "a failed cycle estimator should use standard",
+    );
+}
+
+#[tokio::test]
 async fn estimator_failure_falls_back_to_a_random_configured_cycle_model() {
     let order = "[[provider.definition]]\nname = \"inactive\"\nenabled = false\nbackend = \"openai_compat\"\nbase_url = \"https://inactive.example\"\nmodels = [{ id = \"inactive-model\" }]\n[global]\ncycling_models_order = [\"inactive.inactive-model\", \"gateway.standard-model\", \"gateway.medium-model\", \"gateway.extra-model\", \"gateway.max-model\"]";
     let w = world(LUNA_THEN_HAIKU, true, order).await;
