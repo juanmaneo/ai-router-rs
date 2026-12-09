@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-09
+
+- Cover cycle-mode estimator fallbacks
+- Fall back to random cycle model when auto estimator fails
+- Update yanked serde dependencies
+
 ## [0.1.4] - 2026-12-07
 
 - deps: bump serde_json to 1.0.157
