@@ -2,6 +2,9 @@
 use ai_router::backends::ollama::*;
 
 use ai_router::backends::BackendError;
+use ai_router::config::Config;
+
+use crate::support as common;
 use ai_router::ir::{Conversation, Role, ToolCall};
 use ai_router::openai::{Event, FinishReason, Params};
 use futures_util::StreamExt;
@@ -629,7 +632,7 @@ async fn fill_in_the_middle_reports_each_failure_and_knows_length() {
 
 #[tokio::test]
 async fn a_cut_off_warm_up_body_is_a_stream_error() {
-    let failure = host(CUT_SHORT).warm("m", "-1", None).await;
+    let failure = host(CUT_SHORT).warm("m", "-1", None, None).await;
     assert_eq!(
         failure
             .expect_err("a cut-off body must not look warm")
@@ -641,7 +644,7 @@ async fn a_cut_off_warm_up_body_is_a_stream_error() {
 #[tokio::test]
 async fn a_failed_warm_up_is_an_error() {
     let failure = host(&response("500 Internal Server Error", "{}"))
-        .warm("m", "-1", None)
+        .warm("m", "-1", None, None)
         .await;
     assert_eq!(failure.expect_err("status 500").kind(), "server");
     let client = reqwest::Client::builder()
@@ -649,9 +652,145 @@ async fn a_failed_warm_up_is_an_error() {
         .build()
         .expect("test setup failed");
     let refused = Ollama::new(client, "http://127.0.0.1:1")
-        .warm("m", "-1", None)
+        .warm("m", "-1", None, None)
         .await;
     assert_eq!(refused.expect_err("refused").kind(), "unreachable");
+}
+
+#[test]
+fn warm_body_sends_runner_options_only_when_configured() {
+    let bare = warm_body("m", "-1", None, None);
+    assert_eq!(bare["model"], "m");
+    assert_eq!(bare["prompt"], "");
+    assert_eq!(bare["stream"], false);
+    assert_eq!(bare["keep_alive"], json!(-1));
+    assert!(bare.get("options").is_none());
+
+    let gpu_only = warm_body("m", "5m", Some(3), None);
+    assert_eq!(gpu_only["keep_alive"], json!("5m"));
+    assert_eq!(gpu_only["options"]["num_gpu"], 3);
+    assert!(gpu_only["options"].get("num_ctx").is_none());
+
+    let ctx_only = warm_body("m", "-1", None, Some(8192));
+    assert_eq!(ctx_only["options"]["num_ctx"], 8192);
+    assert!(ctx_only["options"].get("num_gpu").is_none());
+
+    let both = warm_body("m", "-1", Some(3), Some(8192));
+    assert_eq!(both["options"]["num_gpu"], 3);
+    assert_eq!(both["options"]["num_ctx"], 8192);
+}
+
+#[test]
+fn warm_num_ctx_resolves_like_a_chat_request() {
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[[tiers]]
+name = "local"
+backend = "ollama"
+hosts = ["http://a:11434"]
+models = ["m"]
+
+[[tiers]]
+name = "remote"
+backend = "ollama"
+hosts = ["http://b:11434"]
+models = ["m"]
+num_ctx = 8192
+
+[[provider.definition]]
+name = "gateway"
+backend = "openai_compat"
+base_url = "http://gateway"
+api_key = "k"
+models = [{{ id = "m" }}]
+
+[[provider.definition]]
+name = "ollama"
+backend = "ollama"
+hosts = ["http://c:11434", "http://d:11434"]
+models = [{{ id = "m" }}]
+num_ctx = 131072
+{}
+"#,
+        common::DISABLED_LEVEL_PROFILES,
+    ))
+    .expect("test config should be valid");
+    let tiers = &cfg.tiers;
+    let definitions = &cfg.provider.definition;
+    assert_eq!(
+        warm_num_ctx(tiers, definitions, "http://b:11434"),
+        Some(8192),
+        "the serving tier's num_ctx wins"
+    );
+    assert_eq!(
+        warm_num_ctx(tiers, definitions, "http://c:11434"),
+        Some(131072),
+        "the Ollama provider definition listing the host is the fallback"
+    );
+    assert_eq!(
+        warm_num_ctx(tiers, definitions, "http://d:11434"),
+        Some(131072)
+    );
+    assert_eq!(
+        warm_num_ctx(tiers, definitions, "http://a:11434"),
+        None,
+        "a matching tier without num_ctx falls through to a provider that does not list the host"
+    );
+    assert_eq!(
+        warm_num_ctx(tiers, definitions, "http://e:11434"),
+        None,
+        "an unknown host gets no warm-up context"
+    );
+
+    let any_host = Config::from_toml_str(&format!(
+        r#"
+[[tiers]]
+name = "local"
+backend = "ollama"
+models = ["m"]
+num_ctx = 4096
+
+[[provider.definition]]
+name = "ollama"
+backend = "ollama"
+hosts = ["http://p:11434"]
+models = [{{ id = "m" }}]
+{}
+"#,
+        common::DISABLED_LEVEL_PROFILES
+    ))
+    .expect("test config should be valid");
+    assert_eq!(
+        warm_num_ctx(
+            &any_host.tiers,
+            &any_host.provider.definition,
+            "http://any:11434"
+        ),
+        Some(4096),
+        "a tier without hosts serves every host"
+    );
+}
+
+#[test]
+fn a_done_line_with_timing_fields_still_produces_usage_and_done() {
+    let mut st = StreamState::default();
+    let events = parse_line(
+        r#"{"message":{"role":"assistant","content":"hi"},"done":true,"done_reason":"stop","prompt_eval_count":11,"eval_count":4,"load_duration":123456789,"prompt_eval_duration":234567890,"eval_duration":345678901,"total_duration":456789012}"#,
+        &mut st,
+    )
+    .expect("a done line with timings parses");
+    assert!(events.iter().any(|event| matches!(
+        event,
+        Event::Usage {
+            prompt_tokens: 11,
+            completion_tokens: 4
+        }
+    )));
+    assert!(
+        events
+            .iter()
+            .any(|event| matches!(event, Event::Done(FinishReason::Stop)))
+    );
 }
 
 #[test]

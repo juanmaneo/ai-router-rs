@@ -7,6 +7,7 @@ use super::{
     BackendError, EventStream, ThinkSplitter, classify_http_error, from_json, from_reqwest, lines,
     read_http_error,
 };
+use crate::config::{BackendKind, ProviderDefinition, TierConfig};
 use crate::debug;
 use crate::ir::{Conversation, Role, ToolCall, new_tool_call_id, tool_arguments_object};
 use crate::ollama_catalog::OllamaModelInfo;
@@ -140,6 +141,60 @@ pub fn keep_alive_value(s: &str) -> Value {
         // Not an integer: a Go duration such as `5m`, which Ollama takes as a string.
         Err(_) => json!(s.trim()),
     }
+}
+
+/// The `/api/generate` warm-up body: an empty prompt carrying the same runner
+/// options a chat request would use, so the first real request does not reload
+/// the model with a different context window. Pure; unit-tested.
+#[must_use]
+pub fn warm_body(
+    model: &str,
+    keep_alive: &str,
+    num_gpu: Option<u32>,
+    num_ctx: Option<u32>,
+) -> Value {
+    let mut body = json!({
+        "model": model,
+        "prompt": "",
+        "stream": false,
+        "keep_alive": keep_alive_value(keep_alive),
+    });
+    let mut options = Map::new();
+    if let Some(gpu_layers) = num_gpu {
+        options.insert("num_gpu".into(), gpu_layers.into());
+    }
+    if let Some(context) = num_ctx {
+        options.insert("num_ctx".into(), context.into());
+    }
+    if !options.is_empty() {
+        body["options"] = Value::Object(options);
+    }
+    body
+}
+
+/// The context window a warm-up request for `host` should use, resolved like a
+/// chat request: the serving tier's `num_ctx` first, then the Ollama provider
+/// definition that lists the host. Pure; unit-tested.
+#[must_use]
+pub fn warm_num_ctx(
+    tiers: &[TierConfig],
+    definitions: &[ProviderDefinition],
+    host: &str,
+) -> Option<u32> {
+    tiers
+        .iter()
+        .filter(|tier| tier.backend == BackendKind::Ollama)
+        .find(|tier| tier.hosts.is_empty() || tier.hosts.iter().any(|h| h == host))
+        .and_then(|tier| tier.num_ctx)
+        .or_else(|| {
+            definitions
+                .iter()
+                .find(|definition| {
+                    definition.backend == BackendKind::Ollama
+                        && definition.hosts.iter().any(|configured| configured == host)
+                })
+                .and_then(|definition| definition.num_ctx)
+        })
 }
 
 impl Ollama {
@@ -295,7 +350,10 @@ impl Ollama {
         if status >= 400 {
             return Err(read_http_error(r, &what, None).await);
         }
-        let mut state = StreamState::default();
+        let mut state = StreamState {
+            model: opts.model.to_owned(),
+            ..StreamState::default()
+        };
         let mut ls = Box::pin(lines(r.bytes_stream()));
         Ok(Box::pin(async_stream::try_stream! {
             let mut produced = false;
@@ -368,7 +426,8 @@ impl Ollama {
     }
 
     /// Loads a model without generating. Returns once the host has read the request to
-    /// completion, so the load has finished.
+    /// completion, so the load has finished. `num_ctx` should match the chat requests'
+    /// context window, so the model is not reloaded with a different runner configuration.
     ///
     /// # Errors
     /// Returns an error if the request fails, the host answers with an error status, or the
@@ -378,16 +437,9 @@ impl Ollama {
         model: &str,
         keep_alive: &str,
         num_gpu: Option<u32>,
+        num_ctx: Option<u32>,
     ) -> Result<(), BackendError> {
-        let mut body = json!({
-            "model": model,
-            "prompt": "",
-            "stream": false,
-            "keep_alive": keep_alive_value(keep_alive),
-        });
-        if let Some(gpu_layers) = num_gpu {
-            body["options"] = json!({"num_gpu": gpu_layers});
-        }
+        let body = warm_body(model, keep_alive, num_gpu, num_ctx);
         let what = format!("ollama {} {model}", self.base);
         let r = self
             .client
@@ -546,6 +598,7 @@ pub struct StreamState {
     think: ThinkSplitter,
     saw_tool_call: bool,
     done: bool,
+    model: String,
 }
 
 impl StreamState {
@@ -624,6 +677,18 @@ pub fn parse_line(line: &str, st: &mut StreamState) -> Result<Vec<Event>, Backen
     if v.get("done").and_then(Value::as_bool) == Some(true) {
         st.done = true;
         out.extend(st.think.finish());
+        let duration = |key: &str| v.get(key).and_then(Value::as_u64);
+        if let (Some(load), Some(prompt_eval), Some(eval), Some(total)) = (
+            duration("load_duration"),
+            duration("prompt_eval_duration"),
+            duration("eval_duration"),
+            duration("total_duration"),
+        ) {
+            debug!(
+                "ollama {} done: load {load}ns prompt_eval {prompt_eval}ns eval {eval}ns total {total}ns",
+                st.model
+            );
+        }
         let prompt = v
             .get("prompt_eval_count")
             .and_then(Value::as_u64)

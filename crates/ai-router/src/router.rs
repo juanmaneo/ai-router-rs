@@ -1147,7 +1147,12 @@ impl App {
         // Preloading is an optimisation; the first real request reports any failure again.
         if let Err(error) = self
             .ollama(host)
-            .warm(&model, &self.cfg.router.ollama_startup_keep_alive, None)
+            .warm(
+                &model,
+                &self.cfg.router.ollama_startup_keep_alive,
+                None,
+                ollama::warm_num_ctx(&self.cfg.tiers, &self.cfg.provider.definition, host),
+            )
             .await
         {
             warn!("Ollama preload of {model} on {host} failed: {error}");

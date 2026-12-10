@@ -27,6 +27,8 @@ first_event_timeout_seconds = 120
 # 0 = refresh only at startup.
 ollama_catalog_refresh_seconds = 86400
 # Preload the fastest-starting installed model; "-1" keeps it loaded indefinitely.
+# The preload sends the same num_ctx as chat requests, so the first request does
+# not reload the model with a different context window.
 ollama_startup_keep_alive = "30m"
 
 # Each estimate is a paid model call. It sets profile stage timeouts and picks the

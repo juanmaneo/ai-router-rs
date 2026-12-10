@@ -1339,7 +1339,7 @@ impl App {
         let model = crate::backends::ollama::normalize_model(&c.model);
         if let Err(error) = self
             .ollama(host)
-            .warm(&model, &c.keep_alive, Some(c.num_gpu))
+            .warm(&model, &c.keep_alive, Some(c.num_gpu), tc.num_ctx)
             .await
         {
             warn!("autocomplete model {model} could not be reloaded on {host}: {error}");

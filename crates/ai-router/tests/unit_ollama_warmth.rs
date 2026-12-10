@@ -117,6 +117,7 @@ name = "local"
 backend = "ollama"
 hosts = [{host:?}]
 models = ["m", "other", "missing"]
+num_ctx = 8192
 {}
 {extra}
 "#,
@@ -309,6 +310,10 @@ async fn failed_startup_preload_warns_without_poisoning_catalog_or_health() {
             request["prompt"], "",
             "startup must issue only a warmup request"
         );
+        assert_eq!(
+            request["options"]["num_ctx"], 8192,
+            "the preload must use the tier's context window so the first chat does not reload the model"
+        );
     }
 }
 
@@ -385,6 +390,10 @@ prompt = "passthrough"
             assert_eq!(request["model"], "m:latest");
             assert_eq!(request["keep_alive"], "5m");
             assert_eq!(request["options"]["num_gpu"], 3);
+            assert_eq!(
+                request["options"]["num_ctx"], 8192,
+                "the completion reload must use the tier's context window"
+            );
             assert_eq!(request["prompt"], "");
         }
         assert!(
@@ -577,6 +586,7 @@ async fn startup_unknown_warmth_logs_reason_and_preloads_then_recovers() {
             assert_eq!(state.preloads[0]["model"], "m:latest");
             assert_eq!(state.preloads[0]["keep_alive"], "10m");
             assert_eq!(state.preloads[0]["prompt"], "");
+            assert_eq!(state.preloads[0]["options"]["num_ctx"], 8192);
         }
         assert!(fixture.app.health.breakers().is_empty());
         fixture.probes.lock().expect("probe state").ps = (StatusCode::OK, WARM.into());
