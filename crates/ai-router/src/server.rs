@@ -503,14 +503,14 @@ struct FinalizerContext {
 impl FinalizerContext {
     /// The closing footer. A ledger failure is shown in place of the monthly lines, so the
     /// answer still arrives with its time and request cost.
-    fn summary(&self) -> Event {
+    fn summary(&self, citation: Option<&str>) -> Event {
         let elapsed = self.begun.elapsed();
         let cost = self.bill.total();
         Event::Text(match self.monthly_totals() {
-            Ok(totals) => pricing::summary_text(elapsed, &cost, &totals),
+            Ok(totals) => pricing::summary_text_with_citation(elapsed, &cost, &totals, citation),
             Err(error) => format!(
                 "\n\n[ai-router error: monthly spend ledger: {error}]{}",
-                pricing::summary_text(elapsed, &cost, &[])
+                pricing::summary_text_with_citation(elapsed, &cost, &[], citation)
             ),
         })
     }
@@ -536,12 +536,12 @@ impl FinalizerContext {
     }
 
     /// Puts the summary before the final `Done`, so it closes the visible answer.
-    fn add_summary(&self, events: &mut Vec<Event>) {
+    fn add_summary(&self, events: &mut Vec<Event>, citation: Option<&str>) {
         let at = events
             .iter()
             .rposition(|event| matches!(event, Event::Done(_)))
             .unwrap_or(events.len());
-        events.insert(at, self.summary());
+        events.insert(at, self.summary(citation));
     }
 
     fn make(
@@ -1106,23 +1106,36 @@ fn profile_fallback_sse(
             &frames,
             SseEvent::default().comment("ai-router is selecting a model"),
         );
-        match run_profile_fallback(app, profile, intent, reason, conv, params, &finalizers).await {
+        match run_profile_fallback(
+            Arc::clone(&app),
+            profile,
+            intent,
+            reason,
+            conv,
+            params,
+            &finalizers,
+        )
+        .await
+        {
             Ok(mut outcome) => {
-                let mut writer = ChunkWriter::new(&outcome.model_name, reasoning_field);
+                let citation = footer_citation(&app, &outcome.model_name);
+                let mut writer =
+                    chunk_writer(&outcome.model_name, reasoning_field, citation.as_deref());
                 if outcome.profile_name.is_none() {
                     writer.set_provider(&outcome.attribution_backend);
                 }
-                finalizers.add_summary(&mut outcome.events);
+                finalizers.add_summary(&mut outcome.events, citation.as_deref());
                 for event in &outcome.events {
                     send_chunk(&mut writer, &frames, event);
                 }
             }
             Err(error) => {
-                let mut writer =
-                    ChunkWriter::new(&format!("profile/{stream_profile_name}"), reasoning_field);
+                let model = format!("profile/{stream_profile_name}");
+                let citation = footer_citation(&app, &model);
+                let mut writer = chunk_writer(&model, reasoning_field, citation.as_deref());
                 for event in [
                     Event::Text(format!("\n\n[ai-router error: {}]", error.message)),
-                    finalizers.summary(),
+                    finalizers.summary(citation.as_deref()),
                     Event::Done(openai::FinishReason::Stop),
                 ] {
                     send_chunk(&mut writer, &frames, &event);
@@ -1139,6 +1152,25 @@ fn profile_fallback_sse(
         Some(&profile_name),
     );
     response
+}
+
+fn footer_citation(app: &App, model: &str) -> Option<String> {
+    app.cfg
+        .global
+        .citation_before_time
+        .then(|| crate::prompts::random_citation_for(model))
+}
+
+fn chunk_writer(
+    model: &str,
+    reasoning_field: crate::config::ReasoningField,
+    citation_text: Option<&str>,
+) -> ChunkWriter {
+    let mut writer = ChunkWriter::new(model, reasoning_field);
+    if let Some(selected_citation) = citation_text {
+        writer.set_citation(selected_citation.to_owned());
+    }
+    writer
 }
 
 fn model_not_found(error: impl std::fmt::Display) -> ApiError {
@@ -1336,8 +1368,13 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
                 &finalizers,
             )
             .await?;
-            finalizers.add_summary(&mut outcome.events);
-            let mut writer = ChunkWriter::new(&outcome.model_name, app.cfg.server.reasoning_field);
+            let citation = footer_citation(&app, &outcome.model_name);
+            finalizers.add_summary(&mut outcome.events, citation.as_deref());
+            let mut writer = chunk_writer(
+                &outcome.model_name,
+                app.cfg.server.reasoning_field,
+                citation.as_deref(),
+            );
             if outcome.profile_name.is_none() {
                 writer.set_provider(&outcome.attribution_backend);
             }
@@ -1458,11 +1495,16 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
             {
                 Ok(started) => started,
                 Err(error) => {
-                    let mut writer = ChunkWriter::new("ai-router", app.cfg.server.reasoning_field);
+                    let citation = footer_citation(&app, "ai-router");
+                    let mut writer = chunk_writer(
+                        "ai-router",
+                        app.cfg.server.reasoning_field,
+                        citation.as_deref(),
+                    );
                     let text = Event::Text(format!("\n\n[ai-router error: {}]", error.message()));
                     for event in [
                         text,
-                        finalizers.summary(),
+                        finalizers.summary(citation.as_deref()),
                         Event::Done(openai::FinishReason::Stop),
                     ] {
                         send_chunk(&mut writer, &frames, &event);
@@ -1471,8 +1513,13 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
                     return;
                 }
             };
-            let mut writer =
-                ChunkWriter::new(started.target.model(), app.cfg.server.reasoning_field);
+            let model_name = started.target.model().to_owned();
+            let citation = footer_citation(&app, &model_name);
+            let mut writer = chunk_writer(
+                &model_name,
+                app.cfg.server.reasoning_field,
+                citation.as_deref(),
+            );
             let attribution_backend = app.display_backend_label(&started.target);
             writer.set_provider(&attribution_backend);
             *target_cell
@@ -1497,7 +1544,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
                 }
             }
             drop(tapped);
-            closing.push(finalizers.summary());
+            closing.push(finalizers.summary(citation.as_deref()));
             closing.push(Event::Done(finish));
             for event in &closing {
                 send_chunk(&mut writer, &frames, event);
@@ -1543,7 +1590,12 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
             finalizers.make(None, reason.clone(), min_tier, target_cell),
         );
 
-        let mut writer = ChunkWriter::new(&model_name, app.cfg.server.reasoning_field);
+        let citation = footer_citation(&app, &model_name);
+        let mut writer = chunk_writer(
+            &model_name,
+            app.cfg.server.reasoning_field,
+            citation.as_deref(),
+        );
         writer.set_provider(&attribution_backend);
         let mut collected = Vec::new();
         let mut s = stream;
@@ -1554,7 +1606,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
             }
         }
         drop(s);
-        finalizers.add_summary(&mut collected);
+        finalizers.add_summary(&mut collected, citation.as_deref());
         let mut response = Json(writer.complete(&collected)).into_response();
         add_route_headers(response.headers_mut(), &backend, &tier, &reason, None);
         Ok(response)

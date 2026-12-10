@@ -390,14 +390,30 @@ const LEGACY_COST_LABEL: &str = "Cost: ";
 /// enabled providers' spend this month, the monthly cost and each provider's share of it.
 #[must_use]
 pub fn summary_text(elapsed: Duration, cost: &Cost, totals: &[(String, Cost)]) -> String {
+    summary_text_with_citation(elapsed, cost, totals, None)
+}
+
+/// Builds the standard summary, optionally placing the response citation immediately before
+/// the time line.
+#[must_use]
+pub fn summary_text_with_citation(
+    elapsed: Duration,
+    cost: &Cost,
+    totals: &[(String, Cost)],
+    footer_citation: Option<&str>,
+) -> String {
     let time = fmt_secs(elapsed);
+    let opening = footer_citation.map_or_else(
+        || format!("\n\n{TIME_LABEL}{time}  "),
+        |citation_text| format!("\n\n{citation_text}  \n{TIME_LABEL}{time}  "),
+    );
     if totals.is_empty() {
-        return format!("\n\n{TIME_LABEL}{time}  \n{REQUEST_LABEL}{cost}\n");
+        return format!("{opening}\n{REQUEST_LABEL}{cost}\n");
     }
     let monthly = monthly_total(totals);
     let usage = usage_shares(totals, &monthly);
     format!(
-        "\n\n{TIME_LABEL}{time}  \n{REQUEST_LABEL}{cost}  \n{MONTHLY_LABEL}{monthly}  \n{USAGE_LABEL}{usage}\n"
+        "{opening}\n{REQUEST_LABEL}{cost}  \n{MONTHLY_LABEL}{monthly}  \n{USAGE_LABEL}{usage}\n"
     )
 }
 
@@ -468,8 +484,18 @@ pub fn strip_summary(text: &mut String) {
         _ => false,
     };
     if is_summary {
-        let kept = text[..start].trim_end_matches('\n').len();
-        text.truncate(kept);
+        let prefix = &text[..start];
+        let citation_start = prefix.rfind("\n\n").and_then(|separator| {
+            let line = prefix[separator + 2..].strip_suffix('\n')?.trim_end();
+            let is_citation = crate::prompts::citations()
+                .iter()
+                .chain(crate::prompts::haiku())
+                .any(|citation| line == format!("{} ({})", citation.text, citation.source));
+            is_citation.then_some(separator)
+        });
+        let footer_start = citation_start.unwrap_or(start);
+        let kept_length = text[..footer_start].trim_end_matches('\n').len();
+        text.truncate(kept_length);
     }
 }
 

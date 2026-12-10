@@ -175,9 +175,10 @@ In any mode, code-producing requests receive the generic and detected-language r
 - `auto` tries candidates by provider priority; failures and truncations advance to the next.
 - `cycle` gives each prompt one ring slot: a new prompt advances the ring once, and its tool follow-ups reuse that model. A failing model falls forward to the next candidate; the ring wraps at the end of the list.
 - `/v1/router/status` reports model health and routing decisions.
-- Every answer ends with a footer, estimators included in the costs:
+- Every answer ends with a footer, estimators included in the costs. Set `[global].citation_before_time = true` to repeat the response citation immediately before `Time:`:
 
   ```
+  Machines take me by surprise with great frequency. (Alan Turing, as listed in Awesome IT Quotes (CC0))
   Time: 3.6s
   Request cost estimation: ~$0.0071
   Monthly cost estimation: ~$1.0088
@@ -197,6 +198,7 @@ In any mode, code-producing requests receive the generic and detected-language r
 - Storage encryption is disabled by default; set `[server].encrypt_storage = true` (with `auth_secret_env`) to encrypt decision logs and disk-cache values. An existing log with plaintext records, or records sealed under another secret, is left untouched and startup refuses to append to it. Set `log_decisions = ""` to disable logging and `[cache].path = ""` for memory-only caching.
 - Response-cache entries are isolated by provider, endpoint, model, and request settings; fallback answers stay with the backend that produced them.
 - `[server].reasoning_field` selects `citation`, `reasoning`, or `none`.
+- `[global].citation_before_time` is `false` by default. When enabled, the footer repeats the same citation shown in the reasoning field when `reasoning_field = "citation"`; otherwise, it selects a separate citation.
 
 ## Development
 

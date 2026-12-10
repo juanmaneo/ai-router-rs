@@ -216,6 +216,28 @@ fn citation_replaces_backend_reasoning_in_stream_and_response() {
 }
 
 #[test]
+fn chunk_writer_reuses_a_preselected_citation() {
+    let citation = "Machines take me by surprise with great frequency. (Alan Turing)".to_owned();
+    let mut response_writer = ChunkWriter::new("test-model", ReasoningField::Citation);
+    response_writer.set_citation(citation.clone());
+    let response = response_writer.complete(&[Event::Text("answer".into())]);
+    let reasoning = response["choices"][0]["message"]["reasoning_content"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(reasoning.ends_with(&citation));
+
+    let mut stream_writer = ChunkWriter::new("test-model", ReasoningField::Citation);
+    stream_writer.set_citation(citation.clone());
+    let chunk = stream_writer
+        .chunk(&Event::Text("answer".into()))
+        .expect("text should produce a chunk");
+    let streamed_reasoning = chunk["choices"][0]["delta"]["reasoning_content"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(streamed_reasoning.ends_with(&citation));
+}
+
+#[test]
 fn every_finish_reason_has_its_wire_name() {
     for (reason, name) in [
         (FinishReason::Stop, "stop"),

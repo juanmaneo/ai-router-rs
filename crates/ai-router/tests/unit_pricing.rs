@@ -9,7 +9,7 @@ use ai_router::ir::{Conversation, Message, Role};
 use ai_router::openai::Event;
 use ai_router::pricing::{
     Bill, Cost, PriceBook, PricingError, Rate, Source, TokenPrice, sources, strip_summary,
-    summary_text,
+    summary_text, summary_text_with_citation,
 };
 use ai_router::router::{CallOpts, Started, Step};
 use ai_router::spend::{LedgerError, SpendLedger};
@@ -513,6 +513,25 @@ fn the_summary_puts_time_one_line_above_the_request_cost() {
         "\n\nTime: 1.5s  \nRequest cost estimation: $0 (no model call)\n",
         "without enabled providers the summary closes with Time then the request cost"
     );
+}
+
+#[test]
+fn an_optional_citation_precedes_time_and_is_removed_with_the_summary() {
+    let citation = ai_router::prompts::random_citation_for("test-model");
+    let footer = summary_text_with_citation(
+        Duration::from_millis(1500),
+        &Cost::default(),
+        &[],
+        Some(&citation),
+    );
+    assert_eq!(
+        footer,
+        format!("\n\n{citation}  \nTime: 1.5s  \nRequest cost estimation: $0 (no model call)\n")
+    );
+
+    let mut answer = format!("answer{footer}");
+    strip_summary(&mut answer);
+    assert_eq!(answer, "answer");
 }
 
 #[test]

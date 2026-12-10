@@ -116,6 +116,66 @@ async fn idle_levels() -> String {
 }
 
 #[tokio::test]
+async fn citation_footer_reuses_the_reasoning_citation_or_selects_its_own() {
+    let cloud = spawn_compat().await;
+    let models = ["footer-test-model"];
+    let provider = compat_provider("gateway", &cloud.url, &models);
+    let levels = effort_levels("gateway", &models);
+
+    for (field, stream) in [("citation", false), ("citation", true), ("none", false)] {
+        let config = format!(
+            "{}\n[server]\nreasoning_field = \"{field}\"\n[global]\ncitation_before_time = true\n{}{}",
+            router_section(20),
+            provider,
+            levels
+        );
+        let h = start(&config).await;
+        let response = h
+            .chat("gateway.footer-test-model", user("hello"), stream)
+            .await;
+        assert_eq!(response.status, 200, "{}", response.body);
+
+        let (content, reasoning) = if stream {
+            (
+                response.sse_text("content"),
+                response.sse_text("reasoning_content"),
+            )
+        } else {
+            let message = response.json()["choices"][0]["message"].clone();
+            (
+                message["content"].as_str().unwrap_or_default().to_owned(),
+                message["reasoning_content"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            )
+        };
+        let footer = content
+            .rsplit_once("\n\n")
+            .map(|(_, footer)| footer)
+            .expect("footer should have a blank-line separator");
+        let footer_citation = footer.lines().next().unwrap_or_default().trim_end();
+
+        if field == "citation" {
+            let reasoning_citation = reasoning
+                .rsplit_once("\n\n")
+                .map(|(_, citation)| citation)
+                .expect("citation reasoning should include provider attribution");
+            assert_eq!(footer_citation, reasoning_citation);
+        } else {
+            let belongs_to_pool = ai_router::prompts::citations()
+                .iter()
+                .chain(ai_router::prompts::haiku())
+                .any(|citation| {
+                    footer_citation == format!("{} ({})", citation.text, citation.source)
+                });
+            assert!(belongs_to_pool, "footer citation was not in a bundled pool");
+            assert!(reasoning.is_empty(), "none mode must not expose reasoning");
+        }
+    }
+}
+
+#[tokio::test]
 async fn cycle_uses_configured_order_aliases_and_duplicate_start_weights() {
     let cloud = spawn_compat().await;
     let provider = format!(

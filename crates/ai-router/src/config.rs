@@ -875,6 +875,9 @@ pub struct GlobalConfig {
     /// Use a random eligible cycle model for auto routing instead of the effort estimator.
     pub random_estimator: bool,
     #[serde(default)]
+    /// Repeat the response citation immediately before the time line in the footer.
+    pub citation_before_time: bool,
+    #[serde(default)]
     /// Extra in-place retries after a server error or timeout, keyed by
     /// `<provider>.<model-or-alias>`. Unlisted cloud models retry once.
     pub model_retries: BTreeMap<String, u32>,
@@ -890,6 +893,7 @@ impl Default for GlobalConfig {
             deny_models: Vec::new(),
             cycling_models_order: Vec::new(),
             random_estimator: false,
+            citation_before_time: false,
             model_retries: BTreeMap::new(),
             quota_error_threshold: d_quota_error_threshold(),
         }

@@ -445,6 +445,7 @@ pub struct ChunkWriter {
     provider: Option<String>,
     attribution_emitted: bool,
     citation_emitted: bool,
+    citation: Option<String>,
     tool_index: usize,
 }
 
@@ -474,8 +475,14 @@ impl ChunkWriter {
             provider: None,
             attribution_emitted: false,
             citation_emitted: false,
+            citation: None,
             tool_index: 0,
         }
+    }
+
+    /// Uses a preselected citation so the footer can repeat the exact same text.
+    pub fn set_citation(&mut self, citation: String) {
+        self.citation = Some(citation);
     }
 
     /// Adds the selected provider to the model identifier shown by the response.
@@ -581,11 +588,11 @@ impl ChunkWriter {
         if self.reasoning_field == crate::config::ReasoningField::Citation && !self.citation_emitted
         {
             let attribution = self.take_attribution().unwrap_or_default();
-            delta["reasoning_content"] = format!(
-                "{attribution}{}",
-                crate::prompts::random_citation_for(&self.model)
-            )
-            .into();
+            let citation = self
+                .citation
+                .clone()
+                .unwrap_or_else(|| crate::prompts::random_citation_for(&self.model));
+            delta["reasoning_content"] = format!("{attribution}{citation}").into();
             self.citation_emitted = true;
         }
     }
@@ -630,7 +637,10 @@ impl ChunkWriter {
         }
         use crate::config::ReasoningField as R;
         if self.reasoning_field == R::Citation {
-            let citation = crate::prompts::random_citation_for(&self.model);
+            let citation = self
+                .citation
+                .clone()
+                .unwrap_or_else(|| crate::prompts::random_citation_for(&self.model));
             let attribution = self.attribution().unwrap_or_default();
             message["reasoning_content"] = if progress.is_empty() {
                 format!("{attribution}{citation}")

@@ -25,17 +25,19 @@ fn profile_named<'a>(config: &'a Config, name: &str) -> &'a ProfileConfig {
 }
 
 #[test]
-fn global_defaults_and_random_estimator_can_be_enabled() {
+fn global_defaults_and_optional_features_can_be_enabled() {
     let default = Config::from_toml_str(MIN).expect("minimal config should be valid");
     assert_eq!(default.global.quota_error_threshold, 5);
     assert!(!default.global.random_estimator);
+    assert!(!default.global.citation_before_time);
 
     let configured = Config::from_toml_str(&format!(
-        "{MIN}\n[global]\nquota_error_threshold = 0\nrandom_estimator = true\n"
+        "{MIN}\n[global]\nquota_error_threshold = 0\nrandom_estimator = true\ncitation_before_time = true\n"
     ))
     .expect("global options should be valid");
     assert_eq!(configured.global.quota_error_threshold, 0);
     assert!(configured.global.random_estimator);
+    assert!(configured.global.citation_before_time);
 }
 
 const MIN: &str = r#"
