@@ -439,37 +439,34 @@ fn weighted_shuffle_steps(candidates: Vec<Candidate>) -> Vec<Step> {
     let mut shuffled = Vec::with_capacity(remaining.len());
 
     while !remaining.is_empty() {
-        let Some(best_priority) = remaining.iter().map(|(_, priority, _)| *priority).min() else {
-            break;
-        };
+        let mut best_priority = remaining[0].1;
+        let mut selected = 0;
+        for (index, (_, priority, _)) in remaining.iter().enumerate().skip(1) {
+            if *priority < best_priority {
+                best_priority = *priority;
+                selected = index;
+            }
+        }
         let total_weight: f64 = remaining
             .iter()
             .filter(|(_, priority, _)| *priority == best_priority)
-            .map(|(_, _, weight)| weight)
+            .map(|(_, _, weight)| *weight)
             .sum();
         let mixed = knuth_m_random(&mut source, &mut splitmix_state, &mut borrow);
         // Both values are exact because they fit within f64's 53-bit significand.
         #[allow(clippy::cast_precision_loss)]
         let unit = (mixed >> 11) as f64 / ((1u64 << 53) as f64);
-        let mut selected_weight = unit * total_weight;
-        let selected = remaining
-            .iter()
-            .position(|(_, priority, weight)| {
-                if *priority != best_priority {
-                    false
-                } else if selected_weight < *weight {
-                    true
-                } else {
-                    selected_weight -= *weight;
-                    false
+        let selected_weight = unit * total_weight;
+        let mut cumulative_weight = 0.0;
+        for (index, (_, priority, weight)) in remaining.iter().enumerate() {
+            if *priority == best_priority {
+                cumulative_weight += *weight;
+                if selected_weight < cumulative_weight {
+                    selected = index;
+                    break;
                 }
-            })
-            .unwrap_or_else(|| {
-                remaining
-                    .iter()
-                    .position(|(_, priority, _)| *priority == best_priority)
-                    .unwrap_or_default()
-            });
+            }
+        }
         shuffled.push(remaining.swap_remove(selected).0);
     }
     let mut steps = Vec::new();

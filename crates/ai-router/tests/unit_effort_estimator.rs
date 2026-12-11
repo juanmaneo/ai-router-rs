@@ -240,6 +240,44 @@ async fn random_estimator_setting_skips_the_effort_estimator() {
 }
 
 #[tokio::test]
+async fn random_estimator_uses_the_active_effort_pool_when_cycle_order_is_empty() {
+    let options = "[global]\nrandom_estimator = true\ncycling_models_order = []";
+    let w = world(LUNA_THEN_HAIKU, true, options).await;
+    let response = w.h.chat("auto", user("hello"), false).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(
+        response.answer().contains("standard-model"),
+        "an empty cycle order should select from the active standard pool: {}",
+        response.answer()
+    );
+    assert_eq!(w.gateway.count("/v1/chat/completions"), 1);
+    assert_eq!(
+        w.openai.count("/v1/chat/completions"),
+        0,
+        "random mode must not ask the effort estimator"
+    );
+}
+
+#[tokio::test]
+async fn random_estimator_without_active_candidates_falls_back_to_the_scorer() {
+    let options = "[global]\nrandom_estimator = true\ncycling_models_order = [\"inactive.inactive-model\"]\n[[provider.definition]]\nname = \"inactive\"\nenabled = false\nbackend = \"openai_compat\"\nbase_url = \"https://inactive.example\"\nmodels = [{ id = \"inactive-model\" }]";
+    let w = world(LUNA_THEN_HAIKU, true, options).await;
+    let response = w.h.chat("auto", user("hello"), false).await;
+    assert_eq!(response.status, 200, "{}", response.body);
+    assert!(
+        response.answer().contains(QWEN),
+        "no active random candidate should fall back to the local scorer: {}",
+        response.answer()
+    );
+    assert_eq!(w.gateway.count("/v1/chat/completions"), 0);
+    assert_eq!(
+        w.openai.count("/v1/chat/completions"),
+        0,
+        "the legacy random fallback must not ask the effort estimator"
+    );
+}
+
+#[tokio::test]
 async fn an_estimator_past_its_deadline_falls_back_to_the_scorer() {
     let w = world("model = \"gpt-6-luna\"\ntimeout_seconds = 1", true, "").await;
     w.openai.set(|behavior| {

@@ -588,6 +588,26 @@ fn a_single_enabled_provider_shows_monthly_usage_per_model() {
 }
 
 #[test]
+fn a_model_with_priced_and_unpriced_calls_shows_both_in_usage_stats() {
+    let mixed = Cost {
+        priced_pico: Some(1_000_000_000_000),
+        unknown: BTreeSet::from(["claude-haiku-5-5".to_owned()]),
+        ..Cost::default()
+    };
+    assert_eq!(
+        summary_text_with_models(
+            Duration::from_secs(1),
+            &Cost::default(),
+            &[("anthropic".into(), mixed.clone())],
+            &[("anthropic".into(), "claude-haiku-5-5".into(), mixed)],
+            None,
+        ),
+        "\n\nTime: 1.0s  \nRequest cost estimation: $0 (no model call)  \nMonthly cost estimation: ~$1.0000  \nUsage stats: 100% (claude-haiku-5-5) + unknown (claude-haiku-5-5)\n",
+        "priced model share should not hide unpriced calls for that same model"
+    );
+}
+
+#[test]
 fn incomplete_model_attribution_falls_back_to_provider_share() {
     assert_eq!(
         summary_text_with_models(
@@ -957,12 +977,28 @@ fn spend_ledger_reports_an_unreadable_path_as_a_read_error() {
     let directory = tempfile::tempdir().expect("ledger test directory should be created");
     let path = directory.path().join("monthly-spend.json");
     std::fs::create_dir(&path).expect("directory should block the ledger file");
-    let error = SpendLedger::new(path)
-        .totals(1_735_689_600, &["openai".to_owned()])
+    let ledger = SpendLedger::new(path);
+    let enabled = ["openai".to_owned()];
+    let error = ledger
+        .totals(1_735_689_600, &enabled)
         .expect_err("a directory at the ledger path must fail to read");
     assert!(
         matches!(error, LedgerError::Read { .. }),
         "an unreadable ledger path must surface as a read error, got {error:?}"
+    );
+    let combined_error = ledger
+        .totals_with_models(1_735_689_600, &enabled)
+        .expect_err("combined totals must fail when the ledger cannot be read");
+    assert!(
+        matches!(combined_error, LedgerError::Read { .. }),
+        "combined totals must preserve the read error, got {combined_error:?}"
+    );
+    let models_error = ledger
+        .model_totals(1_735_689_600, &enabled)
+        .expect_err("model totals must fail when the ledger cannot be read");
+    assert!(
+        matches!(models_error, LedgerError::Read { .. }),
+        "model totals must preserve the read error, got {models_error:?}"
     );
 }
 
@@ -1375,6 +1411,17 @@ async fn a_stream_dropped_after_its_usage_report_is_still_priced() {
         bill.total().to_string(),
         "~$0.0004",
         "a call abandoned after its usage report must still be charged"
+    );
+    let provider_totals = bill.provider_totals();
+    assert_eq!(
+        provider_totals.len(),
+        1,
+        "the bill should retain its provider"
+    );
+    assert_eq!(
+        provider_totals[0].1.to_string(),
+        "~$0.0004",
+        "provider totals should expose the settled call cost"
     );
 }
 

@@ -1122,7 +1122,10 @@ fn scored_auto_selection(
     let mut steps = lan_steps;
     if let Ok(pool) = app.auto_effort_steps(level) {
         if avoid_lan {
-            steps.extend(pool.into_iter().filter(|step| !is_lan_step(&app.cfg, step)));
+            steps.extend(
+                pool.into_iter()
+                    .filter(|step| !is_lan_effort_step(&app.cfg, step)),
+            );
         } else {
             steps.extend(pool);
         }
@@ -1140,13 +1143,12 @@ fn scored_auto_selection(
     AutoRouteSelection { base, decision }
 }
 
-fn is_lan_step(cfg: &Config, step: &Step) -> bool {
+fn is_lan_effort_step(cfg: &Config, step: &Step) -> bool {
     match step {
-        Step::Tier { tier, .. } => *tier <= Tier::Remote,
         Step::Provider { name, .. } => cfg
             .provider(name)
-            .is_some_and(|provider| provider.backend == crate::config::BackendKind::Ollama),
-        Step::QuotaFallback { .. } | Step::ProfileProvider { .. } => false,
+            .is_some_and(|provider| provider.backend == BackendKind::Ollama),
+        _ => false,
     }
 }
 
@@ -1445,6 +1447,11 @@ impl App {
 mod tests {
     use super::*;
     use futures_util::stream;
+
+    #[test]
+    fn remote_scorer_tier_maps_to_medium_effort() {
+        assert_eq!(effort_for_tier(Tier::Remote), EffortLevel::Medium);
+    }
 
     #[tokio::test]
     async fn collect_text_propagates_a_stream_error() {
