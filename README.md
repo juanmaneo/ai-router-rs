@@ -170,6 +170,40 @@ For ordinary `auto` and `cycle` routing, `[router.timeout_estimator]`, when enab
 
 In any mode, code-producing requests receive the generic and detected-language rules from `crates/ai-router/rules/` as system messages.
 
+## Ollama
+
+Ollama serves local models from its API (by default, `http://127.0.0.1:11434`). Loading a model for the first time can add noticeable latency. The router best-effort warms the first configured, installed Ollama model on each host at startup; `[router].ollama_startup_keep_alive` controls how long it stays loaded (default `30m`, or `-1` for indefinitely). To keep several models ready across router restarts, you can preload them with a systemd oneshot service.
+
+First, pull the models on the Ollama host. Save the following as `/etc/systemd/system/ollama-preload.service` (adjust the model IDs to match your setup):
+
+```ini
+[Unit]
+Description=Preload Ollama models into memory at boot
+After=ollama.service
+Requires=ollama.service
+
+[Service]
+Type=oneshot
+# These run in order. keep_alive=-1 keeps each model loaded until Ollama stops.
+ExecStart=/usr/bin/curl -sf --retry 30 --retry-connrefused --retry-delay 2 http://127.0.0.1:11434/api/generate -d '{"model":"lfm3:latest","prompt":"","stream":false,"keep_alive":-1}' -o /dev/null
+ExecStart=/usr/bin/curl -sf --retry 30 --retry-connrefused --retry-delay 2 http://127.0.0.1:11434/api/generate -d '{"model":"granite4.2:latest","prompt":"","stream":false,"keep_alive":-1}' -o /dev/null
+ExecStart=/usr/bin/curl -sf --retry 30 --retry-connrefused --retry-delay 2 http://127.0.0.1:11434/api/generate -d '{"model":"gemma4:26b","prompt":"","stream":false,"keep_alive":-1}' -o /dev/null
+TimeoutStartSec=900
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Enable and run it, then check which models are loaded with `ollama ps`:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now ollama-preload.service
+ollama ps
+```
+
+Keeping multiple models loaded uses RAM/VRAM, so preload only models that fit your machine. The `keep_alive` value in the API request sets their residency; setting the `OLLAMA_KEEP_ALIVE` environment variable is an alternative default, but is not required for this service.
+
 ## Routing behavior
 
 - `auto` tries candidates by provider priority; failures and truncations advance to the next.
