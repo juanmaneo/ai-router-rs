@@ -876,10 +876,10 @@ fn done_line(begun: Instant) -> String {
     format!("  done in {}\n", crate::pricing::fmt_secs(begun.elapsed()))
 }
 
-/// Auto route selection: an estimated effort pool or one randomly selected cycle model.
+/// Auto route selection: a local scorer decision, optional estimator pool, or explicit random route.
 pub(crate) struct AutoRouteSelection {
     pub(crate) base: EffortLevel,
-    pub(crate) random_decision: Option<Decision>,
+    pub(crate) decision: Option<Decision>,
 }
 
 /// Why the estimator gave no answer; callers then use their fixed default.
@@ -1067,52 +1067,146 @@ fn parse_effort(text: &str) -> Option<EffortLevel> {
         .find_map(EffortLevel::from_profile_name)
 }
 
-/// The auto route's estimated effort pool, or a random cycle model when estimation is
-/// forced off or does not produce a usable level.
+fn effort_for_tier(tier: Tier) -> EffortLevel {
+    match tier {
+        Tier::Local => EffortLevel::Standard,
+        Tier::Remote => EffortLevel::Medium,
+        Tier::Cloud => EffortLevel::Extra,
+    }
+}
+
+fn nearest_configured_effort(app: &App, desired: EffortLevel) -> EffortLevel {
+    let target = EffortLevel::ALL
+        .iter()
+        .position(|level| *level == desired)
+        .unwrap_or_default();
+    EffortLevel::ALL
+        .into_iter()
+        .filter(|level| app.auto_effort_steps(*level).is_ok())
+        .min_by_key(|level| {
+            let index = EffortLevel::ALL
+                .iter()
+                .position(|candidate| candidate == level)
+                .unwrap_or_default();
+            (index.abs_diff(target), usize::from(index < target))
+        })
+        .unwrap_or(desired)
+}
+
+/// The local scorer chooses an effort pool without an extra model call. Easy and ordinary
+/// requests can start with LAN candidates; if those fail, the effort pool is the fallback.
+/// Repeated identical tool-call batches skip LAN candidates and escalate the effort pool so
+/// a stuck local model cannot be selected again.
+fn scored_auto_selection(
+    app: &App,
+    mode: &str,
+    conv: &Conversation,
+    allow_lan: bool,
+) -> AutoRouteSelection {
+    let scored = app
+        .scorer
+        .decide(conv.last_user_text(), conv.estimated_tokens());
+    let base = nearest_configured_effort(app, effort_for_tier(scored.tier));
+    let repeats = conv.trailing_tool_repeats();
+    let level = nearest_configured_effort(app, base.escalated(repeats));
+    let lan_steps = if allow_lan
+        && mode == "auto"
+        && scored.tier <= Tier::Remote
+        && !EffortLevel::is_stuck(repeats)
+    {
+        app.auto_local_decision(conv, "auto").steps
+    } else {
+        Vec::new()
+    };
+    let avoid_lan = allow_lan && (!lan_steps.is_empty() || EffortLevel::is_stuck(repeats));
+    let mut steps = lan_steps;
+    if let Ok(pool) = app.auto_effort_steps(level) {
+        if avoid_lan {
+            steps.extend(pool.into_iter().filter(|step| !is_lan_step(&app.cfg, step)));
+        } else {
+            steps.extend(pool);
+        }
+    }
+    let decision = (!steps.is_empty()).then(|| Decision {
+        steps,
+        reason: format!(
+            "{mode}: {}; auto effort {}",
+            scored.reason,
+            level.profile_name()
+        ),
+        min_tier: Some(scored.tier),
+        effort: Some(level),
+    });
+    AutoRouteSelection { base, decision }
+}
+
+fn is_lan_step(cfg: &Config, step: &Step) -> bool {
+    match step {
+        Step::Tier { tier, .. } => *tier <= Tier::Remote,
+        Step::Provider { name, .. } => cfg
+            .provider(name)
+            .is_some_and(|provider| provider.backend == crate::config::BackendKind::Ollama),
+        Step::QuotaFallback { .. } | Step::ProfileProvider { .. } => false,
+    }
+}
+
+/// The auto route's local scorer selection, an opt-in model estimate, or a legacy
+/// random cycle choice. Estimator failure falls back to the same local scorer.
 pub(crate) async fn auto_route_selection(
     app: &App,
+    mode: &str,
     conv: &Conversation,
     bill: &Bill,
+    allow_lan: bool,
 ) -> AutoRouteSelection {
-    let random_fallback = || match app.random_cycle_decision(conv, EffortLevel::Standard) {
-        Ok(decision) => AutoRouteSelection {
-            base: EffortLevel::Standard,
-            random_decision: Some(decision),
-        },
-        Err(error) => {
-            warn!("random auto estimator found no cycle model ({error}); using standard auto pool");
-            AutoRouteSelection {
-                base: EffortLevel::Standard,
-                random_decision: None,
-            }
-        }
-    };
-
     if app.cfg.global.random_estimator {
-        return random_fallback();
-    }
-    if !app.cfg.router.timeout_estimator.enabled {
-        return AutoRouteSelection {
-            base: EffortLevel::Standard,
-            random_decision: None,
+        return match app.random_cycle_decision(conv, EffortLevel::Standard) {
+            Ok(decision) => AutoRouteSelection {
+                base: EffortLevel::Standard,
+                decision: Some(decision),
+            },
+            Err(error) => {
+                warn!("random auto route found no cycle model ({error}); using the local scorer");
+                scored_auto_selection(app, mode, conv, allow_lan)
+            }
         };
     }
-    match ask_estimator(app, effort_prompt(conv), bill).await {
-        Ok(text) => match parse_effort(&text) {
-            Some(base) => AutoRouteSelection {
-                base,
-                random_decision: None,
+
+    if app.cfg.router.auto.strategy == crate::config::AutoStrategy::Estimator
+        && app.cfg.router.timeout_estimator.enabled
+    {
+        match ask_estimator(app, effort_prompt(conv), bill).await {
+            Ok(text) => match parse_effort(&text) {
+                Some(estimated) => {
+                    let base = nearest_configured_effort(app, estimated);
+                    let level = nearest_configured_effort(
+                        app,
+                        base.escalated(conv.trailing_tool_repeats()),
+                    );
+                    let steps = app.auto_effort_steps(level).unwrap_or_default();
+                    let decision = (!steps.is_empty()).then(|| Decision {
+                        steps,
+                        reason: format!(
+                            "{mode}: estimator selected {} effort",
+                            level.profile_name()
+                        ),
+                        min_tier: None,
+                        effort: Some(level),
+                    });
+                    return AutoRouteSelection { base, decision };
+                }
+                None => {
+                    warn!(
+                        "effort estimator gave no level ({text:?}); falling back to the local scorer"
+                    );
+                }
             },
-            None => {
-                warn!("effort estimator gave no level ({text:?}); selecting a random cycle model");
-                random_fallback()
+            Err(error) => {
+                warn!("effort estimator failed: {error}; falling back to the local scorer");
             }
-        },
-        Err(error) => {
-            warn!("effort estimator failed: {error}; selecting a random cycle model");
-            random_fallback()
         }
     }
+    scored_auto_selection(app, mode, conv, allow_lan)
 }
 
 /// The auto-effort level the estimator picks for `conv`; [`EffortLevel::Standard`]

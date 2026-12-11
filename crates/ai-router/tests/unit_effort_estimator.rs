@@ -1,6 +1,6 @@
 //! Tests for the auto-effort estimator through the HTTP surface: the estimator's answer
 //! picks the starting level, its alternate model covers a failed or disabled primary,
-//! and auto falls back to a random eligible cycle model when estimation fails.
+//! and auto falls back to the local scorer when estimation fails.
 
 use crate::support;
 
@@ -63,7 +63,7 @@ async fn world(estimator: &str, openai_enabled: bool, extra: &str) -> World {
     );
     let h = start(&toml.replace(
         DISABLED_ESTIMATOR,
-        &format!("[router.timeout_estimator]\nenabled = true\n{estimator}"),
+        &format!("[router.auto]\nstrategy = \"estimator\"\n\n[router.timeout_estimator]\nenabled = true\n{estimator}"),
     ))
     .await;
     World {
@@ -162,15 +162,15 @@ async fn the_alternate_estimator_answers_when_the_primary_provider_is_disabled()
 }
 
 #[tokio::test]
-async fn an_answer_without_a_level_falls_back_to_the_standard_pool() {
+async fn an_answer_without_a_level_falls_back_to_the_local_scorer() {
     let w = world(LUNA_THEN_HAIKU, true, "").await;
     w.openai
         .set(|behavior| behavior.reply = Reply::Text("hard to say".into()));
     let response = w.h.chat("auto", user("hello"), false).await;
     assert_served_by(
         &response,
-        "standard-model",
-        "the standard pool is the only cycle candidate when the order is empty",
+        QWEN,
+        "an invalid estimate should fall back to local scoring",
     );
 }
 
@@ -201,23 +201,22 @@ async fn cycle_with_a_failed_estimator_starts_at_standard() {
 }
 
 #[tokio::test]
-async fn estimator_failure_falls_back_to_a_random_configured_cycle_model() {
+async fn estimator_failure_falls_back_to_the_local_scorer() {
     let order = "[[provider.definition]]\nname = \"inactive\"\nenabled = false\nbackend = \"openai_compat\"\nbase_url = \"https://inactive.example\"\nmodels = [{ id = \"inactive-model\" }]\n[global]\ncycling_models_order = [\"inactive.inactive-model\", \"gateway.standard-model\", \"gateway.medium-model\", \"gateway.extra-model\", \"gateway.max-model\"]";
     let w = world(LUNA_THEN_HAIKU, true, order).await;
     w.openai.set(|behavior| behavior.status = Some(429));
     w.cloud.set(|behavior| behavior.status = Some(429));
     let response = w.h.chat("auto", user("hello"), false).await;
     assert_eq!(response.status, 200, "{}", response.body);
-    let routed = w.gateway.seen("/v1/chat/completions");
-    assert_eq!(
-        routed.len(),
-        1,
-        "auto should try the randomly selected model"
-    );
     assert!(
-        ["standard-model", "medium-model", "extra-model", "max-model"]
-            .contains(&routed[0]["model"].as_str().unwrap_or_default()),
-        "the random fallback must come from the configured cycle list: {routed:?}"
+        response.answer().contains(QWEN),
+        "a failed estimate should use the local scorer's LAN candidate: {}",
+        response.answer()
+    );
+    assert_eq!(
+        w.gateway.count("/v1/chat/completions"),
+        0,
+        "scorer fallback should not pick a random cycle model"
     );
 }
 
@@ -241,7 +240,7 @@ async fn random_estimator_setting_skips_the_effort_estimator() {
 }
 
 #[tokio::test]
-async fn an_estimator_past_its_deadline_starts_at_standard() {
+async fn an_estimator_past_its_deadline_falls_back_to_the_scorer() {
     let w = world("model = \"gpt-6-luna\"\ntimeout_seconds = 1", true, "").await;
     w.openai.set(|behavior| {
         behavior.reply = Reply::Text("max".into());
@@ -250,26 +249,26 @@ async fn an_estimator_past_its_deadline_starts_at_standard() {
     let response = w.h.chat("auto", user("hello"), false).await;
     assert_served_by(
         &response,
-        "standard-model",
-        "a late estimate means standard",
+        QWEN,
+        "a late estimate should fall back to the scorer",
     );
 }
 
 #[tokio::test]
-async fn an_estimator_stream_error_starts_at_standard() {
+async fn an_estimator_stream_error_falls_back_to_the_scorer() {
     let w = world("model = \"gpt-6-luna\"", true, "").await;
     w.openai
         .set(|behavior| behavior.raw = Some("data: {not json}\n\n".into()));
     let response = w.h.chat("auto", user("hello"), false).await;
     assert_served_by(
         &response,
-        "standard-model",
-        "a broken estimate means standard",
+        QWEN,
+        "a broken estimate should fall back to the scorer",
     );
 }
 
 #[tokio::test]
-async fn an_estimator_stream_failing_after_its_first_event_starts_at_standard() {
+async fn an_estimator_stream_failing_after_its_first_event_falls_back_to_the_scorer() {
     let w = world("model = \"gpt-6-luna\"", true, "").await;
     w.openai.set(|behavior| {
         behavior.raw = Some(
@@ -280,8 +279,8 @@ async fn an_estimator_stream_failing_after_its_first_event_starts_at_standard() 
     let response = w.h.chat("auto", user("hello"), false).await;
     assert_served_by(
         &response,
-        "standard-model",
-        "an estimate cut off mid-stream means standard",
+        QWEN,
+        "an estimate cut off mid-stream should fall back to the scorer",
     );
 }
 

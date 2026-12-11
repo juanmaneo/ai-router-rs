@@ -209,8 +209,9 @@ pub enum Step {
     },
 }
 
-/// Builds the LAN-only chain for `auto:local`: a priority-weighted random
-/// permutation of the LAN tiers at or above the scorer's minimum tier.
+/// Builds the LAN-only chain for `auto:local`: candidates at or above the scorer's
+/// minimum tier are ordered by ascending provider priority, with weighted shuffling
+/// only among candidates that share a priority.
 #[must_use]
 pub fn auto_chain(cfg: &Config, min: Tier) -> Vec<Step> {
     let configured = |t: Tier| {
@@ -424,21 +425,28 @@ fn weighted_shuffle_steps(candidates: Vec<Candidate>) -> Vec<Step> {
             .entry(candidate.provider.clone())
             .or_insert(0u32) += 1;
     }
-    let mut remaining: Vec<(Vec<Step>, f64)> = candidates
+    let mut remaining: Vec<(Vec<Step>, u32, f64)> = candidates
         .into_iter()
         .map(|candidate| {
             let model_count = provider_counts
                 .get(&candidate.provider)
                 .copied()
                 .unwrap_or(1);
-            let weight = 1.0 / f64::from(candidate.priority.max(1)) / f64::from(model_count);
-            (candidate.steps, weight)
+            let weight = 1.0 / f64::from(model_count);
+            (candidate.steps, candidate.priority, weight)
         })
         .collect();
     let mut shuffled = Vec::with_capacity(remaining.len());
 
     while !remaining.is_empty() {
-        let total_weight: f64 = remaining.iter().map(|(_, weight)| weight).sum();
+        let Some(best_priority) = remaining.iter().map(|(_, priority, _)| *priority).min() else {
+            break;
+        };
+        let total_weight: f64 = remaining
+            .iter()
+            .filter(|(_, priority, _)| *priority == best_priority)
+            .map(|(_, _, weight)| weight)
+            .sum();
         let mixed = knuth_m_random(&mut source, &mut splitmix_state, &mut borrow);
         // Both values are exact because they fit within f64's 53-bit significand.
         #[allow(clippy::cast_precision_loss)]
@@ -446,15 +454,22 @@ fn weighted_shuffle_steps(candidates: Vec<Candidate>) -> Vec<Step> {
         let mut selected_weight = unit * total_weight;
         let selected = remaining
             .iter()
-            .position(|(_, weight)| {
-                if selected_weight < *weight {
+            .position(|(_, priority, weight)| {
+                if *priority != best_priority {
+                    false
+                } else if selected_weight < *weight {
                     true
                 } else {
                     selected_weight -= *weight;
                     false
                 }
             })
-            .unwrap_or(remaining.len() - 1);
+            .unwrap_or_else(|| {
+                remaining
+                    .iter()
+                    .position(|(_, priority, _)| *priority == best_priority)
+                    .unwrap_or_default()
+            });
         shuffled.push(remaining.swap_remove(selected).0);
     }
     let mut steps = Vec::new();
@@ -2136,7 +2151,7 @@ impl App {
             Target::Ollama { .. } => ollama_provider.unwrap_or("ollama"),
             Target::Compat { provider, .. } => provider,
         };
-        opts.bill.add_cache_hit(provider);
+        opts.bill.add_cache_hit(provider, t.model());
         Some(hit)
     }
 

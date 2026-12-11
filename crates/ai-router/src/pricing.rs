@@ -229,56 +229,107 @@ impl fmt::Display for Cost {
 
 /// Running cost of one request, shared by every model call it makes.
 #[derive(Debug, Clone, Default)]
-pub struct Bill(Arc<Mutex<BTreeMap<String, Cost>>>);
+pub struct Bill(Arc<Mutex<BillTotals>>);
+
+#[derive(Debug, Default)]
+struct BillTotals {
+    providers: BTreeMap<String, Cost>,
+    models: BTreeMap<(String, String), Cost>,
+}
 
 impl Bill {
     /// The cost accumulated so far.
     #[must_use]
     pub fn total(&self) -> Cost {
-        let costs = lock(&self.0);
-        costs.values().fold(Cost::default(), |mut total, cost| {
-            if let Some(pico) = cost.priced_pico {
-                total.priced_pico = Some(total.priced_pico.unwrap_or(0).saturating_add(pico));
-            }
-            total.local |= cost.local;
-            total.cache_hit |= cost.cache_hit;
-            total.unknown.extend(cost.unknown.iter().cloned());
-            total
-        })
+        let totals = lock(&self.0);
+        totals
+            .providers
+            .values()
+            .fold(Cost::default(), |mut total, cost| {
+                if let Some(pico) = cost.priced_pico {
+                    total.priced_pico = Some(total.priced_pico.unwrap_or(0).saturating_add(pico));
+                }
+                total.local |= cost.local;
+                total.cache_hit |= cost.cache_hit;
+                total.unknown.extend(cost.unknown.iter().cloned());
+                total
+            })
     }
 
     /// Per-provider cost breakdown for settled calls in this request.
     #[must_use]
     pub fn provider_totals(&self) -> Vec<(String, Cost)> {
         lock(&self.0)
+            .providers
             .iter()
             .map(|(provider, cost)| (provider.clone(), cost.clone()))
             .collect()
     }
 
-    pub(crate) fn add_local(&self, provider: &str) {
-        lock(&self.0).entry(provider.to_owned()).or_default().local = true;
+    /// Per-model costs, paired with their provider, for this request.
+    #[must_use]
+    pub fn model_totals(&self) -> Vec<(String, String, Cost)> {
+        lock(&self.0)
+            .models
+            .iter()
+            .map(|((provider, model), cost)| (provider.clone(), model.clone(), cost.clone()))
+            .collect()
     }
 
-    pub(crate) fn add_cache_hit(&self, provider: &str) {
-        lock(&self.0)
+    pub(crate) fn add_local(&self, provider: &str, model: &str) {
+        let mut totals = lock(&self.0);
+        totals
+            .providers
             .entry(provider.to_owned())
+            .or_default()
+            .local = true;
+        totals
+            .models
+            .entry((provider.to_owned(), model.to_owned()))
+            .or_default()
+            .local = true;
+    }
+
+    pub(crate) fn add_cache_hit(&self, provider: &str, model: &str) {
+        let mut totals = lock(&self.0);
+        totals
+            .providers
+            .entry(provider.to_owned())
+            .or_default()
+            .cache_hit = true;
+        totals
+            .models
+            .entry((provider.to_owned(), model.to_owned()))
             .or_default()
             .cache_hit = true;
     }
 
     pub(crate) fn add_unknown(&self, provider: &str, model: &str) {
-        lock(&self.0)
+        let mut totals = lock(&self.0);
+        totals
+            .providers
             .entry(provider.to_owned())
+            .or_default()
+            .unknown
+            .insert(model.to_owned());
+        totals
+            .models
+            .entry((provider.to_owned(), model.to_owned()))
             .or_default()
             .unknown
             .insert(model.to_owned());
     }
 
-    pub(crate) fn add_priced(&self, provider: &str, pico: u128) {
-        let mut costs = lock(&self.0);
-        let cost = costs.entry(provider.to_owned()).or_default();
-        cost.priced_pico = Some(cost.priced_pico.unwrap_or(0).saturating_add(pico));
+    pub(crate) fn add_priced(&self, provider: &str, model: &str, pico: u128) {
+        let mut totals = lock(&self.0);
+        let add = |cost: &mut Cost| {
+            cost.priced_pico = Some(cost.priced_pico.unwrap_or(0).saturating_add(pico));
+        };
+        add(totals.providers.entry(provider.to_owned()).or_default());
+        add(totals
+            .models
+            .entry((provider.to_owned(), model.to_owned()))
+            .or_default());
     }
 }
 
@@ -294,7 +345,7 @@ pub(crate) fn meter(
 ) -> EventStream {
     let price = match rate {
         Rate::Local => {
-            bill.add_local(provider);
+            bill.add_local(provider, model);
             return rest;
         }
         Rate::Unpriced => {
@@ -351,9 +402,11 @@ impl Meter {
             return;
         }
         match self.usage {
-            Some((prompt, completion)) => self
-                .bill
-                .add_priced(&self.provider, self.price.cost(prompt, completion)),
+            Some((prompt, completion)) => self.bill.add_priced(
+                &self.provider,
+                &self.model,
+                self.price.cost(prompt, completion),
+            ),
             None => self.bill.add_unknown(&self.provider, &self.model),
         }
     }
@@ -402,6 +455,20 @@ pub fn summary_text_with_citation(
     totals: &[(String, Cost)],
     footer_citation: Option<&str>,
 ) -> String {
+    summary_text_with_models(elapsed, cost, totals, &[], footer_citation)
+}
+
+/// Builds the standard summary with optional per-model monthly spend data. When one provider
+/// is enabled and model totals fully account for its ledger totals, usage percentages are shown
+/// per model; otherwise they remain provider-level.
+#[must_use]
+pub fn summary_text_with_models(
+    elapsed: Duration,
+    cost: &Cost,
+    totals: &[(String, Cost)],
+    model_totals: &[(String, String, Cost)],
+    footer_citation: Option<&str>,
+) -> String {
     let time = fmt_secs(elapsed);
     let opening = footer_citation.map_or_else(
         || format!("\n\n{TIME_LABEL}{time}  "),
@@ -411,7 +478,7 @@ pub fn summary_text_with_citation(
         return format!("{opening}\n{REQUEST_LABEL}{cost}\n");
     }
     let monthly = monthly_total(totals);
-    let usage = usage_shares(totals, &monthly);
+    let usage = usage_shares(totals, &monthly, model_totals);
     format!(
         "{opening}\n{REQUEST_LABEL}{cost}  \n{MONTHLY_LABEL}{monthly}  \n{USAGE_LABEL}{usage}\n"
     )
@@ -436,27 +503,91 @@ fn monthly_total(totals: &[(String, Cost)]) -> Cost {
     }
 }
 
-/// Each provider's rounded share of the month's priced spend. A provider whose only spend
-/// is unpriced has no share to show, so it reads `unknown`.
-fn usage_shares(totals: &[(String, Cost)], monthly: &Cost) -> String {
+/// Each provider's rounded share of the month's priced spend. With exactly one enabled
+/// provider, complete model attribution replaces its single provider percentage with model
+/// percentages. Unknown-only model costs remain explicitly unknown.
+fn usage_shares(
+    totals: &[(String, Cost)],
+    monthly: &Cost,
+    model_totals: &[(String, String, Cost)],
+) -> String {
+    if let [(provider, provider_cost)] = totals
+        && let Some(model_shares) = complete_model_shares(provider, provider_cost, model_totals)
+    {
+        return model_shares;
+    }
+
     let all = monthly.priced_pico.unwrap_or(0);
     totals
         .iter()
-        .map(|(provider, cost)| {
-            let priced = cost.priced_pico.unwrap_or(0);
-            if priced == 0 && !cost.unknown.is_empty() {
-                return format!("unknown ({provider})");
-            }
-            // Spend beyond 3e36 pico-USD saturates and only blurs the percentage.
-            let percent = priced
-                .saturating_mul(100)
-                .saturating_add(all / 2)
-                .checked_div(all)
-                .unwrap_or(0);
-            format!("{percent}% ({provider})")
-        })
+        .map(|(provider, cost)| format_share(provider, cost, all))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn complete_model_shares(
+    provider: &str,
+    provider_cost: &Cost,
+    model_totals: &[(String, String, Cost)],
+) -> Option<String> {
+    let models = model_totals
+        .iter()
+        .filter(|(model_provider, _, _)| model_provider == provider)
+        .collect::<Vec<_>>();
+    if models.is_empty() {
+        return None;
+    }
+
+    let attributed_priced = models
+        .iter()
+        .filter_map(|(_, _, cost)| cost.priced_pico)
+        .fold(0u128, u128::saturating_add);
+    let unknown = models
+        .iter()
+        .flat_map(|(_, _, cost)| cost.unknown.iter().cloned())
+        .collect::<BTreeSet<_>>();
+    if attributed_priced != provider_cost.priced_pico.unwrap_or(0)
+        || unknown != provider_cost.unknown
+    {
+        return None;
+    }
+
+    let all = provider_cost.priced_pico.unwrap_or(0);
+    Some(
+        models
+            .into_iter()
+            .map(|(_, model, cost)| {
+                let priced = cost.priced_pico.unwrap_or(0);
+                if priced == 0 && !cost.unknown.is_empty() {
+                    return format!("unknown ({model})");
+                }
+                let share = format!("{}% ({model})", rounded_percent(priced, all));
+                if cost.unknown.is_empty() {
+                    share
+                } else {
+                    format!("{share} + unknown ({model})")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+fn format_share(label: &str, cost: &Cost, all: u128) -> String {
+    let priced = cost.priced_pico.unwrap_or(0);
+    if priced == 0 && !cost.unknown.is_empty() {
+        return format!("unknown ({label})");
+    }
+    format!("{}% ({label})", rounded_percent(priced, all))
+}
+
+fn rounded_percent(priced: u128, all: u128) -> u128 {
+    // Spend beyond 3e36 pico-USD saturates and only blurs the percentage.
+    priced
+        .saturating_mul(100)
+        .saturating_add(all / 2)
+        .checked_div(all)
+        .unwrap_or(0)
 }
 
 /// Removes a trailing [`summary_text`] from an assistant message sent back by a client,

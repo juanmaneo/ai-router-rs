@@ -9,7 +9,7 @@ use ai_router::ir::{Conversation, Message, Role};
 use ai_router::openai::Event;
 use ai_router::pricing::{
     Bill, Cost, PriceBook, PricingError, Rate, Source, TokenPrice, sources, strip_summary,
-    summary_text, summary_text_with_citation,
+    summary_text, summary_text_with_citation, summary_text_with_models,
 };
 use ai_router::router::{CallOpts, Started, Step};
 use ai_router::spend::{LedgerError, SpendLedger};
@@ -563,6 +563,50 @@ fn a_single_provider_has_the_whole_usage() {
 }
 
 #[test]
+fn a_single_enabled_provider_shows_monthly_usage_per_model() {
+    assert_eq!(
+        summary_text_with_models(
+            Duration::from_secs(1),
+            &Cost::default(),
+            &[("anthropic".into(), priced(1_000_000_000_000))],
+            &[
+                (
+                    "anthropic".into(),
+                    "claude-haiku-5-5".into(),
+                    priced(250_000_000_000),
+                ),
+                (
+                    "anthropic".into(),
+                    "claude-sonnet-4-5".into(),
+                    priced(750_000_000_000),
+                ),
+            ],
+            None,
+        ),
+        "\n\nTime: 1.0s  \nRequest cost estimation: $0 (no model call)  \nMonthly cost estimation: ~$1.0000  \nUsage stats: 25% (claude-haiku-5-5) 75% (claude-sonnet-4-5)\n",
+    );
+}
+
+#[test]
+fn incomplete_model_attribution_falls_back_to_provider_share() {
+    assert_eq!(
+        summary_text_with_models(
+            Duration::from_secs(1),
+            &Cost::default(),
+            &[("anthropic".into(), priced(1_000_000_000_000))],
+            &[(
+                "anthropic".into(),
+                "claude-haiku-5-5".into(),
+                priced(250_000_000_000),
+            )],
+            None,
+        ),
+        "\n\nTime: 1.0s  \nRequest cost estimation: $0 (no model call)  \nMonthly cost estimation: ~$1.0000  \nUsage stats: 100% (anthropic)\n",
+        "legacy spend without model attribution must not produce misleading model shares"
+    );
+}
+
+#[test]
 fn an_idle_provider_shows_zero_usage_next_to_a_busy_one() {
     assert_eq!(
         summary_text(
@@ -681,6 +725,61 @@ fn spend_ledger_accumulates_per_provider_across_reopens() {
             ),
         ],
         "reopening during the same UTC month must retain every provider total"
+    );
+}
+
+#[test]
+fn spend_ledger_keeps_model_totals_for_a_provider() {
+    let directory = tempfile::tempdir().expect("ledger test directory should be created");
+    let ledger = SpendLedger::new(directory.path().join("monthly-spend.json"));
+    ledger
+        .record_model("anthropic", "claude-haiku-5-5", &priced(250), 1_735_689_600)
+        .expect("first model spend should be persisted");
+    ledger
+        .record_model(
+            "anthropic",
+            "claude-sonnet-4-5",
+            &priced(750),
+            1_735_689_600,
+        )
+        .expect("second model spend should be persisted");
+
+    let enabled = ["anthropic".to_owned()];
+    let expected_models = vec![
+        (
+            "anthropic".to_owned(),
+            "claude-haiku-5-5".to_owned(),
+            priced(250),
+        ),
+        (
+            "anthropic".to_owned(),
+            "claude-sonnet-4-5".to_owned(),
+            priced(750),
+        ),
+    ];
+    let expected_providers = vec![("anthropic".to_owned(), priced(1_000))];
+    let snapshot = ledger
+        .totals_with_models(1_735_689_600, &enabled)
+        .expect("combined totals should load");
+    assert_eq!(
+        snapshot.providers, expected_providers,
+        "provider totals should be included in the snapshot"
+    );
+    assert_eq!(
+        snapshot.models, expected_models,
+        "model totals should be included in the same snapshot"
+    );
+    assert_eq!(
+        ledger
+            .model_totals(1_735_689_600, &enabled)
+            .expect("model totals should load"),
+        expected_models,
+    );
+    assert_eq!(
+        ledger
+            .totals(1_735_689_600, &enabled)
+            .expect("provider totals should load"),
+        expected_providers,
     );
 }
 
@@ -1100,6 +1199,9 @@ log_decisions = ""
 breaker_failures = 1
 first_event_timeout_seconds = 20
 
+[router.auto]
+strategy = "estimator"
+
 [router.timeout_estimator]
 enabled = true
 model = "claude-haiku-5-5"
@@ -1129,7 +1231,7 @@ async fn a_priced_call_ends_with_its_estimated_cost() {
         .to_owned();
     assert!(
         content.starts_with("Hello.")
-            && content.ends_with("Request cost estimation: ~$0.0004  \nMonthly cost estimation: ~$0.0004  \nUsage stats: 100% (anthropic)\n"),
+            && content.ends_with("Request cost estimation: ~$0.0004  \nMonthly cost estimation: ~$0.0004  \nUsage stats: 100% (claude-haiku-5-5)\n"),
         "325 prompt and 9 output tokens at $1/$5 per MTok must add ~$0.0004 to anthropic: {content:?}"
     );
 }
@@ -1150,7 +1252,7 @@ async fn the_monthly_cost_grows_with_each_request_while_the_request_cost_does_no
             content.starts_with(answer)
                 && content.contains("Request cost estimation: ~$0.0004  \n")
                 && content.ends_with(&format!(
-                    "Monthly cost estimation: {monthly}  \nUsage stats: 100% (anthropic)\n"
+                    "Monthly cost estimation: {monthly}  \nUsage stats: 100% (claude-haiku-5-5)\n"
                 )),
             "each request costs ~$0.0004 and the month adds up to {monthly}: {content:?}"
         );
@@ -1205,7 +1307,7 @@ async fn the_effort_estimator_call_is_part_of_the_cost() {
         .to_owned();
     assert!(
         content.starts_with("Hello.")
-            && content.ends_with("Request cost estimation: ~$0.0007  \nMonthly cost estimation: ~$0.0007  \nUsage stats: 100% (anthropic)\n"),
+            && content.ends_with("Request cost estimation: ~$0.0007  \nMonthly cost estimation: ~$0.0007  \nUsage stats: 100% (claude-haiku-5-5)\n"),
         "the estimator and answer cost ~$0.0007 total, attributed to anthropic: {content:?}"
     );
 }
@@ -1227,7 +1329,7 @@ async fn a_call_failing_mid_stream_has_an_unknown_cost() {
     assert!(
         text.starts_with("partial")
                     && text.ends_with(
-                        "Request cost estimation: unknown (claude-haiku-5-5)  \nMonthly cost estimation: unknown (claude-haiku-5-5)  \nUsage stats: unknown (anthropic)\n",
+                        "Request cost estimation: unknown (claude-haiku-5-5)  \nMonthly cost estimation: unknown (claude-haiku-5-5)  \nUsage stats: unknown (claude-haiku-5-5)\n",
                     ),
         "a call without a usage report must list its model as unknown: {text:?}"
     );

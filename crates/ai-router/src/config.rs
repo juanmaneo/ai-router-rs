@@ -289,9 +289,28 @@ impl TimeoutEstimatorModel {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+/// How ordinary `auto` chooses its candidate pool.
+pub enum AutoStrategy {
+    /// Use the local transparent scorer; no additional model call is made.
+    #[default]
+    Scorer,
+    /// Ask the configured estimator for an effort level; failures fall back to the scorer.
+    Estimator,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+/// Policy for ordinary `auto` requests.
+pub struct AutoConfig {
+    /// `scorer` (default) or opt-in `estimator`.
+    pub strategy: AutoStrategy,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-/// Controls model-based estimates for profile-stage deadlines and the auto-effort level.
+/// Controls model-based estimates for profile-stage deadlines and optional auto-effort selection.
 pub struct TimeoutEstimatorConfig {
     /// Whether to ask the estimator; off by default because each estimate is a model call.
     pub enabled: bool,
@@ -398,7 +417,10 @@ pub struct RouterConfig {
     #[serde(default)]
     pub ollama_catalog_path: String,
     #[serde(default)]
-    /// Model and bounds used for estimating profile-stage timeouts.
+    /// Policy used by ordinary `auto` routing. The scorer is local and deterministic.
+    pub auto: AutoConfig,
+    #[serde(default)]
+    /// Model and bounds used for profile-stage timeouts and optional auto estimation.
     pub timeout_estimator: TimeoutEstimatorConfig,
 }
 
@@ -417,6 +439,7 @@ impl Default for RouterConfig {
             ollama_catalog_refresh_seconds: d_ollama_catalog_refresh(),
             ollama_startup_keep_alive: d_ollama_startup_keep_alive(),
             ollama_catalog_path: String::new(),
+            auto: AutoConfig::default(),
             timeout_estimator: TimeoutEstimatorConfig::default(),
         }
     }

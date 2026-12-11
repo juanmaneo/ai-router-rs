@@ -1933,13 +1933,13 @@ fn cycle_selectors_resolve_openrouter_models_by_alias_or_raw_id() {
 }
 
 #[test]
-fn weighted_auto_candidates_favor_the_lower_priority_provider() {
+fn lower_provider_priority_is_always_tried_first() {
     let mut config = example_cfg();
-    provider_mut(&mut config, "openai", BackendKind::Openai, "").priority = 1;
-    provider_mut(&mut config, "anthropic", BackendKind::Anthropic, "").priority = 1000;
+    provider_mut(&mut config, "openai", BackendKind::Openai, "").priority = 100;
+    provider_mut(&mut config, "anthropic", BackendKind::Anthropic, "").priority = 200;
     let app = crate::support::new_app(config).expect("test setup failed");
-    let openai_first = (0..256)
-        .filter(|_| {
+    for _ in 0..16 {
+        assert!(
             matches!(
                 app.chain_for("auto", &Conversation::default(), EffortLevel::Standard)
                     .expect("test setup failed")
@@ -1949,12 +1949,71 @@ fn weighted_auto_candidates_favor_the_lower_priority_provider() {
                     provider: ProfileProvider::Openai,
                     ..
                 })
-            )
-        })
-        .count();
+            ),
+            "priority 100 (OpenAI) must precede priority 200 (Anthropic)"
+        );
+    }
+}
+
+#[test]
+fn explicit_cycle_order_is_preserved_over_provider_priority() {
+    let mut config = example_cfg();
+    provider_mut(&mut config, "openai", BackendKind::Openai, "").priority = 10;
+    provider_mut(&mut config, "anthropic", BackendKind::Anthropic, "").priority = 200;
+    config.global.cycling_models_order = vec!["anthropic.haiku".into(), "openai.luna".into()];
+    let app = crate::support::new_app(config).expect("test setup failed");
+
+    let names = pool_names(
+        &app.chain_for("cycle", &Conversation::default(), EffortLevel::Standard)
+            .expect("cycle should route")
+            .steps,
+    );
+    assert_eq!(
+        names[..2],
+        ["anthropic/claude-haiku-5-5", "openai/gpt-6-luna"],
+        "an explicit cycle ring is an ordering contract, not an auto-priority chain"
+    );
+}
+
+#[test]
+fn lower_priority_compatible_endpoint_precedes_local_tier_in_auto_chain() {
+    let mut config = cfg();
+    let local = config
+        .tiers
+        .iter_mut()
+        .find(|tier| tier.name == Tier::Local)
+        .expect("local tier should exist");
+    let local_backend = local.backend;
+    provider_mut(&mut config, "ollama", local_backend, "").priority = 200;
+
+    let remote_url = "https://priority.example/v1";
+    let remote = config
+        .tiers
+        .iter_mut()
+        .find(|tier| tier.name == Tier::Remote)
+        .expect("remote tier should exist");
+    remote.backend = BackendKind::OpenaiCompat;
+    remote.base_url = Some(remote_url.to_owned());
+    remote.models = vec!["priority-model".into()];
+    let definition = provider_mut(
+        &mut config,
+        "priority-endpoint",
+        BackendKind::OpenaiCompat,
+        remote_url,
+    );
+    definition.priority = 10;
+    definition.models = vec![model_definition("priority-model")];
+
+    let steps = auto_chain(&config, Tier::Remote);
     assert!(
-        openai_first > 230,
-        "the lower priority value should lead the auto chain; OpenAI was first only {openai_first}/256 times"
+        matches!(
+            steps.first(),
+            Some(Step::Tier {
+                tier: Tier::Remote,
+                ..
+            })
+        ),
+        "priority 10 compatible endpoint must precede priority 200 Ollama tier: {steps:?}"
     );
 }
 

@@ -151,8 +151,8 @@ async fn a_sticky_tool_loop_that_is_no_longer_stuck_sends_its_pending_exchange_a
         .await;
     assert_eq!(second.status, 200, "{}", second.body);
     assert!(
-        second.answer().contains("standard-model"),
-        "a batch that differs from the previous one is not stuck, so the standard level should answer: {}",
+        second.answer().contains(QWEN),
+        "a different batch resets the effort and scorer-selected LAN route: {}",
         second.answer()
     );
     assert!(

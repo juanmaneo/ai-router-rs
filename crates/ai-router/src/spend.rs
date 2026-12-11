@@ -47,15 +47,43 @@ pub enum LedgerError {
     },
 }
 
+/// A consistent provider and model breakdown from one monthly ledger snapshot.
+#[derive(Debug, Clone)]
+pub struct SpendTotals {
+    /// Totals for each requested enabled provider.
+    pub providers: Vec<(String, Cost)>,
+    /// Totals for each recorded model, paired with its provider.
+    pub models: Vec<(String, String, Cost)>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct StoredLedger {
     month: u64,
     providers: BTreeMap<String, StoredCost>,
+    #[serde(default)]
+    models: BTreeMap<String, BTreeMap<String, StoredCost>>,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct StoredCost {
     priced_pico: u128,
     unknown: BTreeSet<String>,
+}
+
+fn add_cost(stored: &mut StoredCost, cost: &Cost) {
+    stored.priced_pico = stored
+        .priced_pico
+        .saturating_add(cost.priced_pico.unwrap_or(0));
+    stored.unknown.extend(cost.unknown.iter().cloned());
+}
+
+fn stored_cost(spent: StoredCost) -> Cost {
+    let priced_pico =
+        (spent.priced_pico > 0 || spent.unknown.is_empty()).then_some(spent.priced_pico);
+    Cost {
+        priced_pico,
+        unknown: spent.unknown,
+        ..Cost::default()
+    }
 }
 
 /// Persistent monthly spend ledger. The file is read on every call, so a ledger that
@@ -76,17 +104,52 @@ impl SpendLedger {
     }
 
     /// Adds a settled request bill to its actual provider's monthly total.
+    /// Use [`Self::record_model`] when model attribution is available.
     ///
     /// # Errors
     /// Returns an error if the ledger cannot be read, decoded or persisted.
     pub fn record(&self, provider: &str, cost: &Cost, now: u64) -> Result<(), LedgerError> {
+        self.record_inner(provider, None, cost, now)
+    }
+
+    /// Adds a settled request bill to both its provider and model monthly totals.
+    ///
+    /// # Errors
+    /// Returns an error if the ledger cannot be read, decoded or persisted.
+    pub fn record_model(
+        &self,
+        provider: &str,
+        model: &str,
+        cost: &Cost,
+        now: u64,
+    ) -> Result<(), LedgerError> {
+        self.record_inner(provider, Some(model), cost, now)
+    }
+
+    fn record_inner(
+        &self,
+        provider: &str,
+        model: Option<&str>,
+        cost: &Cost,
+        now: u64,
+    ) -> Result<(), LedgerError> {
         let _guard = lock(&self.write_lock);
         let mut stored = self.load(now)?;
-        let entry = stored.providers.entry(provider.to_owned()).or_default();
-        entry.priced_pico = entry
-            .priced_pico
-            .saturating_add(cost.priced_pico.unwrap_or(0));
-        entry.unknown.extend(cost.unknown.iter().cloned());
+        add_cost(
+            stored.providers.entry(provider.to_owned()).or_default(),
+            cost,
+        );
+        if let Some(model_name) = model {
+            add_cost(
+                stored
+                    .models
+                    .entry(provider.to_owned())
+                    .or_default()
+                    .entry(model_name.to_owned())
+                    .or_default(),
+                cost,
+            );
+        }
         persist(&self.path, &stored)
     }
 
@@ -98,20 +161,38 @@ impl SpendLedger {
     pub fn totals(&self, now: u64, enabled: &[String]) -> Result<Vec<(String, Cost)>, LedgerError> {
         let _guard = lock(&self.write_lock);
         let month = self.load(now)?;
-        Ok(enabled
-            .iter()
-            .map(|provider| {
-                let spent = month.providers.get(provider).cloned().unwrap_or_default();
-                let priced_pico = (spent.priced_pico > 0 || spent.unknown.is_empty())
-                    .then_some(spent.priced_pico);
-                let cost = Cost {
-                    priced_pico,
-                    unknown: spent.unknown,
-                    ..Cost::default()
-                };
-                (provider.clone(), cost)
-            })
-            .collect())
+        Ok(enabled_provider_totals(&month, enabled))
+    }
+
+    /// Returns provider and per-model totals from one ledger snapshot.
+    ///
+    /// # Errors
+    /// Returns an error if the ledger cannot be read, decoded or persisted.
+    pub fn totals_with_models(
+        &self,
+        now: u64,
+        enabled: &[String],
+    ) -> Result<SpendTotals, LedgerError> {
+        let _guard = lock(&self.write_lock);
+        let month = self.load(now)?;
+        Ok(SpendTotals {
+            providers: enabled_provider_totals(&month, enabled),
+            models: enabled_model_totals(&month, enabled),
+        })
+    }
+
+    /// Returns the month's totals for each model of every enabled provider.
+    ///
+    /// # Errors
+    /// Returns an error if the ledger cannot be read, decoded or persisted.
+    pub fn model_totals(
+        &self,
+        now: u64,
+        enabled: &[String],
+    ) -> Result<Vec<(String, String, Cost)>, LedgerError> {
+        let _guard = lock(&self.write_lock);
+        let month = self.load(now)?;
+        Ok(enabled_model_totals(&month, enabled))
     }
 
     /// Reads the ledger for `now`'s UTC month. A ledger from an earlier month is reset and
@@ -139,10 +220,38 @@ impl SpendLedger {
         let fresh = StoredLedger {
             month,
             providers: BTreeMap::new(),
+            models: BTreeMap::new(),
         };
         persist(&self.path, &fresh)?;
         Ok(fresh)
     }
+}
+
+fn enabled_provider_totals(month: &StoredLedger, enabled: &[String]) -> Vec<(String, Cost)> {
+    enabled
+        .iter()
+        .map(|provider| {
+            let spent = month.providers.get(provider).cloned().unwrap_or_default();
+            (provider.clone(), stored_cost(spent))
+        })
+        .collect()
+}
+
+fn enabled_model_totals(month: &StoredLedger, enabled: &[String]) -> Vec<(String, String, Cost)> {
+    enabled
+        .iter()
+        .flat_map(|provider| {
+            month
+                .models
+                .get(provider)
+                .into_iter()
+                .flat_map(move |models| {
+                    models.iter().map(move |(model, cost)| {
+                        (provider.clone(), model.clone(), stored_cost(cost.clone()))
+                    })
+                })
+        })
+        .collect()
 }
 
 /// Replaces the ledger through a per-write temp file and a rename, so a crash never leaves a

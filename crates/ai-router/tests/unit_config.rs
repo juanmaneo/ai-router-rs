@@ -478,6 +478,20 @@ fn timeout_estimator_limits_and_models_are_validated() {
 }
 
 #[test]
+fn auto_strategy_defaults_to_scorer_and_accepts_estimator_opt_in() {
+    let default = Config::from_toml_str(MIN).expect("test setup failed");
+    assert_eq!(default.router.auto.strategy, AutoStrategy::Scorer);
+
+    let estimator =
+        Config::from_toml_str(&format!("{MIN}\n[router.auto]\nstrategy = \"estimator\"\n"))
+            .expect("the estimator strategy should parse");
+    assert_eq!(estimator.router.auto.strategy, AutoStrategy::Estimator);
+
+    let invalid = err(&format!("{MIN}\n[router.auto]\nstrategy = \"random\"\n"));
+    assert!(invalid.contains("strategy"), "{invalid}");
+}
+
+#[test]
 fn timeout_estimator_defaults_are_disabled_and_bounded() {
     let c = Config::from_toml_str(MIN).expect("test setup failed");
     let estimator = c.router.timeout_estimator;

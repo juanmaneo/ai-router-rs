@@ -371,19 +371,19 @@ fn tool_batches(count: usize) -> Value {
 }
 
 #[tokio::test]
-async fn a_fresh_auto_request_is_served_by_the_standard_level() {
+async fn a_fresh_auto_request_uses_the_scorer_selected_lan_model() {
     let w = world("").await;
     let response = w.h.chat("auto", user("hello"), false).await;
     assert_eq!(response.status, 200, "{}", response.body);
     assert!(
-        response.answer().contains("standard-model"),
-        "a fresh auto request should use the standard level: {}",
+        response.answer().contains(QWEN),
+        "an easy auto request should start with a LAN model: {}",
         response.answer()
     );
     assert!(
         response
             .header("x-ai-router-reason")
-            .contains("auto effort standard"),
+            .contains("scorer: local"),
         "{}",
         response.header("x-ai-router-reason")
     );

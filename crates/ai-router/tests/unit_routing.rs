@@ -1122,7 +1122,7 @@ async fn a_partial_config_routes_through_the_tiers_it_has() {
     assert_eq!(hard.status, 200, "{}", hard.body);
     assert!(
         hard.header("x-ai-router-reason")
-            .contains("auto effort standard"),
+            .contains("auto effort extra"),
         "{}",
         hard.header("x-ai-router-reason")
     );

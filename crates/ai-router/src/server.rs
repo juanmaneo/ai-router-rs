@@ -507,7 +507,13 @@ impl FinalizerContext {
         let elapsed = self.begun.elapsed();
         let cost = self.bill.total();
         Event::Text(match self.monthly_totals() {
-            Ok(totals) => pricing::summary_text_with_citation(elapsed, &cost, &totals, citation),
+            Ok(totals) => pricing::summary_text_with_models(
+                elapsed,
+                &cost,
+                &totals.providers,
+                &totals.models,
+                citation,
+            ),
             Err(error) => format!(
                 "\n\n[ai-router error: monthly spend ledger: {error}]{}",
                 pricing::summary_text_with_citation(elapsed, &cost, &[], citation)
@@ -515,13 +521,13 @@ impl FinalizerContext {
         })
     }
 
-    /// Records this request's bill, then reads the month's totals for enabled providers.
+    /// Records this request's bill, then reads monthly totals for enabled providers/models.
     /// Each request builds exactly one summary, so the bill is recorded exactly once.
-    fn monthly_totals(&self) -> Result<Vec<(String, pricing::Cost)>, crate::spend::LedgerError> {
-        for (provider, cost) in self.bill.provider_totals() {
+    fn monthly_totals(&self) -> Result<crate::spend::SpendTotals, crate::spend::LedgerError> {
+        for (provider, model, cost) in self.bill.model_totals() {
             self.app
                 .spend
-                .record(&provider, &cost, crate::health::now_unix())?;
+                .record_model(&provider, &model, &cost, crate::health::now_unix())?;
         }
         let enabled = self
             .app
@@ -532,7 +538,8 @@ impl FinalizerContext {
             .filter(|definition| definition.enabled)
             .map(|definition| definition.name.clone())
             .collect::<Vec<_>>();
-        self.app.spend.totals(crate::health::now_unix(), &enabled)
+        let now = crate::health::now_unix();
+        self.app.spend.totals_with_models(now, &enabled)
     }
 
     /// Puts the summary before the final `Done`, so it closes the visible answer.
@@ -683,14 +690,14 @@ async fn run_mode_attempt(
     base_opts: &CallOpts,
     finalizers: &FinalizerContext,
     base: EffortLevel,
-    random_decision: Option<Decision>,
+    auto_decision: Option<Decision>,
 ) -> Result<ModeAttempt, ApiError> {
     let (min_tier, mut reason, walked) = if mode == "cycle" {
         let (decision, slot) = app.cycle_chain(conv, base).map_err(model_not_found)?;
         let walked = app.walk_cycle(slot, decision.steps, conv, base_opts).await;
         (decision.min_tier, decision.reason, walked)
     } else {
-        let decision = match random_decision {
+        let decision = match auto_decision {
             Some(decision) => decision,
             None => app.chain_for(mode, conv, base).map_err(model_not_found)?,
         };
@@ -806,13 +813,14 @@ async fn run_profile_fallback(
     let selection = if intent.local_only || intent.task == Some(crate::config::Task::Chat) {
         profiles::AutoRouteSelection {
             base: EffortLevel::Standard,
-            random_decision: None,
+            decision: None,
         }
     } else {
-        profiles::auto_route_selection(&app, &auto_conv, &finalizers.bill).await
+        profiles::auto_route_selection(&app, fallback_mode, &auto_conv, &finalizers.bill, false)
+            .await
     };
     let base = selection.base;
-    let random_decision = selection.random_decision;
+    let auto_decision = selection.decision;
     let opts = CallOpts {
         params: params.clone(),
         num_ctx: None,
@@ -829,7 +837,7 @@ async fn run_profile_fallback(
         &opts,
         finalizers,
         base,
-        random_decision.clone(),
+        auto_decision.clone(),
     )
     .await;
     let auto_failure = match auto_result {
@@ -918,7 +926,7 @@ async fn run_profile_fallback(
                 &opts,
                 finalizers,
                 base,
-                random_decision.clone(),
+                auto_decision.clone(),
             )
             .await
             {
@@ -1396,11 +1404,13 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
     } else {
         &requested
     };
-    let (base, random_decision) = if matches!(fallback_model, "auto" | "auto:cloud")
+    let (base, auto_decision) = if matches!(fallback_model, "auto" | "auto:cloud")
         && !classify::coverage_goal(fallback_model, &conv)
     {
-        let auto_selection = profiles::auto_route_selection(&app, &conv, &finalizers.bill).await;
-        (auto_selection.base, auto_selection.random_decision)
+        let auto_selection =
+            profiles::auto_route_selection(&app, fallback_model, &conv, &finalizers.bill, true)
+                .await;
+        (auto_selection.base, auto_selection.decision)
     } else if fallback_model == "cycle" && !classify::coverage_goal(fallback_model, &conv) {
         (
             profiles::estimated_effort(&app, &conv, &finalizers.bill).await,
@@ -1413,7 +1423,7 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         "cycle" => app
             .cycle_chain(&conv, base)
             .map(|(decision, slot)| (decision, Walk::Cycle(slot))),
-        "auto" | "auto:cloud" => match random_decision {
+        "auto" | "auto:cloud" => match auto_decision {
             Some(decision) => Ok((decision, Walk::AutoWithCycle(base))),
             None => app
                 .chain_for(fallback_model, &conv, base)

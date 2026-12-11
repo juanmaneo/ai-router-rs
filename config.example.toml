@@ -31,8 +31,13 @@ ollama_catalog_refresh_seconds = 86400
 # not reload the model with a different context window.
 ollama_startup_keep_alive = "30m"
 
-# Each estimate is a paid model call. It sets profile stage timeouts and picks the
-# starting auto-effort level for `auto` and `cycle`. Set `enabled = false` to skip it.
+# The default auto strategy uses the local scorer and makes no extra model call.
+# Set strategy = "estimator" to opt in to an LLM-based auto effort estimate.
+[router.auto]
+strategy = "scorer" # "scorer" | "estimator"
+
+# Each estimate is a paid model call. It sets profile stage timeouts; with the
+# estimator auto strategy, it also selects the starting effort pool.
 [router.timeout_estimator]
 enabled = true
 model = "gemini-4-hydrogen"
@@ -63,8 +68,8 @@ deny_models = [
     "anthropic/claude-fable-5-1",
     "openai/gpt-6.2-astra",
 ]
-# On auto estimator failure, choose one random enabled model from cycling_models_order.
-# Set true to always use that random model instead of asking the effort estimator.
+# Legacy override: choose one random enabled model from cycling_models_order for auto.
+# The normal auto strategy is the local scorer; this switch still takes precedence.
 random_estimator = false
 # Repeat the response citation immediately before the Time line in the answer footer.
 citation_before_time = false
@@ -116,6 +121,9 @@ model = "claude-haiku-5-5"
 # provider = "openrouter"
 # model = "openrouter/free"
 
+# In auto candidate chains, lower numeric priority is preferred: 100 is tried before
+# 200 when both providers are enabled and eligible. Equal-priority candidates are shuffled;
+# explicitly configured cycle and coverage order is preserved.
 [[provider.definition]]
 name = "ollama"
 enabled = true
