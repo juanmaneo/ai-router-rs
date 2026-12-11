@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-11
+
+- Restore 100 percent source coverage
+- Finish auto routing and model usage footer
+- fix ollama startup context alignment
+- docs: explain Ollama model preloading
+- Warm Ollama with the chat num_ctx and log done-line timings
+- Add optional citation before footer time
+
 ## [0.1.5] - 2026-12-09
 
 - Cover cycle-mode estimator fallbacks
