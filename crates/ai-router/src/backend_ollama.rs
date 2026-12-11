@@ -173,13 +173,15 @@ pub fn warm_body(
 }
 
 /// The context window a warm-up request for `host` should use, resolved like a
-/// chat request: the serving tier's `num_ctx` first, then the Ollama provider
-/// definition that lists the host. Pure; unit-tested.
+/// chat request: serving tier, host's Ollama provider, model metadata, then Zed's
+/// default. Matching chat options prevents startup warm-ups from using Ollama's
+/// global default and forcing a runner reload on the first chat request.
 #[must_use]
 pub fn warm_num_ctx(
     tiers: &[TierConfig],
     definitions: &[ProviderDefinition],
     host: &str,
+    model_context: Option<u32>,
 ) -> Option<u32> {
     tiers
         .iter()
@@ -195,6 +197,8 @@ pub fn warm_num_ctx(
                 })
                 .and_then(|definition| definition.num_ctx)
         })
+        .or(model_context)
+        .or(Some(DEFAULT_CONTEXT_LENGTH))
 }
 
 impl Ollama {

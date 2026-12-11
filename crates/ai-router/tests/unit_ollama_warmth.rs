@@ -519,67 +519,13 @@ async fn tags_failure_does_not_discard_successful_warmth_probe() {
 }
 
 #[tokio::test]
-async fn startup_unknown_warmth_logs_reason_and_preloads_then_recovers() {
-    const CHILD: &str = "AI_ROUTER_WARMTH_LOG_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        // The warning callsite is shared by all router logs. A parallel test with
-        // no subscriber can register it as disabled for a scoped subscriber.
-        // Isolate tracing's process-global interest cache, not the assertions.
-        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
-            .args([
-                "--exact",
-                "unit_ollama_warmth::startup_unknown_warmth_logs_reason_and_preloads_then_recovers",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .output()
-            .expect("run isolated warmth logging test");
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success(),
-            "warmth logging child failed: {}\nstdout:\n{stdout}\nstderr:\n{}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(
-            stdout.contains("test result: ok. 1 passed;"),
-            "the isolated warmth test must actually run:\n{stdout}"
-        );
-        return;
-    }
-
-    let captured = Captured::default();
-    let writer = captured.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::WARN)
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    tracing::subscriber::set_global_default(subscriber).expect("isolated test subscriber");
-
-    for (code, body, reason) in [
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "ps inventory unavailable",
-            "ps inventory unavailable",
-        ),
-        (StatusCode::OK, "not-json", "expected ident"),
+async fn startup_warmup_does_not_depend_on_ps_runner_inventory() {
+    for (code, body) in [
+        (StatusCode::SERVICE_UNAVAILABLE, "ps inventory unavailable"),
+        (StatusCode::OK, "not-json"),
     ] {
-        captured.0.lock().expect("captured logs").clear();
         let fixture = Fixture::new(code, body).await;
         fixture.background().await;
-        let text = String::from_utf8(captured.0.lock().expect("captured logs").clone())
-            .expect("UTF-8 logs");
-        for fragment in [
-            "warmth unknown",
-            "m:latest",
-            &fixture.host,
-            "/api/ps",
-            reason,
-            "best-effort preload",
-        ] {
-            assert!(text.contains(fragment), "missing {fragment}: {text}");
-        }
         {
             let state = fixture.probes.lock().expect("probe state");
             assert_eq!(state.preloads.len(), 1);
@@ -593,19 +539,19 @@ async fn startup_unknown_warmth_logs_reason_and_preloads_then_recovers() {
         fixture.background().await;
         assert_eq!(
             fixture.probes.lock().expect("probe state").preloads.len(),
-            1
+            2,
+            "a loaded model is warmed again with the resolved runner options"
         );
     }
 }
 
 #[tokio::test]
-async fn startup_preloads_known_cold_but_not_known_warm() {
-    for (body, expected_preloads) in [(COLD, 1), (WARM, 0)] {
+async fn startup_aligns_context_for_known_cold_and_warm_models() {
+    for body in [COLD, WARM] {
         let fixture = Fixture::new(StatusCode::OK, body).await;
         fixture.background().await;
-        assert_eq!(
-            fixture.probes.lock().expect("probe state").preloads.len(),
-            expected_preloads
-        );
+        let state = fixture.probes.lock().expect("probe state");
+        assert_eq!(state.preloads.len(), 1);
+        assert_eq!(state.preloads[0]["options"]["num_ctx"], 8192);
     }
 }

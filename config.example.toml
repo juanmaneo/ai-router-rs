@@ -124,12 +124,14 @@ backend = "ollama"
 hosts = ["http://127.0.0.1:11434"]
 models = [
   { id = "lfm3:latest", alias = "lfm" },
+  # Example custom model: { id = "qwen2.5-coder-fast:latest", alias = "qwen-coder-fast" },
   { id = "nemotron-3.5-lightning:latest", alias = "nemotron" },
   { id = "gemma4:26b", alias = "gemma", support_image = true },
   { id = "granite4.2:latest", alias = "granite" },
 ]
 keep_alive = "-1"
-num_ctx = 262144
+# Set num_ctx only to intentionally override model metadata for every model here.
+# Otherwise the router uses each model's Modelfile/architecture context, then 4096.
 first_event_timeout_seconds = 120
 
 [[provider.definition]]

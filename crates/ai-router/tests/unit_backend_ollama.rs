@@ -718,28 +718,33 @@ num_ctx = 131072
     let tiers = &cfg.tiers;
     let definitions = &cfg.provider.definition;
     assert_eq!(
-        warm_num_ctx(tiers, definitions, "http://b:11434"),
+        warm_num_ctx(tiers, definitions, "http://b:11434", Some(32768)),
         Some(8192),
         "the serving tier's num_ctx wins"
     );
     assert_eq!(
-        warm_num_ctx(tiers, definitions, "http://c:11434"),
+        warm_num_ctx(tiers, definitions, "http://c:11434", Some(32768)),
         Some(131072),
         "the Ollama provider definition listing the host is the fallback"
     );
     assert_eq!(
-        warm_num_ctx(tiers, definitions, "http://d:11434"),
+        warm_num_ctx(tiers, definitions, "http://d:11434", Some(32768)),
         Some(131072)
     );
     assert_eq!(
-        warm_num_ctx(tiers, definitions, "http://a:11434"),
-        None,
-        "a matching tier without num_ctx falls through to a provider that does not list the host"
+        warm_num_ctx(tiers, definitions, "http://a:11434", None),
+        Some(4096),
+        "a tier without num_ctx or metadata uses Zed's default"
     );
     assert_eq!(
-        warm_num_ctx(tiers, definitions, "http://e:11434"),
-        None,
-        "an unknown host gets no warm-up context"
+        warm_num_ctx(tiers, definitions, "http://a:11434", Some(32768)),
+        Some(32768),
+        "model context metadata is the final fallback, matching chat requests"
+    );
+    assert_eq!(
+        warm_num_ctx(tiers, definitions, "http://e:11434", None),
+        Some(4096),
+        "an unconfigured host still gets the same default as chat"
     );
 
     let any_host = Config::from_toml_str(&format!(
@@ -764,7 +769,8 @@ models = [{{ id = "m" }}]
         warm_num_ctx(
             &any_host.tiers,
             &any_host.provider.definition,
-            "http://any:11434"
+            "http://any:11434",
+            None
         ),
         Some(4096),
         "a tier without hosts serves every host"

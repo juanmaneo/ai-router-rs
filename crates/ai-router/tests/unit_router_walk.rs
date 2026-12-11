@@ -1713,7 +1713,7 @@ async fn reasoning_without_an_answer_times_out_through_walk() {
 }
 
 #[tokio::test]
-async fn background_catalog_persists_and_skips_an_already_loaded_model() {
+async fn background_catalog_persists_and_aligns_an_already_loaded_model() {
     let mock = ProbeServer::spawn(&["m:latest"], &["m"], StatusCode::OK, false).await;
     let settings = config(&ollama_toml(&mock.url, &["m"], true));
     let restored_settings = settings.clone();
@@ -1721,11 +1721,11 @@ async fn background_catalog_persists_and_skips_an_already_loaded_model() {
         Arc::new(crate::support::new_app(settings).expect("background config should load"));
     Arc::clone(&router).run_ollama_background().await;
     assert_eq!(mock.seen("/api/tags").len(), 1);
-    assert_eq!(mock.seen("/api/ps").len(), 1);
-    assert!(
-        mock.seen("/api/generate").is_empty(),
-        "an already loaded model should not be warmed again"
-    );
+    assert!(mock.seen("/api/ps").is_empty());
+    let warmups = mock.seen("/api/generate");
+    assert_eq!(warmups.len(), 1);
+    assert_eq!(warmups[0]["model"], "m:latest");
+    assert_eq!(warmups[0]["options"]["num_ctx"], 4096);
     assert_eq!(mock.seen("/api/show")[0]["model"], "m:latest");
     drop(router);
     let restored =

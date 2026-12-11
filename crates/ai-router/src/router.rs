@@ -1126,32 +1126,28 @@ impl App {
             return;
         };
 
-        match self.ollama(host).loaded().await {
-            Ok(loaded)
-                if loaded
-                    .iter()
-                    .any(|name| ollama::normalize_model(name) == model) =>
-            {
-                info!("Ollama startup model already warm: {model} on {host}");
-                return;
-            }
-            Ok(_) => {}
-            // A failed inventory probe need not prevent generation. Preloading is
-            // best-effort and safe even when the model is already loaded.
-            Err(error) => warn!(
-                "Ollama warmth unknown for {model} on {host}: /api/ps probe failed: {error}; attempting best-effort preload"
-            ),
-        }
+        let model_context = self
+            .ollama_model_details(host, &model)
+            .await
+            .and_then(|details| details.context_length);
+        let num_ctx = ollama::warm_num_ctx(
+            &self.cfg.tiers,
+            &self.cfg.provider.definition,
+            host,
+            model_context,
+        );
 
-        info!("preloading Ollama model {model} on {host} in the background");
-        // Preloading is an optimisation; the first real request reports any failure again.
+        // A loaded model can still have different runner options (especially
+        // num_ctx). Warm it with the chat request's resolved options so Ollama
+        // does not reload it when the first prompt arrives.
+        info!("aligning Ollama startup model {model} on {host} in the background");
         if let Err(error) = self
             .ollama(host)
             .warm(
                 &model,
                 &self.cfg.router.ollama_startup_keep_alive,
                 None,
-                ollama::warm_num_ctx(&self.cfg.tiers, &self.cfg.provider.definition, host),
+                num_ctx,
             )
             .await
         {
