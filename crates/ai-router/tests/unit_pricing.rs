@@ -608,7 +608,7 @@ fn a_model_with_priced_and_unpriced_calls_shows_both_in_usage_stats() {
 }
 
 #[test]
-fn incomplete_model_attribution_falls_back_to_provider_share() {
+fn incomplete_model_attribution_shows_models_and_unattributed_spend() {
     assert_eq!(
         summary_text_with_models(
             Duration::from_secs(1),
@@ -621,8 +621,31 @@ fn incomplete_model_attribution_falls_back_to_provider_share() {
             )],
             None,
         ),
-        "\n\nTime: 1.0s  \nRequest cost estimation: $0 (no model call)  \nMonthly cost estimation: ~$1.0000  \nUsage stats: 100% (anthropic)\n",
-        "legacy spend without model attribution must not produce misleading model shares"
+        "\n\nTime: 1.0s  \nRequest cost estimation: $0 (no model call)  \nMonthly cost estimation: ~$1.0000  \nUsage stats: 25% (claude-haiku-5-5) 75% (unattributed anthropic)\n",
+        "legacy provider-only spend is separated from model-attributed spend"
+    );
+}
+
+#[test]
+fn model_usage_omits_idle_providers_when_model_attribution_is_available() {
+    assert_eq!(
+        summary_text_with_models(
+            Duration::from_secs(1),
+            &Cost::default(),
+            &[
+                ("ollama".into(), priced(0)),
+                ("openrouter".into(), priced(500_000_000_000)),
+                ("mistral".into(), priced(0)),
+            ],
+            &[(
+                "openrouter".into(),
+                "anthropic/claude-haiku-5-5".into(),
+                priced(500_000_000_000),
+            )],
+            None,
+        ),
+        "\n\nTime: 1.0s  \nRequest cost estimation: $0 (no model call)  \nMonthly cost estimation: ~$0.5000  \nUsage stats: 100% (anthropic/claude-haiku-5-5)\n",
+        "model usage is shown instead of zero-percent idle providers"
     );
 }
 

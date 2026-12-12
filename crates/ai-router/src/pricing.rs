@@ -458,9 +458,9 @@ pub fn summary_text_with_citation(
     summary_text_with_models(elapsed, cost, totals, &[], footer_citation)
 }
 
-/// Builds the standard summary with optional per-model monthly spend data. When one provider
-/// is enabled and model totals fully account for its ledger totals, usage percentages are shown
-/// per model; otherwise they remain provider-level.
+/// Builds the standard summary with optional per-model monthly spend data. When model totals
+/// are consistent with provider totals, usage percentages are shown per model; spend without
+/// model attribution is identified separately.
 #[must_use]
 pub fn summary_text_with_models(
     elapsed: Duration,
@@ -503,17 +503,15 @@ fn monthly_total(totals: &[(String, Cost)]) -> Cost {
     }
 }
 
-/// Each provider's rounded share of the month's priced spend. With exactly one enabled
-/// provider, complete model attribution replaces its single provider percentage with model
-/// percentages. Unknown-only model costs remain explicitly unknown.
+/// Shows per-model shares when model attribution is consistent with provider totals. Any
+/// remainder is shown as unattributed provider spend; unknown-only costs remain explicitly
+/// unknown. Falls back to provider shares when the ledger totals are inconsistent.
 fn usage_shares(
     totals: &[(String, Cost)],
     monthly: &Cost,
     model_totals: &[(String, String, Cost)],
 ) -> String {
-    if let [(provider, provider_cost)] = totals
-        && let Some(model_shares) = complete_model_shares(provider, provider_cost, model_totals)
-    {
+    if let Some(model_shares) = model_shares(totals, monthly, model_totals) {
         return model_shares;
     }
 
@@ -525,52 +523,71 @@ fn usage_shares(
         .join(" ")
 }
 
-fn complete_model_shares(
-    provider: &str,
-    provider_cost: &Cost,
+fn model_shares(
+    totals: &[(String, Cost)],
+    monthly: &Cost,
     model_totals: &[(String, String, Cost)],
 ) -> Option<String> {
-    let models = model_totals
-        .iter()
-        .filter(|(model_provider, _, _)| model_provider == provider)
-        .collect::<Vec<_>>();
-    if models.is_empty() {
-        return None;
+    let all = monthly.priced_pico.unwrap_or(0);
+    let mut shares = Vec::new();
+    let mut has_model_attribution = false;
+
+    for (provider, provider_cost) in totals {
+        let models = model_totals
+            .iter()
+            .filter(|(model_provider, _, _)| model_provider == provider)
+            .collect::<Vec<_>>();
+        has_model_attribution |= !models.is_empty();
+        let attributed_priced = models
+            .iter()
+            .filter_map(|(_, _, cost)| cost.priced_pico)
+            .fold(0u128, u128::saturating_add);
+        let attributed_unknown = models
+            .iter()
+            .flat_map(|(_, _, cost)| cost.unknown.iter().cloned())
+            .collect::<BTreeSet<_>>();
+        let provider_priced = provider_cost.priced_pico.unwrap_or(0);
+        if attributed_priced > provider_priced
+            || !attributed_unknown.is_subset(&provider_cost.unknown)
+        {
+            return None;
+        }
+
+        for (_, model, cost) in models {
+            let priced = cost.priced_pico.unwrap_or(0);
+            if priced == 0 && cost.unknown.is_empty() {
+                continue;
+            }
+            if priced == 0 {
+                shares.push(format!("unknown ({model})"));
+                continue;
+            }
+            let share = format!("{}% ({model})", rounded_percent(priced, all));
+            if cost.unknown.is_empty() {
+                shares.push(share);
+            } else {
+                shares.push(format!("{share} + unknown ({model})"));
+            }
+        }
+
+        let unattributed_priced = provider_priced - attributed_priced;
+        if unattributed_priced > 0 {
+            shares.push(format!(
+                "{}% (unattributed {provider})",
+                rounded_percent(unattributed_priced, all)
+            ));
+        }
+        if provider_cost
+            .unknown
+            .difference(&attributed_unknown)
+            .next()
+            .is_some()
+        {
+            shares.push(format!("unknown (unattributed {provider})"));
+        }
     }
 
-    let attributed_priced = models
-        .iter()
-        .filter_map(|(_, _, cost)| cost.priced_pico)
-        .fold(0u128, u128::saturating_add);
-    let unknown = models
-        .iter()
-        .flat_map(|(_, _, cost)| cost.unknown.iter().cloned())
-        .collect::<BTreeSet<_>>();
-    if attributed_priced != provider_cost.priced_pico.unwrap_or(0)
-        || unknown != provider_cost.unknown
-    {
-        return None;
-    }
-
-    let all = provider_cost.priced_pico.unwrap_or(0);
-    Some(
-        models
-            .into_iter()
-            .map(|(_, model, cost)| {
-                let priced = cost.priced_pico.unwrap_or(0);
-                if priced == 0 && !cost.unknown.is_empty() {
-                    return format!("unknown ({model})");
-                }
-                let share = format!("{}% ({model})", rounded_percent(priced, all));
-                if cost.unknown.is_empty() {
-                    share
-                } else {
-                    format!("{share} + unknown ({model})")
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
+    (has_model_attribution && !shares.is_empty()).then(|| shares.join(" "))
 }
 
 fn format_share(label: &str, cost: &Cost, all: u128) -> String {
