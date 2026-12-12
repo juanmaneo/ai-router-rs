@@ -436,6 +436,7 @@ const TIME_LABEL: &str = "Time: ";
 const REQUEST_LABEL: &str = "Request cost estimation: ";
 const MONTHLY_LABEL: &str = "Monthly cost estimation: ";
 const USAGE_LABEL: &str = "Usage stats: ";
+const USAGE_FOR_LABEL: &str = "Usage stats for ";
 /// The request cost label of footers written before the monthly lines existed.
 const LEGACY_COST_LABEL: &str = "Cost: ";
 
@@ -455,18 +456,19 @@ pub fn summary_text_with_citation(
     totals: &[(String, Cost)],
     footer_citation: Option<&str>,
 ) -> String {
-    summary_text_with_models(elapsed, cost, totals, &[], footer_citation)
+    summary_text_with_models(elapsed, cost, totals, &[], &[], footer_citation)
 }
 
-/// Builds the standard summary with optional per-model monthly spend data. When model totals
-/// are consistent with provider totals, usage percentages are shown per model; spend without
-/// model attribution is identified separately.
+/// Builds the standard summary with optional configured model labels. With exactly one
+/// enabled provider, its configured models are listed by alias (or ID); with multiple providers,
+/// only provider shares are shown.
 #[must_use]
 pub fn summary_text_with_models(
     elapsed: Duration,
     cost: &Cost,
     totals: &[(String, Cost)],
     model_totals: &[(String, String, Cost)],
+    model_labels: &[(String, String, String)],
     footer_citation: Option<&str>,
 ) -> String {
     let time = fmt_secs(elapsed);
@@ -478,10 +480,8 @@ pub fn summary_text_with_models(
         return format!("{opening}\n{REQUEST_LABEL}{cost}\n");
     }
     let monthly = monthly_total(totals);
-    let usage = usage_shares(totals, &monthly, model_totals);
-    format!(
-        "{opening}\n{REQUEST_LABEL}{cost}  \n{MONTHLY_LABEL}{monthly}  \n{USAGE_LABEL}{usage}\n"
-    )
+    let usage = usage_line(totals, model_totals, model_labels);
+    format!("{opening}\n{REQUEST_LABEL}{cost}  \n{MONTHLY_LABEL}{monthly}  \n{usage}\n")
 }
 
 /// The month's priced spend over every listed provider. Unpriced models are named only when
@@ -503,108 +503,130 @@ fn monthly_total(totals: &[(String, Cost)]) -> Cost {
     }
 }
 
-/// Shows per-model shares when model attribution is consistent with provider totals. Any
-/// remainder is shown as unattributed provider spend; unknown-only costs remain explicitly
-/// unknown. Falls back to provider shares when the ledger totals are inconsistent.
-fn usage_shares(
+/// One entry of the usage line: a model's or provider's priced spend, or spend that is only
+/// unknown.
+struct Share {
+    pico: u128,
+    unknown: bool,
+    label: String,
+}
+
+/// Lists the configured models of the sole enabled provider by alias. With several enabled
+/// providers only provider shares are shown. Spend for models not configured is excluded.
+fn usage_line(
     totals: &[(String, Cost)],
-    monthly: &Cost,
     model_totals: &[(String, String, Cost)],
+    model_labels: &[(String, String, String)],
 ) -> String {
-    if let Some(model_shares) = model_shares(totals, monthly, model_totals) {
-        return model_shares;
+    if let [(provider, _)] = totals
+        && !model_labels.is_empty()
+    {
+        let shares = model_shares(provider, model_totals, model_labels);
+        let all = shares
+            .iter()
+            .filter(|share| !share.unknown)
+            .map(|share| share.pico)
+            .fold(0, u128::saturating_add);
+        return format!(
+            "{USAGE_FOR_LABEL}{provider}: {}",
+            render_shares(&shares, all)
+        );
     }
 
-    let all = monthly.priced_pico.unwrap_or(0);
+    let all = totals
+        .iter()
+        .filter_map(|(_, cost)| cost.priced_pico)
+        .fold(0, u128::saturating_add);
+    let shares = provider_shares(totals);
+    format!("{USAGE_LABEL}{}", render_shares(&shares, all))
+}
+
+fn provider_shares(totals: &[(String, Cost)]) -> Vec<Share> {
     totals
         .iter()
-        .map(|(provider, cost)| format_share(provider, cost, all))
+        .map(|(provider, cost)| {
+            let pico = cost.priced_pico.unwrap_or(0);
+            Share {
+                pico,
+                unknown: pico == 0 && !cost.unknown.is_empty(),
+                label: provider.clone(),
+            }
+        })
+        .collect()
+}
+
+/// Returns only current, configured models for the sole enabled provider. Any provider-only
+/// remainder and spend for models removed from the configuration are intentionally omitted.
+fn model_shares(
+    provider: &str,
+    model_totals: &[(String, String, Cost)],
+    model_labels: &[(String, String, String)],
+) -> Vec<Share> {
+    model_labels
+        .iter()
+        .filter(|(configured_provider, _, _)| configured_provider == provider)
+        .map(|(_, configured_model, label)| {
+            let cost = model_totals
+                .iter()
+                .find(|(model_provider, model, _)| {
+                    model_provider == provider && model == configured_model
+                })
+                .map(|(_, _, cost)| cost.clone())
+                .unwrap_or_default();
+            let pico = cost.priced_pico.unwrap_or(0);
+            Share {
+                pico,
+                unknown: pico == 0 && !cost.unknown.is_empty(),
+                label: label.clone(),
+            }
+        })
+        .collect()
+}
+
+/// Renders shares as `pct% (label)` entries whose percentages sum to exactly 100 when any
+/// priced spend exists.
+fn render_shares(shares: &[Share], all: u128) -> String {
+    let picos = shares
+        .iter()
+        .filter(|share| !share.unknown)
+        .map(|share| share.pico)
+        .collect::<Vec<_>>();
+    let mut percents = largest_remainder(&picos, all).into_iter();
+    shares
+        .iter()
+        .map(|share| {
+            if share.unknown {
+                format!("unknown ({})", share.label)
+            } else {
+                format!("{}% ({})", percents.next().unwrap_or(0), share.label)
+            }
+        })
         .collect::<Vec<_>>()
         .join(" ")
 }
 
-fn model_shares(
-    totals: &[(String, Cost)],
-    monthly: &Cost,
-    model_totals: &[(String, String, Cost)],
-) -> Option<String> {
-    let all = monthly.priced_pico.unwrap_or(0);
-    let mut shares = Vec::new();
-    let mut has_model_attribution = false;
-
-    for (provider, provider_cost) in totals {
-        let models = model_totals
-            .iter()
-            .filter(|(model_provider, _, _)| model_provider == provider)
-            .collect::<Vec<_>>();
-        has_model_attribution |= !models.is_empty();
-        let attributed_priced = models
-            .iter()
-            .filter_map(|(_, _, cost)| cost.priced_pico)
-            .fold(0u128, u128::saturating_add);
-        let attributed_unknown = models
-            .iter()
-            .flat_map(|(_, _, cost)| cost.unknown.iter().cloned())
-            .collect::<BTreeSet<_>>();
-        let provider_priced = provider_cost.priced_pico.unwrap_or(0);
-        if attributed_priced > provider_priced
-            || !attributed_unknown.is_subset(&provider_cost.unknown)
-        {
-            return None;
-        }
-
-        for (_, model, cost) in models {
-            let priced = cost.priced_pico.unwrap_or(0);
-            if priced == 0 && cost.unknown.is_empty() {
-                continue;
-            }
-            if priced == 0 {
-                shares.push(format!("unknown ({model})"));
-                continue;
-            }
-            let share = format!("{}% ({model})", rounded_percent(priced, all));
-            if cost.unknown.is_empty() {
-                shares.push(share);
-            } else {
-                shares.push(format!("{share} + unknown ({model})"));
-            }
-        }
-
-        let unattributed_priced = provider_priced - attributed_priced;
-        if unattributed_priced > 0 {
-            shares.push(format!(
-                "{}% (unattributed {provider})",
-                rounded_percent(unattributed_priced, all)
-            ));
-        }
-        if provider_cost
-            .unknown
-            .difference(&attributed_unknown)
-            .next()
-            .is_some()
-        {
-            shares.push(format!("unknown (unattributed {provider})"));
-        }
+/// Whole percentages of `all` for each amount, rounded so they sum to exactly 100: the
+/// remainders decide which amounts round up.
+fn largest_remainder(picos: &[u128], all: u128) -> Vec<u128> {
+    if all == 0 {
+        return vec![0; picos.len()];
     }
-
-    (has_model_attribution && !shares.is_empty()).then(|| shares.join(" "))
-}
-
-fn format_share(label: &str, cost: &Cost, all: u128) -> String {
-    let priced = cost.priced_pico.unwrap_or(0);
-    if priced == 0 && !cost.unknown.is_empty() {
-        return format!("unknown ({label})");
-    }
-    format!("{}% ({label})", rounded_percent(priced, all))
-}
-
-fn rounded_percent(priced: u128, all: u128) -> u128 {
     // Spend beyond 3e36 pico-USD saturates and only blurs the percentage.
-    priced
-        .saturating_mul(100)
-        .saturating_add(all / 2)
-        .checked_div(all)
-        .unwrap_or(0)
+    let scaled = picos
+        .iter()
+        .map(|pico| pico.saturating_mul(100))
+        .collect::<Vec<_>>();
+    let mut percents = scaled.iter().map(|value| value / all).collect::<Vec<_>>();
+    let mut by_remainder = (0..picos.len()).collect::<Vec<_>>();
+    by_remainder.sort_by_key(|&index| std::cmp::Reverse(scaled[index] % all));
+    let missing = 100_u128.saturating_sub(percents.iter().sum::<u128>());
+    for index in by_remainder
+        .into_iter()
+        .take(usize::try_from(missing).unwrap_or(usize::MAX))
+    {
+        percents[index] += 1;
+    }
+    percents
 }
 
 /// Removes a trailing [`summary_text`] from an assistant message sent back by a client,
@@ -627,7 +649,7 @@ pub fn strip_summary(text: &mut String) {
             time.starts_with(TIME_LABEL)
                 && request.starts_with(REQUEST_LABEL)
                 && monthly.starts_with(MONTHLY_LABEL)
-                && usage.starts_with(USAGE_LABEL)
+                && (usage.starts_with(USAGE_LABEL) || usage.starts_with(USAGE_FOR_LABEL))
         }
         _ => false,
     };

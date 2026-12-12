@@ -512,6 +512,7 @@ impl FinalizerContext {
                 &cost,
                 &totals.providers,
                 &totals.models,
+                &self.model_labels(),
                 citation,
             ),
             Err(error) => format!(
@@ -519,6 +520,26 @@ impl FinalizerContext {
                 pricing::summary_text_with_citation(elapsed, &cost, &[], citation)
             ),
         })
+    }
+
+    /// Every configured `(provider, model ID, display label)` for the single-provider footer.
+    fn model_labels(&self) -> Vec<(String, String, String)> {
+        self.app
+            .cfg
+            .provider
+            .definition
+            .iter()
+            .filter(|definition| definition.enabled)
+            .flat_map(|definition| {
+                definition.models.iter().map(move |model| {
+                    (
+                        definition.name.clone(),
+                        model.id.clone(),
+                        model.alias.clone().unwrap_or_else(|| model.id.clone()),
+                    )
+                })
+            })
+            .collect()
     }
 
     /// Records this request's bill, then reads monthly totals for enabled providers/models.

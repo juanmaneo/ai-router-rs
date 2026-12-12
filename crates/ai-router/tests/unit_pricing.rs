@@ -491,6 +491,10 @@ fn only_the_router_summary_is_stripped_from_returned_messages() {
             "a\nTime: 1s\nCost: $0\nUsage stats: 100% (openai)",
             "a\nTime: 1s\nCost: $0\nUsage stats: 100% (openai)",
         ),
+        (
+            "answer\n\nTime: 1.0s  \nRequest cost estimation: $0  \nMonthly cost estimation: $1  \nUsage stats for openrouter: 100% (haiku)\n",
+            "answer",
+        ),
     ];
     for (text, kept) in cases {
         let mut message = text.to_owned();
@@ -563,7 +567,7 @@ fn a_single_provider_has_the_whole_usage() {
 }
 
 #[test]
-fn a_single_enabled_provider_shows_monthly_usage_per_model() {
+fn a_single_enabled_provider_shows_monthly_usage_per_model_by_alias() {
     assert_eq!(
         summary_text_with_models(
             Duration::from_secs(1),
@@ -581,14 +585,26 @@ fn a_single_enabled_provider_shows_monthly_usage_per_model() {
                     priced(750_000_000_000),
                 ),
             ],
+            &[
+                (
+                    "anthropic".into(),
+                    "claude-haiku-5-5".into(),
+                    "haiku".into(),
+                ),
+                (
+                    "anthropic".into(),
+                    "claude-sonnet-4-5".into(),
+                    "claude-sonnet-4-5".into(),
+                ),
+            ],
             None,
         ),
-        "\n\nTime: 1.0s  \nRequest cost estimation: $0 (no model call)  \nMonthly cost estimation: ~$1.0000  \nUsage stats: 25% (claude-haiku-5-5) 75% (claude-sonnet-4-5)\n",
+        "\n\nTime: 1.0s  \nRequest cost estimation: $0 (no model call)  \nMonthly cost estimation: ~$1.0000  \nUsage stats for anthropic: 25% (haiku) 75% (claude-sonnet-4-5)\n",
     );
 }
 
 #[test]
-fn a_model_with_priced_and_unpriced_calls_shows_both_in_usage_stats() {
+fn a_model_with_priced_and_unpriced_calls_shows_only_its_priced_share() {
     let mixed = Cost {
         priced_pico: Some(1_000_000_000_000),
         unknown: BTreeSet::from(["claude-haiku-5-5".to_owned()]),
@@ -600,15 +616,20 @@ fn a_model_with_priced_and_unpriced_calls_shows_both_in_usage_stats() {
             &Cost::default(),
             &[("anthropic".into(), mixed.clone())],
             &[("anthropic".into(), "claude-haiku-5-5".into(), mixed)],
+            &[(
+                "anthropic".into(),
+                "claude-haiku-5-5".into(),
+                "claude-haiku-5-5".into(),
+            )],
             None,
         ),
-        "\n\nTime: 1.0s  \nRequest cost estimation: $0 (no model call)  \nMonthly cost estimation: ~$1.0000  \nUsage stats: 100% (claude-haiku-5-5) + unknown (claude-haiku-5-5)\n",
-        "priced model share should not hide unpriced calls for that same model"
+        "\n\nTime: 1.0s  \nRequest cost estimation: $0 (no model call)  \nMonthly cost estimation: ~$1.0000  \nUsage stats for anthropic: 100% (claude-haiku-5-5)\n",
+        "a model with priced spend is listed once, without repeating its unpriced calls"
     );
 }
 
 #[test]
-fn incomplete_model_attribution_shows_models_and_unattributed_spend() {
+fn unattributed_spend_is_not_listed_for_a_single_provider() {
     assert_eq!(
         summary_text_with_models(
             Duration::from_secs(1),
@@ -619,15 +640,51 @@ fn incomplete_model_attribution_shows_models_and_unattributed_spend() {
                 "claude-haiku-5-5".into(),
                 priced(250_000_000_000),
             )],
+            &[(
+                "anthropic".into(),
+                "claude-haiku-5-5".into(),
+                "haiku".into(),
+            )],
             None,
         ),
-        "\n\nTime: 1.0s  \nRequest cost estimation: $0 (no model call)  \nMonthly cost estimation: ~$1.0000  \nUsage stats: 25% (claude-haiku-5-5) 75% (unattributed anthropic)\n",
-        "legacy provider-only spend is separated from model-attributed spend"
+        "\n\nTime: 1.0s  \nRequest cost estimation: $0 (no model call)  \nMonthly cost estimation: ~$1.0000  \nUsage stats for anthropic: 100% (haiku)\n",
+        "spend without a configured model is excluded, so the shares total 100%"
     );
 }
 
 #[test]
-fn model_usage_omits_idle_providers_when_model_attribution_is_available() {
+fn removed_models_are_excluded_from_the_single_provider_usage() {
+    assert_eq!(
+        summary_text_with_models(
+            Duration::from_secs(1),
+            &Cost::default(),
+            &[("anthropic".into(), priced(1_000_000_000_000))],
+            &[
+                (
+                    "anthropic".into(),
+                    "claude-haiku-5-5".into(),
+                    priced(250_000_000_000),
+                ),
+                (
+                    "anthropic".into(),
+                    "claude-retired".into(),
+                    priced(750_000_000_000),
+                ),
+            ],
+            &[(
+                "anthropic".into(),
+                "claude-haiku-5-5".into(),
+                "haiku".into(),
+            )],
+            None,
+        ),
+        "\n\nTime: 1.0s  \nRequest cost estimation: $0 (no model call)  \nMonthly cost estimation: ~$1.0000  \nUsage stats for anthropic: 100% (haiku)\n",
+        "a model no longer configured does not appear in the usage line"
+    );
+}
+
+#[test]
+fn model_usage_is_not_listed_when_several_providers_are_enabled() {
     assert_eq!(
         summary_text_with_models(
             Duration::from_secs(1),
@@ -642,10 +699,67 @@ fn model_usage_omits_idle_providers_when_model_attribution_is_available() {
                 "anthropic/claude-haiku-5-5".into(),
                 priced(500_000_000_000),
             )],
+            &[(
+                "openrouter".into(),
+                "anthropic/claude-haiku-5-5".into(),
+                "anthropic/claude-haiku-5-5".into(),
+            )],
             None,
         ),
-        "\n\nTime: 1.0s  \nRequest cost estimation: $0 (no model call)  \nMonthly cost estimation: ~$0.5000  \nUsage stats: 100% (anthropic/claude-haiku-5-5)\n",
-        "model usage is shown instead of zero-percent idle providers"
+        "\n\nTime: 1.0s  \nRequest cost estimation: $0 (no model call)  \nMonthly cost estimation: ~$0.5000  \nUsage stats: 0% (ollama) 100% (openrouter) 0% (mistral)\n",
+        "with several enabled providers only provider shares are shown"
+    );
+}
+
+#[test]
+fn openrouter_usage_is_named_by_alias_and_sums_to_one_hundred_percent() {
+    let glm = Cost {
+        priced_pico: Some(1_778_910_756_400),
+        unknown: BTreeSet::from(["~z-ai/glm-flash-latest".to_owned()]),
+        ..Cost::default()
+    };
+    let models = [
+        ("amazon/ergo-1.0", 27_698_000_000),
+        ("anthropic/claude-haiku-5-5", 123_403_100_000),
+        ("mistralai/mistral-large-4-0", 349_164_900_000),
+        ("mistralai/mistral-nemo", 2_721_300_000),
+        ("openai/gpt-6-luna", 72_583_100_000),
+        ("openai/gpt-6.1-terra", 26_201_000_000),
+        ("openrouter/free", 0),
+        ("upstage/solar-mini-4-5", 14_735_160_000),
+    ];
+    let mut model_totals: Vec<(String, String, Cost)> = models
+        .iter()
+        .map(|(model, pico)| ("openrouter".into(), (*model).into(), priced(*pico)))
+        .collect();
+    model_totals.push(("openrouter".into(), "~z-ai/glm-flash-latest".into(), glm));
+    let aliases = [
+        ("openrouter", "amazon/ergo-1.0", "ergo"),
+        ("openrouter", "anthropic/claude-haiku-5-5", "haiku"),
+        ("openrouter", "mistralai/mistral-large-4-0", "le-chonk"),
+        ("openrouter", "mistralai/mistral-nemo", "nemo"),
+        ("openrouter", "openai/gpt-6-luna", "luna"),
+        ("openrouter", "openai/gpt-6.1-terra", "terra"),
+        ("openrouter", "upstage/solar-mini-4-5", "solar-mini"),
+        ("openrouter", "~z-ai/glm-flash-latest", "glm"),
+    ]
+    .map(|(provider, model, alias)| (provider.into(), model.into(), alias.into()));
+    let provider_glm = Cost {
+        priced_pico: Some(3_957_958_968_200),
+        unknown: BTreeSet::from(["~z-ai/glm-flash-latest".to_owned()]),
+        ..Cost::default()
+    };
+    assert_eq!(
+        summary_text_with_models(
+            Duration::from_secs(1),
+            &Cost::default(),
+            &[("openrouter".into(), provider_glm)],
+            &model_totals,
+            &aliases,
+            None,
+        ),
+        "\n\nTime: 1.0s  \nRequest cost estimation: $0 (no model call)  \nMonthly cost estimation: ~$3.9580  \nUsage stats for openrouter: 1% (ergo) 5% (haiku) 15% (le-chonk) 0% (nemo) 3% (luna) 1% (terra) 1% (solar-mini) 74% (glm)\n",
+        "aliases name configured models, the glm spend is not repeated as unknown, and shares total 100%"
     );
 }
 
@@ -1290,7 +1404,7 @@ async fn a_priced_call_ends_with_its_estimated_cost() {
         .to_owned();
     assert!(
         content.starts_with("Hello.")
-            && content.ends_with("Request cost estimation: ~$0.0004  \nMonthly cost estimation: ~$0.0004  \nUsage stats: 100% (claude-haiku-5-5)\n"),
+            && content.ends_with("Request cost estimation: ~$0.0004  \nMonthly cost estimation: ~$0.0004  \nUsage stats for anthropic: 100% (haiku) 0% (luna)\n"),
         "325 prompt and 9 output tokens at $1/$5 per MTok must add ~$0.0004 to anthropic: {content:?}"
     );
 }
@@ -1311,7 +1425,7 @@ async fn the_monthly_cost_grows_with_each_request_while_the_request_cost_does_no
             content.starts_with(answer)
                 && content.contains("Request cost estimation: ~$0.0004  \n")
                 && content.ends_with(&format!(
-                    "Monthly cost estimation: {monthly}  \nUsage stats: 100% (claude-haiku-5-5)\n"
+                    "Monthly cost estimation: {monthly}  \nUsage stats for anthropic: 100% (haiku) 0% (luna)\n"
                 )),
             "each request costs ~$0.0004 and the month adds up to {monthly}: {content:?}"
         );
@@ -1366,7 +1480,7 @@ async fn the_effort_estimator_call_is_part_of_the_cost() {
         .to_owned();
     assert!(
         content.starts_with("Hello.")
-            && content.ends_with("Request cost estimation: ~$0.0007  \nMonthly cost estimation: ~$0.0007  \nUsage stats: 100% (claude-haiku-5-5)\n"),
+            && content.ends_with("Request cost estimation: ~$0.0007  \nMonthly cost estimation: ~$0.0007  \nUsage stats for anthropic: 100% (haiku)\n"),
         "the estimator and answer cost ~$0.0007 total, attributed to anthropic: {content:?}"
     );
 }
@@ -1388,7 +1502,7 @@ async fn a_call_failing_mid_stream_has_an_unknown_cost() {
     assert!(
         text.starts_with("partial")
                     && text.ends_with(
-                        "Request cost estimation: unknown (claude-haiku-5-5)  \nMonthly cost estimation: unknown (claude-haiku-5-5)  \nUsage stats: unknown (claude-haiku-5-5)\n",
+                        "Request cost estimation: unknown (claude-haiku-5-5)  \nMonthly cost estimation: unknown (claude-haiku-5-5)  \nUsage stats for anthropic: unknown (haiku) 0% (luna)\n",
                     ),
         "a call without a usage report must list its model as unknown: {text:?}"
     );
@@ -1583,7 +1697,7 @@ fn assert_closing_summary(content: &str, mode: &str) {
                 if time.ends_with("s  ")
                     && request.starts_with("Request cost estimation: ")
                     && monthly.starts_with("Monthly cost estimation: ")
-                    && usage.starts_with("Usage stats: ")
+                    && (usage.starts_with("Usage stats: ") || usage.starts_with("Usage stats for "))
         ),
         "{mode} must close with Time, request cost, monthly cost and usage lines: {summary:?}"
     );
