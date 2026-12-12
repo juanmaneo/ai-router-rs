@@ -1,28 +1,17 @@
 ---
-name: Issue report
-about: Report a problem or suggest an improvement for ai-router-rs
+name: Other issue or question
+about: Ask a question or raise a topic not covered by the bug report or feature request forms
 title: ""
 labels: ""
 assignees: ""
 ---
 
-> Before submitting, check whether this has already been reported. Never include API keys, tokens, or other secrets. Redact sensitive values from configuration and logs.
+> For bugs, choose **Bug report**; for proposed capabilities, choose **Feature request**. Use this template for questions and topics that do not fit either form. Check for an existing discussion first, and never include API keys, tokens, or other secrets.
 
-## What happened?
+## Topic or question
 
-Describe the problem and what you expected instead.
+What would you like to discuss or ask?
 
-## Steps to reproduce
+## Context
 
-1. Configure or run ...
-2. ...
-3. Observe ...
-
-## Environment
-
-- ai-router-rs version or Git commit:
-- Operating system and architecture:
-
-## Relevant logs or error output
-
-Remove credentials, personal data, and other sensitive information before posting.
+Add any relevant context or links. Redact credentials and sensitive information.
