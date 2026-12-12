@@ -1,0 +1,50 @@
+name: Bug report
+description: Report a reproducible problem with ai-router-rs
+title: ""
+labels: []
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before submitting, check whether this has already been reported. **Never include API keys, tokens, or other secrets.** Redact sensitive values from logs and configuration.
+  - type: input
+    id: version
+    attributes:
+      label: ai-router-rs version
+      description: Include the release version or the Git commit if using a development build.
+      placeholder: 0.1.6
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Operating system and architecture
+      placeholder: Linux x86_64
+    validations:
+      required: true
+  - type: textarea
+    id: describe
+    attributes:
+      label: What happened?
+      description: Describe the problem and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Include a minimal, redacted configuration or request if relevant.
+      placeholder: |
+        1. Configure ...
+        2. Run ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or error output
+      description: Remove credentials, personal data, and other sensitive information before posting.
+      render: text
+    validations:
+      required: false

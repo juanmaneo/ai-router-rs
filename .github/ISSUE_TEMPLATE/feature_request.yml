@@ -1,0 +1,30 @@
+name: Feature request
+description: Suggest an improvement or capability
+title: ""
+labels: []
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please describe the problem or use case this would address. Do not include API keys, tokens, or other secrets.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to do that is difficult or currently unsupported?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe what you would like ai-router-rs to do.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Describe any workarounds or alternative approaches you have tried.
+    validations:
+      required: false
