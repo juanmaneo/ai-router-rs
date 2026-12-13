@@ -26,6 +26,27 @@ fn openrouter_attribution_headers() -> HeaderMap {
     ])
 }
 
+/// Defaults OpenRouter to its lowest-priced upstream provider without discarding
+/// any other provider preferences already present in the request.
+fn openrouter_price_sorted_body(body: &Value) -> Value {
+    let mut sorted = body.clone();
+    let Some(request) = sorted.as_object_mut() else {
+        return sorted;
+    };
+    match request
+        .entry("provider")
+        .or_insert_with(|| serde_json::json!({}))
+    {
+        Value::Object(provider) => {
+            provider
+                .entry("sort")
+                .or_insert_with(|| Value::String("price".into()));
+        }
+        provider => *provider = serde_json::json!({"sort": "price"}),
+    }
+    sorted
+}
+
 /// Adapter for OpenAI-compatible chat-completions endpoints.
 #[derive(Clone)]
 pub struct Compat {
@@ -79,11 +100,13 @@ impl Compat {
             self.base_url,
             body["model"].as_str().unwrap_or("?")
         );
+        let price_sorted_body = self.openrouter.then(|| openrouter_price_sorted_body(body));
+        let request_body = price_sorted_body.as_ref().unwrap_or(body);
         let mut req = self
             .client
             .post(format!("{}/chat/completions", self.base_url))
             .bearer_auth(key)
-            .json(&body);
+            .json(request_body);
         if self.openrouter {
             req = req.headers(openrouter_attribution_headers());
         }
@@ -330,4 +353,40 @@ pub fn parse_sse_line(line: &str, st: &mut SseState) -> Result<Vec<Event>, Backe
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::openrouter_price_sorted_body;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn adds_price_sort_without_provider_preferences() {
+        assert_eq!(
+            openrouter_price_sorted_body(&json!({"model": "test"})),
+            json!({"model": "test", "provider": {"sort": "price"}})
+        );
+    }
+
+    #[test]
+    fn preserves_an_explicit_provider_sort() {
+        let body = json!({"provider": {"sort": "throughput", "ignore": ["unreliable"]}});
+        let sorted = openrouter_price_sorted_body(&body);
+        assert_eq!(sorted["provider"]["sort"], "throughput");
+        assert_eq!(sorted["provider"]["ignore"][0], "unreliable");
+    }
+
+    #[test]
+    fn replaces_malformed_provider_preferences_with_price_sort() {
+        assert_eq!(
+            openrouter_price_sorted_body(&json!({"provider": "invalid"})),
+            json!({"provider": {"sort": "price"}})
+        );
+    }
+
+    #[test]
+    fn leaves_non_object_request_bodies_unchanged() {
+        let body = Value::Null;
+        assert_eq!(openrouter_price_sorted_body(&body), body);
+    }
 }

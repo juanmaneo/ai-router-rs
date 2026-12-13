@@ -141,6 +141,10 @@ models = [
 
 Each entry requires `id`; `alias` is optional and `support_image` defaults to `false`. The provider prefix disambiguates identical aliases. A profile stage names its `provider`, so its `model` may be that provider's alias (`model = "sol"`).
 
+### OpenRouter cost routing
+
+Requests sent to OpenRouter default to `provider.sort = "price"` (the same behavior as OpenRouter's `:floor` suffix), so OpenRouter selects the lowest-priced provider for the model ai-router already chose. Other existing `provider` preferences are retained, and an explicitly supplied `provider.sort` is not replaced. This sorts providers for one model; it does not compare configured models or impose a hard spending cap. Price sorting disables OpenRouter's default reliability-aware load balancing, so the cheapest endpoint may be less reliable.
+
 Profiles in `config.example.toml`:
 
 - **Auto effort:** `standard` runs Gemini Hydrogen, Luna, Haiku; `medium` runs Neon, Terra, Sonnet; `extra` runs Carbon, Sol, Terra; `max` runs Carbon, Sol. Each stage sets its provider thinking effort explicitly.

@@ -129,7 +129,7 @@ async fn openrouter_requests_include_attribution_headers() -> Result<(), Box<dyn
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     let address = listener.local_addr()?;
-    let server = std::thread::spawn(move || -> std::io::Result<String> {
+    let server = std::thread::spawn(move || -> std::io::Result<(String, String)> {
         let (mut socket, _) = listener.accept()?;
         socket.set_read_timeout(Some(Duration::from_secs(5)))?;
         let mut request = Vec::new();
@@ -149,7 +149,7 @@ async fn openrouter_requests_include_attribution_headers() -> Result<(), Box<dyn
         socket.write_all(
             b"HTTP/1.1 200 OK\r\nContent-Length: 56\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n",
         )?;
-        Ok(headers)
+        Ok((headers, String::from_utf8_lossy(&body).into_owned()))
     });
 
     let client = reqwest::Client::builder()
@@ -163,16 +163,23 @@ async fn openrouter_requests_include_attribution_headers() -> Result<(), Box<dyn
         Dialect::Generic,
     );
     let stream = backend
-        .chat(json!({"model": "test", "stream": true}))
+        .chat(json!({
+            "model": "test",
+            "stream": true,
+            "provider": {"ignore": ["unreliable"]}
+        }))
         .await?;
     let events = stream.try_collect::<Vec<_>>().await?;
     assert_eq!(events, [Event::Done(FinishReason::Stop)]);
 
-    let headers = server.join().map_err(|panic| {
+    let (headers, body) = server.join().map_err(|panic| {
         std::io::Error::other(format!("OpenRouter test server panicked: {panic:?}"))
     })??;
     assert!(headers.contains("http-referer: https://github.com/juanmaneo/ai-router-rs\r\n"));
     assert!(headers.contains("x-openrouter-title: ai-router-rs\r\n"));
+    let request: serde_json::Value = serde_json::from_str(&body)?;
+    assert_eq!(request["provider"]["sort"], "price");
+    assert_eq!(request["provider"]["ignore"][0], "unreliable");
     Ok(())
 }
 
