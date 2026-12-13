@@ -141,14 +141,22 @@ models = [
 
 Each entry requires `id`; `alias` is optional and `support_image` defaults to `false`. The provider prefix disambiguates identical aliases. A profile stage names its `provider`, so its `model` may be that provider's alias (`model = "sol"`).
 
+### OpenAI cost optimization
+
+For a provider definition with `backend = "openai"`, set `service_tier = "flex"` to opt into OpenAI Flex processing. Flex is lower cost but slower and can occasionally be unavailable, so it is intentionally not enabled by default. The provider's optional `max_tokens` sets a default output limit (`max_completion_tokens` on OpenAI requests); an explicit request-level limit takes precedence. Keep model selection and task difficulty in the configured routing profiles rather than forcing one smaller model for every request.
+sources: https://developers.openai.com/api/docs/guides/cost-optimization
+
 ### Anthropic cost optimization
 
 Anthropic provider definitions enable prompt caching with a 5-minute lifetime by default, caching the stable request prefix across turns. Set `prompt_cache = "off"` to disable it, or `prompt_cache = "1h"` when conversation pauses commonly exceed five minutes but are usually under an hour. The 1-hour cache has a higher write price, so keep the 5-minute default for closely spaced turns. Cache benefits depend on prompts meeting Anthropic's minimum cacheable size and on reuse between requests.
-sources: https://developers.openai.com/api/docs/guides/cost-optimization
+sources: https://platform.claude.com/docs/en/about-claude/models/optimizing-for-cost-and-intelligence
 
 ### OpenRouter cost routing
 
 Requests sent to OpenRouter default to `provider.sort = "price"` (the same behavior as OpenRouter's `:floor` suffix), so OpenRouter selects the lowest-priced provider for the model ai-router already chose. Other existing `provider` preferences are retained, and an explicitly supplied `provider.sort` is not replaced. This sorts providers for one model; it does not compare configured models or impose a hard spending cap. Price sorting disables OpenRouter's default reliability-aware load balancing, so the cheapest endpoint may be less reliable.
+sources: https://openrouter.ai/blog/tutorials/how-to-get-the-lowest-cost-llm-inference-on-openrouter
+
+### Generic cost optimization
 
 Profiles in `config.example.toml`:
 
@@ -178,7 +186,6 @@ Auto effort selects a routing pool (`standard`, `medium`, `extra`, `max`); provi
 Ordinary `auto` uses the local, transparent scorer by default; it adds no classifier request, cost, or network hop. A `local` or `remote` score starts with the matching configured LAN candidates (including Ollama), then falls through to its nearest configured effort pool if needed. A `cloud` score starts at `extra`, or the nearest configured pool if that level is absent. Profile-failure fallback uses the scored effort pool without re-entering the LAN chain, so a failed profile model is not immediately retried through a second route. The selected scorer features and effort pool are included in the route reason. Tune the scorer with `[router].weights` or `router-model fit` using reviewed decision-log labels. Set `[router.auto].strategy = "estimator"` and enable `[router.timeout_estimator]` to opt into an LLM-based effort estimate; it selects an effort pool, and failures fall back to the local scorer. The timeout estimator also configures profile-stage deadlines. `[global].random_estimator = true` remains an explicit legacy override that chooses a random enabled model from `[global].cycling_models_order`; if no random candidate is available, auto falls back to the scorer. `auto:local` continues to restrict routing to LAN candidates, while `auto:cloud` uses the effort pools. Cycle mode retains its ordered behavior and can still use the estimator to choose its starting effort when enabled. Chitchat bypasses the coding stages and starts at `standard`; code workflows continue to use their configured stage pools. Repeated identical tool-call batches skip the LAN chain once stuck and escalate the effort pool one level per repeat beyond the first, up to `max`, including within code workflows. A different batch resets escalation to the scorer-selected base level.
 
 In any mode, code-producing requests receive the generic and detected-language rules from `crates/ai-router/rules/` as system messages.
-sources: https://openrouter.ai/blog/tutorials/how-to-get-the-lowest-cost-llm-inference-on-openrouter
 
 ## Ollama
 
