@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.7] - 2026-12-13
+
+- Avoid duplicating issue form prompts
+- Add community-profile issue template
+- Add GitHub community health files
+- Show configured model aliases in single-provider usage stats
+- Show model-level usage stats
+
 ## [0.1.6] - 2026-12-11
 
 - Restore 100 percent source coverage
