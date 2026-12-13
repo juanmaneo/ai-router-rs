@@ -1321,6 +1321,7 @@ models = [
 name = "openai"
 enabled = false
 backend = "openai"
+models = [{{ id = "gpt-6-luna" }}]
 "#
     )
 }

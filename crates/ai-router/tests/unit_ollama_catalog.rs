@@ -105,6 +105,7 @@ models = ["m"]
 name = "unused"
 enabled = false
 backend = "openai"
+models = [{ id = "gpt-6-luna" }]
 
 [[profiles]]
 name = "standard"

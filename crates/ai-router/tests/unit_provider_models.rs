@@ -103,22 +103,15 @@ fn inline_definitions_preserve_order_and_expose_metadata() {
 }
 
 #[test]
-fn omitted_and_empty_model_lists_allow_unlisted_ids_without_image_support() {
+fn provider_model_lists_are_required_and_empty_lists_are_rejected() {
     for fields in ["", "models = []"] {
-        let config = Config::from_toml_str(&config_text(fields))
-            .expect("an omitted or empty allowlist should be valid for openai");
-        let provider = config.provider("openai").expect("openai should be defined");
-        assert!(support::provider_models(&config, "openai").is_empty());
-        assert_eq!(provider.model_ids().count(), 0);
-        assert_eq!(provider.model_aliases().count(), 0);
-        assert_eq!(
-            provider.resolve_model("unlisted").as_deref(),
-            Some("unlisted")
-        );
-        assert!(config.model_allowed("openai", "unlisted"));
+        let error = Config::from_toml_str(&config_text(fields))
+            .expect_err("provider definitions must explicitly list their routable models");
         assert!(
-            !provider.supports_images("unlisted"),
-            "an unrestricted allowlist does not imply image support"
+            error
+                .to_string()
+                .contains("provider `openai`: models must not be empty"),
+            "unexpected validation error: {error}"
         );
     }
 }
@@ -378,7 +371,6 @@ fn alternate_stage_models_must_resolve_and_obey_their_own_allowlist_and_global_d
                 r#"["backup-model"]"#,
                 "shared (`backup-model`)",
             ),
-            ("[]", r#"["shared"]"#, "shared"),
         ] {
             let text = format!(
                 "{}\n[global]\ndeny_models = {denied}\n",
@@ -401,7 +393,7 @@ fn alternate_stage_models_must_resolve_and_obey_their_own_allowlist_and_global_d
 }
 
 #[test]
-fn alternate_stage_models_accept_aliases_exact_ids_and_unrestricted_allowlists() {
+fn alternate_stage_models_accept_only_configured_aliases_and_exact_ids() {
     for primary_enabled in [true, false] {
         for (models, resolved) in [
             (
@@ -409,7 +401,6 @@ fn alternate_stage_models_accept_aliases_exact_ids_and_unrestricted_allowlists()
                 "backup-model",
             ),
             (r#"[{ id = "shared" }]"#, "shared"),
-            ("[]", "shared"),
         ] {
             let text = alternate_profile_config(primary_enabled, &format!("models = {models}"));
             let config = Config::from_toml_str(&text)

@@ -24,7 +24,7 @@ async fn start_child(scratch: &Scratch, env: &[(&str, &str)], unset: &[&str]) ->
              [[provider.definition]]\nname = \"cloud\"\nbackend = \"openai_compat\"\n\
              base_url = \"{UNRESOLVABLE_CLOUD}\"\napi_key = \"anthropic-key\"\n\
              models = [{{ id = \"claude-haiku-5-5\" }}]\n\n\
-             [[provider.definition]]\nname = \"unused\"\nenabled = false\nbackend = \"openai\"\n\n\
+             [[provider.definition]]\nname = \"unused\"\nenabled = false\nbackend = \"openai\"\nmodels = [{{ id = \"gpt-6-luna\" }}]\n\
              [[profiles]]\nname = \"standard\"\n\n\
              [[profiles.stages]]\nname = \"cloud\"\nprovider = \"cloud\"\nmodel = \"claude-haiku-5-5\"\n\n\
              [[profiles]]\nname = \"medium\"\n\n\

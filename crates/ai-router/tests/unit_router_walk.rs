@@ -167,15 +167,15 @@ fn provider_step(name: &str, model: &str) -> Step {
 
 fn ollama_toml(host: &str, models: &[&str], provider_only: bool) -> String {
     if provider_only {
-        let level_models = if models.is_empty() {
-            &["unused"][..]
+        let configured_models = if models.is_empty() {
+            &["catalog-model"][..]
         } else {
             models
         };
         format!(
             "{SETTINGS}\n[[provider.definition]]\nname = \"ollama\"\nbackend = \"ollama\"\nhosts = [{host:?}]\nmodels = {}\n{}",
-            provider_models_toml(models),
-            levels("ollama", level_models)
+            provider_models_toml(configured_models),
+            levels("ollama", configured_models)
         )
     } else {
         format!(
@@ -623,6 +623,7 @@ models = ["claude-test"]
 name = "ollama"
 backend = "ollama"
 hosts = ["http://127.0.0.1:2"]
+models = [{{ id = "local-model" }}]
 {STANDBY}"#
         ));
         if dialect_only {
@@ -1908,7 +1909,7 @@ async fn catalog_refresh_covers_empty_duplicate_host_and_changed_background_snap
     let mock = ProbeServer::spawn(&["m:latest"], &[], StatusCode::OK, false).await;
     let text = format!(
         "{}\n[[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [{:?}]\nmodels = []\n",
-        ollama_toml(&mock.url, &[], true),
+        ollama_toml(&mock.url, &["m:latest", "n:latest"], true),
         mock.url
     );
     let mut settings = config(&text);

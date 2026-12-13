@@ -103,7 +103,7 @@ async fn advance_past_a_discovered_ollama_model_serves_the_next_installed_model(
         let local = spawn_ollama(&["alpha", "beta", "gamma"], &["alpha", "beta", "gamma"]).await;
         let remote = spawn_ollama(&[QWEN], &[QWEN]).await;
         let provider = format!(
-            "[[provider.definition]]\nname = \"ollama\"\nbackend = \"ollama\"\nhosts = [\"{}\"]\nmodels = []\n",
+            "[[provider.definition]]\nname = \"ollama\"\nbackend = \"ollama\"\nhosts = [\"{}\"]\nmodels = [{{ id = \"beta\" }}, {{ id = \"gamma\" }}]\n",
             local.url
         );
         let extra = format!("{provider}\n{DISABLED_LEVEL_PROFILES}");

@@ -130,7 +130,7 @@ The router parses `star_coder`, `qwen`, `code_gemma`, `code_llama`, `deepseek_co
 | `local/<model>`, `remote/<model>` | Force routing through the local or remote route. |
 | `<provider>.<model-or-alias>` | Pin a configured provider explicitly, e.g. `openai.luna`, `openrouter.luna`, or `anthropic.haiku`. |
 
-Declare optional model allowlists inside each `[[provider.definition]]` using inline tables:
+Each `[[provider.definition]]` must declare one or more routable models. The router never treats an omitted or empty model list as “any model”; this catches provider configurations that cannot serve requests during startup and `--check`. Declare models using inline tables:
 
 ```toml
 models = [
@@ -139,7 +139,7 @@ models = [
 ]
 ```
 
-Each entry requires `id`; `alias` is optional and `support_image` defaults to `false`. The provider prefix disambiguates identical aliases. A profile stage names its `provider`, so its `model` may be that provider's alias (`model = "sol"`).
+Each entry requires `id`; `alias` is optional and `support_image` defaults to `false`. The provider prefix disambiguates identical aliases. A profile stage names its `provider`, so its `model` may be that provider's alias (`model = "sol"`). A provider definition without any model entries is a hard configuration error, even when that provider is disabled.
 
 ### OpenAI cost optimization
 

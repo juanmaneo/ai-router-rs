@@ -281,6 +281,7 @@ const DISABLED_LEVEL_PROFILES: &str = r#"
 name = "openai"
 enabled = false
 backend = "openai"
+models = [{ id = "gpt-6-luna" }]
 
 [[profiles]]
 name = "standard"
@@ -562,7 +563,8 @@ async fn provider_whitelists_skip_quota_and_profile_steps() {
     )
     .enabled = false;
     provider_mut(&mut config, "gemini", BackendKind::Gemini, "").enabled = false;
-    provider_mut(&mut config, "openai", BackendKind::Openai, "").enabled = true;
+    provider_mut(&mut config, "openai", BackendKind::Openai, "").models =
+        vec![model_definition("gpt-6-luna")];
 
     provider_mut(
         &mut config,
@@ -572,7 +574,7 @@ async fn provider_whitelists_skip_quota_and_profile_steps() {
     )
     .models = vec![model_definition("other")];
     provider_mut(&mut config, "gemini", BackendKind::Gemini, "").models =
-        vec![model_definition("other")];
+        vec![model_definition("gemini-model")];
     provider_mut(&mut config, "mistral", BackendKind::Mistral, "").models =
         vec![model_definition("other")];
     provider_mut(&mut config, "anthropic", BackendKind::Anthropic, "").models =
@@ -612,7 +614,8 @@ async fn provider_whitelists_skip_quota_and_profile_steps() {
         failure
             .attempts
             .iter()
-            .any(|attempt| attempt.contains("gemini-model"))
+            .any(|attempt| attempt.contains("gemini-model")),
+        "expected the blocked fallback model in attempts: {failure:?}"
     );
     assert!(
         failure
@@ -1266,6 +1269,7 @@ async fn profile_and_fallback_dialects_follow_the_openai_base_url() {
         &standard_backend.url,
     );
     openai.api_key = Some("test-key".into());
+    openai.models = vec![model_definition("model")];
     let standard_app =
         crate::support::new_app(standard_config).expect("OpenAI endpoint config should initialize");
     successful_walk(
@@ -1295,6 +1299,8 @@ async fn profile_and_fallback_dialects_follow_the_openai_base_url() {
     fallback.base_url = generic_backend.url.clone();
     fallback.api_key = Some("test-key".into());
     fallback.api_key_env = None;
+    provider_mut(&mut generic_config, "openai", BackendKind::Openai, "").models =
+        vec![model_definition("model")];
     let generic_app = crate::support::new_app(generic_config)
         .expect("compatible endpoint config should initialize");
     successful_walk(
@@ -2214,11 +2220,11 @@ fn provider_only_ollama_definition_routes_hosts_and_models() {
         .find(|provider| provider.name == "ollama")
         .expect("test setup failed");
     ollama.enabled = true;
-    ollama.models.clear();
+    ollama.models = vec![model_definition("sample")];
     assert!(config.tier(Tier::Local).is_none());
     assert!(auto_chain(&config, Tier::Local).contains(&Step::Tier {
         tier: Tier::Local,
-        models: None,
+        models: Some(vec!["sample".into()]),
     }));
 
     let app = crate::support::new_app(config).expect("test setup failed");
@@ -2471,6 +2477,7 @@ async fn mistral_profile_provider_uses_its_configured_endpoint() {
     let mut config = cfg();
     let mistral = provider_mut(&mut config, "mistral", BackendKind::Mistral, &backend.url);
     mistral.api_key = Some("test-key".into());
+    mistral.models = vec![model_definition("mistral-code-latest")];
     let app = crate::support::new_app(config).expect("Mistral profile app should initialize");
     let (target, _) = successful_walk(
         &app,

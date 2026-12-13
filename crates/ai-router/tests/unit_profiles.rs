@@ -812,6 +812,7 @@ name = "mistral"
 backend = "openai_compat"
 base_url = "CLOUD_URL"
 api_key = "mistral-key"
+models = [{ id = "z-ai/glm-flash-latest" }]
 
 [[profiles]]
 name = "providers"
@@ -861,6 +862,7 @@ enabled = false
 backend = "openai_compat"
 base_url = "CLOUD_URL"
 api_key = "mistral-key"
+models = [{ id = "claude-haiku-5-5" }]
 
 [[profiles]]
 name = "fallback"

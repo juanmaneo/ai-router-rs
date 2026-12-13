@@ -44,7 +44,7 @@ fn load(extra: &str) -> Config {
 #[test]
 fn without_an_openrouter_definition_its_accessors_report_nothing_and_the_default_priority() {
     let config = load(
-        "[[provider.definition]]\nname = \"zenmux\"\nbackend = \"openai_compat\"\nbase_url = \"https://zenmux.ai/api/v1\"\n",
+        "[[provider.definition]]\nname = \"zenmux\"\nbackend = \"openai_compat\"\nbase_url = \"https://zenmux.ai/api/v1\"\nmodels = [{ id = \"test-model\" }]\n",
     );
     assert!(
         config.openrouter_definition().is_none(),
@@ -84,7 +84,7 @@ fn an_enabled_openrouter_definition_supplies_its_priority_and_is_the_automatic_r
 #[test]
 fn a_disabled_openrouter_definition_is_kept_for_explicit_attempts_but_not_automatic_routing() {
     let config = load(
-        "[[provider.definition]]\nname = \"openrouter\"\nbackend = \"openai_compat\"\nenabled = false\npriority = 9\nmodels = [{ id = \"openrouter/free\" }]\n[[provider.definition]]\nname = \"zenmux\"\nbackend = \"openai_compat\"\nbase_url = \"https://zenmux.ai/api/v1\"\n",
+        "[[provider.definition]]\nname = \"openrouter\"\nbackend = \"openai_compat\"\nenabled = false\npriority = 9\nmodels = [{ id = \"openrouter/free\" }]\n[[provider.definition]]\nname = \"zenmux\"\nbackend = \"openai_compat\"\nbase_url = \"https://zenmux.ai/api/v1\"\nmodels = [{ id = \"test-model\" }]\n",
     );
     assert!(
         config.openrouter_definition().is_some(),
@@ -104,7 +104,7 @@ fn a_disabled_openrouter_definition_is_kept_for_explicit_attempts_but_not_automa
 #[test]
 fn an_openai_compat_host_takes_the_priority_of_the_definition_serving_its_endpoint() {
     let config = load(
-        "[[provider.definition]]\nname = \"zenmux\"\nbackend = \"openai_compat\"\nbase_url = \"https://zenmux.ai/api/v1\"\npriority = 5\n",
+        "[[provider.definition]]\nname = \"zenmux\"\nbackend = \"openai_compat\"\nbase_url = \"https://zenmux.ai/api/v1\"\npriority = 5\nmodels = [{ id = \"test-model\" }]\n",
     );
     assert_eq!(
         config.compat_host_priority("https://zenmux.ai/api/v1"),
@@ -121,7 +121,7 @@ fn an_openai_compat_host_takes_the_priority_of_the_definition_serving_its_endpoi
 #[test]
 fn a_disabled_compat_endpoint_does_not_disable_a_sibling_on_the_same_host_and_another_port() {
     let config = load(
-        "[[provider.definition]]\nname = \"off\"\nbackend = \"openai_compat\"\nbase_url = \"http://127.0.0.1:9001/v1\"\nenabled = false\n[[provider.definition]]\nname = \"on\"\nbackend = \"openai_compat\"\nbase_url = \"http://127.0.0.1:9002/v1\"\nenabled = true\n",
+        "[[provider.definition]]\nname = \"off\"\nbackend = \"openai_compat\"\nbase_url = \"http://127.0.0.1:9001/v1\"\nenabled = false\nmodels = [{ id = \"off-model\" }]\n[[provider.definition]]\nname = \"on\"\nbackend = \"openai_compat\"\nbase_url = \"http://127.0.0.1:9002/v1\"\nenabled = true\nmodels = [{ id = \"on-model\" }]",
     );
     assert!(
         !config.compat_host_enabled("http://127.0.0.1:9001/v1"),
@@ -136,7 +136,7 @@ fn a_disabled_compat_endpoint_does_not_disable_a_sibling_on_the_same_host_and_an
 #[test]
 fn hostless_urls_do_not_match_an_openai_compat_endpoint_policy() {
     let config = load(
-        "[[provider.definition]]\nname = \"restricted\"\nbackend = \"openai_compat\"\nbase_url = \"https://restricted.example/v1\"\nenabled = false\npriority = 7\nmodels = [{ id = \"allowed\" }]\n[[provider.definition]]\nname = \"zenmux\"\nbackend = \"openai_compat\"\nbase_url = \"https://zenmux.ai/api/v1\"\n",
+        "[[provider.definition]]\nname = \"restricted\"\nbackend = \"openai_compat\"\nbase_url = \"https://restricted.example/v1\"\nenabled = false\npriority = 7\nmodels = [{ id = \"allowed\" }]\n[[provider.definition]]\nname = \"zenmux\"\nbackend = \"openai_compat\"\nbase_url = \"https://zenmux.ai/api/v1\"\nmodels = [{ id = \"test-model\" }]\n",
     );
     assert_eq!(
         config.compat_host_priority("https://restricted.example/v1"),
@@ -212,7 +212,7 @@ models = [{{ id = "alternate-model", alias = "shared" }}]
 #[test]
 fn an_openai_compat_host_without_a_definition_takes_the_default_priority() {
     let config = load(
-        "[[provider.definition]]\nname = \"zenmux\"\nbackend = \"openai_compat\"\nbase_url = \"https://zenmux.ai/api/v1\"\npriority = 5\n",
+        "[[provider.definition]]\nname = \"zenmux\"\nbackend = \"openai_compat\"\nbase_url = \"https://zenmux.ai/api/v1\"\npriority = 5\nmodels = [{ id = \"test-model\" }]\n",
     );
     assert_eq!(
         config.compat_host_priority("https://unknown.example/v1"),

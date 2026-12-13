@@ -254,6 +254,31 @@ fn check_does_not_start_an_async_runtime() {
 }
 
 #[test]
+fn check_rejects_a_provider_definition_without_models() {
+    let scratch = Scratch::new("check-provider-without-models");
+    let config_text = format!(
+        "{}\n[[provider.definition]]\nname = \"openai\"\nbackend = \"openai\"\n",
+        serve_toml("127.0.0.1:0", "")
+    );
+    let config = scratch.write("config.toml", &config_text);
+    let (status, out, err) = run(
+        ai_router(&scratch)
+            .arg("--config")
+            .arg(&config)
+            .arg("--check"),
+        &scratch,
+    );
+    assert!(
+        !status.success(),
+        "--check must reject the invalid provider: {out}\n{err}"
+    );
+    assert!(
+        err.contains("provider `openai`: models must not be empty"),
+        "the validation error should identify the provider: {err}"
+    );
+}
+
+#[test]
 fn malformed_log_filter_reports_recovery_and_still_checks_config() {
     let scratch = Scratch::new("invalid-log-filter");
     let config = scratch.write("config.toml", &serve_toml("127.0.0.1:0", ""));
@@ -443,6 +468,7 @@ enabled = true
 priority = 10
 backend = "ollama"
 hosts = ["http://127.0.0.1:11434"]
+models = [{{ id = "local-model" }}]
 {}"#,
             common::DISABLED_LEVEL_PROFILES
         ),

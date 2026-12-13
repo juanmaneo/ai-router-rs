@@ -1250,8 +1250,8 @@ models = [{ id = "gemini-model" }]
 name = "private-gateway"
 backend = "openai_compat"
 base_url = "https://gateway.example/v1"
-api_key_env = "GATEWAY_KEY"
 models = [{ id = "gateway-model" }]
+api_key_env = "GATEWAY_KEY"
 "#;
     let stages = r#"
 [[profiles.stages]]
@@ -1433,7 +1433,7 @@ fn native_tiers_need_a_base_url_and_take_their_settings() {
 fn provider_prompt_cache_defaults_to_five_minutes_and_can_be_overridden() {
     let provider = |extra: &str| {
         format!(
-            "{MIN}\n[[provider.definition]]\nname = \"anthropic\"\nbackend = \"anthropic\"\n{extra}"
+            "{MIN}\n[[provider.definition]]\nname = \"anthropic\"\nbackend = \"anthropic\"\nmodels = [{{ id = \"claude-haiku-5-5\" }}]\n{extra}"
         )
     };
     let default = Config::from_toml_str(&provider("")).expect("provider config should parse");
@@ -1462,7 +1462,7 @@ fn provider_prompt_cache_defaults_to_five_minutes_and_can_be_overridden() {
 fn openai_service_tier_is_optional_and_limited_to_openai_providers() {
     let config = |name: &str, backend: &str, extra: &str| {
         format!(
-            "{MIN}\n[[provider.definition]]\nname = \"{name}\"\nbackend = \"{backend}\"\n{extra}"
+            "{MIN}\n[[provider.definition]]\nname = \"{name}\"\nbackend = \"{backend}\"\nmodels = [{{ id = \"gpt-6-luna\" }}]\n{extra}"
         )
     };
     let default = Config::from_toml_str(&config("openai", "openai", ""))
@@ -1523,12 +1523,12 @@ fn completion_needs_a_model_and_configured_fallbacks() {
 #[test]
 fn provider_switches_and_host_specific_model_whitelists_work() {
     let config = Config::from_toml_str(&format!(
-        "{MIN}\n[[provider.definition]]\nname=\"openai\"\nbackend=\"openai\"\nenabled=true\n[[provider.definition]]\nname=\"cortecs\"\nbackend=\"openai_compat\"\nbase_url=\"https://api.cortecs.ai/v1\"\nenabled=false\n[[provider.definition]]\nname=\"zenmux\"\nbackend=\"openai_compat\"\nbase_url=\"https://zenmux.ai/api/v1\"\nenabled=true\nmodels=[{{ id = \"zen-model\" }}]\n[[provider.definition]]\nname=\"tensorx\"\nbackend=\"openai_compat\"\nbase_url=\"https://api.tensorx.ai/v1\"\nenabled=true\nmodels=[{{ id = \"tensor-model\" }}]\n"
+        "{MIN}\n[[provider.definition]]\nname=\"openai\"\nbackend=\"openai\"\nenabled=true\nmodels=[{{ id = \"gpt-6-luna\" }}]\n[[provider.definition]]\nname=\"cortecs\"\nbackend=\"openai_compat\"\nbase_url=\"https://api.cortecs.ai/v1\"\nenabled=false\nmodels=[{{ id = \"cortecs-model\" }}]\n[[provider.definition]]\nname=\"zenmux\"\nbackend=\"openai_compat\"\nbase_url=\"https://zenmux.ai/api/v1\"\nenabled=true\nmodels=[{{ id = \"zen-model\" }}]\n[[provider.definition]]\nname=\"tensorx\"\nbackend=\"openai_compat\"\nbase_url=\"https://api.tensorx.ai/v1\"\nenabled=true\nmodels=[{{ id = \"tensor-model\" }}]\n"
     ))
     .expect("test setup failed");
     assert!(config.provider_enabled("openai"));
     let disabled_openai = format!(
-        "{MIN}\n[[provider.definition]]\nname=\"openai\"\nbackend=\"openai\"\nenabled=false\n"
+        "{MIN}\n[[provider.definition]]\nname=\"openai\"\nbackend=\"openai\"\nenabled=false\nmodels=[{{ id = \"gpt-6-luna\" }}]\n"
     );
     assert!(
         err(&disabled_openai).contains("has no enabled provider"),
@@ -1622,7 +1622,7 @@ fn builtin_provider_urls_and_key_env_names_follow_the_backend() {
     );
     assert_eq!(key("gemini").as_deref(), Some("GEMINI_API_KEY"));
     let gemini_without_explicit_key_env = Config::from_toml_str(&format!(
-        "{EXAMPLE}\n[[provider.definition]]\nname = \"gemini-default-key\"\nenabled = false\nbackend = \"gemini\"\n"
+        "{EXAMPLE}\n[[provider.definition]]\nname = \"gemini-default-key\"\nenabled = false\nbackend = \"gemini\"\nmodels = [{{ id = \"gemini-test\" }}]\n"
     ))
     .expect("a Gemini provider without api_key_env should be valid");
     assert_eq!(
@@ -1634,7 +1634,7 @@ fn builtin_provider_urls_and_key_env_names_follow_the_backend() {
         "Gemini should default to GEMINI_API_KEY when the setting is omitted"
     );
     let with_mistral = Config::from_toml_str(&format!(
-        "{EXAMPLE}\n[[provider.definition]]\nname = \"mistral\"\nenabled = false\nbackend = \"mistral\"\napi_key_env = \"MISTRAL_API_KEY\"\n"
+        "{EXAMPLE}\n[[provider.definition]]\nname = \"mistral\"\nenabled = false\nbackend = \"mistral\"\napi_key_env = \"MISTRAL_API_KEY\"\nmodels = [{{ id = \"mistral-test\" }}]\n"
     ))
     .expect("test setup failed");
     assert_eq!(
@@ -1723,11 +1723,12 @@ fn provider_model_denylist_applies_across_providers() {
 #[test]
 fn provider_definitions_reject_duplicates_and_compatible_endpoints_without_urls() {
     let duplicate = format!(
-        "{MIN}\n[[provider.definition]]\nname=\"x\"\nbackend=\"openai\"\n[[provider.definition]]\nname=\"x\"\nbackend=\"openai\"\n"
+        "{MIN}\n[[provider.definition]]\nname=\"x\"\nbackend=\"openai\"\nmodels=[{{ id = \"m\" }}]\n[[provider.definition]]\nname=\"x\"\nbackend=\"openai\"\nmodels=[{{ id = \"m\" }}]\n"
     );
     assert!(err(&duplicate).contains("provider `x` is defined twice"));
-    let missing_url =
-        format!("{MIN}\n[[provider.definition]]\nname=\"custom\"\nbackend=\"openai_compat\"\n");
+    let missing_url = format!(
+        "{MIN}\n[[provider.definition]]\nname=\"custom\"\nbackend=\"openai_compat\"\nmodels=[{{ id = \"m\" }}]\n"
+    );
     assert!(err(&missing_url).contains("provider `custom`: openai_compat needs base_url"));
 }
 
@@ -1756,7 +1757,7 @@ fn provider_priorities_default_positive_and_reject_zero() {
         );
     }
     let nebius = Config::from_toml_str(&format!(
-        "{MIN}\n[[provider.definition]]\nname=\"nebius\"\nbackend=\"openai_compat\"\nbase_url=\"https://api.studio.nebius.com/v1\"\nenabled=false\n"
+        "{MIN}\n[[provider.definition]]\nname=\"nebius\"\nbackend=\"openai_compat\"\nbase_url=\"https://api.studio.nebius.com/v1\"\nenabled=false\nmodels=[{{ id = \"nebius-test\" }}]\n"
     )).expect("test setup failed");
     assert!(!nebius.provider_enabled("nebius"));
 }
@@ -2081,7 +2082,7 @@ fn a_gpt6_luna_estimator_requires_an_enabled_openai_provider() {
 #[test]
 fn a_disabled_anthropic_provider_cannot_serve_a_haiku_estimator_through_a_legacy_fallback() {
     let config = err(&format!(
-        "{MIN}\n[cloud.quota_fallback]\nbackend = \"openai_compat\"\ndialect = \"anthropic\"\nbase_url = \"https://a.example\"\nmodels = [\"claude-haiku-5-5\"]\n\n[[provider.definition]]\nname = \"anthropic\"\nenabled = false\nbackend = \"anthropic\"\napi_key_env = \"ANTHROPIC_API_KEY\"\n\n[router.timeout_estimator]\nenabled = true\nmodel = \"claude-haiku-5-5\"\n"
+        "{MIN}\n[cloud.quota_fallback]\nbackend = \"openai_compat\"\ndialect = \"anthropic\"\nbase_url = \"https://a.example\"\nmodels = [\"claude-haiku-5-5\"]\n\n[[provider.definition]]\nname = \"anthropic\"\nenabled = false\nbackend = \"anthropic\"\napi_key_env = \"ANTHROPIC_API_KEY\"\nmodels = [{{ id = \"claude-haiku-5-5\" }}]\n\n[router.timeout_estimator]\nenabled = true\nmodel = \"claude-haiku-5-5\"\n"
     ));
     assert!(
         config.contains("requires an enabled Anthropic provider"),
@@ -2092,7 +2093,7 @@ fn a_disabled_anthropic_provider_cannot_serve_a_haiku_estimator_through_a_legacy
 #[test]
 fn a_nemotron_estimator_requires_an_enabled_ollama_provider() {
     let disabled = err(&format!(
-        "{MIN}\n[[provider.definition]]\nname = \"ollama\"\nenabled = false\nbackend = \"ollama\"\nhosts = [\"http://127.0.0.1:11434\"]\n\n[router.timeout_estimator]\nenabled = true\nmodel = \"nemotron-3.5-lightning:latest\"\n"
+        "{MIN}\n[[provider.definition]]\nname = \"ollama\"\nenabled = false\nbackend = \"ollama\"\nhosts = [\"http://127.0.0.1:11434\"]\nmodels = [{{ id = \"nemotron-3.5-lightning:latest\" }}]\n\n[router.timeout_estimator]\nenabled = true\nmodel = \"nemotron-3.5-lightning:latest\"\n"
     ));
     assert!(
         disabled.contains("requires an Ollama local tier on an enabled Ollama provider"),

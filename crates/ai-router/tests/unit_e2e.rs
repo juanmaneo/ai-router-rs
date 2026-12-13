@@ -1613,7 +1613,7 @@ tasks = ["codegen"]
         .replace(&remote_tier, "")
         .replace("breaker_failures = 1", "breaker_failures = 5");
     let no_compat_auto = format!(
-        "{restricted}\n[[provider.definition]]\nname = \"openai_compat\"\nbackend = \"openai_compat\"\nbase_url = \"https://api.openai.com/v1\"\nenabled = false\n"
+        "{restricted}\n[[provider.definition]]\nname = \"openai_compat\"\nbackend = \"openai_compat\"\nbase_url = \"https://api.openai.com/v1\"\nenabled = false\nmodels = [{{ id = \"gpt-6-luna\" }}]\n"
     );
     let h = start(&no_compat_auto).await;
 

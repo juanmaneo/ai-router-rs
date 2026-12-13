@@ -54,6 +54,7 @@ fn level_profiles(providers: &str, standard_stages: &str) -> String {
 name = "unused"
 enabled = false
 backend = "openai"
+models = [{{ id = "gpt-6-luna" }}]
 
 [[profiles]]
 name = "standard"

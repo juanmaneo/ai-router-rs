@@ -765,7 +765,7 @@ pub struct ProviderDefinition {
     /// Ollama base URLs, tried in order.
     #[serde(default)]
     pub hosts: Vec<String>,
-    /// Optional model allowlist; empty means every model the provider offers.
+    /// Required model allowlist; only these configured models can be routed.
     #[serde(default)]
     pub models: Vec<ModelDefinition>,
     /// Context-window size used by prompt-fit routing.
@@ -849,8 +849,7 @@ impl ProviderDefinition {
             .any(|definition| definition.id == model && definition.support_image)
     }
 
-    /// Resolves an inline alias, or accepts an exact model ID when permitted.
-    /// An empty allowlist accepts any model ID.
+    /// Resolves an inline alias, or accepts an exact configured model ID.
     #[must_use]
     pub fn resolve_model<'a>(&'a self, requested: &'a str) -> Option<std::borrow::Cow<'a, str>> {
         if let Some(model) = self.alias_target(requested) {
@@ -861,7 +860,7 @@ impl ProviderDefinition {
     }
 
     fn model_whitelisted(&self, model: &str, matches: fn(&str, &str) -> bool) -> bool {
-        self.models.is_empty() || self.model_ids().any(|allowed| matches(allowed, model))
+        self.model_ids().any(|allowed| matches(allowed, model))
     }
 
     fn validate_models(&self) -> Result<(), ConfigError> {
@@ -1816,8 +1815,8 @@ impl Config {
                     d.name
                 ));
             }
-            if d.name == "openrouter" && d.models.is_empty() {
-                return invalid("provider `openrouter`: models must not be empty");
+            if d.models.is_empty() {
+                return invalid(format!("provider `{}`: models must not be empty", d.name));
             }
             d.validate_models()?;
         }

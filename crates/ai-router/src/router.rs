@@ -3800,4 +3800,96 @@ mod tests {
             "a model name shared by multiple billing providers is ambiguous"
         );
     }
+
+    /// Builds a config whose profiles satisfy the auto-effort rules, so only `body` matters.
+    fn config_with(body: &str) -> Config {
+        let profiles: String = ["standard", "medium", "extra", "max"]
+            .iter()
+            .map(|level| {
+                format!(
+                    "[[profiles]]\nname = \"{level}\"\n\n  [[profiles.stages]]\n  name = \"{level}-stage\"\n  provider = \"unused\"\n  model = \"unused-model\"\n\n"
+                )
+            })
+            .collect();
+        let text = format!(
+            "[[provider.definition]]\nname = \"unused\"\nbackend = \"openai\"\nmodels = [{{ id = \"unused-model\" }}]\n\n{body}\n{profiles}"
+        );
+        Config::from_toml_str(&text).expect("test config should parse")
+    }
+
+    fn local_ollama_target(model: &str) -> Target {
+        Target::Ollama {
+            tier: Tier::Local,
+            host: "http://127.0.0.1:9".into(),
+            model: model.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn stuck_model_keeps_earlier_candidates_in_prefix() {
+        let app = App::new(config_with(
+            "[[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"http://127.0.0.1:9\"]\nmodels = [\"alpha\", \"beta\", \"gamma\", \"delta\"]\n",
+        ))
+        .expect("test app should initialize");
+        let steps = vec![Step::Tier {
+            tier: Tier::Local,
+            models: None,
+        }];
+
+        let advanced = app
+            .advance_chain_after_target(steps, &local_ollama_target("beta"))
+            .await;
+
+        assert_eq!(
+            advanced,
+            vec![
+                Step::Tier {
+                    tier: Tier::Local,
+                    models: Some(vec!["gamma".into(), "delta".into()]),
+                },
+                Step::Tier {
+                    tier: Tier::Local,
+                    models: Some(vec!["alpha".into()]),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stuck_model_in_provider_only_ollama_uses_provider_models() {
+        let app = App::new(config_with(
+            "[[provider.definition]]\nname = \"ollama\"\nbackend = \"ollama\"\nhosts = [\"http://127.0.0.1:9\"]\nmodels = [{ id = \"alpha\" }, { id = \"beta\" }]\n",
+        ))
+        .expect("test app should initialize");
+        let steps = vec![Step::Tier {
+            tier: Tier::Local,
+            models: None,
+        }];
+
+        let advanced = app
+            .advance_chain_after_target(steps, &local_ollama_target("alpha"))
+            .await;
+
+        assert_eq!(
+            advanced,
+            vec![Step::Tier {
+                tier: Tier::Local,
+                models: Some(vec!["beta".into()]),
+            }]
+        );
+    }
+
+    #[test]
+    fn ollama_startup_hosts_keeps_models_for_a_host_listed_by_two_tiers() {
+        let app = App::new(config_with(
+            "[[tiers]]\nname = \"local\"\nbackend = \"ollama\"\nhosts = [\"http://127.0.0.1:9\"]\nmodels = [\"alpha\"]\n\n[[tiers]]\nname = \"remote\"\nbackend = \"ollama\"\nhosts = [\"http://127.0.0.1:9\"]\n",
+        ))
+        .expect("test app should initialize");
+
+        let hosts = app.ollama_startup_hosts();
+
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].0.as_ref(), "http://127.0.0.1:9");
+        assert_eq!(hosts[0].1.as_ref(), ["alpha".to_owned()]);
+    }
 }
