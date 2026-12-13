@@ -1185,6 +1185,123 @@ fn openrouter_needs_an_http_endpoint_and_models() {
 }
 
 #[test]
+fn openrouter_preferences_parse_and_validate_cost_constraints() {
+    let text = [
+        MIN,
+        "[[provider.definition]]",
+        "name = \"openrouter\"",
+        "backend = \"openai_compat\"",
+        "models = [{ id = \"m\" }]",
+        "openrouter = { sort = \"throughput\", max_price = { prompt = 0.25, completion = 1.5, request = 0.01, image = 0.05 }, ignore = [\"slow-provider\"], quantizations = [\"fp16\", \"bf16\"], preferred_min_throughput = { p90 = 50.0 } }",
+    ]
+    .join("\n");
+    let config = Config::from_toml_str(&text).expect("valid OpenRouter preferences should parse");
+    let preferences = config
+        .provider("openrouter")
+        .and_then(|provider| provider.openrouter.as_ref())
+        .expect("OpenRouter preferences should be retained");
+    assert_eq!(
+        preferences.sort.map(OpenRouterSort::as_str),
+        Some("throughput")
+    );
+    assert_eq!(
+        preferences.max_price.as_ref().and_then(|p| p.prompt),
+        Some(0.25)
+    );
+    assert_eq!(
+        preferences.max_price.as_ref().and_then(|p| p.completion),
+        Some(1.5)
+    );
+    assert_eq!(
+        preferences.max_price.as_ref().and_then(|p| p.request),
+        Some(0.01)
+    );
+    assert_eq!(
+        preferences.max_price.as_ref().and_then(|p| p.image),
+        Some(0.05)
+    );
+    assert_eq!(preferences.ignore, ["slow-provider"]);
+    assert_eq!(preferences.quantizations, ["fp16", "bf16"]);
+    assert_eq!(
+        preferences
+            .preferred_min_throughput
+            .as_ref()
+            .and_then(|throughput| throughput.p90),
+        Some(50.0)
+    );
+}
+
+#[test]
+fn invalid_openrouter_preferences_are_rejected() {
+    let config_for = |provider_name: &str, backend: &str, preferences: &str| {
+        format!(
+            "{MIN}\n[[provider.definition]]\nname = \"{provider_name}\"\nbackend = \"{backend}\"\nmodels = [{{ id = \"m\" }}]\nopenrouter = {preferences}\n"
+        )
+    };
+    let cases = [
+        (
+            config_for("openai", "openai", "{}"),
+            "openrouter preferences require name",
+        ),
+        (
+            config_for("openrouter", "openai", "{}"),
+            "openrouter preferences require name",
+        ),
+        (
+            config_for("openrouter", "openai_compat", "{ max_price = {} }"),
+            "max_price needs a non-negative",
+        ),
+        (
+            config_for(
+                "openrouter",
+                "openai_compat",
+                "{ max_price = { prompt = -1.0 } }",
+            ),
+            "max_price needs a non-negative",
+        ),
+        (
+            config_for(
+                "openrouter",
+                "openai_compat",
+                "{ max_price = { completion = -1.0 } }",
+            ),
+            "max_price needs a non-negative",
+        ),
+        (
+            config_for("openrouter", "openai_compat", "{ ignore = [\" \"] }"),
+            "ignore entries must not be empty",
+        ),
+        (
+            config_for("openrouter", "openai_compat", "{ quantizations = [\"\"] }"),
+            "quantizations must not contain empty entries",
+        ),
+        (
+            config_for(
+                "openrouter",
+                "openai_compat",
+                "{ preferred_min_throughput = {} }",
+            ),
+            "preferred_min_throughput.p90 must be positive",
+        ),
+        (
+            config_for(
+                "openrouter",
+                "openai_compat",
+                "{ preferred_min_throughput = { p90 = 0.0 } }",
+            ),
+            "preferred_min_throughput.p90 must be positive",
+        ),
+    ];
+    for (text, expected) in cases {
+        let error = err(&text);
+        assert!(
+            error.contains(expected),
+            "expected {expected:?}, got {error}"
+        );
+    }
+}
+
+#[test]
 fn an_unreadable_config_file_is_reported_with_its_path() {
     let missing = std::env::temp_dir().join(format!("ai-router-no-{}.toml", std::process::id()));
     let e = Config::load(&missing).expect_err("test setup failed");

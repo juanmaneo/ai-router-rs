@@ -6,12 +6,12 @@ use super::{
     BackendError, EventStream, ThinkSplitter, classify_http_error, from_json, from_reqwest, lines,
     read_http_error, retry_after,
 };
-use crate::config::Dialect;
+use crate::config::{Dialect, OpenRouterPreferences, OpenRouterSort};
 use crate::ir::{ToolCall, new_tool_call_id};
 use crate::openai::{Event, FinishReason};
 use futures_util::StreamExt;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 fn openrouter_attribution_headers() -> HeaderMap {
     HeaderMap::from_iter([
@@ -26,24 +26,64 @@ fn openrouter_attribution_headers() -> HeaderMap {
     ])
 }
 
-/// Defaults OpenRouter to its lowest-priced upstream provider without discarding
-/// any other provider preferences already present in the request.
-fn openrouter_price_sorted_body(body: &Value) -> Value {
+/// Applies configured OpenRouter constraints and defaults upstream sorting to price.
+fn openrouter_price_sorted_body(
+    body: &Value,
+    preferences: Option<&OpenRouterPreferences>,
+) -> Value {
     let mut sorted = body.clone();
     let Some(request) = sorted.as_object_mut() else {
         return sorted;
     };
-    match request
-        .entry("provider")
-        .or_insert_with(|| serde_json::json!({}))
-    {
-        Value::Object(provider) => {
-            provider
-                .entry("sort")
-                .or_insert_with(|| Value::String("price".into()));
+    let mut provider = request
+        .remove("provider")
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    let sort = preferences
+        .and_then(|prefs| prefs.sort)
+        .map_or("price", OpenRouterSort::as_str);
+    provider
+        .entry("sort")
+        .or_insert_with(|| Value::String(sort.into()));
+    if let Some(max_price) = preferences.and_then(|prefs| prefs.max_price.as_ref()) {
+        let mut limits = Map::new();
+        if let Some(prompt) = max_price.prompt {
+            limits.insert("prompt".into(), prompt.into());
         }
-        provider => *provider = serde_json::json!({"sort": "price"}),
+        if let Some(completion) = max_price.completion {
+            limits.insert("completion".into(), completion.into());
+        }
+        if let Some(request_price) = max_price.request {
+            limits.insert("request".into(), request_price.into());
+        }
+        if let Some(image) = max_price.image {
+            limits.insert("image".into(), image.into());
+        }
+        provider
+            .entry("max_price")
+            .or_insert_with(|| Value::Object(limits));
     }
+    if let Some(prefs) = preferences {
+        if !prefs.ignore.is_empty() {
+            provider
+                .entry("ignore")
+                .or_insert_with(|| serde_json::json!(prefs.ignore));
+        }
+        if !prefs.quantizations.is_empty() {
+            provider
+                .entry("quantizations")
+                .or_insert_with(|| serde_json::json!(prefs.quantizations));
+        }
+    }
+    if let Some(p90) = preferences
+        .and_then(|prefs| prefs.preferred_min_throughput.as_ref())
+        .and_then(|throughput| throughput.p90)
+    {
+        provider
+            .entry("preferred_min_throughput")
+            .or_insert_with(|| serde_json::json!({"p90": p90}));
+    }
+    request.insert("provider".into(), Value::Object(provider));
     sorted
 }
 
@@ -55,6 +95,7 @@ pub struct Compat {
     api_key: Option<String>,
     dialect: Dialect,
     openrouter: bool,
+    openrouter_preferences: Option<OpenRouterPreferences>,
 }
 
 impl Compat {
@@ -77,7 +118,20 @@ impl Compat {
             api_key,
             dialect,
             openrouter,
+            openrouter_preferences: None,
         }
+    }
+
+    /// Sets optional upstream constraints when this endpoint is OpenRouter.
+    #[must_use]
+    pub fn with_openrouter_preferences(
+        mut self,
+        is_openrouter: bool,
+        preferences: Option<OpenRouterPreferences>,
+    ) -> Self {
+        self.openrouter |= is_openrouter;
+        self.openrouter_preferences = preferences;
+        self
     }
 
     /// Sends a streaming request (the body must have `stream: true`).
@@ -100,7 +154,9 @@ impl Compat {
             self.base_url,
             body["model"].as_str().unwrap_or("?")
         );
-        let price_sorted_body = self.openrouter.then(|| openrouter_price_sorted_body(body));
+        let price_sorted_body = self
+            .openrouter
+            .then(|| openrouter_price_sorted_body(body, self.openrouter_preferences.as_ref()));
         let request_body = price_sorted_body.as_ref().unwrap_or(body);
         let mut req = self
             .client
@@ -358,12 +414,15 @@ pub fn parse_sse_line(line: &str, st: &mut SseState) -> Result<Vec<Event>, Backe
 #[cfg(test)]
 mod tests {
     use super::openrouter_price_sorted_body;
+    use crate::config::{
+        OpenRouterMaxPrice, OpenRouterMinThroughput, OpenRouterPreferences, OpenRouterSort,
+    };
     use serde_json::{Value, json};
 
     #[test]
     fn adds_price_sort_without_provider_preferences() {
         assert_eq!(
-            openrouter_price_sorted_body(&json!({"model": "test"})),
+            openrouter_price_sorted_body(&json!({"model": "test"}), None),
             json!({"model": "test", "provider": {"sort": "price"}})
         );
     }
@@ -371,7 +430,7 @@ mod tests {
     #[test]
     fn preserves_an_explicit_provider_sort() {
         let body = json!({"provider": {"sort": "throughput", "ignore": ["unreliable"]}});
-        let sorted = openrouter_price_sorted_body(&body);
+        let sorted = openrouter_price_sorted_body(&body, None);
         assert_eq!(sorted["provider"]["sort"], "throughput");
         assert_eq!(sorted["provider"]["ignore"][0], "unreliable");
     }
@@ -379,7 +438,7 @@ mod tests {
     #[test]
     fn replaces_malformed_provider_preferences_with_price_sort() {
         assert_eq!(
-            openrouter_price_sorted_body(&json!({"provider": "invalid"})),
+            openrouter_price_sorted_body(&json!({"provider": "invalid"}), None),
             json!({"provider": {"sort": "price"}})
         );
     }
@@ -387,6 +446,103 @@ mod tests {
     #[test]
     fn leaves_non_object_request_bodies_unchanged() {
         let body = Value::Null;
-        assert_eq!(openrouter_price_sorted_body(&body), body);
+        assert_eq!(openrouter_price_sorted_body(&body, None), body);
+    }
+
+    #[test]
+    fn adds_configured_openrouter_cost_and_quality_constraints() {
+        let preferences = OpenRouterPreferences {
+            sort: Some(OpenRouterSort::Throughput),
+            max_price: Some(OpenRouterMaxPrice {
+                prompt: Some(0.25),
+                completion: Some(1.5),
+                request: Some(0.01),
+                image: Some(0.05),
+            }),
+            ignore: vec!["slow-provider".into()],
+            quantizations: vec!["fp16".into(), "bf16".into()],
+            preferred_min_throughput: Some(OpenRouterMinThroughput { p90: Some(50.0) }),
+        };
+        let actual = openrouter_price_sorted_body(&json!({"model": "m"}), Some(&preferences));
+        assert_eq!(
+            actual["provider"],
+            json!({
+                "sort": "throughput",
+                "max_price": {"prompt": 0.25, "completion": 1.5, "request": 0.01, "image": 0.05},
+                "ignore": ["slow-provider"],
+                "quantizations": ["fp16", "bf16"],
+                "preferred_min_throughput": {"p90": 50.0}
+            })
+        );
+    }
+
+    #[test]
+    fn supports_openrouter_price_throughput_and_latency_sort_modes() {
+        for (sort, expected) in [
+            (OpenRouterSort::Price, "price"),
+            (OpenRouterSort::Throughput, "throughput"),
+            (OpenRouterSort::Latency, "latency"),
+        ] {
+            let preferences = OpenRouterPreferences {
+                sort: Some(sort),
+                ..OpenRouterPreferences::default()
+            };
+            assert_eq!(
+                openrouter_price_sorted_body(&json!({}), Some(&preferences))["provider"]["sort"],
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn configured_preferences_fill_only_unspecified_request_fields() {
+        let preferences = OpenRouterPreferences {
+            sort: Some(OpenRouterSort::Price),
+            max_price: Some(OpenRouterMaxPrice {
+                prompt: Some(0.25),
+                completion: None,
+                request: None,
+                image: None,
+            }),
+            ignore: vec!["configured-ignore".into()],
+            quantizations: vec!["fp16".into()],
+            preferred_min_throughput: None,
+        };
+        let actual = openrouter_price_sorted_body(
+            &json!({"provider": {
+                "sort": "throughput",
+                "max_price": {"prompt": 9.0},
+                "ignore": ["request-ignore"],
+                "quantizations": ["bf16"]
+            }}),
+            Some(&preferences),
+        );
+        assert_eq!(actual["provider"]["sort"], "throughput");
+        assert_eq!(actual["provider"]["max_price"]["prompt"], 9.0);
+        assert_eq!(actual["provider"]["ignore"][0], "request-ignore");
+        assert_eq!(actual["provider"]["quantizations"][0], "bf16");
+        assert!(actual["provider"].get("preferred_min_throughput").is_none());
+    }
+
+    #[test]
+    fn empty_and_partial_preferences_are_safe() {
+        let empty = OpenRouterPreferences::default();
+        assert_eq!(
+            openrouter_price_sorted_body(&json!({"model": "m"}), Some(&empty)),
+            json!({"model": "m", "provider": {"sort": "price"}})
+        );
+        let partial = OpenRouterPreferences {
+            max_price: Some(OpenRouterMaxPrice {
+                prompt: None,
+                completion: Some(1.0),
+                request: None,
+                image: None,
+            }),
+            ..OpenRouterPreferences::default()
+        };
+        assert_eq!(
+            openrouter_price_sorted_body(&json!({}), Some(&partial))["provider"]["max_price"],
+            json!({"completion": 1.0})
+        );
     }
 }

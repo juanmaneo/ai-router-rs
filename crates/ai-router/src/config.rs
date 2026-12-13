@@ -738,6 +738,68 @@ pub struct ModelDefinition {
     pub support_image: bool,
 }
 
+/// OpenRouter's upstream selection order.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenRouterSort {
+    /// Prefer the lowest-priced upstream provider.
+    Price,
+    /// Prefer the highest-throughput upstream provider.
+    Throughput,
+    /// Prefer the lowest-latency upstream provider.
+    Latency,
+}
+
+impl OpenRouterSort {
+    /// API string for this upstream sorting preference.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Price => "price",
+            Self::Throughput => "throughput",
+            Self::Latency => "latency",
+        }
+    }
+}
+
+/// Maximum OpenRouter token prices and request/image costs.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OpenRouterMaxPrice {
+    /// Maximum prompt-token price in USD per million tokens.
+    pub prompt: Option<f64>,
+    /// Maximum completion-token price in USD per million tokens.
+    pub completion: Option<f64>,
+    /// Maximum per-request price for providers with request-based pricing.
+    pub request: Option<f64>,
+    /// Maximum per-image price.
+    pub image: Option<f64>,
+}
+
+/// Minimum provider throughput required by OpenRouter.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OpenRouterMinThroughput {
+    /// Minimum p90 throughput in tokens per second.
+    pub p90: Option<f64>,
+}
+
+/// Optional upstream constraints for an OpenRouter provider definition.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OpenRouterPreferences {
+    /// Override the default price sort with price, throughput or latency ordering.
+    pub sort: Option<OpenRouterSort>,
+    /// Hard token, request or image price ceiling.
+    pub max_price: Option<OpenRouterMaxPrice>,
+    /// Upstream provider slugs to exclude.
+    pub ignore: Vec<String>,
+    /// Allowed weight quantizations, for example `fp16` and `bf16`.
+    pub quantizations: Vec<String>,
+    /// Optional minimum throughput constraint.
+    pub preferred_min_throughput: Option<OpenRouterMinThroughput>,
+}
+
 /// One `[[provider.definition]]` entry: the single place holding a provider's
 /// enable switch, priority, endpoint and model allowlist. Built-in providers
 /// (openai, anthropic, gemini, mistral, ollama, openrouter) may omit optional
@@ -776,6 +838,8 @@ pub struct ProviderDefinition {
     pub effort: Option<String>,
     /// OpenAI only: opt into the lower-cost Flex processing tier.
     pub service_tier: Option<OpenaiServiceTier>,
+    /// OpenRouter-only upstream cost and performance constraints.
+    pub openrouter: Option<OpenRouterPreferences>,
     /// Anthropic prompt-cache lifetime; defaults to five minutes.
     #[serde(default)]
     pub prompt_cache: PromptCache,
@@ -1792,6 +1856,57 @@ impl Config {
                     "provider `{}`: service_tier is only supported with backend = \"openai\"",
                     d.name
                 ));
+            }
+            if let Some(preferences) = &d.openrouter {
+                if d.name != "openrouter" || d.backend != BackendKind::OpenaiCompat {
+                    return invalid(format!(
+                        "provider `{}`: openrouter preferences require name = \"openrouter\" and backend = \"openai_compat\"",
+                        d.name
+                    ));
+                }
+                if let Some(max_price) = &preferences.max_price {
+                    let prices = [
+                        max_price.prompt,
+                        max_price.completion,
+                        max_price.request,
+                        max_price.image,
+                    ];
+                    let valid_price = |price: Option<f64>| {
+                        price.is_none_or(|value| value.is_finite() && value >= 0.0)
+                    };
+                    if prices.iter().all(Option::is_none)
+                        || prices.iter().any(|price| !valid_price(*price))
+                    {
+                        return invalid(
+                            "provider `openrouter`: max_price needs a non-negative price limit",
+                        );
+                    }
+                }
+                if preferences
+                    .ignore
+                    .iter()
+                    .any(|value| value.trim().is_empty())
+                {
+                    return invalid("provider `openrouter`: ignore entries must not be empty");
+                }
+                if preferences
+                    .quantizations
+                    .iter()
+                    .any(|value| value.trim().is_empty())
+                {
+                    return invalid(
+                        "provider `openrouter`: quantizations must not contain empty entries",
+                    );
+                }
+                if let Some(throughput) = &preferences.preferred_min_throughput
+                    && throughput
+                        .p90
+                        .is_none_or(|value| !value.is_finite() || value <= 0.0)
+                {
+                    return invalid(
+                        "provider `openrouter`: preferred_min_throughput.p90 must be positive",
+                    );
+                }
             }
             if d.backend == BackendKind::Ollama {
                 for host in &d.hosts {

@@ -1,7 +1,9 @@
 //! The OpenAI-compatible backend: request bodies, streamed responses and their errors.
 use ai_router::backends::compat::*;
 
-use ai_router::config::Dialect;
+use ai_router::config::{
+    Dialect, OpenRouterMaxPrice, OpenRouterMinThroughput, OpenRouterPreferences, OpenRouterSort,
+};
 use ai_router::ir::ToolCall;
 use ai_router::openai::{Event, FinishReason};
 use serde_json::json;
@@ -161,6 +163,21 @@ async fn openrouter_requests_include_attribution_headers() -> Result<(), Box<dyn
         &format!("http://openrouter.ai:{}/v1", address.port()),
         Some("test-key".into()),
         Dialect::Generic,
+    )
+    .with_openrouter_preferences(
+        false,
+        Some(OpenRouterPreferences {
+            sort: Some(OpenRouterSort::Throughput),
+            max_price: Some(OpenRouterMaxPrice {
+                prompt: Some(1.0),
+                completion: Some(2.0),
+                request: None,
+                image: None,
+            }),
+            ignore: vec!["configured-ignore".into()],
+            quantizations: vec!["fp16".into()],
+            preferred_min_throughput: Some(OpenRouterMinThroughput { p90: Some(50.0) }),
+        }),
     );
     let stream = backend
         .chat(json!({
@@ -178,8 +195,17 @@ async fn openrouter_requests_include_attribution_headers() -> Result<(), Box<dyn
     assert!(headers.contains("http-referer: https://github.com/juanmaneo/ai-router-rs\r\n"));
     assert!(headers.contains("x-openrouter-title: ai-router-rs\r\n"));
     let request: serde_json::Value = serde_json::from_str(&body)?;
-    assert_eq!(request["provider"]["sort"], "price");
+    assert_eq!(request["provider"]["sort"], "throughput");
+    assert_eq!(
+        request["provider"]["max_price"],
+        json!({"prompt": 1.0, "completion": 2.0})
+    );
     assert_eq!(request["provider"]["ignore"][0], "unreliable");
+    assert_eq!(request["provider"]["quantizations"], json!(["fp16"]));
+    assert_eq!(
+        request["provider"]["preferred_min_throughput"],
+        json!({"p90": 50.0})
+    );
     Ok(())
 }
 

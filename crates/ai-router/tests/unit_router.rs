@@ -208,6 +208,7 @@ fn provider_mut<'a>(
             effort: None,
             prompt_cache: PromptCache::default(),
             service_tier: None,
+            openrouter: None,
             first_event_timeout_seconds: None,
             max_tokens: None,
         });

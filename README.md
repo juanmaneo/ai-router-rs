@@ -153,7 +153,21 @@ sources: https://platform.claude.com/docs/en/about-claude/models/optimizing-for-
 
 ### OpenRouter cost routing
 
-Requests sent to OpenRouter default to `provider.sort = "price"` (the same behavior as OpenRouter's `:floor` suffix), so OpenRouter selects the lowest-priced provider for the model ai-router already chose. Other existing `provider` preferences are retained, and an explicitly supplied `provider.sort` is not replaced. This sorts providers for one model; it does not compare configured models or impose a hard spending cap. Price sorting disables OpenRouter's default reliability-aware load balancing, so the cheapest endpoint may be less reliable.
+Requests sent to OpenRouter default to `provider.sort = "price"` (equivalent to OpenRouter's `:floor`), selecting the lowest-priced upstream for the model ai-router chose. Configure additional compatible upstream constraints on the OpenRouter provider definition:
+
+```toml
+openrouter = {
+    sort = "price", # or "throughput" / "latency"
+    max_price = { prompt = 1.0, completion = 2.0, request = 0.1, image = 0.05 },
+    ignore = ["provider-slug"],
+    quantizations = ["fp16", "bf16"],
+    preferred_min_throughput = { p90 = 50.0 }, # tokens/second
+}
+```
+
+All options except the default price sort are optional. `max_price.prompt` and `.completion` are USD per million tokens; `.request` and `.image` are per-request and per-image limits. The ceiling is hard: if no upstream qualifies, OpenRouter rejects the request rather than exceeding it. `ignore` and `quantizations` filter upstreams. `preferred_min_throughput` (for example `{ p90 = 50.0 }`) is a soft preference: OpenRouter prioritizes matching upstreams but may fall back below the threshold. `sort = "throughput"` or `"latency"` prioritizes those metrics within the remaining candidates. Existing explicit request-level `provider` fields are retained. Price sorting disables OpenRouter's default reliability-aware load balancing, so the cheapest endpoint may be less reliable.
+
+OpenRouter's `sort: { by: "price", partition: "none" }` can compare a `models` array globally. ai-router sends one selected model per request, so that mode is not applicable: sending a model array would bypass ai-router's local candidate ordering and make model-level usage attribution unreliable.
 sources: https://openrouter.ai/blog/tutorials/how-to-get-the-lowest-cost-llm-inference-on-openrouter
 
 ### Generic cost optimization

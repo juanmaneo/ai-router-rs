@@ -14,8 +14,8 @@ use crate::backends::{BackendError, EventStream, NativeOpts};
 use crate::cache::{Key, ResponseCache};
 use crate::classify;
 use crate::config::{
-    BackendKind, Config, Dialect, LadderProvider, OpenaiServiceTier, ProfileProvider, PromptCache,
-    ProviderDefinition, QuotaFallback, TierConfig,
+    BackendKind, Config, Dialect, LadderProvider, OpenRouterPreferences, OpenaiServiceTier,
+    ProfileProvider, PromptCache, ProviderDefinition, QuotaFallback, TierConfig,
 };
 use crate::decisions::DecisionLog;
 use crate::effort::EffortLevel;
@@ -767,6 +767,7 @@ struct Endpoint<'a> {
     thinking_level: Option<&'a str>,
     prompt_cache: PromptCache,
     service_tier: Option<OpenaiServiceTier>,
+    openrouter: Option<&'a OpenRouterPreferences>,
     max_tokens: Option<u32>,
     /// The `[[provider.definition]]` this endpoint came from; it keys `model_retries`.
     provider: Option<&'a str>,
@@ -862,6 +863,7 @@ fn quota_fallback_endpoint(fallback: &QuotaFallback) -> Endpoint<'_> {
         thinking_level: fallback.thinking_level.as_deref(),
         prompt_cache: fallback.prompt_cache,
         service_tier: None,
+        openrouter: None,
         max_tokens: fallback.max_tokens,
         provider: None,
     }
@@ -1920,6 +1922,7 @@ impl App {
             thinking_level: None,
             prompt_cache: definition.prompt_cache,
             service_tier: definition.service_tier,
+            openrouter: definition.openrouter.as_ref(),
             max_tokens: definition.max_tokens,
             provider: Some(definition.name.as_str()),
         };
@@ -2466,7 +2469,11 @@ impl App {
                             body["reasoning_effort"] = effort.into();
                         }
                         Cloud::Compat(
-                            Compat::new(client, &ep.base_url, Some(api_key), ep.dialect),
+                            Compat::new(client, &ep.base_url, Some(api_key), ep.dialect)
+                                .with_openrouter_preferences(
+                                    ep.provider == Some("openrouter"),
+                                    ep.openrouter.cloned(),
+                                ),
                             body,
                         )
                     }
@@ -2611,6 +2618,7 @@ impl App {
                         thinking_level: None,
                         prompt_cache: PromptCache::Off,
                         service_tier: None,
+                        openrouter: None,
                         max_tokens: None,
                         provider: None,
                     },
@@ -2632,6 +2640,7 @@ impl App {
                         thinking_level: None,
                         prompt_cache: PromptCache::Off,
                         service_tier: None,
+                        openrouter: None,
                         max_tokens: None,
                         provider: None,
                     },
@@ -2741,6 +2750,7 @@ impl App {
                 thinking_level: tc.thinking_level.as_deref(),
                 prompt_cache: tc.prompt_cache,
                 service_tier: None,
+                openrouter: None,
                 max_tokens: tc.max_tokens,
                 provider: None,
             })
