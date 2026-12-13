@@ -170,6 +170,23 @@ All options except the default price sort are optional. `max_price.prompt` and `
 OpenRouter's `sort: { by: "price", partition: "none" }` can compare a `models` array globally. ai-router sends one selected model per request, so that mode is not applicable: sending a model array would bypass ai-router's local candidate ordering and make model-level usage attribution unreliable.
 sources: https://openrouter.ai/blog/tutorials/how-to-get-the-lowest-cost-llm-inference-on-openrouter
 
+### Asynchronous Batch APIs
+
+Batch processing is an explicit per-provider opt-in: set `batch = true` on a provider definition whose backend is `openai`, `anthropic`, `gemini`, or `mistral`, or on the OpenRouter definition (`name = "openrouter"`, `backend = "openai_compat"`). It defaults to `false`; other OpenAI-compatible gateways and local providers are rejected if batch mode is enabled. For example:
+
+```toml
+[[provider.definition]]
+name = "openai"
+backend = "openai"
+batch = true
+models = [{ id = "gpt-6-luna", alias = "luna" }]
+```
+
+With batch enabled, a normal chat request is submitted as a one-request batch and the router polls until it can return the result. It is not streamed token-by-token; the client waits, with progress updates, and provider batch APIs may take up to 24 hours. Keep it off for interactive conversations. Batch prices are commonly around 50% below synchronous token prices, but discounts and eligible models vary (especially on OpenRouter), so check the selected provider/model's current pricing. Submitted batch inference may still incur charges if the client disconnects or the router reaches its wait limit; check each provider's cancellation and billing rules.
+
+Batch requests are not equivalent to normal requests for privacy or feature availability. In particular, Anthropic documents that Message Batches are not eligible for Zero Data Retention and data may be retained for up to 29 days. Review each provider's batch limitations before enabling it for sensitive prompts. OpenAI batches support both Chat Completions and Responses requests; native provider adapters retain tool-call and usage results.
+sources: https://platform.openai.com/docs/guides/batch; https://platform.claude.com/docs/en/build-with-claude/batch-processing; https://ai.google.dev/api/batch-api/batch-generate-content; https://docs.mistral.ai/inference/batch-processing; https://openrouter.ai/docs/guides/features/batch-api
+
 ### Generic cost optimization
 
 Profiles in `config.example.toml`:

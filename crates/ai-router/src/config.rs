@@ -845,6 +845,10 @@ pub struct ProviderDefinition {
     pub prompt_cache: PromptCache,
     /// Default output-token limit when a request sets none.
     pub max_tokens: Option<u32>,
+    /// Submit requests through the provider's asynchronous batch API instead of streaming.
+    /// Supported for OpenAI, Anthropic, Gemini, Mistral, and OpenRouter only.
+    #[serde(default)]
+    pub batch: bool,
     /// Ollama only: override how long to wait for the first answer before
     /// skipping this model. Defaults to `router.first_event_timeout_seconds`.
     pub first_event_timeout_seconds: Option<u64>,
@@ -1851,9 +1855,30 @@ impl Config {
                     d.name
                 ));
             }
+            if d.batch
+                && !matches!(
+                    d.backend,
+                    BackendKind::Openai
+                        | BackendKind::Anthropic
+                        | BackendKind::Gemini
+                        | BackendKind::Mistral
+                )
+                && !(d.backend == BackendKind::OpenaiCompat && d.name == "openrouter")
+            {
+                return invalid(format!(
+                    "provider `{}`: batch is supported only by OpenAI, Anthropic, Gemini, Mistral, and OpenRouter",
+                    d.name
+                ));
+            }
             if d.service_tier.is_some() && d.backend != BackendKind::Openai {
                 return invalid(format!(
                     "provider `{}`: service_tier is only supported with backend = \"openai\"",
+                    d.name
+                ));
+            }
+            if d.service_tier.is_some() && d.batch {
+                return invalid(format!(
+                    "provider `{}`: service_tier cannot be combined with batch = true",
                     d.name
                 ));
             }

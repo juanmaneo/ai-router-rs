@@ -166,6 +166,55 @@ fn example_enables_configured_providers_and_model_aliases() {
 }
 
 #[test]
+fn provider_batch_is_opt_in_and_restricted_to_supported_backends() {
+    let default = Config::from_toml_str(EXAMPLE).expect("example config is valid");
+    assert!(
+        !default
+            .provider("openai")
+            .expect("OpenAI is configured")
+            .batch,
+        "batch mode must remain opt-in"
+    );
+
+    let enabled_text = EXAMPLE.replace(
+        "# batch = true # OpenAI Batch is lower cost (typically 50% off), but may take up to 24 hours.",
+        "batch = true",
+    );
+    let enabled = Config::from_toml_str(&enabled_text).expect("OpenAI batch is supported");
+    assert!(
+        enabled
+            .provider("openai")
+            .expect("OpenAI is configured")
+            .batch
+    );
+
+    let openrouter_batch_text = EXAMPLE.replace(
+        "# batch = true # Opt in to asynchronous batches; often cheaper, but a normal chat waits for completion.",
+        "batch = true",
+    );
+    let openrouter_batch =
+        Config::from_toml_str(&openrouter_batch_text).expect("OpenRouter batch is supported");
+    assert!(
+        openrouter_batch
+            .provider("openrouter")
+            .expect("OpenRouter is configured")
+            .batch
+    );
+
+    let unsupported_text = EXAMPLE.replace(
+        "backend = \"ollama\"\nhosts =",
+        "backend = \"ollama\"\nbatch = true\nhosts =",
+    );
+    assert!(err(&unsupported_text).contains("batch is supported only"));
+
+    let conflicting_text = enabled_text.replace(
+        "# service_tier = \"flex\" # optional lower-cost processing; slower and may be unavailable",
+        "service_tier = \"flex\"",
+    );
+    assert!(err(&conflicting_text).contains("service_tier cannot be combined with batch = true"));
+}
+
+#[test]
 fn example_config_parses_and_matches_the_decisions() {
     let c = Config::from_toml_str(EXAMPLE).expect("config.example.toml must stay valid");
     assert!(c.tiers.is_empty());

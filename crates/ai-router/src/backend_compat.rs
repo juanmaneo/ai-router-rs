@@ -197,6 +197,88 @@ impl Compat {
             }
         }))
     }
+
+    pub(crate) async fn batch_ref(&self, body: &Value) -> Result<EventStream, BackendError> {
+        if !self.openrouter {
+            return Err(BackendError::NotConfigured(
+                "batch mode is supported for OpenRouter, not generic OpenAI-compatible endpoints"
+                    .into(),
+            ));
+        }
+        let Some(key) = self.api_key.as_deref() else {
+            return Err(BackendError::NotConfigured(format!(
+                "no API key for {}",
+                self.base_url
+            )));
+        };
+        let model = body["model"].as_str().unwrap_or("?");
+        let what = format!("{} {model} batch", self.base_url);
+        let mut request_body =
+            openrouter_price_sorted_body(body, self.openrouter_preferences.as_ref());
+        request_body["stream"] = false.into();
+        let custom_id = format!("ai-router-{}", uuid::Uuid::new_v4());
+        let submit = serde_json::json!({
+            "endpoint": "/v1/chat/completions",
+            "model": model,
+            "completion_window": "24h",
+            "requests": [{"custom_id": custom_id, "body": request_body}]
+        });
+        let mut request = self
+            .client
+            .post(format!("{}/batches", self.base_url))
+            .bearer_auth(key)
+            .headers(openrouter_attribution_headers())
+            .json(&submit);
+        if self.dialect == Dialect::Anthropic {
+            request = request
+                .header("x-api-key", key)
+                .header("anthropic-version", "2023-06-01");
+        }
+        let created = super::batch::json(request, &what).await?;
+        let batch_id = created["id"]
+            .as_str()
+            .ok_or_else(|| BackendError::Stream("OpenRouter batch response omitted id".into()))?
+            .to_owned();
+        let client = self.client.clone();
+        let base_url = self.base_url.clone();
+        let batch_api_key = key.to_owned();
+        let result_id = custom_id;
+        Ok(Box::pin(async_stream::try_stream! {
+            let started = tokio::time::Instant::now();
+            yield Event::Progress("Waiting for OpenRouter batch completion".into());
+            loop {
+                super::batch::check_deadline(started, "OpenRouter")?;
+                let status = super::batch::json(
+                    client
+                        .get(format!("{base_url}/batches/{batch_id}"))
+                        .bearer_auth(&batch_api_key)
+                        .headers(openrouter_attribution_headers()),
+                    &what,
+                )
+                .await?;
+                match status["status"].as_str().unwrap_or("") {
+                    "completed" => {
+                        let rows = status["results"].as_array().ok_or_else(|| {
+                            BackendError::Stream("OpenRouter completed batch omitted results".into())
+                        })?;
+                        let row = super::batch::row_for(rows, &result_id)?;
+                        if let Some(error) = super::batch::result_events_error(row) {
+                            Err(error)?;
+                        }
+                        let response = &row["response"]["body"];
+                        for event in parse_completion_response(response)? {
+                            yield event;
+                        }
+                        break;
+                    }
+                    "failed" | "expired" | "cancelled" => {
+                        Err(super::batch::failed_result(&status["error"]))?;
+                    }
+                    _ => tokio::time::sleep(super::batch::POLL_INTERVAL).await,
+                }
+            }
+        }))
+    }
 }
 
 #[derive(Default)]
@@ -279,6 +361,31 @@ impl SseState {
     }
 }
 
+/// Converts one completed Chat Completions response into the normalized events emitted by SSE.
+///
+/// # Errors
+/// Returns an error when the provider failed or omitted the selected response choice.
+pub(crate) fn parse_completion_response(response: &Value) -> Result<Vec<Event>, BackendError> {
+    if let Some(error) = response.get("error").filter(|error| !error.is_null()) {
+        return Err(super::batch::failed_result(error));
+    }
+    let choice = response["choices"]
+        .as_array()
+        .and_then(|choices| choices.first())
+        .ok_or_else(|| BackendError::Stream("completed response omitted choices".into()))?;
+    let event = serde_json::json!({
+        "choices": [{
+            "delta": choice["message"],
+            "finish_reason": choice["finish_reason"]
+        }],
+        "usage": response["usage"]
+    });
+    let mut state = SseState::default();
+    let mut events = parse_completion_value(&event, &mut state);
+    events.extend(state.finish());
+    Ok(events)
+}
+
 /// One SSE line -> events. Pure; unit-tested. `Done` is emitted by `finish`
 /// so that a trailing usage-only chunk is not lost.
 ///
@@ -293,6 +400,10 @@ pub fn parse_sse_line(line: &str, st: &mut SseState) -> Result<Vec<Event>, Backe
         return Ok(vec![]);
     }
     let v: Value = serde_json::from_str(data).map_err(|error| from_json(error, "bad SSE data"))?;
+    parse_value(&v, st)
+}
+
+fn parse_value(v: &Value, st: &mut SseState) -> Result<Vec<Event>, BackendError> {
     if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
         let body = serde_json::json!({ "error": err }).to_string();
         let code_status = err.get("code").and_then(Value::as_u64).map_or(500, |code| {
@@ -309,6 +420,10 @@ pub fn parse_sse_line(line: &str, st: &mut SseState) -> Result<Vec<Event>, Backe
             e => BackendError::Stream(e.to_string().into()),
         });
     }
+    Ok(parse_completion_value(v, st))
+}
+
+fn parse_completion_value(v: &Value, st: &mut SseState) -> Vec<Event> {
     let mut out = Vec::new();
     if let Some(choice) = v
         .get("choices")
@@ -408,12 +523,13 @@ pub fn parse_sse_line(line: &str, st: &mut SseState) -> Result<Vec<Event>, Backe
             });
         }
     }
-    Ok(out)
+    out
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
-    use super::openrouter_price_sorted_body;
+    use super::{openrouter_price_sorted_body, parse_completion_response};
     use crate::config::{
         OpenRouterMaxPrice, OpenRouterMinThroughput, OpenRouterPreferences, OpenRouterSort,
     };
@@ -544,5 +660,33 @@ mod tests {
             openrouter_price_sorted_body(&json!({}), Some(&partial))["provider"]["max_price"],
             json!({"completion": 1.0})
         );
+    }
+
+    #[test]
+    fn completed_responses_report_provider_errors_and_missing_choices() {
+        assert!(parse_completion_response(&json!({"error": {"message": "rejected"}})).is_err());
+        assert!(parse_completion_response(&json!({"choices": []})).is_err());
+    }
+
+    #[tokio::test]
+    async fn batch_ref_requires_openrouter_and_an_api_key() {
+        use crate::config::Dialect;
+
+        let generic = super::Compat::new(
+            reqwest::Client::new(),
+            "http://127.0.0.1/v1",
+            Some("key".into()),
+            Dialect::Generic,
+        );
+        assert!(generic.batch_ref(&json!({})).await.is_err());
+
+        let keyless = super::Compat::new(
+            reqwest::Client::new(),
+            "http://127.0.0.1/v1",
+            None,
+            Dialect::Generic,
+        )
+        .with_openrouter_preferences(true, None);
+        assert!(keyless.batch_ref(&json!({})).await.is_err());
     }
 }

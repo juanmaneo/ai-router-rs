@@ -4,6 +4,8 @@
 
 #[path = "backend_anthropic.rs"]
 pub mod anthropic;
+#[path = "backend_batch.rs"]
+pub(super) mod batch;
 #[path = "backend_compat.rs"]
 pub mod compat;
 #[path = "backend_gemini.rs"]

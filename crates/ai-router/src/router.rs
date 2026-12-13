@@ -769,27 +769,59 @@ struct Endpoint<'a> {
     service_tier: Option<OpenaiServiceTier>,
     openrouter: Option<&'a OpenRouterPreferences>,
     max_tokens: Option<u32>,
+    /// Whether this provider definition uses asynchronous batch requests.
+    batch: bool,
     /// The `[[provider.definition]]` this endpoint came from; it keys `model_retries`.
     provider: Option<&'a str>,
 }
 
 /// A cloud call ready to be sent (and sent again for the one retry).
 enum Cloud<'a> {
-    Compat(Compat, Value),
-    Openai(Openai, Value),
-    Anthropic(Anthropic, Cow<'a, Conversation>),
-    Gemini(Gemini, Cow<'a, Conversation>),
-    Mistral(Mistral, Value),
+    Compat(Compat, Value, bool),
+    Openai(Openai, Value, bool),
+    Anthropic(Anthropic, Cow<'a, Conversation>, bool),
+    Gemini(Gemini, Cow<'a, Conversation>, bool),
+    Mistral(Mistral, Value, bool),
 }
 
 impl Cloud<'_> {
     async fn open(&self, model: &str, params: &Params) -> Result<EventStream, BackendError> {
         match self {
-            Cloud::Compat(c, body) => c.chat_ref(body).await,
-            Cloud::Openai(o, body) => o.chat_ref(body).await,
-            Cloud::Anthropic(a, conv) => a.chat(model, conv.as_ref(), params).await,
-            Cloud::Gemini(g, conv) => g.chat(model, conv.as_ref(), params).await,
-            Cloud::Mistral(m, body) => m.chat_ref(body).await,
+            Cloud::Compat(c, body, batch) => {
+                if *batch {
+                    c.batch_ref(body).await
+                } else {
+                    c.chat_ref(body).await
+                }
+            }
+            Cloud::Openai(o, body, batch) => {
+                if *batch {
+                    o.batch_ref(body).await
+                } else {
+                    o.chat_ref(body).await
+                }
+            }
+            Cloud::Anthropic(a, conv, batch) => {
+                if *batch {
+                    a.batch(model, conv.as_ref(), params).await
+                } else {
+                    a.chat(model, conv.as_ref(), params).await
+                }
+            }
+            Cloud::Gemini(g, conv, batch) => {
+                if *batch {
+                    g.batch(model, conv.as_ref(), params).await
+                } else {
+                    g.chat(model, conv.as_ref(), params).await
+                }
+            }
+            Cloud::Mistral(m, body, batch) => {
+                if *batch {
+                    m.batch_ref(body).await
+                } else {
+                    m.chat_ref(body).await
+                }
+            }
         }
     }
 }
@@ -865,6 +897,7 @@ fn quota_fallback_endpoint(fallback: &QuotaFallback) -> Endpoint<'_> {
         service_tier: None,
         openrouter: None,
         max_tokens: fallback.max_tokens,
+        batch: false,
         provider: None,
     }
 }
@@ -1924,6 +1957,7 @@ impl App {
             service_tier: definition.service_tier,
             openrouter: definition.openrouter.as_ref(),
             max_tokens: definition.max_tokens,
+            batch: definition.batch,
             provider: Some(definition.name.as_str()),
         };
         (target, endpoint)
@@ -2446,19 +2480,22 @@ impl App {
                         if let Some(service_tier) = ep.service_tier {
                             body["service_tier"] = service_tier.as_str().into();
                         }
-                        Cloud::Openai(Openai::new(client, &ep.base_url, api_key), body)
+                        Cloud::Openai(Openai::new(client, &ep.base_url, api_key), body, ep.batch)
                     }
                     BackendKind::Anthropic => Cloud::Anthropic(
                         Anthropic::new(client, &ep.base_url, api_key, native(), artifacts),
                         self.artifacts.attach(anthropic::PROVIDER, c2),
+                        ep.batch,
                     ),
                     BackendKind::Gemini => Cloud::Gemini(
                         Gemini::new(client, &ep.base_url, api_key, native(), artifacts),
                         self.artifacts.attach(gemini::PROVIDER, c2),
+                        ep.batch,
                     ),
                     BackendKind::Mistral => Cloud::Mistral(
                         Mistral::new(client, &ep.base_url, api_key),
                         render::openai_body(Dialect::Generic, model, c2, &opts.params, true),
+                        ep.batch,
                     ),
                     _ => {
                         let mut body =
@@ -2475,6 +2512,7 @@ impl App {
                                     ep.openrouter.cloned(),
                                 ),
                             body,
+                            ep.batch,
                         )
                     }
                 };
@@ -2620,6 +2658,7 @@ impl App {
                         service_tier: None,
                         openrouter: None,
                         max_tokens: None,
+                        batch: false,
                         provider: None,
                     },
                     label,
@@ -2642,6 +2681,7 @@ impl App {
                         service_tier: None,
                         openrouter: None,
                         max_tokens: None,
+                        batch: false,
                         provider: None,
                     },
                     label,
@@ -2752,6 +2792,7 @@ impl App {
                 service_tier: None,
                 openrouter: None,
                 max_tokens: tc.max_tokens,
+                batch: false,
                 provider: None,
             })
         }
@@ -3751,7 +3792,7 @@ fn is_answer(ev: &Event) -> bool {
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
-    use super::{App, Bill, Step, Target, Tier, extend_unique_steps};
+    use super::{App, Bill, Cloud, Step, Target, Tier, extend_unique_steps};
     use crate::config::Config;
 
     #[test]
@@ -3901,5 +3942,79 @@ mod tests {
         assert_eq!(hosts.len(), 1);
         assert_eq!(hosts[0].0.as_ref(), "http://127.0.0.1:9");
         assert_eq!(hosts[0].1.as_ref(), ["alpha".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn cloud_batch_dispatches_to_every_supported_backend() {
+        use crate::config::Dialect;
+        use crate::ir::{Conversation, Message, Role};
+        use std::borrow::Cow;
+        use std::sync::Arc;
+
+        let client = reqwest::Client::new();
+        let base_url = "http://127.0.0.1:0/v1";
+        let body = serde_json::json!({
+            "model": "mock-model",
+            "messages": [{"role": "user", "content": "hello"}],
+            "stream": true
+        });
+        let conversation = || Conversation {
+            messages: vec![Message::text(Role::User, "hello")],
+            tools: Vec::new(),
+        };
+        let clouds = [
+            Cloud::Compat(
+                crate::backends::compat::Compat::new(
+                    client.clone(),
+                    base_url,
+                    Some("key".into()),
+                    Dialect::Generic,
+                )
+                .with_openrouter_preferences(true, None),
+                body.clone(),
+                true,
+            ),
+            Cloud::Openai(
+                crate::backends::openai::Openai::new(client.clone(), base_url, "key".into()),
+                body.clone(),
+                true,
+            ),
+            Cloud::Anthropic(
+                crate::backends::anthropic::Anthropic::new(
+                    client.clone(),
+                    base_url,
+                    "key".into(),
+                    crate::backends::NativeOpts::default(),
+                    Arc::new(crate::artifacts::Artifacts::new(8)),
+                ),
+                Cow::Owned(conversation()),
+                true,
+            ),
+            Cloud::Gemini(
+                crate::backends::gemini::Gemini::new(
+                    client.clone(),
+                    base_url,
+                    "key".into(),
+                    crate::backends::NativeOpts::default(),
+                    Arc::new(crate::artifacts::Artifacts::new(8)),
+                ),
+                Cow::Owned(conversation()),
+                true,
+            ),
+            Cloud::Mistral(
+                crate::backends::mistral::Mistral::new(client, base_url, "key".into()),
+                body,
+                true,
+            ),
+        ];
+
+        for cloud in clouds {
+            assert!(
+                cloud
+                    .open("mock-model", &crate::openai::Params::default())
+                    .await
+                    .is_err()
+            );
+        }
     }
 }

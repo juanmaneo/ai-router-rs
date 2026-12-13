@@ -211,6 +211,7 @@ fn provider_mut<'a>(
             openrouter: None,
             first_event_timeout_seconds: None,
             max_tokens: None,
+            batch: false,
         });
         definitions.last_mut().expect("just pushed")
     }

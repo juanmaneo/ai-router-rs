@@ -68,6 +68,116 @@ impl Openai {
         }))
     }
 
+    pub(crate) async fn batch_ref(&self, body: &Value) -> Result<EventStream, BackendError> {
+        let model = body["model"].as_str().unwrap_or("?");
+        let what = format!("{} {model} batch", self.base_url);
+        let (endpoint, mut request_body) = if needs_responses(body) {
+            ("/v1/responses", responses_body(body))
+        } else {
+            ("/v1/chat/completions", body.clone())
+        };
+        request_body["stream"] = false.into();
+        remove_service_tier(&mut request_body);
+        let custom_id = format!("ai-router-{}", uuid::Uuid::new_v4());
+        let line = serde_json::json!({
+            "custom_id": custom_id,
+            "method": "POST",
+            "url": endpoint,
+            "body": request_body
+        })
+        .to_string();
+        let upload = self
+            .client
+            .post(format!("{}/files", self.base_url))
+            .bearer_auth(&self.api_key)
+            .multipart(
+                reqwest::multipart::Form::new()
+                    .text("purpose", "batch")
+                    .part(
+                        "file",
+                        reqwest::multipart::Part::bytes(format!("{line}\n").into_bytes())
+                            .file_name("batch.jsonl"),
+                    ),
+            );
+        let file = super::batch::json(upload, &what).await?;
+        let file_id = file["id"]
+            .as_str()
+            .ok_or_else(|| BackendError::Stream("OpenAI file upload response omitted id".into()))?;
+        let created = super::batch::json(
+            self.client
+                .post(format!("{}/batches", self.base_url))
+                .bearer_auth(&self.api_key)
+                .json(&serde_json::json!({
+                    "input_file_id": file_id,
+                    "endpoint": endpoint,
+                    "completion_window": "24h"
+                })),
+            &what,
+        )
+        .await?;
+        let batch_id = created["id"]
+            .as_str()
+            .ok_or_else(|| BackendError::Stream("OpenAI batch response omitted id".into()))?
+            .to_owned();
+        let client = self.client.clone();
+        let base_url = self.base_url.clone();
+        let key = self.api_key.clone();
+        let result_id = custom_id;
+        let responses = endpoint == "/v1/responses";
+        Ok(Box::pin(async_stream::try_stream! {
+            let started = tokio::time::Instant::now();
+            yield Event::Progress("Waiting for OpenAI batch completion".into());
+            loop {
+                super::batch::check_deadline(started, "OpenAI")?;
+                let status = super::batch::json(
+                    client.get(format!("{base_url}/batches/{batch_id}")).bearer_auth(&key),
+                    &what,
+                ).await?;
+                match status["status"].as_str().unwrap_or("") {
+                    "completed" => {
+                        let output_id = status["output_file_id"].as_str().ok_or_else(|| {
+                            BackendError::Stream("OpenAI completed batch omitted output_file_id".into())
+                        })?;
+                        let content = super::batch::text(
+                            client.get(format!("{base_url}/files/{output_id}/content")).bearer_auth(&key),
+                            &what,
+                        ).await?;
+                        let rows = super::batch::jsonl(&content)?;
+                        let row = super::batch::row_for(&rows, &result_id)?;
+                        if let Some(error) = super::batch::result_events_error(row) {
+                            Err(error)?;
+                        }
+                        if !row["response"]["status_code"].as_u64().is_some_and(|code| (200..300).contains(&code)) {
+                            Err(super::batch::failed_result(&row["response"]["body"]["error"]))?;
+                        }
+                        let output = &row["response"]["body"];
+                        let events = if responses {
+                            parse_completed_response(output)?
+                        } else {
+                            compat::parse_completion_response(output)?
+                        };
+                        for event in events { yield event; }
+                        break;
+                    }
+                    "failed" | "expired" | "cancelled" => {
+                        if let Some(error_id) = status["error_file_id"].as_str() {
+                            let content = super::batch::text(
+                                client.get(format!("{base_url}/files/{error_id}/content")).bearer_auth(&key),
+                                &what,
+                            ).await?;
+                            let rows = super::batch::jsonl(&content)?;
+                            if let Some(row) = rows.first() {
+                                Err(super::batch::failed_result(&row["response"]["body"]))?;
+                            }
+                        }
+                        Err(super::batch::failed_result(&status["errors"]))?;
+                    }
+                    _ => tokio::time::sleep(super::batch::POLL_INTERVAL).await,
+                }
+            }
+        }))
+    }
+
     async fn responses(&self, body: &Value) -> Result<EventStream, BackendError> {
         let response = self.post("/responses", body).await?;
         let mut stream = Box::pin(lines(response.bytes_stream()));
@@ -108,6 +218,12 @@ impl Openai {
 /// Chat Completions rejects function tools combined with a reasoning effort for some models,
 /// such as `gpt-6.1-terra`. Those requests go to the Responses API. Requests without tools, or
 /// with effort `none`, stay on Chat Completions.
+fn remove_service_tier(body: &mut Value) {
+    if let Some(object) = body.as_object_mut() {
+        object.remove("service_tier");
+    }
+}
+
 fn needs_responses(body: &Value) -> bool {
     body["tools"]
         .as_array()
@@ -328,6 +444,56 @@ fn parse_responses_line(
     }
 }
 
+fn parse_completed_response(response: &Value) -> Result<Vec<Event>, BackendError> {
+    if let Some(error) = response.get("error").filter(|error| !error.is_null()) {
+        return Err(super::batch::failed_result(error));
+    }
+    let mut state = ResponsesState::default();
+    let mut events = Vec::new();
+    for item in response["output"].as_array().into_iter().flatten() {
+        match item["type"].as_str() {
+            Some("message") => {
+                for content in item["content"].as_array().into_iter().flatten() {
+                    match content["type"].as_str() {
+                        Some("output_text") => {
+                            events.extend(text_delta(&content["text"]));
+                        }
+                        Some("refusal") => {
+                            state.refused = true;
+                            events.extend(text_delta(&content["refusal"]));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some("function_call") => events.extend(completed_item(item, &mut state)),
+            _ => {}
+        }
+    }
+    let reason = match response["status"].as_str() {
+        Some("completed") => FinishReason::Stop,
+        Some("incomplete") => match response["incomplete_details"]["reason"].as_str() {
+            Some("max_output_tokens") => FinishReason::Length,
+            Some("content_filter") => FinishReason::ContentFilter,
+            _ => FinishReason::Stop,
+        },
+        Some(other) => {
+            return Err(BackendError::Stream(
+                format!("unexpected Responses batch status `{other}`").into(),
+            ));
+        }
+        None => {
+            return Err(BackendError::Stream(
+                "Responses batch result omitted status".into(),
+            ));
+        }
+    };
+    state.settle(reason);
+    events.extend(usage(response));
+    events.push(Event::Done(state.finish.unwrap_or(FinishReason::Stop)));
+    Ok(events)
+}
+
 fn text_delta(delta: &Value) -> Vec<Event> {
     delta
         .as_str()
@@ -373,5 +539,73 @@ fn stream_failure(error: &Value) -> BackendError {
     match classify_http_error(400, &body, None) {
         quota @ BackendError::Quota { .. } => quota,
         other => BackendError::Stream(other.to_string().into()),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod batch_response_tests {
+    use super::{parse_completed_response, remove_service_tier};
+    use crate::openai::{Event, FinishReason};
+    use serde_json::json;
+
+    #[test]
+    fn removing_service_tier_safely_ignores_non_object_body() {
+        let mut body = json!("not an object");
+        remove_service_tier(&mut body);
+        assert_eq!(body, json!("not an object"));
+    }
+
+    #[test]
+    fn parses_responses_batch_text_refusal_tool_calls_and_usage() {
+        let events = parse_completed_response(&json!({
+            "status": "completed",
+            "output": [
+                {"type": "message", "content": [
+                    {"type": "output_text", "text": "answer"},
+                    {"type": "refusal", "refusal": "no"},
+                    {"type": "other"}
+                ]},
+                {"type": "function_call", "name": "lookup", "arguments": ""},
+                {"type": "reasoning"}
+            ],
+            "usage": {"input_tokens": 3, "output_tokens": 2}
+        }))
+        .expect("completed Responses payload parses");
+        assert!(events.contains(&Event::Text("answer".into())));
+        assert!(events.contains(&Event::Text("no".into())));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::ToolCall(call)
+            if call.name == "lookup" && call.arguments == "{}"))
+        );
+        assert!(events.contains(&Event::Usage {
+            prompt_tokens: 3,
+            completion_tokens: 2
+        }));
+        assert_eq!(events.last(), Some(&Event::Done(FinishReason::ToolCalls)));
+    }
+
+    #[test]
+    fn classifies_responses_batch_failures_and_incomplete_reasons() {
+        assert!(parse_completed_response(&json!({"error": {"message": "rejected"}})).is_err());
+        assert!(parse_completed_response(&json!({"status": "completed"})).is_ok());
+        assert!(parse_completed_response(&json!({"status": "queued"})).is_err());
+        assert!(parse_completed_response(&json!({"output": []})).is_err());
+
+        for (reason, expected) in [
+            ("max_output_tokens", FinishReason::Length),
+            ("content_filter", FinishReason::ContentFilter),
+            ("other", FinishReason::Stop),
+        ] {
+            let events = parse_completed_response(&json!({
+                "status": "incomplete",
+                "incomplete_details": {"reason": reason},
+                "output": []
+            }))
+            .expect("incomplete Responses payload parses");
+            assert_eq!(events.last(), Some(&Event::Done(expected)));
+        }
     }
 }

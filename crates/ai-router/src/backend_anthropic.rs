@@ -110,6 +110,79 @@ impl Anthropic {
             }
         }))
     }
+
+    pub(crate) async fn batch(
+        &self,
+        model: &str,
+        conv: &Conversation,
+        params: &Params,
+    ) -> Result<EventStream, BackendError> {
+        let mut body = request_body(model, conv, params, &self.opts);
+        body["stream"] = false.into();
+        let what = format!("{} {model} batch", self.base_url);
+        let custom_id = format!("ai-router-{}", uuid::Uuid::new_v4());
+        let created = super::batch::json(
+            self.client
+                .post(format!("{}/messages/batches", self.base_url))
+                .header("x-api-key", &self.api_key)
+                .header("anthropic-version", VERSION)
+                .json(&json!({"requests": [{"custom_id": custom_id, "params": body}]})),
+            &what,
+        )
+        .await?;
+        let batch_id = created["id"]
+            .as_str()
+            .ok_or_else(|| BackendError::Stream("Anthropic batch response omitted id".into()))?
+            .to_owned();
+        let client = self.client.clone();
+        let base_url = self.base_url.clone();
+        let key = self.api_key.clone();
+        let result_id = custom_id;
+        let artifacts = Arc::clone(&self.artifacts);
+        let before = Artifacts::prefix_key(&conv.messages);
+        Ok(Box::pin(async_stream::try_stream! {
+            let started = tokio::time::Instant::now();
+            yield Event::Progress("Waiting for Anthropic batch completion".into());
+            loop {
+                super::batch::check_deadline(started, "Anthropic")?;
+                let status = super::batch::json(
+                    client.get(format!("{base_url}/messages/batches/{batch_id}"))
+                        .header("x-api-key", &key).header("anthropic-version", VERSION),
+                    &what,
+                ).await?;
+                match status["processing_status"].as_str().unwrap_or("") {
+                    "ended" => {
+                        let results_url = status["results_url"].as_str().ok_or_else(|| {
+                            BackendError::Stream("Anthropic completed batch omitted results_url".into())
+                        })?;
+                        let content = super::batch::text(
+                            client.get(results_url).header("x-api-key", &key)
+                                .header("anthropic-version", VERSION),
+                            &what,
+                        ).await?;
+                        let rows = super::batch::jsonl(&content)?;
+                        let row = super::batch::row_for(&rows, &result_id)?;
+                        if row["result"]["type"] != "succeeded" {
+                            Err(super::batch::failed_result(&row["result"]["error"]))?;
+                        }
+                        let message = &row["result"]["message"];
+                        let mut state = State::default();
+                        let events = parse_batch_message(message, &mut state)?;
+                        if !state.stopped {
+                            Err(BackendError::Stream("Anthropic batch result omitted message_stop".into()))?;
+                        }
+                        artifacts.record(PROVIDER, state.finished(before));
+                        for event in events { yield event; }
+                        break;
+                    }
+                    "canceling" | "canceled" | "errored" | "expired" => {
+                        Err(super::batch::failed_result(&status["error"]))?;
+                    }
+                    _ => tokio::time::sleep(super::batch::POLL_INTERVAL).await,
+                }
+            }
+        }))
+    }
 }
 
 /// The full request body. Pure.
@@ -257,6 +330,59 @@ fn assistant_blocks(m: &Message) -> Vec<Value> {
     blocks
 }
 
+fn parse_batch_message(message: &Value, state: &mut State) -> Result<Vec<Event>, BackendError> {
+    let mut frames = Vec::new();
+    let mut start = json!({"type": "message_start", "message": message});
+    start["message"]["content"] = json!([]);
+    frames.push(start);
+    for (index, original) in message["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let mut block = original.clone();
+        match block["type"].as_str() {
+            Some("text") => block["text"] = json!(""),
+            Some("thinking") => {
+                block["thinking"] = json!("");
+                block["signature"] = json!("");
+            }
+            Some("tool_use") => block["input"] = json!({}),
+            _ => {}
+        }
+        frames.push(json!({"type": "content_block_start", "index": index, "content_block": block}));
+        match original["type"].as_str() {
+            Some("text") => frames.push(json!({"type": "content_block_delta", "index": index,
+                "delta": {"type": "text_delta", "text": original["text"]}})),
+            Some("thinking") => {
+                frames.push(json!({"type": "content_block_delta", "index": index,
+                    "delta": {"type": "thinking_delta", "thinking": original["thinking"]}}));
+                frames.push(json!({"type": "content_block_delta", "index": index,
+                    "delta": {"type": "signature_delta", "signature": original["signature"]}}));
+            }
+            Some("tool_use") => frames.push(json!({"type": "content_block_delta", "index": index,
+                "delta": {"type": "input_json_delta", "partial_json": original["input"].to_string()}})),
+            _ => {}
+        }
+        frames.push(json!({"type": "content_block_stop", "index": index}));
+    }
+    frames.push(
+        json!({"type": "message_delta", "delta": {"stop_reason": message["stop_reason"]},
+        "usage": {"output_tokens": message["usage"]["output_tokens"]}}),
+    );
+    frames.push(json!({"type": "message_stop"}));
+    parse_batch_frames(frames, state)
+}
+
+fn parse_batch_frames(frames: Vec<Value>, state: &mut State) -> Result<Vec<Event>, BackendError> {
+    let mut events = Vec::new();
+    for frame in frames {
+        events.extend(parse_value(frame, state)?);
+    }
+    Ok(events)
+}
+
 /// What the stream has said so far.
 #[derive(Default)]
 pub struct State {
@@ -312,8 +438,12 @@ pub fn parse_line(line: &str, st: &mut State) -> Result<Vec<Event>, BackendError
     let Some(data) = line.strip_prefix("data:") else {
         return Ok(vec![]);
     };
-    let mut v: Value =
+    let v: Value =
         serde_json::from_str(data.trim()).map_err(|error| from_json(error, "bad SSE data"))?;
+    parse_value(v, st)
+}
+
+fn parse_value(mut v: Value, st: &mut State) -> Result<Vec<Event>, BackendError> {
     let mut out = Vec::new();
     match v["type"].as_str().unwrap_or("") {
         "message_start" => {
@@ -409,4 +539,63 @@ pub fn parse_line(line: &str, st: &mut State) -> Result<Vec<Event>, BackendError
         _ => {}
     }
     Ok(out)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod batch_tests {
+    use super::{State, parse_batch_frames, parse_batch_message};
+    use crate::openai::Event;
+    use serde_json::json;
+
+    #[test]
+    fn batch_frame_parser_propagates_invalid_event_order() {
+        let mut state = State::default();
+        let error = parse_batch_frames(
+            vec![json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "text_delta", "text": "unexpected"}
+            })],
+            &mut state,
+        )
+        .expect_err("delta before a block is invalid");
+        assert!(error.to_string().contains("delta before any block"));
+    }
+
+    #[test]
+    fn batch_message_replays_text_thinking_tools_and_other_blocks() {
+        let message = json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": "answer"},
+                {"type": "thinking", "thinking": "reasoning", "signature": "sig"},
+                {"type": "tool_use", "id": "call-1", "name": "lookup", "input": {"query": "x"}},
+                {"type": "redacted_thinking", "data": "opaque"}
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 5, "output_tokens": 3}
+        });
+        let mut state = State::default();
+        let events = parse_batch_message(&message, &mut state).expect("batch message parses");
+
+        assert!(state.stopped);
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::Text(text) if text == "answer"))
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::Reasoning(text) if text == "reasoning"))
+        );
+        assert!(events.iter().any(|event| matches!(event, Event::ToolCall(call) if call.name == "lookup" && call.arguments == r#"{"query":"x"}"#)));
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::Done(crate::openai::FinishReason::ToolCalls)))
+        );
+    }
 }

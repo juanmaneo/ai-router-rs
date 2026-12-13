@@ -109,6 +109,91 @@ impl Gemini {
             yield Event::Done(reason);
         }))
     }
+
+    pub(crate) async fn batch(
+        &self,
+        model: &str,
+        conv: &Conversation,
+        params: &Params,
+    ) -> Result<EventStream, BackendError> {
+        let body = request_body(conv, params, &self.opts);
+        let what = format!("{} {model} batch", self.base_url);
+        let custom_id = format!("ai-router-{}", uuid::Uuid::new_v4());
+        let created = super::batch::json(
+            self.client
+                .post(format!(
+                    "{}/models/{model}:batchGenerateContent",
+                    self.base_url
+                ))
+                .header("x-goog-api-key", &self.api_key)
+                .json(&json!({"batch": {
+                    "displayName": custom_id,
+                    "inputConfig": {"requests": {"requests": [{
+                        "request": body,
+                        "metadata": {"key": custom_id}
+                    }]}}
+                }})),
+            &what,
+        )
+        .await?;
+        let resource = created["name"]
+            .as_str()
+            .ok_or_else(|| BackendError::Stream("Gemini batch response omitted name".into()))?;
+        let resource_path = if resource.starts_with("batches/") {
+            resource.to_owned()
+        } else {
+            format!("batches/{resource}")
+        };
+        let client = self.client.clone();
+        let base_url = self.base_url.clone();
+        let key = self.api_key.clone();
+        let result_id = custom_id;
+        let artifacts = Arc::clone(&self.artifacts);
+        let before = Artifacts::prefix_key(&conv.messages);
+        Ok(Box::pin(async_stream::try_stream! {
+            let started = tokio::time::Instant::now();
+            yield Event::Progress("Waiting for Gemini batch completion".into());
+            loop {
+                super::batch::check_deadline(started, "Gemini")?;
+                let status = super::batch::json(
+                    client.get(format!("{base_url}/{resource_path}")).header("x-goog-api-key", &key),
+                    &what,
+                ).await?;
+                if status["done"] == true {
+                    let state_name = status["metadata"]["state"].as_str().unwrap_or("");
+                    if matches!(state_name, "BATCH_STATE_FAILED" | "BATCH_STATE_CANCELLED" | "BATCH_STATE_EXPIRED") {
+                        Err(super::batch::failed_result(&status["error"]))?;
+                    }
+                    let rows = status.pointer("/response/output/inlinedResponses/inlinedResponses")
+                        .and_then(Value::as_array).ok_or_else(|| {
+                            BackendError::Stream("Gemini completed inline batch omitted responses".into())
+                        })?;
+                    let row = rows.iter().find(|item| {
+                        item["metadata"]["key"].as_str() == Some(&result_id)
+                    }).ok_or_else(|| BackendError::Stream(format!("Gemini batch result `{result_id}` was missing").into()))?;
+                    if !row["error"].is_null() {
+                        Err(super::batch::failed_result(&row["error"]))?;
+                    }
+                    let response = &row["response"];
+                    let mut state = State::default();
+                    let events = parse_line(&format!("data: {response}"), &mut state)?;
+                    let reason = state.finish.ok_or_else(|| {
+                        BackendError::Stream("Gemini batch response omitted finish reason".into())
+                    })?;
+                    artifacts.record(PROVIDER, state.finished(before));
+                    for event in events { yield event; }
+                    yield Event::Usage {
+                        prompt_tokens: state.prompt_tokens,
+                        completion_tokens: state.output_tokens,
+                    };
+                    let finish = if state.call_ids.is_empty() { reason } else { FinishReason::ToolCalls };
+                    yield Event::Done(finish);
+                    break;
+                }
+                tokio::time::sleep(super::batch::POLL_INTERVAL).await;
+            }
+        }))
+    }
 }
 
 /// The full request body. Pure.
