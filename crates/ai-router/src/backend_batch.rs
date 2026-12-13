@@ -171,6 +171,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chat_header_opts_into_batch_for_one_request() {
+        let mock = MockServer::start(Provider::OpenAi).await;
+        let mut config = format!(
+            "[router]\nlog_decisions = \"\"\n[[provider.definition]]\nname = \"openai\"\nbackend = \"openai\"\nbase_url = \"{}/v1\"\napi_key = \"test-key\"\nmodels = [{{ id = \"model\", alias = \"batch-test\" }}]",
+            mock.url,
+        );
+        for level in ["standard", "medium", "extra", "max"] {
+            use std::fmt::Write as _;
+            write!(
+                config,
+                "\n[[profiles]]\nname = \"{level}\"\nprovider = \"openai\"\nmodel = \"model\"\n"
+            )
+            .unwrap();
+        }
+        let cfg =
+            crate::config::Config::from_toml_str(&config).expect("batch test config is valid");
+        let app = tokio::task::spawn_blocking(move || crate::router::App::new(cfg))
+            .await
+            .expect("app setup task completes")
+            .expect("app initializes");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("router binds");
+        let address = listener.local_addr().expect("router address is available");
+        let task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                crate::server::build_router(std::sync::Arc::new(app)),
+            )
+            .await
+            .expect("router runs");
+        });
+        let client = reqwest::Client::new();
+        let send = |stream| {
+            client
+                .post(format!("http://{address}/v1/chat/completions"))
+                .json(&json!({
+                    "model": "openai.batch-test", "stream": stream,
+                    "messages": [{"role": "user", "content": "hello"}]
+                }))
+        };
+        let invalid = send(true)
+            .header("X-AI-Router-Batch", "true")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert!(mock.requests().is_empty());
+        let result = send(false)
+            .header("X-AI-Router-Batch", "true")
+            .send()
+            .await
+            .unwrap();
+        let status = result.status();
+        let body = result.text().await.unwrap();
+        assert!(status.is_success(), "{status}: {body}");
+        assert!(body.contains("batch answer"), "{body}");
+        assert_eq!(mock.requests()[1].path, "/v1/batches");
+        mock.respond_with("/v1/chat/completions", "data: [DONE]\n\n");
+        let _unmarked = send(false).send().await.unwrap();
+        assert_eq!(mock.requests().last().unwrap().path, "/v1/chat/completions");
+        task.abort();
+        mock.stop().await;
+    }
+
+    #[tokio::test]
     async fn openai_batch_uploads_polls_and_returns_chat_completion() {
         let mock = MockServer::start(Provider::OpenAi).await;
         let client = reqwest::Client::new();

@@ -2463,6 +2463,17 @@ impl App {
                     prompt_cache: ep.prompt_cache,
                     max_tokens: ep.max_tokens,
                 };
+                let batch = ep.batch
+                    || (opts.params.prefer_batch
+                        && ep.service_tier.is_none()
+                        && (matches!(
+                            ep.kind,
+                            BackendKind::Openai
+                                | BackendKind::Anthropic
+                                | BackendKind::Gemini
+                                | BackendKind::Mistral
+                        ) || (ep.kind == BackendKind::OpenaiCompat
+                            && ep.provider == Some("openrouter"))));
                 let cloud = match ep.kind {
                     BackendKind::Openai => {
                         let mut params = opts.params.clone();
@@ -2480,22 +2491,22 @@ impl App {
                         if let Some(service_tier) = ep.service_tier {
                             body["service_tier"] = service_tier.as_str().into();
                         }
-                        Cloud::Openai(Openai::new(client, &ep.base_url, api_key), body, ep.batch)
+                        Cloud::Openai(Openai::new(client, &ep.base_url, api_key), body, batch)
                     }
                     BackendKind::Anthropic => Cloud::Anthropic(
                         Anthropic::new(client, &ep.base_url, api_key, native(), artifacts),
                         self.artifacts.attach(anthropic::PROVIDER, c2),
-                        ep.batch,
+                        batch,
                     ),
                     BackendKind::Gemini => Cloud::Gemini(
                         Gemini::new(client, &ep.base_url, api_key, native(), artifacts),
                         self.artifacts.attach(gemini::PROVIDER, c2),
-                        ep.batch,
+                        batch,
                     ),
                     BackendKind::Mistral => Cloud::Mistral(
                         Mistral::new(client, &ep.base_url, api_key),
                         render::openai_body(Dialect::Generic, model, c2, &opts.params, true),
-                        ep.batch,
+                        batch,
                     ),
                     _ => {
                         let mut body =
@@ -2512,11 +2523,16 @@ impl App {
                                     ep.openrouter.cloned(),
                                 ),
                             body,
-                            ep.batch,
+                            batch,
                         )
                     }
                 };
-                let first_timeout = self.first_event_timeout();
+                // Batch adapters poll for up to 24 hours, separate from the live-chat deadline.
+                let first_timeout = if batch {
+                    Duration::from_secs(25 * 60 * 60)
+                } else {
+                    self.first_event_timeout()
+                };
                 // Retries happen in place, so the breaker still counts one failure per walk attempt.
                 let mut retries_left = ep
                     .provider
@@ -2535,7 +2551,8 @@ impl App {
                             break;
                         }
                     }
-                    if retries_left == 0 || !matches!(&r, Err(e) if e.retry_once()) {
+                    // A failed poll does not mean the provider stopped the submitted job.
+                    if batch || retries_left == 0 || !matches!(&r, Err(e) if e.retry_once()) {
                         break;
                     }
                     retries_left -= 1;

@@ -237,6 +237,7 @@ fn explicit_sampling_params_and_tool_choice_reach_the_body() {
         parameters: None,
     });
     let p = openai::Params {
+        prefer_batch: false,
         max_tokens: Some(321),
         temperature: Some(0.5),
         top_p: Some(0.9),

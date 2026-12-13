@@ -1293,7 +1293,11 @@ fn apply_request_style(
     }
 }
 
-async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiError> {
+async fn chat(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
     let begun = Instant::now();
     let mut req: ChatRequest = serde_json::from_slice(&body)
         .map_err(|e| ApiError::bad_request(format!("invalid request body: {e}")))?;
@@ -1304,7 +1308,15 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Result<Response, ApiE
         .extra
         .remove("reasoning_effort")
         .and_then(|value| value.as_str().map(str::to_owned));
-    let params = req.take_params();
+    let mut params = req.take_params();
+    params.prefer_batch = headers
+        .get("x-ai-router-batch")
+        .is_some_and(|value| value == "true");
+    if params.prefer_batch && req.stream {
+        return Err(ApiError::bad_request(
+            "`X-AI-Router-Batch` requires `stream: false`",
+        ));
+    }
     let (mut conv, dropped) = openai::ingest(req.messages, req.tools);
     if !dropped.is_empty() {
         debug!("sanitized the history: dropped {dropped:?}");

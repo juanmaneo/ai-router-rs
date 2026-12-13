@@ -59,6 +59,8 @@ pub struct ChatRequest {
 /// Sampling and limit parameters that survive routing, backend-agnostic.
 #[derive(Debug, Clone, Default)]
 pub struct Params {
+    /// Whether this non-streaming chat opts into Batch on eligible routes.
+    pub prefer_batch: bool,
     /// Maximum generated token count, if specified.
     pub max_tokens: Option<u64>,
     /// Sampling temperature, if specified.
@@ -88,6 +90,7 @@ impl ChatRequest {
             _ => vec![],
         };
         Params {
+            prefer_batch: false,
             max_tokens: self.max_completion_tokens.or(self.max_tokens),
             temperature: self.temperature,
             top_p: self.top_p,
