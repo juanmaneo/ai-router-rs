@@ -314,7 +314,7 @@ name = "code"
     assert!(
         calls
             .iter()
-            .all(|call| { call.body["cache_control"] == json!({"type": "ephemeral"}) })
+            .all(|request| request.body["cache_control"] == json!({"type": "ephemeral"}))
     );
 }
 
