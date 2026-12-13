@@ -1430,6 +1430,35 @@ fn native_tiers_need_a_base_url_and_take_their_settings() {
 }
 
 #[test]
+fn provider_prompt_cache_defaults_to_five_minutes_and_can_be_overridden() {
+    let provider = |extra: &str| {
+        format!(
+            "{MIN}\n[[provider.definition]]\nname = \"anthropic\"\nbackend = \"anthropic\"\n{extra}"
+        )
+    };
+    let default = Config::from_toml_str(&provider("")).expect("provider config should parse");
+    assert_eq!(
+        default
+            .provider("anthropic")
+            .expect("provider should exist")
+            .prompt_cache,
+        PromptCache::FiveMinutes
+    );
+
+    for (value, expected) in [("1h", PromptCache::OneHour), ("off", PromptCache::Off)] {
+        let config = Config::from_toml_str(&provider(&format!("prompt_cache = \"{value}\"\n")))
+            .expect("prompt-cache policy should parse");
+        assert_eq!(
+            config
+                .provider("anthropic")
+                .expect("provider should exist")
+                .prompt_cache,
+            expected
+        );
+    }
+}
+
+#[test]
 fn prompts_are_checked() {
     let e = err(&format!("{MIN}\n[prompts]\npassthrough = \"x\"\n"));
     assert!(e.contains("reserved"), "{e}");

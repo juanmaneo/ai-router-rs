@@ -2,7 +2,7 @@
 
 use ai_router::backends::BackendError;
 use ai_router::config::{
-    BackendKind, Config, Dialect, ModelDefinition, ProfileProvider, ProviderDefinition,
+    BackendKind, Config, Dialect, ModelDefinition, ProfileProvider, PromptCache, ProviderDefinition,
 };
 use ai_router::effort::EffortLevel;
 use ai_router::ir::{Conversation, Message, Role, ToolDef};
@@ -205,6 +205,7 @@ fn provider_mut<'a>(
             num_ctx: None,
             keep_alive: None,
             effort: None,
+            prompt_cache: PromptCache::default(),
             first_event_timeout_seconds: None,
             max_tokens: None,
         });

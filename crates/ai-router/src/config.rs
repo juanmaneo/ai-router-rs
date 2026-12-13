@@ -756,6 +756,9 @@ pub struct ProviderDefinition {
     pub keep_alive: Option<String>,
     /// Optional provider effort level sent with requests.
     pub effort: Option<String>,
+    /// Anthropic prompt-cache lifetime; defaults to five minutes.
+    #[serde(default)]
+    pub prompt_cache: PromptCache,
     /// Default output-token limit when a request sets none.
     pub max_tokens: Option<u32>,
     /// Ollama only: override how long to wait for the first answer before

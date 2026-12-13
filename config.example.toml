@@ -183,6 +183,7 @@ enabled = true
 priority = 200
 backend = "anthropic"
 api_key_env = "ANTHROPIC_API_KEY"
+prompt_cache = "5m" # Anthropic: "5m" (default), "1h", or "off"
 models = [
     { id = "claude-haiku-5-5", alias = "haiku", support_image = true },
     { id = "claude-sonnet-5-5", alias = "sonnet", support_image = true },

@@ -309,7 +309,13 @@ name = "code"
         "{}",
         second.body
     );
-    assert_eq!(anthropic.calls("/v1/messages").len(), 2);
+    let calls = anthropic.calls("/v1/messages");
+    assert_eq!(calls.len(), 2);
+    assert!(
+        calls
+            .iter()
+            .all(|call| { call.body["cache_control"] == json!({"type": "ephemeral"}) })
+    );
 }
 
 #[tokio::test]

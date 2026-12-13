@@ -1916,7 +1916,7 @@ impl App {
             image_models: ImageSupport::Provider(definition),
             effort: definition.effort.as_deref(),
             thinking_level: None,
-            prompt_cache: PromptCache::Off,
+            prompt_cache: definition.prompt_cache,
             max_tokens: definition.max_tokens,
             provider: Some(definition.name.as_str()),
         };
