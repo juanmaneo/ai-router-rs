@@ -692,6 +692,8 @@ pub struct App {
     pub prices: PriceBook,
     /// Persistent monthly provider spend totals.
     pub spend: crate::spend::SpendLedger,
+    /// Persistent per-model success and spend history for cheapest-candidate learning.
+    pub stats: crate::model_stats::ModelStats,
     pub(crate) auth_token: Option<String>,
     /// Next ring slot for each agent thread. Subagents have their own threads, so each one
     /// walks the ring from its own start without advancing the main agent's position.
@@ -917,6 +919,7 @@ impl App {
             crate::config::expand_home(&r.ollama_catalog_path)
         };
         let spend_path = catalog_path.with_extension("spend.json");
+        let stats_path = catalog_path.with_extension("stats.json");
         Ok(App {
             health: Health::new(
                 Duration::from_secs(r.breaker_cooldown_seconds),
@@ -937,6 +940,7 @@ impl App {
             artifacts: Arc::new(Artifacts::new(4096)),
             prices: PriceBook::default(),
             spend: crate::spend::SpendLedger::new(spend_path),
+            stats: crate::model_stats::ModelStats::new(stats_path),
             auth_token,
             cycle_cursors: CycleCursors::default(),
             code_workflows: Sticky::new(Duration::from_secs(r.sticky_ttl_seconds)),
@@ -3119,28 +3123,82 @@ impl App {
     }
 
     /// Candidate steps for one auto-effort pool, with disabled providers and models filtered.
+    /// Candidates with routing history are ordered by their learned average cost per
+    /// successful answer, cheapest first; candidates without history keep the configured
+    /// priority order (with weighted shuffling among equals) after them.
     pub(crate) fn auto_effort_steps(&self, level: EffortLevel) -> Result<Vec<Step>, ChainError> {
         let candidates = self.level_candidates(level);
         if candidates.is_empty() {
             return Err(ChainError::NoLevelModels { level });
         }
-        let weighted_candidates = candidates
+        let estimates = self.stats.estimates(crate::health::now_unix());
+        let mut learned: Vec<(Candidate, f64)> = Vec::new();
+        let mut unlearned: Vec<Candidate> = Vec::new();
+        for candidate in candidates {
+            let provider = candidate.provider;
+            let priority = self.cfg.provider_priority(&provider);
+            let estimate = candidate.attempts.first().and_then(|attempt| {
+                estimates.get(&(attempt.provider.as_str().to_owned(), attempt.model.clone()))
+            });
+            let built = Candidate {
+                priority,
+                provider,
+                steps: candidate
+                    .attempts
+                    .into_iter()
+                    .map(CycleCandidate::into_step)
+                    .collect(),
+            };
+            match estimate {
+                Some(cost) => learned.push((built, *cost)),
+                None => unlearned.push(built),
+            }
+        }
+        learned.sort_by(|(a, a_cost), (b, b_cost)| {
+            a_cost
+                .total_cmp(b_cost)
+                .then(a.priority.cmp(&b.priority))
+                .then(a.provider.cmp(&b.provider))
+        });
+        let mut steps: Vec<Step> = Vec::new();
+        let learned_steps = learned
             .into_iter()
-            .map(|candidate| {
-                let provider = candidate.provider;
-                let priority = self.cfg.provider_priority(&provider);
-                Candidate {
-                    priority,
-                    provider,
-                    steps: candidate
-                        .attempts
-                        .into_iter()
-                        .map(CycleCandidate::into_step)
-                        .collect(),
-                }
-            })
-            .collect();
-        Ok(weighted_shuffle_steps(weighted_candidates))
+            .flat_map(|(candidate, _)| candidate.steps)
+            .chain(weighted_shuffle_steps(unlearned));
+        for step in learned_steps {
+            // One model can be a stage's alternate and another stage's primary.
+            if !steps.contains(&step) {
+                steps.push(step);
+            }
+        }
+        Ok(steps)
+    }
+
+    /// Records one successful non-pipeline answer as routing history: the billed
+    /// spend of the answering model (zero for local models) feeds the
+    /// cheapest-candidate estimate. Unpriced and cache-only answers carry no cost
+    /// signal and are not recorded. The bill keys providers by definition name,
+    /// which is what the pool candidates use, while a target only knows its host
+    /// label, so the entry is found by model and must be unambiguous.
+    pub(crate) fn record_routing_stats(&self, target: &Target, bill: &Bill) {
+        let model = target.model();
+        let billed = bill
+            .model_totals()
+            .into_iter()
+            .filter(|(_, billed_model, _)| billed_model == model)
+            .collect::<Vec<_>>();
+        let [(provider, _, cost)] = billed.as_slice() else {
+            return;
+        };
+        let billed_pico = if cost.local {
+            Some(0)
+        } else {
+            cost.priced_pico
+        };
+        if let Some(pico) = billed_pico {
+            self.stats
+                .record_ok(provider, model, pico, crate::health::now_unix());
+        }
     }
 }
 

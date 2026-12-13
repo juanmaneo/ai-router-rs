@@ -1955,6 +1955,106 @@ fn lower_provider_priority_is_always_tried_first() {
     }
 }
 
+/// The model ID behind a provider alias in `config`, for seeding routing stats.
+fn model_id(config: &Config, provider: &str, alias: &str) -> String {
+    config
+        .provider(provider)
+        .and_then(|definition| definition.alias_target(alias))
+        .map(str::to_owned)
+        .unwrap_or_else(|| panic!("{config:?} should define {provider}.{alias}"))
+}
+
+fn auto_pool_order(app: &App) -> Vec<String> {
+    pool_names(
+        &app.chain_for("auto", &Conversation::default(), EffortLevel::Standard)
+            .expect("auto should route")
+            .steps,
+    )
+}
+
+#[test]
+fn learned_stats_put_the_cheapest_pool_candidate_first() {
+    let config = example_cfg();
+    let app = crate::support::new_app(config.clone()).expect("test setup failed");
+    let luna_id = model_id(&config, "openai", "luna");
+    let haiku_id = model_id(&config, "anthropic", "haiku");
+    let hydrogen_id = model_id(&config, "gemini", "hydrogen");
+    let luna = format!("openai/{luna_id}");
+    let haiku = format!("anthropic/{haiku_id}");
+    let hydrogen = format!("gemini/{hydrogen_id}");
+    assert_eq!(
+        auto_pool_order(&app),
+        [luna.clone(), haiku.clone(), hydrogen.clone()],
+        "without history the pool follows provider priority"
+    );
+    app.stats.record_ok(
+        "openai",
+        &luna_id,
+        5_000_000_000_000,
+        ai_router::health::now_unix(),
+    );
+    app.stats.record_ok(
+        "gemini",
+        &hydrogen_id,
+        1_000_000_000_000,
+        ai_router::health::now_unix(),
+    );
+    assert_eq!(
+        auto_pool_order(&app),
+        [hydrogen, luna, haiku],
+        "learned candidates go cheapest first, ahead of unlearned priority order"
+    );
+}
+
+#[test]
+fn stats_older_than_the_half_life_restore_priority_order() {
+    let config = example_cfg();
+    let app = crate::support::new_app(config.clone()).expect("test setup failed");
+    let now = ai_router::health::now_unix();
+    let hydrogen = model_id(&config, "gemini", "hydrogen");
+    app.stats.record_ok(
+        "gemini",
+        &hydrogen,
+        1,
+        now.saturating_sub(4 * ai_router::model_stats::HALF_LIFE_SECS),
+    );
+    assert!(
+        app.stats.estimates(now).is_empty(),
+        "one success four half-lives ago decays below the one-success threshold"
+    );
+    assert_eq!(
+        auto_pool_order(&app).first().map(String::as_str),
+        Some("openai/gpt-6-luna"),
+        "faded history must not reorder the pool"
+    );
+}
+
+#[test]
+fn routing_stats_survive_a_restart() {
+    let directory = tempfile::tempdir().expect("stats test directory should be created");
+    let mut config = example_cfg();
+    config.router.ollama_catalog_path = directory
+        .path()
+        .join("ollama-models.json")
+        .to_string_lossy()
+        .into_owned();
+    let app = App::new(config.clone()).expect("test setup failed");
+    let hydrogen = model_id(&config, "gemini", "hydrogen");
+    app.stats.record_ok(
+        "gemini",
+        &hydrogen,
+        1_000_000_000_000,
+        ai_router::health::now_unix(),
+    );
+    drop(app);
+    let restarted = App::new(config).expect("test setup failed");
+    assert_eq!(
+        auto_pool_order(&restarted).first().map(String::as_str),
+        Some("gemini/gemini-4-hydrogen"),
+        "the learned order must come from the persisted stats file"
+    );
+}
+
 #[test]
 fn explicit_cycle_order_is_preserved_over_provider_priority() {
     let mut config = example_cfg();

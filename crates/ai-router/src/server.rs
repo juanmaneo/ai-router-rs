@@ -428,6 +428,7 @@ struct Finalizer {
     reason: String,
     min_tier: Option<Tier>,
     target: Arc<Mutex<Option<Target>>>,
+    bill: Bill,
     usage: (u64, u64),
     saw_done: bool,
     failed: bool,
@@ -435,6 +436,7 @@ struct Finalizer {
 
 impl Drop for Finalizer {
     fn drop(&mut self) {
+        let pipeline = self.profile.is_some();
         let target = lock(&self.target).take();
         let (backend, model, tier) = target
             .as_ref()
@@ -442,6 +444,15 @@ impl Drop for Finalizer {
             .map_or((None, None, None), |(b, m, t)| (Some(b), Some(m), Some(t)));
         if let Some(t) = target.as_ref() {
             self.app.account_usage(t, self.usage.0, self.usage.1);
+        }
+        // Only a completed plain-model answer carries a cost signal for one
+        // candidate; pipeline bills span several stages and failed calls none.
+        if self.saw_done
+            && !self.failed
+            && !pipeline
+            && let Some(t) = target.as_ref()
+        {
+            self.app.record_routing_stats(t, &self.bill);
         }
         if let Some(t) = target {
             self.app.sticky.set(self.thread_key, t);
@@ -590,6 +601,7 @@ impl FinalizerContext {
             reason,
             min_tier,
             target,
+            bill: self.bill.clone(),
             usage: (0, 0),
             saw_done: false,
             failed: false,

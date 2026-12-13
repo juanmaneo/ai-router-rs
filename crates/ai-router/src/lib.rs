@@ -17,6 +17,7 @@ pub mod health;
 pub mod ir;
 pub mod lang;
 pub mod log;
+pub mod model_stats;
 pub mod ollama_catalog;
 pub mod openai;
 pub mod pricing;

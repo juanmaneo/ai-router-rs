@@ -1410,6 +1410,51 @@ async fn a_priced_call_ends_with_its_estimated_cost() {
 }
 
 #[tokio::test]
+async fn a_priced_auto_answer_is_recorded_as_routing_history() {
+    let cloud = spawn_native().await;
+    let h = start(&priced_config(&cloud.url, NO_PRICING)).await;
+    // The level pools answer with the anthropic `gpt-6-luna` model, so price it.
+    let (base, _) = serve_pages(&[(
+        "anthropic",
+        "| Model | Input | Output |\n|---|---|---|\n| GPT-6 Luna | $1 / MTok | $5 / MTok |\n",
+    )])
+    .await;
+    h.app
+        .prices
+        .refresh_source(&h.client, Source::Anthropic, &format!("{base}/anthropic"))
+        .await
+        .expect("the price page must parse");
+    cloud.reply(200, claude_text("Hello."));
+    let r = h.chat("auto", user("hi"), false).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let key = ("anthropic".to_owned(), "gpt-6-luna".to_owned());
+    let estimates = h.app.stats.estimates(now_unix());
+    assert_eq!(
+        estimates.get(&key).copied(),
+        Some(325.0 * 1_000_000.0 + 9.0 * 5_000_000.0),
+        "the answered model's billed spend should become its learned cost: {estimates:?}"
+    );
+    assert_eq!(
+        estimates.len(),
+        1,
+        "only the answering model should carry history: {estimates:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_unpriced_auto_answer_is_not_recorded_as_history() {
+    let cloud = spawn_native().await;
+    let h = start(&priced_config(&cloud.url, NO_PRICING)).await;
+    cloud.reply(200, claude_text("Hello."));
+    let r = h.chat("auto", user("hi"), false).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(
+        h.app.stats.estimates(now_unix()).is_empty(),
+        "an answer without a known price carries no cost signal"
+    );
+}
+
+#[tokio::test]
 async fn the_monthly_cost_grows_with_each_request_while_the_request_cost_does_not() {
     let (cloud, h) = priced_world().await;
     cloud.reply(200, claude_text("One."));
