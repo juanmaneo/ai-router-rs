@@ -2,7 +2,8 @@
 
 use ai_router::backends::BackendError;
 use ai_router::config::{
-    BackendKind, Config, Dialect, ModelDefinition, ProfileProvider, PromptCache, ProviderDefinition,
+    BackendKind, Config, Dialect, ModelDefinition, OpenaiServiceTier, ProfileProvider, PromptCache,
+    ProviderDefinition,
 };
 use ai_router::effort::EffortLevel;
 use ai_router::ir::{Conversation, Message, Role, ToolDef};
@@ -206,6 +207,7 @@ fn provider_mut<'a>(
             keep_alive: None,
             effort: None,
             prompt_cache: PromptCache::default(),
+            service_tier: None,
             first_event_timeout_seconds: None,
             max_tokens: None,
         });
@@ -2396,6 +2398,37 @@ async fn provider_definition_effort_and_max_tokens_reach_a_native_provider() {
     assert_eq!(requests[0].body["model"], "claude-haiku-5-5");
     assert_eq!(requests[0].body["max_tokens"], 512);
     assert_eq!(requests[0].body["output_config"]["effort"], "high");
+}
+
+#[tokio::test]
+async fn provider_definition_flex_and_output_limit_reach_openai() {
+    let backend = unit_support::spawn_compat().await;
+    let mut config = cfg();
+    let openai = provider_mut(&mut config, "openai", BackendKind::Openai, &backend.url);
+    openai.api_key = Some("test-key".into());
+    openai.models = vec![model_definition("gpt-6-luna")];
+    openai.service_tier = Some(OpenaiServiceTier::Flex);
+    openai.max_tokens = Some(321);
+    let app = crate::support::new_app(config).expect("OpenAI provider app should initialize");
+    let (target, _) = successful_walk(
+        &app,
+        vec![Step::Provider {
+            name: "openai".into(),
+            model: "gpt-6-luna".into(),
+            effort: None,
+        }],
+    )
+    .await;
+
+    assert_eq!(target.model(), "gpt-6-luna");
+    let requests = backend.seen("/v1/chat/completions");
+    assert_eq!(
+        requests.len(),
+        1,
+        "the OpenAI provider should be called once"
+    );
+    assert_eq!(requests[0]["service_tier"], "flex");
+    assert_eq!(requests[0]["max_completion_tokens"], 321);
 }
 
 #[tokio::test]

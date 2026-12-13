@@ -171,6 +171,8 @@ enabled = true
 priority = 100
 backend = "openai"
 api_key_env = "OPENAI_API_KEY"
+# service_tier = "flex" # optional lower-cost processing; slower and may be unavailable
+# max_tokens = 4096 # optional default output limit; request-level limits take precedence
 models = [
     { id = "gpt-6-luna", alias = "luna", support_image = true },
     { id = "gpt-6.1-terra", alias = "terra", support_image = true },

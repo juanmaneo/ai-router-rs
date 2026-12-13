@@ -493,6 +493,24 @@ pub enum PromptCache {
     Off,
 }
 
+/// OpenAI request processing tiers that can be selected per provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenaiServiceTier {
+    /// Lower-cost processing with slower responses and occasional unavailability.
+    Flex,
+}
+
+impl OpenaiServiceTier {
+    /// The value sent to the OpenAI API.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Flex => "flex",
+        }
+    }
+}
+
 /// Wire quirks of an OpenAI-compatible endpoint (see `render`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -756,6 +774,8 @@ pub struct ProviderDefinition {
     pub keep_alive: Option<String>,
     /// Optional provider effort level sent with requests.
     pub effort: Option<String>,
+    /// OpenAI only: opt into the lower-cost Flex processing tier.
+    pub service_tier: Option<OpenaiServiceTier>,
     /// Anthropic prompt-cache lifetime; defaults to five minutes.
     #[serde(default)]
     pub prompt_cache: PromptCache,
@@ -1765,6 +1785,12 @@ impl Config {
             if d.first_event_timeout_seconds == Some(0) {
                 return invalid(format!(
                     "provider `{}`: first_event_timeout_seconds must be positive",
+                    d.name
+                ));
+            }
+            if d.service_tier.is_some() && d.backend != BackendKind::Openai {
+                return invalid(format!(
+                    "provider `{}`: service_tier is only supported with backend = \"openai\"",
                     d.name
                 ));
             }

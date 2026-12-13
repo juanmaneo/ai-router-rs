@@ -145,7 +145,12 @@ pub fn responses_body(chat: &Value) -> Value {
     if let Some(choice) = chat.get("tool_choice") {
         body.insert("tool_choice".into(), responses_tool_choice(choice));
     }
-    for key in ["parallel_tool_calls", "temperature", "top_p"] {
+    for key in [
+        "parallel_tool_calls",
+        "service_tier",
+        "temperature",
+        "top_p",
+    ] {
         if let Some(value) = chat.get(key) {
             body.insert(key.into(), value.clone());
         }

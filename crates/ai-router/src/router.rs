@@ -14,8 +14,8 @@ use crate::backends::{BackendError, EventStream, NativeOpts};
 use crate::cache::{Key, ResponseCache};
 use crate::classify;
 use crate::config::{
-    BackendKind, Config, Dialect, LadderProvider, ProfileProvider, PromptCache, ProviderDefinition,
-    QuotaFallback, TierConfig,
+    BackendKind, Config, Dialect, LadderProvider, OpenaiServiceTier, ProfileProvider, PromptCache,
+    ProviderDefinition, QuotaFallback, TierConfig,
 };
 use crate::decisions::DecisionLog;
 use crate::effort::EffortLevel;
@@ -766,6 +766,7 @@ struct Endpoint<'a> {
     effort: Option<&'a str>,
     thinking_level: Option<&'a str>,
     prompt_cache: PromptCache,
+    service_tier: Option<OpenaiServiceTier>,
     max_tokens: Option<u32>,
     /// The `[[provider.definition]]` this endpoint came from; it keys `model_retries`.
     provider: Option<&'a str>,
@@ -860,6 +861,7 @@ fn quota_fallback_endpoint(fallback: &QuotaFallback) -> Endpoint<'_> {
         effort: fallback.effort.as_deref(),
         thinking_level: fallback.thinking_level.as_deref(),
         prompt_cache: fallback.prompt_cache,
+        service_tier: None,
         max_tokens: fallback.max_tokens,
         provider: None,
     }
@@ -1917,6 +1919,7 @@ impl App {
             effort: definition.effort.as_deref(),
             thinking_level: None,
             prompt_cache: definition.prompt_cache,
+            service_tier: definition.service_tier,
             max_tokens: definition.max_tokens,
             provider: Some(definition.name.as_str()),
         };
@@ -2424,17 +2427,24 @@ impl App {
                     max_tokens: ep.max_tokens,
                 };
                 let cloud = match ep.kind {
-                    BackendKind::Openai => Cloud::Openai(
-                        Openai::new(client, &ep.base_url, api_key),
-                        render::openai_body_with_effort(
+                    BackendKind::Openai => {
+                        let mut params = opts.params.clone();
+                        if params.max_tokens.is_none() {
+                            params.max_tokens = ep.max_tokens.map(u64::from);
+                        }
+                        let mut body = render::openai_body_with_effort(
                             ep.dialect,
                             model,
                             c2,
-                            &opts.params,
+                            &params,
                             true,
                             opts.effort.as_deref(),
-                        ),
-                    ),
+                        );
+                        if let Some(service_tier) = ep.service_tier {
+                            body["service_tier"] = service_tier.as_str().into();
+                        }
+                        Cloud::Openai(Openai::new(client, &ep.base_url, api_key), body)
+                    }
                     BackendKind::Anthropic => Cloud::Anthropic(
                         Anthropic::new(client, &ep.base_url, api_key, native(), artifacts),
                         self.artifacts.attach(anthropic::PROVIDER, c2),
@@ -2600,6 +2610,7 @@ impl App {
                         effort: None,
                         thinking_level: None,
                         prompt_cache: PromptCache::Off,
+                        service_tier: None,
                         max_tokens: None,
                         provider: None,
                     },
@@ -2620,6 +2631,7 @@ impl App {
                         effort: None,
                         thinking_level: None,
                         prompt_cache: PromptCache::Off,
+                        service_tier: None,
                         max_tokens: None,
                         provider: None,
                     },
@@ -2728,6 +2740,7 @@ impl App {
                 effort: tc.effort.as_deref(),
                 thinking_level: tc.thinking_level.as_deref(),
                 prompt_cache: tc.prompt_cache,
+                service_tier: None,
                 max_tokens: tc.max_tokens,
                 provider: None,
             })

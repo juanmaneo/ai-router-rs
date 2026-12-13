@@ -1459,6 +1459,42 @@ fn provider_prompt_cache_defaults_to_five_minutes_and_can_be_overridden() {
 }
 
 #[test]
+fn openai_service_tier_is_optional_and_limited_to_openai_providers() {
+    let config = |name: &str, backend: &str, extra: &str| {
+        format!(
+            "{MIN}\n[[provider.definition]]\nname = \"{name}\"\nbackend = \"{backend}\"\n{extra}"
+        )
+    };
+    let default = Config::from_toml_str(&config("openai", "openai", ""))
+        .expect("OpenAI provider without a service tier should parse");
+    assert_eq!(
+        default
+            .provider("openai")
+            .and_then(|provider| provider.service_tier),
+        None
+    );
+
+    let flex = Config::from_toml_str(&config("openai", "openai", "service_tier = \"flex\"\n"))
+        .expect("Flex should be accepted for OpenAI");
+    assert_eq!(
+        flex.provider("openai")
+            .and_then(|provider| provider.service_tier)
+            .map(OpenaiServiceTier::as_str),
+        Some("flex")
+    );
+
+    let incompatible = err(&config(
+        "anthropic",
+        "anthropic",
+        "service_tier = \"flex\"\n",
+    ));
+    assert!(
+        incompatible.contains("service_tier is only supported with backend = \"openai\""),
+        "{incompatible}"
+    );
+}
+
+#[test]
 fn prompts_are_checked() {
     let e = err(&format!("{MIN}\n[prompts]\npassthrough = \"x\"\n"));
     assert!(e.contains("reserved"), "{e}");

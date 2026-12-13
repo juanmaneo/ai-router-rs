@@ -476,6 +476,7 @@ fn responses_body_carries_the_conversation_and_tools_into_the_responses_shape() 
         "tools": [{"type": "function", "function": {"name": "ls", "description": "list", "parameters": {"type": "object"}}}],
         "tool_choice": {"type": "function", "function": {"name": "ls"}},
         "parallel_tool_calls": false,
+        "service_tier": "flex",
         "max_completion_tokens": 512,
         "stop": ["\\n"],
         "reasoning_effort": "medium"
@@ -501,6 +502,7 @@ fn responses_body_carries_the_conversation_and_tools_into_the_responses_shape() 
             "tools": [{"type": "function", "name": "ls", "description": "list", "parameters": {"type": "object"}, "strict": false}],
             "tool_choice": {"type": "function", "name": "ls"},
             "parallel_tool_calls": false,
+            "service_tier": "flex",
             "max_output_tokens": 512
         })
     );
