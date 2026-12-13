@@ -107,9 +107,10 @@ pub async fn run(
             .map_err(ServerError::Serve)
     };
     tokio::pin!(serving);
-    let refreshing = futures_util::future::join(
+    let refreshing = futures_util::future::join3(
         Arc::clone(&app).run_ollama_background(),
         Arc::clone(&app).run_pricing_background(),
+        crate::analytics::run_background(&app),
     );
     // Every future is owned and polled here; stopping the server cancels refresh.
     // A disabled or one-shot refresh may finish first without stopping HTTP service.

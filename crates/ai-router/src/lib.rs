@@ -3,6 +3,7 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
+mod analytics;
 pub mod artifacts;
 pub mod backends;
 pub mod cache;

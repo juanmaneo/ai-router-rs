@@ -299,6 +299,11 @@ pub fn utc_day(unix_secs: u64) -> u64 {
 /// Month index (years * 12 + month) of a Unix timestamp, UTC.
 #[must_use]
 pub fn month_index(unix_secs: u64) -> u64 {
+    let (year, month, _) = utc_date(unix_secs);
+    (year * 12 + month - 1).cast_unsigned()
+}
+
+pub(crate) fn utc_date(unix_secs: u64) -> (i64, i64, i64) {
     // Howard Hinnant's civil_from_days
     // Unix seconds are u64, so the day count is at most u64::MAX / 86_400,
     // which is less than i64::MAX; the offset also remains within i64.
@@ -311,7 +316,8 @@ pub fn month_index(unix_secs: u64) -> u64 {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
     // The timestamp is nonnegative and its greatest month index is below 8e12.
-    (y * 12 + (m - 1)).cast_unsigned()
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    (y, m, d)
 }
 
 /// Current whole seconds since the Unix epoch, or zero if the clock predates it.

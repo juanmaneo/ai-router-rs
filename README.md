@@ -170,6 +170,14 @@ All options except the default price sort are optional. `max_price.prompt` and `
 OpenRouter's `sort: { by: "price", partition: "none" }` can compare a `models` array globally. ai-router sends one selected model per request, so that mode is not applicable: sending a model array would bypass ai-router's local candidate ordering and make model-level usage attribution unreliable.
 sources: https://openrouter.ai/blog/tutorials/how-to-get-the-lowest-cost-llm-inference-on-openrouter
 
+### OpenRouter Analytics sync
+
+Enable `[analytics]` in `config.example.toml` to reconcile month-to-date OpenRouter spend by model at startup and once a day by default. Set `key_hash` to the hash of a dedicated router inference key (from OpenRouter’s `GET /api/v1/keys`), and provide a separate read-only management key as `OPENROUTER_MANAGEMENT_KEY`. A custom management key must be organization-scoped and have both `analytics:read` and `api_keys:read`. Traffic from other apps using the same inference key will also be counted.
+
+The sync is a free, read-only API call. It sends no prompts and runs no model. A successful sync replaces the OpenRouter monthly snapshot with OpenRouter’s reported credit plus BYOK spend; other providers are untouched. Chat requests continue to record local estimates between syncs. OpenRouter’s reporting can lag, especially for batches, so a snapshot may temporarily report less than the local estimate. A failed, truncated, or unresolved query keeps the local totals. Set `refresh_seconds = 0` to sync only at startup.
+
+Source: [OpenRouter Analytics cost-control cookbook](https://openrouter.ai/docs/cookbook/administration/analytics-cost-control).
+
 ### Asynchronous Batch APIs
 
 Batch processing is an explicit per-provider opt-in: set `batch = true` on a provider definition whose backend is `openai`, `anthropic`, `gemini`, or `mistral`, or on the OpenRouter definition (`name = "openrouter"`, `backend = "openai_compat"`). It defaults to `false`; other OpenAI-compatible gateways and local providers are rejected if batch mode is enabled. For example:

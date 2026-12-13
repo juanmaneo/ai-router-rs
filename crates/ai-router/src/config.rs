@@ -137,6 +137,9 @@ pub struct Config {
     #[serde(default)]
     /// Online price sources used for the per-request cost estimate.
     pub pricing: PricingConfig,
+    /// Opt-in OpenRouter spend reconciliation.
+    #[serde(default)]
+    pub analytics: AnalyticsConfig,
 }
 
 /// Whether to show a random citation, backend reasoning, or neither. The
@@ -365,6 +368,31 @@ impl Default for PricingConfig {
             anthropic_url: "https://platform.claude.com/docs/en/about-claude/pricing.md".into(),
             gemini_url: "https://ai.google.dev/gemini-api/docs/pricing.md.txt".into(),
             openrouter_url: "https://openrouter.ai/api/v1/models".into(),
+        }
+    }
+}
+
+/// Sparse OpenRouter Analytics snapshots for the router's inference key.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AnalyticsConfig {
+    /// Whether to reconcile OpenRouter spend.
+    pub enabled: bool,
+    /// Seconds between pulls; zero is startup only.
+    pub refresh_seconds: u32,
+    /// Environment or local API-key-file entry for a read-only management key.
+    pub management_key_env: String,
+    /// Hash of the dedicated OpenRouter inference key, not the key itself.
+    pub key_hash: Option<String>,
+}
+
+impl Default for AnalyticsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            refresh_seconds: 86_400,
+            management_key_env: "OPENROUTER_MANAGEMENT_KEY".into(),
+            key_hash: None,
         }
     }
 }
@@ -1802,6 +1830,18 @@ impl Config {
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.router.ollama_startup_keep_alive.trim().is_empty() {
             return invalid("router.ollama_startup_keep_alive must not be empty");
+        }
+        if self.analytics.enabled {
+            if self.analytics.management_key_env.trim().is_empty() {
+                return invalid("analytics.management_key_env must not be empty");
+            }
+            if !self.analytics.key_hash.as_deref().is_some_and(|hash| {
+                hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            }) {
+                return invalid(
+                    "analytics.key_hash must be the 64-character hex inference key hash",
+                );
+            }
         }
         let listen_addr = self.listen_addr()?;
         if self

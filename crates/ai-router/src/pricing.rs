@@ -684,7 +684,7 @@ fn model_key(name: &str) -> String {
 }
 
 /// A decimal number scaled by 10^`exp`, digits past that precision dropped.
-fn to_pico(text: &str, exp: usize) -> Option<u128> {
+pub(crate) fn to_pico(text: &str, exp: usize) -> Option<u128> {
     let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
     let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
     if whole.is_empty() || !digits(whole) || !digits(fraction) {

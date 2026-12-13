@@ -40,6 +40,24 @@ fn global_defaults_and_optional_features_can_be_enabled() {
     assert!(configured.global.citation_before_time);
 }
 
+#[test]
+fn analytics_requires_an_inference_key_hash_when_enabled() {
+    let settings = format!("{MIN}\n[analytics]\nenabled = true\n");
+    assert!(err(&settings).contains("analytics.key_hash"));
+    let hash = "a".repeat(64);
+    let enabled = format!("{settings}key_hash = \"{hash}\"\n");
+    assert!(
+        Config::from_toml_str(&enabled)
+            .expect("valid analytics config")
+            .analytics
+            .enabled
+    );
+    assert!(
+        err(&format!("{enabled}management_key_env = \" \"\n"))
+            .contains("analytics.management_key_env")
+    );
+}
+
 const MIN: &str = r#"
 [[tiers]]
 name = "local"

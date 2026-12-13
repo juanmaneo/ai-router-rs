@@ -153,6 +153,71 @@ impl SpendLedger {
         persist(&self.path, &stored)
     }
 
+    /// Replaces OpenRouter's month-to-date totals while preserving estimates recorded
+    /// during the network query. The snapshot cutoff is captured before the request.
+    pub(crate) fn reconcile_openrouter(
+        &self,
+        before: &SpendTotals,
+        snapshot: Vec<(String, u128)>,
+        started: u64,
+        now: u64,
+    ) -> Result<(), LedgerError> {
+        const PROVIDER: &str = "openrouter";
+        if month_index(started) != month_index(now) {
+            return Ok(());
+        }
+        let _guard = lock(&self.write_lock);
+        let mut stored = self.load(now)?;
+        let mut models = snapshot
+            .into_iter()
+            .map(|(model, priced_pico)| {
+                (
+                    model,
+                    StoredCost {
+                        priced_pico,
+                        ..StoredCost::default()
+                    },
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        let previous_models: BTreeMap<_, _> = before
+            .models
+            .iter()
+            .map(|(_, model, cost)| (model.as_str(), cost))
+            .collect();
+        for (model, current) in stored.models.remove(PROVIDER).unwrap_or_default() {
+            let previous = previous_models.get(model.as_str());
+            let priced_pico = current.priced_pico.saturating_sub(
+                previous
+                    .and_then(|cost| cost.priced_pico)
+                    .unwrap_or_default(),
+            );
+            let unknown = current
+                .unknown
+                .into_iter()
+                .filter(|name| previous.is_none_or(|cost| !cost.unknown.contains(name)))
+                .collect::<BTreeSet<_>>();
+            if priced_pico > 0 || !unknown.is_empty() {
+                add_cost(
+                    models.entry(model).or_default(),
+                    &Cost {
+                        priced_pico: Some(priced_pico),
+                        unknown,
+                        ..Cost::default()
+                    },
+                );
+            }
+        }
+        let mut total = StoredCost::default();
+        for cost in models.values() {
+            total.priced_pico = total.priced_pico.saturating_add(cost.priced_pico);
+            total.unknown.extend(cost.unknown.iter().cloned());
+        }
+        stored.providers.insert(PROVIDER.into(), total);
+        stored.models.insert(PROVIDER.into(), models);
+        persist(&self.path, &stored)
+    }
+
     /// Returns the month's totals for each enabled provider. A provider with unknown
     /// models and no priced spend reports only those models, never a zero amount.
     ///
