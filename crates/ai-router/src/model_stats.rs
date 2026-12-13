@@ -157,3 +157,39 @@ fn persist(path: &Path, stored: &StoredStats) -> io::Result<()> {
             fs::remove_file(&temp).ok();
         })
 }
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::ModelStats;
+
+    #[test]
+    fn corrupt_stats_file_falls_back_to_empty_history() {
+        let directory = tempfile::tempdir().expect("stats directory should be created");
+        let path = directory.path().join("stats.json");
+        std::fs::write(&path, b"{not json").expect("corrupt stats should be written");
+
+        assert!(
+            ModelStats::new(path).estimates(1_735_689_600).is_empty(),
+            "corrupt learning history should fall back to priority order"
+        );
+    }
+
+    #[test]
+    fn unreadable_and_unwritable_stats_path_falls_back_to_priority_order() {
+        let directory = tempfile::tempdir().expect("stats directory should be created");
+        let path = directory.path().join("stats.json");
+        std::fs::create_dir(&path).expect("a directory should block the stats file");
+        let stats = ModelStats::new(&path);
+
+        assert!(
+            stats.estimates(1_735_689_600).is_empty(),
+            "a directory at the stats path should be treated as unreadable history"
+        );
+        stats.record_ok("openai", "model", 100, 1_735_689_600);
+        assert!(
+            stats.estimates(1_735_689_600).is_empty(),
+            "failed persistence should not expose a partially learned estimate"
+        );
+    }
+}

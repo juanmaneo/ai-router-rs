@@ -3165,12 +3165,7 @@ impl App {
             .into_iter()
             .flat_map(|(candidate, _)| candidate.steps)
             .chain(weighted_shuffle_steps(unlearned));
-        for step in learned_steps {
-            // One model can be a stage's alternate and another stage's primary.
-            if !steps.contains(&step) {
-                steps.push(step);
-            }
-        }
+        extend_unique_steps(&mut steps, learned_steps);
         Ok(steps)
     }
 
@@ -3198,6 +3193,15 @@ impl App {
         if let Some(pico) = billed_pico {
             self.stats
                 .record_ok(provider, model, pico, crate::health::now_unix());
+        }
+    }
+}
+
+/// Appends routing steps without repeating one that another stage already added.
+fn extend_unique_steps(steps: &mut Vec<Step>, additions: impl IntoIterator<Item = Step>) {
+    for step in additions {
+        if !steps.contains(&step) {
+            steps.push(step);
         }
     }
 }
@@ -3719,4 +3723,68 @@ async fn start(
 /// progress do not: a silent thinking model would otherwise pass as started.
 fn is_answer(ev: &Event) -> bool {
     matches!(ev, Event::Text(_) | Event::ToolCall(_) | Event::Done(_))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::{App, Bill, Step, Target, Tier, extend_unique_steps};
+    use crate::config::Config;
+
+    #[test]
+    fn learned_steps_are_deduplicated_against_existing_steps() {
+        let shared = Step::Provider {
+            name: "openai".into(),
+            model: "model".into(),
+            effort: None,
+        };
+        let another = Step::Provider {
+            name: "anthropic".into(),
+            model: "model".into(),
+            effort: None,
+        };
+        let mut steps = vec![shared.clone()];
+        extend_unique_steps(&mut steps, [shared, another.clone()]);
+        assert_eq!(
+            steps,
+            [
+                Step::Provider {
+                    name: "openai".into(),
+                    model: "model".into(),
+                    effort: None,
+                },
+                another,
+            ]
+        );
+    }
+
+    #[test]
+    fn ambiguous_model_billing_is_not_used_for_learning() {
+        let directory = tempfile::tempdir().expect("stats test directory should be created");
+        let mut config = Config::from_toml_str(include_str!("../../../config.example.toml"))
+            .expect("example config should parse");
+        config.router.log_decisions.clear();
+        config.router.ollama_catalog_path = directory
+            .path()
+            .join("ollama-models.json")
+            .to_string_lossy()
+            .into_owned();
+        let app = App::new(config).expect("test app should initialize");
+        let bill = Bill::default();
+        bill.add_priced("openai", "shared-model", 100);
+        bill.add_priced("anthropic", "shared-model", 200);
+        let target = Target::Compat {
+            tier: Tier::Cloud,
+            quota_fallback: false,
+            provider: "api.openai.com".into(),
+            model: "shared-model".into(),
+        };
+
+        app.record_routing_stats(&target, &bill);
+
+        assert!(
+            app.stats.estimates(crate::health::now_unix()).is_empty(),
+            "a model name shared by multiple billing providers is ambiguous"
+        );
+    }
 }
