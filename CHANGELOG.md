@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-14
+
+- Reconcile OpenRouter spend with sparse Analytics snapshots
+- Allow chat requests to opt into provider Batch
+- Add opt-in asynchronous batch APIs
+- feat: configure OpenRouter routing constraints
+- chore(github): remove legacy issue template
+- feat(config): require explicit provider models
+- Fix shadowed closure binding in native test
+- Document provider cost optimization guidance
+- Add opt-in OpenAI Flex cost controls
+- Enable Anthropic prompt caching on provider routes
+- Default OpenRouter routing to lowest price
+- Cover routing stats fallback branches
+- Learn the cheapest auto pool candidate from routing history
+
 ## [0.1.7] - 2026-12-13
 
 - Avoid duplicating issue form prompts
