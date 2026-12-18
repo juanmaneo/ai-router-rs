@@ -102,8 +102,9 @@ cycling_models_order = [
     "gemini.carbon",
     "openai.sol",
     "openrouter.nemo",
-    "openrouter.ergo",
     "openrouter.devstral",
+    "openrouter.ergo",
+    "openrouter.nemochonk",
     "openrouter.hydrogen",
     "openrouter.luna",
     "openrouter.le-chonk",
@@ -169,6 +170,7 @@ models = [
     { id = "google/gemini-4-carbon", alias = "carbon", support_image = true },
     { id = "amazon/ergo-1.0", alias = "ergo" },
     { id = "mistralai/mistral-large-4-0", alias = "le-chonk" },
+    { id = "mistralai/mistral-5-flash", alias = "nemochonk" },
     { id = "mistralai/devstral-2512", alias = "devstral" },
     { id = "mistralai/mistral-nemo", alias = "nemo" }
 ]
