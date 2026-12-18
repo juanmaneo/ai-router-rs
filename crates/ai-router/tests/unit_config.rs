@@ -169,6 +169,7 @@ fn example_enables_configured_providers_and_model_aliases() {
             "google/gemini-4-carbon",
             "amazon/ergo-1.0",
             "mistralai/mistral-large-4-0",
+            "mistralai/mistral-5-flash",
             "mistralai/devstral-2512",
             "mistralai/mistral-nemo"
         ]
@@ -291,6 +292,7 @@ fn example_config_parses_and_matches_the_decisions() {
             "google/gemini-4-carbon",
             "amazon/ergo-1.0",
             "mistralai/mistral-large-4-0",
+            "mistralai/mistral-5-flash",
             "mistralai/devstral-2512",
             "mistralai/mistral-nemo",
         ],
@@ -313,8 +315,9 @@ fn example_config_parses_and_matches_the_decisions() {
             "gemini.carbon",
             "openai.sol",
             "openrouter.nemo",
-            "openrouter.ergo",
             "openrouter.devstral",
+            "openrouter.ergo",
+            "openrouter.nemochonk",
             "openrouter.hydrogen",
             "openrouter.luna",
             "openrouter.le-chonk",
